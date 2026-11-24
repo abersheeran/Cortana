@@ -262,7 +262,7 @@ impl Hook for ConversationTopic {
 /// Keeps Claude Code turns in background tasks so they never block a conversation.
 struct BackgroundClaudeCode;
 
-const FOREGROUND_CLAUDE_CODE: &str = "Claude Code only runs in scheduled tasks because a turn can take many minutes and would keep the owner waiting. Create a background task with task_create. Give it a self-contained prompt with the goal, the directory or session to continue, and how to check the result. Then tell the owner the work has started.";
+const FOREGROUND_CLAUDE_CODE: &str = "Claude Code only runs in scheduled tasks because a turn can take many minutes and would keep the owner waiting. Create a background task with task_create. Give it a self-contained prompt with the owner's requirements as stated, the context they rely on, the directory or session to continue, and how to check the result. Leave the design to Claude Code. Then tell the owner the work has started.";
 
 #[async_trait]
 impl Hook for BackgroundClaudeCode {
