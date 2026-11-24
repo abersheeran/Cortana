@@ -1,4 +1,9 @@
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    hash::{BuildHasher, RandomState},
+    path::PathBuf,
+    sync::Arc,
+    time::Duration,
+};
 
 use cortana_core::{BoxError, RunContext};
 use serde::Deserialize;
@@ -225,6 +230,7 @@ impl ClaudeCode {
     ) -> Result<Option<ResultMessage>, BoxError> {
         let mut stdin = child.stdin.take().expect("piped stdin");
         let stdout = child.stdout.take().expect("piped stdout");
+        let uuid = message_uuid();
         write_line(
             &mut stdin,
             json!({
@@ -236,7 +242,7 @@ impl ClaudeCode {
             &mut stdin,
             json!({
                 "type":"user", "message":{"role":"user", "content":prompt},
-                "parent_tool_use_id":null, "session_id":""
+                "parent_tool_use_id":null, "session_id":"", "uuid":uuid,
             }),
         )
         .await?;
@@ -288,7 +294,19 @@ impl ClaudeCode {
                     )
                     .await?;
                 }
-                Some("result") => return Ok(Some(serde_json::from_value(message)?)),
+                Some("result") if message.get("origin").is_none() => {
+                    let user_message_uuid = message.get("user_message_uuid");
+                    let user_message_uuids = message.get("user_message_uuids");
+                    // Older CLIs omit both correlation fields.
+                    if (user_message_uuid.is_none() && user_message_uuids.is_none())
+                        || user_message_uuid.and_then(Value::as_str) == Some(uuid.as_str())
+                        || user_message_uuids
+                            .and_then(Value::as_array)
+                            .is_some_and(|ids| ids.iter().any(|id| id == uuid.as_str()))
+                    {
+                        return Ok(Some(serde_json::from_value(message)?));
+                    }
+                }
                 _ => (),
             }
         }
@@ -351,6 +369,23 @@ impl ClaudeCode {
         input["answers"] = Value::Object(answers);
         json!({"behavior":"allow", "updatedInput":input})
     }
+}
+
+/// A random version 4 UUID that ties a turn's result to the prompt it answers.
+fn message_uuid() -> String {
+    let state = RandomState::new();
+    let bits = (u128::from(state.hash_one(0_u8)) << 64) | u128::from(state.hash_one(1_u8));
+    let bits = (bits & !(0xf << 76)) | (0x4 << 76); // Version 4.
+    let bits = (bits & !(0b11 << 62)) | (0b10 << 62); // RFC 9562 variant.
+    let hex = format!("{bits:032x}");
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..]
+    )
 }
 
 fn deny(message: &str) -> Value {

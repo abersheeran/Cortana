@@ -231,11 +231,25 @@ async fn persists_init_even_on_failure_and_resumes_with_the_updated_title() {
         [ARGS, &["--name", "First purpose", "--model", "fake"]].concat()
     );
     assert_eq!(temp.file("directory").trim(), temp.0.to_str().unwrap());
+    let received = temp.stdin();
+    let first_uuid = received[1]["uuid"].as_str().unwrap();
+    let parts = first_uuid.split('-').collect::<Vec<_>>();
     assert_eq!(
-        temp.stdin(),
+        parts.iter().map(|part| part.len()).collect::<Vec<_>>(),
+        [8, 4, 4, 4, 12],
+    );
+    assert!(
+        parts
+            .iter()
+            .all(|part| part.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    );
+    assert_eq!(first_uuid.as_bytes()[14], b'4');
+    assert!(b"89ab".contains(&first_uuid.as_bytes()[19]));
+    assert_eq!(
+        received,
         [
             json!({"type":"control_request","request_id":"init","request":{"subtype":"initialize"}}),
-            json!({"type":"user","message":{"role":"user","content":prompt},"parent_tool_use_id":null,"session_id":""}),
+            json!({"type":"user","message":{"role":"user","content":prompt},"parent_tool_use_id":null,"session_id":"","uuid":first_uuid}),
         ]
     );
     let saved = list(&code).await.remove(0);
@@ -273,6 +287,7 @@ async fn persists_init_even_on_failure_and_resumes_with_the_updated_title() {
         temp.file("arguments").lines().collect::<Vec<_>>(),
         [ARGS, &["--resume", "test-sid", "--model", "fake"]].concat()
     );
+    assert_ne!(temp.stdin()[1]["uuid"], first_uuid);
     assert!(temp.0.join("stdin-closed").exists());
     assert_eq!(
         reply,
@@ -299,6 +314,53 @@ async fn persists_init_even_on_failure_and_resumes_with_the_updated_title() {
     .await
     .unwrap();
     assert_eq!(list(&code).await[0]["turns"], 2);
+}
+
+#[tokio::test]
+async fn resumed_turn_waits_for_its_own_result() {
+    let temp = Temp::new();
+    temp.fake(&[init(), result("Started")].concat());
+    let code = temp.open(Arc::new(Owner::default()));
+    let first = turn(&code, temp.turn("Start a background task"))
+        .await
+        .unwrap();
+
+    let task_result = json!({
+        "type":"result", "subtype":"success", "session_id":"test-sid",
+        "origin":{"kind":"task-notification"}, "num_turns":0, "result":"",
+    });
+    for correlation in [
+        r#""user_message_uuid":"%s""#,
+        r#""user_message_uuids":["00000000-0000-4000-8000-000000000000","%s"]"#,
+    ] {
+        temp.fake(&[
+            init(),
+            emit(task_result.clone()),
+            init(),
+            emit(json!({
+                "type":"result", "subtype":"success", "session_id":"test-sid",
+                "user_message_uuid":"00000000-0000-4000-8000-000000000000",
+                "result":"Reply to another message",
+            })),
+            control("allow", json!({
+                "subtype":"can_use_tool", "tool_name":"Bash", "input":{"command":"pwd"},
+            })),
+            emit(json!({"type":"assistant","message":{"usage":{"input_tokens":8}}})),
+            format!(r#"uuid=${{prompt#*'"uuid":"'}}
+uuid=${{uuid%%\"*}}
+printf '{{"type":"result","subtype":"success","session_id":"test-sid",{correlation},"result":"pong"}}\n%s\n' "$uuid" '{task_result}'
+IFS= read -r unused || true
+"#),
+        ].concat());
+
+        let reply = turn(&code, json!({"prompt":"Ping", "session":first["session"]}))
+            .await
+            .unwrap();
+        assert_eq!(reply["result"], "pong");
+    }
+    let saved = list(&code).await.remove(0);
+    assert_eq!(saved["turns"], 3);
+    assert_eq!(saved["context_tokens"], 8);
 }
 
 #[tokio::test]
@@ -491,7 +553,13 @@ async fn rejects_bad_arguments_and_reports_spawn_failure() {
 #[tokio::test]
 async fn drains_stderr_and_reports_only_its_tail_without_a_result() {
     let temp = Temp::new();
-    temp.fake("printf 'discard this\\n' >&2\nyes 'diagnostic' | head -c 100000 >&2\nprintf '\\nlast diagnostic\\n' >&2\nexit 4\n");
+    temp.fake(&format!(
+        "{}printf 'discard this\\n' >&2\nyes 'diagnostic' | head -c 100000 >&2\nprintf '\\nlast diagnostic\\n' >&2\nexit 4\n",
+        emit(json!({
+            "type":"result", "subtype":"success", "origin":{"kind":"task-notification"},
+            "result":"",
+        })),
+    ));
     let code = temp.open(Arc::new(Owner::default()));
     let error = turn(&code, temp.turn("p")).await.unwrap_err().to_string();
     assert!(error.contains("exited without a result"));
@@ -733,6 +801,86 @@ async fn real_claude_haiku_smoke() {
     assert_eq!(second["session"], first["session"]);
     assert!(
         second["result"].as_str().unwrap().contains("PINEAPPLE"),
+        "{second}"
+    );
+    assert_eq!(list(&code).await[0]["turns"], 2);
+}
+
+#[tokio::test]
+#[ignore = "Uses the installed Claude Code CLI and the owner's account"]
+async fn real_claude_haiku_resumes_after_background_task() {
+    let temp = Temp::new();
+    let start_sleep = temp.0.join("start-sleep");
+    let pid_file = temp.0.join("sleep.pid");
+    fs::write(
+        &start_sleep,
+        "#!/bin/sh\nset -e\nprintf '%s\\n' \"$$\" > sleep.pid\nexec /bin/sleep 600\n",
+    )
+    .unwrap();
+    fs::set_permissions(&start_sleep, fs::Permissions::from_mode(0o700)).unwrap();
+    let code = ClaudeCode::open(
+        ClaudeCodeConfig {
+            args: [
+                "--model",
+                "haiku",
+                "--setting-sources",
+                "project",
+                "--allowedTools",
+                "Bash(./start-sleep)",
+            ]
+            .map(String::from)
+            .into(),
+            sessions_path: temp.registry(),
+            ..Default::default()
+        },
+        Arc::new(DenyWithInstruction::default()),
+    )
+    .unwrap();
+
+    let turns = time::timeout(Duration::from_secs(240), async {
+        let first = invoke(
+            &code,
+            "claude_code",
+            json!({
+                "prompt":"Use the Bash tool exactly once with command `./start-sleep` and `run_in_background` set to true. It runs sleep 600. Do not wait for it or use other tools. Reply with started.",
+                "cwd":temp.0,
+                "title":"Background task resume test",
+            }),
+        )
+        .await?;
+        if first["status"] != "success" || !pid_file.is_file() {
+            return Err(format!("Claude Code did not start the test sleep: {first}").into());
+        }
+        let second = invoke(
+            &code,
+            "claude_code",
+            json!({"prompt":"Reply with the single word pong, without tools.", "session":first["session"]}),
+        )
+        .await?;
+        Ok::<_, BoxError>((first, second))
+    })
+    .await;
+
+    // Claude Code may already have stopped this process when it closed the turn.
+    if let Ok(pid) = fs::read_to_string(pid_file)
+        && let Ok(pid) = pid.trim().parse::<u32>()
+        && pid > 1
+    {
+        let _ = Command::new("/bin/kill")
+            .arg(pid.to_string())
+            .stderr(Stdio::null())
+            .status();
+    }
+
+    let (first, second) = turns
+        .expect("real Claude Code did not finish both turns within 240 seconds")
+        .unwrap_or_else(|error| panic!("{error}"));
+    println!("First turn: {first}\nResumed turn: {second}");
+    assert_eq!(second["status"], "success", "{second}");
+    assert_eq!(second["session"], first["session"]);
+    assert_eq!(
+        second["result"].as_str().map(str::trim),
+        Some("pong"),
         "{second}"
     );
     assert_eq!(list(&code).await[0]["turns"], 2);
