@@ -219,6 +219,126 @@ async fn new_topic_in_the_app_excludes_the_previous_conversation_from_the_model_
     );
 }
 
+/// Calls claude_code on the first step, then replies with text.
+#[derive(Default)]
+struct CallsClaudeCode(Mutex<Vec<LlmRequest>>);
+
+#[async_trait]
+impl Model for CallsClaudeCode {
+    async fn complete(
+        &self,
+        request: &LlmRequest,
+        _: &mut (dyn FnMut(Delta) + Send),
+    ) -> Result<LlmResponse, BoxError> {
+        let mut requests = self.0.lock().unwrap();
+        requests.push(request.clone());
+        let message = if requests.len() == 1 {
+            AssistantMessage {
+                tool_calls: vec![ToolCall {
+                    id: "call".into(),
+                    name: "claude_code".into(),
+                    arguments: serde_json::json!({"prompt":"Fix it", "cwd":"/", "title":"Fix"}),
+                }],
+                ..Default::default()
+            }
+        } else {
+            AssistantMessage {
+                content: "Started".into(),
+                ..Default::default()
+            }
+        };
+        Ok(LlmResponse {
+            message,
+            ..Default::default()
+        })
+    }
+}
+
+#[tokio::test]
+async fn conversations_hand_claude_code_to_background_tasks() {
+    let dir = Temp::new();
+    let model = Arc::new(CallsClaudeCode::default());
+    let store = Arc::new(InMemoryTapeStore::default());
+    let claude_code = ClaudeCode::open(
+        cortana_claude_code::ClaudeCodeConfig {
+            command: dir.0.join("missing-claude"),
+            sessions_path: dir.0.join("claude-code-sessions.json"),
+            ..Default::default()
+        },
+        Arc::new(crate::OwnerPrompts::Terminal(crate::Terminal::default())),
+    )
+    .unwrap();
+    let app = App::new(
+        model.clone(),
+        model.clone(),
+        store.clone(),
+        Memory::open(&dir.0).unwrap(),
+        AppSettings {
+            context_tokens: 64_000,
+            persona: "Persona".into(),
+            live: dir.live_config(),
+            claude_code: Some(claude_code),
+        },
+    )
+    .unwrap();
+    assert_eq!(app.respond("cli", "Fix it", None).await.unwrap(), "Started");
+    let results = store
+        .read("cli")
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|entry| match entry.kind {
+            EntryKind::Message(Message::Tool(result)) => Some(result),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(results.len(), 1);
+    assert!(results[0].is_error);
+    assert_eq!(results[0].content, FOREGROUND_CLAUDE_CODE);
+}
+
+#[tokio::test]
+async fn task_runs_may_call_claude_code() {
+    let run = |origin: Option<&str>| RunContext {
+        run_id: "test".into(),
+        tape: cortana_core::Tape::new(
+            if origin.is_some() {
+                "cortana:task:1"
+            } else {
+                "telegram:1"
+            },
+            Arc::new(InMemoryTapeStore::default()),
+        ),
+        state: Arc::new(origin.map_or_else(serde_json::Map::new, |origin| {
+            serde_json::Map::from_iter([("cortana.live.origin".into(), origin.into())])
+        })),
+        step: 1,
+    };
+    let decide = async |run: &RunContext, name: &str| {
+        let mut call = ToolCall {
+            id: "call".into(),
+            name: name.into(),
+            arguments: serde_json::json!({}),
+        };
+        BackgroundClaudeCode
+            .before_tool_call(run, &mut call)
+            .await
+            .unwrap()
+    };
+    assert_eq!(
+        decide(&run(None), "claude_code").await,
+        ToolDecision::Deny(FOREGROUND_CLAUDE_CODE.into())
+    );
+    assert_eq!(
+        decide(&run(None), "claude_code_sessions").await,
+        ToolDecision::Proceed
+    );
+    assert_eq!(
+        decide(&run(Some("telegram:1")), "claude_code").await,
+        ToolDecision::Proceed
+    );
+}
+
 #[tokio::test]
 async fn exposes_claude_code_tools_when_enabled() {
     let dir = Temp::new();

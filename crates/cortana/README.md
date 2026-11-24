@@ -62,7 +62,7 @@ Set `RUST_LOG` to change the log filter from its default of `info`.
 
 In `chat` and `telegram`, ask Cortana in conversation to schedule work for a local time, after a delay, or right away in the background. Tasks persist in `tasks.json` and send their replies back to the conversation that created them. Tasks can repeat at fixed minute intervals. Each process runs the tasks it can deliver.
 
-With `[claude_code]` enabled, Cortana can delegate local work in an absolute directory to the installed Claude Code CLI. It uses your Claude Code login, settings, and allow rules. You can set `command` to a path to the executable. Relative paths with a directory component resolve from Cortana's working directory.
+With `[claude_code]` enabled, Cortana can delegate local work in an absolute directory to the installed Claude Code CLI. It uses your Claude Code login, settings, and allow rules. Cortana always drives Claude Code from a background task, so it keeps answering messages while the work runs and reports back when it is done. You can set `command` to a path to the executable. Relative paths with a directory component resolve from Cortana's working directory.
 
 Cortana can resume recent sessions after a restart. The data directory holds the session list in `claude-code-sessions.json`. Claude Code keeps the conversation history in its own storage. You can also resume a listed session ID directly in Claude Code from its working directory.
 

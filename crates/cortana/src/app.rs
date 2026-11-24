@@ -3,7 +3,10 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use cortana_channel_telegram::{Handler, Incoming};
 use cortana_claude_code::ClaudeCode;
-use cortana_core::{Agent, BoxError, Model, RunEvent, RunOptions, TapeStore};
+use cortana_core::{
+    Agent, BoxError, Hook, Model, RunContext, RunEvent, RunOptions, TapeStore, ToolCall,
+    ToolDecision,
+};
 use cortana_live::{Live, LiveConfig, Sleeper};
 use cortana_memory::{DreamReport, Memory};
 use cortana_topic::Topic;
@@ -49,6 +52,9 @@ impl App {
             .hook(topic.hook())
             .hook(memory.hook())
             .hook(live.hook());
+        if settings.claude_code.is_some() {
+            builder = builder.hook(Arc::new(BackgroundClaudeCode));
+        }
         for tool in memory
             .transcript_tools(store)
             .into_iter()
@@ -86,6 +92,26 @@ impl App {
             )
             .await?;
         Ok(result.text)
+    }
+}
+
+/// Keeps Claude Code turns in background tasks so they never block a conversation.
+struct BackgroundClaudeCode;
+
+const FOREGROUND_CLAUDE_CODE: &str = "Claude Code only runs in scheduled tasks because a turn can take many minutes and would keep the owner waiting. Create a background task with task_create. Give it a self-contained prompt with the goal, the directory or session to continue, and how to check the result. Then tell the owner the work has started.";
+
+#[async_trait]
+impl Hook for BackgroundClaudeCode {
+    async fn before_tool_call(
+        &self,
+        run: &RunContext,
+        call: &mut ToolCall,
+    ) -> Result<ToolDecision, BoxError> {
+        // Task runs report the conversation they came from; a conversation is its own origin.
+        if call.name == "claude_code" && cortana_live::origin(run) == run.tape.name() {
+            return Ok(ToolDecision::Deny(FOREGROUND_CLAUDE_CODE.into()));
+        }
+        Ok(ToolDecision::Proceed)
     }
 }
 
