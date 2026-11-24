@@ -145,6 +145,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "cortana-channel-telegram",
+ "cortana-claude-code",
  "cortana-core",
  "cortana-live",
  "cortana-memory",
@@ -169,6 +170,17 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "cortana-claude-code"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "cortana-core",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

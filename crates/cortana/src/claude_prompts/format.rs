@@ -1,0 +1,197 @@
+use std::borrow::Cow;
+
+use cortana_channel_telegram::escape_html;
+use cortana_claude_code::{Permission, Question, SessionInfo};
+use serde_json::Value;
+
+const BODY_LIMIT: usize = 3300;
+
+#[derive(Clone, Copy)]
+pub(super) enum Format {
+    Html,
+    Plain,
+}
+
+impl Format {
+    fn literal(self, text: &str) -> String {
+        let text = text
+            .chars()
+            .map(|ch| {
+                if ch.is_control() && !matches!(ch, '\n' | '\t') {
+                    '�'
+                } else {
+                    ch
+                }
+            })
+            .collect::<String>();
+        match self {
+            Self::Html => escape_html(&text),
+            Self::Plain => text,
+        }
+    }
+
+    pub(super) fn excerpt(self, text: &str, limit: usize) -> String {
+        let text = self.literal(text);
+        if text.len() <= limit {
+            return text;
+        }
+        if limit < '…'.len_utf8() {
+            return String::new();
+        }
+        let mut end = limit - '…'.len_utf8();
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        let mut prefix = &text[..end];
+        if matches!(self, Self::Html)
+            && let Some((before, entity)) = prefix.rsplit_once('&')
+            && !entity.contains(';')
+        {
+            prefix = before;
+        }
+        format!("{prefix}…")
+    }
+}
+
+struct Body {
+    text: String,
+    format: Format,
+}
+
+impl Body {
+    fn new(format: Format, session: &SessionInfo, heading: &str) -> Self {
+        let mut body = Self {
+            text: String::new(),
+            format,
+        };
+        body.add(heading, 230, ("<b>", "</b>"));
+        body.line(&format!("会话：{}", session.title), 210);
+        body.line(&format!("目录：{}", session.cwd.to_string_lossy()), 450);
+        body.text.push('\n');
+        body
+    }
+
+    fn line(&mut self, text: &str, limit: usize) {
+        self.add(text, limit, ("", ""));
+    }
+
+    fn code(&mut self, text: &str, limit: usize) {
+        self.add(text, limit, ("<pre>", "</pre>"));
+    }
+
+    fn add(&mut self, text: &str, limit: usize, tags: (&str, &str)) {
+        let (open, close) = match self.format {
+            Format::Html => tags,
+            Format::Plain => ("", ""),
+        };
+        let remaining = BODY_LIMIT.saturating_sub(self.text.len() + 1 + open.len() + close.len());
+        if remaining == 0 || text.is_empty() {
+            return;
+        }
+        if !self.text.is_empty() {
+            self.text.push('\n');
+        }
+        self.text.push_str(open);
+        self.text
+            .push_str(&self.format.excerpt(text, limit.min(remaining)));
+        self.text.push_str(close);
+    }
+}
+
+pub(super) fn permission(format: Format, session: &SessionInfo, request: &Permission) -> String {
+    let mut body = Body::new(
+        format,
+        session,
+        &format!("Claude Code 请求使用 {}", request.tool),
+    );
+    if let Some(path) = &request.blocked_path {
+        body.line(&format!("受限路径：{path}"), 350);
+    }
+    let input = &request.input;
+    let field = |name: &str| input[name].as_str();
+    match request.tool.as_str() {
+        "Bash" if field("command").is_some() => {
+            if let Some(description) = &request.description {
+                body.line(description, 400);
+            }
+            body.code(field("command").unwrap(), BODY_LIMIT);
+        }
+        "Edit" | "MultiEdit" => {
+            file_path(&mut body, input);
+            let edits = input["edits"].as_array();
+            let edit = edits.and_then(|edits| edits.first()).unwrap_or(input);
+            match (edit["old_string"].as_str(), edit["new_string"].as_str()) {
+                (Some(old), Some(new)) => {
+                    body.line("修改前", 10);
+                    body.code(&first_lines(old), 650);
+                    body.line("修改后", 10);
+                    body.code(&first_lines(new), 650);
+                }
+                _ => body.code(&pretty(edit), BODY_LIMIT),
+            }
+            if let Some(edits) = edits
+                && edits.len() > 1
+            {
+                body.line(&format!("另有 {} 处修改", edits.len() - 1), 60);
+            }
+        }
+        "Write" | "NotebookEdit" => {
+            file_path(&mut body, input);
+            if let Some(content) = field("content").or_else(|| field("new_source")) {
+                body.code(&first_lines(content), BODY_LIMIT);
+            } else {
+                body.code(&pretty(input), BODY_LIMIT);
+            }
+        }
+        "WebFetch" if field("url").is_some() => body.code(field("url").unwrap(), BODY_LIMIT),
+        "ExitPlanMode" if field("plan").is_some() => {
+            let plan = field("plan").unwrap();
+            match format {
+                Format::Html => body.line(plan, BODY_LIMIT),
+                Format::Plain => {
+                    body.text.push('\n');
+                    body.text.push_str(&format.literal(plan));
+                }
+            }
+        }
+        _ => body.code(&pretty(input), BODY_LIMIT),
+    }
+    body.text
+}
+
+fn file_path(body: &mut Body, input: &Value) {
+    if let Some(path) = input["file_path"]
+        .as_str()
+        .or_else(|| input["notebook_path"].as_str())
+    {
+        body.line(path, 480);
+    }
+}
+
+fn first_lines(text: &str) -> Cow<'_, str> {
+    match text.match_indices('\n').nth(7) {
+        Some((end, _)) if end + 1 < text.len() => format!("{}\n…", &text[..end]).into(),
+        _ => text.into(),
+    }
+}
+
+fn pretty(input: &Value) -> String {
+    serde_json::to_string_pretty(input).expect("JSON value serializes")
+}
+
+pub(super) fn question(format: Format, session: &SessionInfo, question: &Question) -> String {
+    let mut body = Body::new(format, session, "Claude Code 提问");
+    body.add(&question.header, 220, ("<b>", "</b>"));
+    body.line(&question.question, 720);
+    body.text.push('\n');
+    let option_budget = BODY_LIMIT.saturating_sub(body.text.len()) / question.options.len().max(1);
+    for (index, option) in question.options.iter().enumerate() {
+        let label = match format {
+            Format::Plain => format!("{}. {}", index + 1, option.label),
+            Format::Html => option.label.clone(),
+        };
+        body.add(&label, (option_budget / 3).min(160), ("<b>", "</b>"));
+        body.line(&option.description, (option_budget / 2).min(300));
+    }
+    body.text
+}

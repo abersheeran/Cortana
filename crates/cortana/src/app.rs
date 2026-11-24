@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use cortana_channel_telegram::{Handler, Incoming};
+use cortana_claude_code::ClaudeCode;
 use cortana_core::{Agent, BoxError, Model, RunEvent, RunOptions, TapeStore};
 use cortana_live::{Live, LiveConfig, Sleeper};
 use cortana_memory::{DreamReport, Memory};
@@ -12,18 +13,23 @@ pub(super) struct App {
     pub(super) live: Live,
 }
 
+pub(super) struct AppSettings {
+    pub context_tokens: usize,
+    pub persona: String,
+    pub live: LiveConfig,
+    pub claude_code: Option<ClaudeCode>,
+}
+
 impl App {
     pub(super) fn new(
         model: Arc<dyn Model>,
         judge: Arc<dyn Model>,
-        context_tokens: usize,
         store: Arc<dyn TapeStore>,
         memory: Memory,
-        persona: String,
-        settings: LiveConfig,
+        settings: AppSettings,
     ) -> Result<Self, BoxError> {
         let live = Live::open(
-            settings,
+            settings.live,
             Arc::new(MemorySleeper {
                 memory: memory.clone(),
                 model: model.clone(),
@@ -33,11 +39,11 @@ impl App {
         let topic = Topic {
             judge,
             summarizer: model.clone(),
-            context_tokens,
+            context_tokens: settings.context_tokens,
         };
         let mut builder = Agent::builder(model)
             .store(store.clone())
-            .system_prompt(persona)
+            .system_prompt(settings.persona)
             .tool(memory.tool())
             .tool(memory.search_tool())
             .hook(topic.hook())
@@ -47,6 +53,7 @@ impl App {
             .transcript_tools(store)
             .into_iter()
             .chain(live.tools())
+            .chain(settings.claude_code.iter().flat_map(ClaudeCode::tools))
         {
             builder = builder.tool(tool);
         }

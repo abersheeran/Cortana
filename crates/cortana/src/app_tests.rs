@@ -39,11 +39,14 @@ impl Temp {
         App::new(
             model,
             judge,
-            64_000,
             store,
             Memory::open(&self.0).unwrap(),
-            "Persona".into(),
-            self.live_config(),
+            AppSettings {
+                context_tokens: 64_000,
+                persona: "Persona".into(),
+                live: self.live_config(),
+                claude_code: None,
+            },
         )
         .unwrap()
     }
@@ -214,6 +217,42 @@ async fn new_topic_in_the_app_excludes_the_previous_conversation_from_the_model_
         matches!(&calls[1].messages[..], [Message::User(note), Message::User(input)]
         if note.contains("short-term memory") && input == "A separate question")
     );
+}
+
+#[tokio::test]
+async fn exposes_claude_code_tools_when_enabled() {
+    let dir = Temp::new();
+    let model = Arc::new(Script::default());
+    let claude_code = ClaudeCode::open(
+        cortana_claude_code::ClaudeCodeConfig {
+            sessions_path: dir.0.join("claude-code-sessions.json"),
+            ..Default::default()
+        },
+        Arc::new(crate::OwnerPrompts::Terminal(crate::Terminal::default())),
+    )
+    .unwrap();
+    let app = App::new(
+        model.clone(),
+        model.clone(),
+        Arc::new(InMemoryTapeStore::default()),
+        Memory::open(&dir.0).unwrap(),
+        AppSettings {
+            context_tokens: 64_000,
+            persona: "Persona".into(),
+            live: dir.live_config(),
+            claude_code: Some(claude_code),
+        },
+    )
+    .unwrap();
+    app.respond("cli", "Check tools", None).await.unwrap();
+    let requests = model.requests.lock().unwrap();
+    let names = requests[0]
+        .tools
+        .iter()
+        .map(|tool| tool.name.as_str())
+        .collect::<Vec<_>>();
+    assert!(names.contains(&"claude_code"));
+    assert!(names.contains(&"claude_code_sessions"));
 }
 
 #[tokio::test]

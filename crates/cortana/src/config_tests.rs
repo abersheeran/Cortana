@@ -44,6 +44,7 @@ fn minimal_config_uses_defaults() {
     assert!(config.judge.is_none());
     assert_eq!(config.context_tokens, 64_000);
     assert!(config.telegram.is_none());
+    assert!(config.claude_code.is_none());
 }
 
 #[test]
@@ -130,6 +131,29 @@ fn data_dir_resolves_relative_to_config_dir() {
     assert_eq!(
         parse_error(&format!("data_dir = ''\n{MINIMAL}"), false),
         "data_dir must be a directory path"
+    );
+}
+
+#[test]
+fn claude_code_section_enables_defaults_and_accepts_command_and_args() {
+    let defaults = parse(&format!("{MINIMAL}[claude_code]"), false).unwrap();
+    let code = defaults.claude_code.unwrap();
+    assert_eq!(code.command, Path::new("claude"));
+    assert!(code.args.is_empty());
+    assert_eq!(
+        code.sessions_path,
+        defaults.data_dir.join("claude-code-sessions.json")
+    );
+
+    let configured = parse(&format!(
+        "data_dir = 'custom'\n{MINIMAL}[claude_code]\ncommand = '/opt/bin/claude'\nargs = ['--model', 'haiku']"
+    ), false).unwrap();
+    let code = configured.claude_code.unwrap();
+    assert_eq!(code.command, Path::new("/opt/bin/claude"));
+    assert_eq!(code.args, ["--model", "haiku"]);
+    assert_eq!(
+        code.sessions_path,
+        Path::new(CONFIG_DIR).join("custom/claude-code-sessions.json")
     );
 }
 
@@ -295,6 +319,7 @@ fn unknown_keys_are_rejected_in_each_settings_table() {
         ),
         (format!("{MINIMAL}[telegram]\ntokn = 'fake'"), "tokn"),
         (format!("{MINIMAL}[sleep]\nidle_minute = 30"), "idle_minute"),
+        (format!("{MINIMAL}[claude_code]\nargument = []"), "argument"),
     ] {
         let error = parse_error(&text, false);
         assert!(error.contains("unknown field"), "{error}");

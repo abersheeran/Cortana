@@ -2,6 +2,7 @@
 #![warn(missing_docs)]
 
 mod api;
+mod prompts;
 
 use std::{
     collections::{HashMap, HashSet, VecDeque, hash_map::Entry},
@@ -13,7 +14,9 @@ use std::{
 use async_trait::async_trait;
 use tokio::{task::JoinSet, time};
 
-use api::{ApiError, Bot, Message, User};
+use api::{ApiError, Bot, CallbackQuery, Message, User};
+
+pub use prompts::{Asking, Button, Client, Prompt, Reply, escape_html};
 
 /// Connection settings and the users who may reach the handler.
 pub struct TelegramConfig {
@@ -42,25 +45,6 @@ impl TelegramConfig {
     }
 }
 
-/// An outbound Bot API client for sending messages without polling for updates.
-pub struct Client(Bot);
-
-impl Client {
-    /// Use the given settings and connect directly to any loopback endpoint.
-    pub fn new(config: &TelegramConfig) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        Ok(Self(Bot::new(config)?))
-    }
-
-    /// Send plain text to a chat, splitting long messages at Telegram's length limit.
-    pub async fn send(
-        &self,
-        chat_id: i64,
-        text: &str,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        Ok(send_text(&self.0, chat_id, None, text).await?)
-    }
-}
-
 /// An authorized and addressed text message.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Incoming {
@@ -85,16 +69,17 @@ pub trait Handler: Send + Sync {
     async fn handle(&self, message: Incoming) -> Option<String>;
 }
 
-/// Receive and handle Telegram messages until `shutdown` resolves.
+/// Receive and handle Telegram updates until `shutdown` resolves. Use clones
+/// of the same client for sending prompts and resolving their replies.
 ///
 /// Shutdown stops polling and may drop queued, unhandled messages. Active
 /// handlers and their replies have up to ten seconds to finish.
 pub async fn run(
-    config: TelegramConfig,
+    client: Client,
     handler: Arc<dyn Handler>,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let bot = Bot::new(&config)?;
+    let bot = client.bot();
     tokio::pin!(shutdown);
     let identity = tokio::select! {
         biased;
@@ -109,12 +94,14 @@ pub async fn run(
     let mut offset = 0;
     let mut backoff = 1;
     let mut workers = JoinSet::new();
+    let mut callbacks = JoinSet::new();
     let mut queues = HashMap::<i64, VecDeque<Work>>::new();
     let mut poll = Box::pin(bot.poll(offset, Duration::ZERO));
     loop {
         tokio::select! {
             biased;
             _ = &mut shutdown => break,
+            Some(joined) = callbacks.join_next() => joined?,
             Some(joined) = workers.join_next() => {
                 let id = joined?;
                 if let Some(job) = queues.get_mut(&id).and_then(VecDeque::pop_front) {
@@ -129,7 +116,16 @@ pub async fn run(
                         let mut next_offset = offset;
                         for update in updates.into_iter().filter(|update| update.update_id >= offset) {
                             next_offset = next_offset.max(update.update_id.saturating_add(1));
-                            if let Some(job) = update.message.and_then(|message| classify(message, identity.id, username, &config.allowed_users)) {
+                            if let Some(query) = update.callback_query {
+                                handle_callback(&client, query, &mut callbacks);
+                            }
+                            if let Some(job) = update.message.and_then(|message| {
+                                if deliver_text(&client, &message) {
+                                    None
+                                } else {
+                                    classify(message, identity.id, username, client.allowed_users())
+                                }
+                            }) {
                                 match queues.entry(job.chat_id) {
                                     Entry::Occupied(mut queue) => queue.get_mut().push_back(job),
                                     Entry::Vacant(queue) => {
@@ -158,17 +154,67 @@ pub async fn run(
     drop(poll);
     drop(queues);
     match time::timeout(Duration::from_secs(10), async {
-        while let Some(joined) = workers.join_next().await {
-            joined?;
-        }
+        tokio::try_join!(
+            async {
+                while let Some(joined) = workers.join_next().await {
+                    joined?;
+                }
+                Ok(())
+            },
+            async {
+                while let Some(joined) = callbacks.join_next().await {
+                    joined?;
+                }
+                Ok(())
+            }
+        )?;
         Ok::<_, tokio::task::JoinError>(())
     })
     .await
     {
         Ok(result) => result?,
-        Err(_) => workers.shutdown().await,
+        Err(_) => {
+            tokio::join!(workers.shutdown(), callbacks.shutdown());
+        }
     }
     Ok(())
+}
+
+fn handle_callback(client: &Client, query: CallbackQuery, callbacks: &mut JoinSet<()>) {
+    let key = query
+        .message
+        .map(|message| (message.chat.id, message.message_id));
+    let (notice, expired) = if !client.allowed_users().contains(&query.from.id) {
+        (Some("Not authorized."), None)
+    } else if key
+        .zip(query.data)
+        .is_some_and(|(key, data)| client.deliver(key, Reply::Button(data)))
+    {
+        (None, None)
+    } else {
+        (Some("This prompt is no longer active."), key)
+    };
+    let bot = client.bot().clone();
+    callbacks.spawn(async move {
+        tokio::join!(bot.answer_callback(&query.id, notice), async {
+            if let Some((chat_id, message_id)) = expired {
+                bot.remove_keyboard(chat_id, message_id).await;
+            }
+        });
+    });
+}
+
+fn deliver_text(client: &Client, message: &Message) -> bool {
+    let (Some(sender), Some(reply_to), Some(text)) =
+        (&message.from, &message.reply_to_message, &message.text)
+    else {
+        return false;
+    };
+    client.allowed_users().contains(&sender.id)
+        && client.deliver(
+            (message.chat.id, reply_to.message_id),
+            Reply::Text(text.clone()),
+        )
 }
 
 struct Work {

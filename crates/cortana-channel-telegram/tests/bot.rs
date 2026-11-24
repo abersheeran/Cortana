@@ -1,11 +1,17 @@
 use std::{
     collections::HashSet,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 use async_trait::async_trait;
-use cortana_channel_telegram::{Client, Handler, Incoming, TelegramConfig, run};
+use cortana_channel_telegram::{
+    Button, Client, Handler, Incoming, Prompt, Reply as PromptReply, TelegramConfig, escape_html,
+    run,
+};
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -53,6 +59,7 @@ fn normal(call: &Call, updates: &[Value]) -> Reply {
         },
         "sendMessage" => ok(json!({"message_id":20})),
         "sendChatAction" => ok(json!(true)),
+        "answerCallbackQuery" | "editMessageReplyMarkup" | "editMessageText" => ok(json!(true)),
         method => panic!("unexpected Bot API method {method}"),
     }
 }
@@ -165,8 +172,12 @@ struct Running {
 
 impl Running {
     fn start(config: TelegramConfig, handler: Arc<dyn Handler>) -> Self {
+        Self::with_client(Client::new(&config).unwrap(), handler)
+    }
+
+    fn with_client(client: Client, handler: Arc<dyn Handler>) -> Self {
         let (stop, stopped) = oneshot::channel();
-        let task = tokio::spawn(run(config, handler, async {
+        let task = tokio::spawn(run(client, handler, async {
             let _ = stopped.await;
         }));
         Self { stop, task }
@@ -191,7 +202,7 @@ fn update(id: i64, chat: i64, user: i64, text: Option<&str>) -> Value {
 
 fn replying(id: i64, chat: i64, text: Option<&str>) -> Value {
     let mut update = update(id, chat, 1, text);
-    update["message"]["reply_to_message"] = json!({"from":{"id":BOT_ID}});
+    update["message"]["reply_to_message"] = json!({"message_id":99,"from":{"id":BOT_ID}});
     update
 }
 
@@ -228,7 +239,7 @@ async fn advances_offset_and_applies_allowlist_and_private_notice() {
     running.stop().await;
     assert_eq!(
         polls[0].body,
-        json!({"offset":0,"timeout":30,"allowed_updates":["message"]})
+        json!({"offset":0,"timeout":30,"allowed_updates":["message","callback_query"]})
     );
     assert_eq!(polls[1].body["offset"], 14);
     let denied = sent.iter().find(|call| call.body["chat_id"] == 9).unwrap();
@@ -400,6 +411,180 @@ async fn outbound_client_sends_plain_text_chunks_without_polling() {
     );
 }
 
+fn prompt(text: &str, data: &str) -> Prompt {
+    Prompt {
+        html: format!("<b>{}</b>", escape_html(text)),
+        buttons: vec![vec![Button {
+            label: "Choose".into(),
+            data: data.into(),
+        }]],
+    }
+}
+
+fn press(id: i64, user: i64, chat: i64, message_id: i64, data: &str) -> Value {
+    json!({"update_id":id, "callback_query":{
+        "id":id.to_string(), "from":{"id":user}, "data":data,
+        "message":{"message_id":message_id,"chat":{"id":chat,"type":"private"}}
+    }})
+}
+
+#[tokio::test]
+async fn sends_html_and_supports_edit_and_close() {
+    let mock = Mock::start(|call, _| normal(call, &[])).await;
+    let client = Client::new(&mock.config([1])).unwrap();
+    let mut asking = client
+        .ask(1, &prompt("A < B & \"quoted\"", "ask"))
+        .await
+        .unwrap();
+    let sent = mock.calls("sendMessage");
+    assert_eq!(
+        sent[0].body,
+        json!({
+            "chat_id":1, "text":"<b>A &lt; B &amp; &quot;quoted&quot;</b>", "parse_mode":"HTML",
+            "reply_markup":{"inline_keyboard":[[{"text":"Choose","callback_data":"ask"}]]}
+        })
+    );
+    assert!(
+        asking
+            .edit(&prompt("Invalid", &"é".repeat(33)))
+            .await
+            .is_err()
+    );
+    asking.edit(&prompt("Edited", "☑")).await.unwrap();
+    asking.close("<b>Done</b>").await.unwrap();
+    let edits = mock.calls("editMessageText");
+    assert_eq!(
+        edits.iter().map(|call| &call.body).collect::<Vec<_>>(),
+        [
+            &json!({"chat_id":1,"message_id":20,"text":"<b>Edited</b>","parse_mode":"HTML",
+            "reply_markup":{"inline_keyboard":[[{"text":"Choose","callback_data":"☑"}]]}}),
+            &json!({"chat_id":1,"message_id":20,"text":"<b>Done</b>","parse_mode":"HTML",
+            "reply_markup":{"inline_keyboard":[]}}),
+        ]
+    );
+    assert!(mock.calls("editMessageReplyMarkup").is_empty());
+}
+
+#[tokio::test]
+async fn validates_callback_data_in_utf8_bytes_before_sending() {
+    let mock = Mock::start(|call, _| normal(call, &[])).await;
+    let client = Client::new(&mock.config([1])).unwrap();
+    for data in [String::new(), "é".repeat(33)] {
+        let error = client
+            .ask(1, &prompt("Question", &data))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(
+            error.to_string(),
+            "Telegram callback data must be 1 to 64 UTF-8 bytes"
+        );
+    }
+    assert!(mock.calls("sendMessage").is_empty());
+    let asking = client
+        .ask(1, &prompt("Question", &"é".repeat(32)))
+        .await
+        .unwrap();
+    asking.close("Done").await.unwrap();
+}
+
+#[tokio::test]
+async fn answers_authorized_unauthorized_and_expired_presses_without_stalling_polling() {
+    let mock = Mock::start(|call, _| {
+        if call.method == "answerCallbackQuery" {
+            return Reply {
+                delay: Duration::from_secs(2),
+                ..ok(json!(true))
+            };
+        }
+        normal(
+            call,
+            &[
+                press(10, 9, 1, 20, "unauthorized"),
+                press(11, 1, 2, 20, "expired"),
+                press(12, 1, 1, 20, "accepted"),
+            ],
+        )
+    })
+    .await;
+    let client = Client::new(&mock.config([1])).unwrap();
+    let mut asking = client
+        .ask(1, &prompt("Question", "accepted"))
+        .await
+        .unwrap();
+    let handler = Arc::new(Recorder::default());
+    let running = Running::with_client(client, handler.clone());
+    assert_eq!(
+        time::timeout(Duration::from_secs(1), asking.reply())
+            .await
+            .unwrap(),
+        PromptReply::Button("accepted".into())
+    );
+    time::timeout(Duration::from_secs(1), mock.wait_for("getUpdates", 2))
+        .await
+        .unwrap();
+    let mut answers = mock.wait_for("answerCallbackQuery", 3).await;
+    answers.sort_by_key(|call| call.body["callback_query_id"].as_str().unwrap().to_owned());
+    assert_eq!(
+        answers.iter().map(|call| &call.body).collect::<Vec<_>>(),
+        [
+            &json!({"callback_query_id":"10","text":"Not authorized."}),
+            &json!({"callback_query_id":"11","text":"This prompt is no longer active."}),
+            &json!({"callback_query_id":"12"}),
+        ]
+    );
+    let removals = mock.wait_for("editMessageReplyMarkup", 1).await;
+    assert_eq!(
+        removals[0].body,
+        json!({"chat_id":2,"message_id":20,"reply_markup":{"inline_keyboard":[]}})
+    );
+    asking.close("Done").await.unwrap();
+    running.stop().await;
+    assert_eq!(mock.calls("editMessageReplyMarkup").len(), 1);
+    assert!(handler.0.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn removes_buttons_when_the_asking_handle_is_dropped() {
+    let mock = Mock::start(|call, _| normal(call, &[])).await;
+    let client = Client::new(&mock.config([1])).unwrap();
+    let asking = client.ask(-100, &prompt("Question", "ask")).await.unwrap();
+    drop(asking);
+    let removals = mock.wait_for("editMessageReplyMarkup", 1).await;
+    assert_eq!(
+        removals[0].body,
+        json!({"chat_id":-100,"message_id":20,"reply_markup":{"inline_keyboard":[]}})
+    );
+}
+
+#[tokio::test]
+async fn removes_buttons_when_a_prompt_send_is_cancelled_in_flight() {
+    let mock = Mock::start(|call, _| {
+        if call.method == "sendMessage" {
+            Reply {
+                delay: Duration::from_millis(300),
+                ..ok(json!({"message_id":20}))
+            }
+        } else {
+            normal(call, &[])
+        }
+    })
+    .await;
+    let client = Client::new(&mock.config([1])).unwrap();
+    let prompt = prompt("Question", "ask");
+    let mut send = Box::pin(client.ask(-100, &prompt));
+    tokio::select! {
+        _ = mock.wait_for("sendMessage", 1) => (),
+        _ = &mut send => panic!("send finished before it could be cancelled"),
+    }
+    drop(send);
+    let removals = mock.wait_for("editMessageReplyMarkup", 1).await;
+    assert_eq!(
+        removals[0].body,
+        json!({"chat_id":-100,"message_id":20,"reply_markup":{"inline_keyboard":[]}})
+    );
+}
+
 struct Gated {
     started: mpsc::UnboundedSender<String>,
     release: Notify,
@@ -452,6 +637,57 @@ async fn one_chat_runs_serially_while_another_replies_and_typing_is_sent() {
 }
 
 #[tokio::test]
+async fn intercepts_text_replies_while_the_same_chat_handler_is_busy() {
+    const ANSWER: &str = "  Use the @Cortana_Bot docs\nplease.";
+    let ready = Arc::new(AtomicBool::new(false));
+    let mock = Mock::start({
+        let ready = ready.clone();
+        move |call, _| {
+            if call.method == "getUpdates"
+                && call.body["offset"] == 11
+                && ready.load(Ordering::SeqCst)
+            {
+                let mut answer = replying(11, 1, Some(ANSWER));
+                answer["message"]["reply_to_message"]["message_id"] = json!(20);
+                return ok(json!([answer, update(12, 1, 1, Some("second"))]));
+            }
+            normal(call, &[update(10, 1, 1, Some("first"))])
+        }
+    })
+    .await;
+    let (started, mut events) = mpsc::unbounded_channel();
+    let gated = Arc::new(Gated {
+        started,
+        release: Notify::new(),
+    });
+    let client = Client::new(&mock.config([1])).unwrap();
+    let running = Running::with_client(client.clone(), gated.clone());
+    assert_eq!(
+        time::timeout(Duration::from_secs(3), events.recv())
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("first")
+    );
+    let mut asking = client.ask(1, &prompt("Question", "ask")).await.unwrap();
+    ready.store(true, Ordering::SeqCst);
+    assert_eq!(
+        time::timeout(Duration::from_secs(3), asking.reply())
+            .await
+            .unwrap(),
+        PromptReply::Text(ANSWER.into())
+    );
+    assert!(events.try_recv().is_err());
+    assert_eq!(mock.calls("sendMessage").len(), 1);
+    asking.close("Done").await.unwrap();
+    gated.release.notify_one();
+    mock.wait_for("sendMessage", 3).await;
+    running.stop().await;
+    assert_eq!(events.try_recv().unwrap(), "second");
+    assert!(events.try_recv().is_err());
+}
+
+#[tokio::test]
 async fn honors_429_retry_after_and_preserves_the_request() {
     let mock = Mock::start(|call, index| {
         if call.method == "sendMessage" && index == 0 {
@@ -498,7 +734,7 @@ async fn reports_bot_api_description_without_leaking_token_and_bounds_retries() 
     })
     .await;
     let error = run(
-        mock.config([]),
+        Client::new(&mock.config([])).unwrap(),
         Arc::new(Recorder::default()),
         std::future::pending(),
     )

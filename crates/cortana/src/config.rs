@@ -6,6 +6,7 @@ use std::{
 };
 
 use cortana_channel_telegram::TelegramConfig;
+use cortana_claude_code::ClaudeCodeConfig;
 use cortana_core::BoxError;
 use cortana_live::LiveConfig;
 use cortana_provider_openai::OpenAiConfig;
@@ -19,7 +20,9 @@ const USAGE: &str = "Usage
   cortana [--config PATH] dream
   cortana [--config PATH] --help
 
-The default config file is $HOME/.cortana/config.toml. See the cortana README for settings.";
+The default config file is $HOME/.cortana/config.toml.
+Add [claude_code] to enable local Claude Code sessions and owner prompts.
+See the cortana README for settings.";
 const DEFAULT_PERSONA: &str = "You are Cortana, a personal assistant to your owner. Help them think clearly and get things done.";
 const DEFAULT_CONTEXT_TOKENS: usize = 64_000;
 const INVALID_IDLE: &str =
@@ -63,6 +66,7 @@ pub(super) struct Config {
     pub judge: Option<JudgeConfig>,
     pub context_tokens: usize,
     pub telegram: Option<TelegramConfig>,
+    pub claude_code: Option<ClaudeCodeConfig>,
     pub persona: String,
     pub live: LiveConfig,
 }
@@ -153,12 +157,20 @@ impl Config {
             offset,
             idle,
         };
+        let claude_code = file.claude_code.map(|settings| ClaudeCodeConfig {
+            command: settings
+                .command
+                .unwrap_or_else(|| ClaudeCodeConfig::default().command),
+            args: settings.args,
+            sessions_path: data_dir.join("claude-code-sessions.json"),
+        });
         Ok(Self {
             data_dir,
             openai,
             judge,
             context_tokens,
             telegram,
+            claude_code,
             persona: file.system_prompt.unwrap_or_else(|| DEFAULT_PERSONA.into()),
             live,
         })
@@ -174,6 +186,7 @@ struct ConfigFile {
     model: Option<ModelSettings>,
     topic: Option<TopicSettings>,
     telegram: Option<TelegramSettings>,
+    claude_code: Option<ClaudeCodeSettings>,
     sleep: Option<SleepSettings>,
 }
 
@@ -267,6 +280,14 @@ struct TelegramSettings {
     token: Option<String>,
     #[serde(default)]
     allowed_users: HashSet<i64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClaudeCodeSettings {
+    command: Option<PathBuf>,
+    #[serde(default)]
+    args: Vec<String>,
 }
 
 #[derive(Deserialize)]

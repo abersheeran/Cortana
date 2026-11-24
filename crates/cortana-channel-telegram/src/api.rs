@@ -5,7 +5,7 @@ use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use tokio::time;
 
-use crate::TelegramConfig;
+use crate::{Button, TelegramConfig};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -41,6 +41,7 @@ pub(super) struct User {
 pub(super) struct Update {
     pub update_id: i64,
     pub message: Option<Message>,
+    pub callback_query: Option<CallbackQuery>,
 }
 
 #[derive(Deserialize)]
@@ -50,7 +51,7 @@ pub(super) struct Message {
     pub from: Option<User>,
     pub text: Option<String>,
     pub caption: Option<String>,
-    pub reply_to_message: Option<Reply>,
+    pub reply_to_message: Option<RepliedMessage>,
 }
 
 #[derive(Deserialize)]
@@ -61,8 +62,22 @@ pub(super) struct Chat {
 }
 
 #[derive(Deserialize)]
-pub(super) struct Reply {
+pub(super) struct RepliedMessage {
+    pub message_id: i64,
     pub from: Option<User>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct CallbackQuery {
+    pub id: String,
+    pub from: User,
+    pub message: Option<Message>,
+    pub data: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SentMessage {
+    message_id: i64,
 }
 
 #[derive(Debug)]
@@ -137,9 +152,15 @@ impl Bot {
         if !delay.is_zero() {
             time::sleep(delay).await;
         }
-        self.call("getUpdates", json!({
-            "offset": offset, "timeout": self.poll_timeout.as_secs(), "allowed_updates": ["message"]
-        }), self.poll_timeout.saturating_add(REQUEST_TIMEOUT)).await
+        self.call(
+            "getUpdates",
+            json!({
+                "offset": offset, "timeout": self.poll_timeout.as_secs(),
+                "allowed_updates": ["message", "callback_query"]
+            }),
+            self.poll_timeout.saturating_add(REQUEST_TIMEOUT),
+        )
+        .await
     }
 
     pub(super) async fn send(
@@ -166,6 +187,66 @@ impl Bot {
         )
         .await
         .map(|_| ())
+    }
+
+    pub(super) async fn send_prompt(
+        &self,
+        chat_id: i64,
+        html: &str,
+        buttons: &[Vec<Button>],
+    ) -> Result<i64, ApiError> {
+        let sent: SentMessage = self
+            .call(
+                "sendMessage",
+                json!({
+                    "chat_id":chat_id, "text":html, "parse_mode":"HTML",
+                    "reply_markup":{"inline_keyboard":buttons}
+                }),
+                REQUEST_TIMEOUT,
+            )
+            .await?;
+        Ok(sent.message_id)
+    }
+
+    pub(super) async fn edit_prompt(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+        html: &str,
+        buttons: &[Vec<Button>],
+    ) -> Result<(), ApiError> {
+        self.call::<Value>(
+            "editMessageText",
+            json!({
+                "chat_id":chat_id, "message_id":message_id, "text":html, "parse_mode":"HTML",
+                "reply_markup":{"inline_keyboard":buttons}
+            }),
+            REQUEST_TIMEOUT,
+        )
+        .await
+        .map(|_| ())
+    }
+
+    pub(super) async fn remove_keyboard(&self, chat_id: i64, message_id: i64) {
+        let result = self.call::<Value>("editMessageReplyMarkup", json!({
+            "chat_id":chat_id, "message_id":message_id, "reply_markup":{"inline_keyboard":[]}
+        }), REQUEST_TIMEOUT).await;
+        if let Err(error) = result {
+            tracing::debug!(%error, chat_id, message_id, "Could not remove Telegram prompt buttons");
+        }
+    }
+
+    pub(super) async fn answer_callback(&self, id: &str, notice: Option<&str>) {
+        let mut body = json!({"callback_query_id":id});
+        if let Some(notice) = notice {
+            body["text"] = json!(notice);
+        }
+        if let Err(error) = self
+            .call::<bool>("answerCallbackQuery", body, REQUEST_TIMEOUT)
+            .await
+        {
+            tracing::warn!(%error, "Could not answer Telegram callback");
+        }
     }
 
     async fn call<T: DeserializeOwned>(

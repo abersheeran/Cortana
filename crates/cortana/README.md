@@ -46,6 +46,10 @@ allowed_users = [123456789]              # Optional. Empty or omitted denies eve
 
 [sleep]                                 # Optional.
 idle_minutes = 30                       # Default 30. Use 0 to disable automatic sleep.
+
+[claude_code]                           # Optional. Omit the section to disable.
+command = "claude"                      # Optional. Defaults to claude on PATH.
+args = ["--model", "haiku"]              # Optional arguments appended to each turn.
 ```
 
 Omit the judge settings to reuse the main model. `model` accepts the alias `judge_model`. If you omit `provider`, a model named `jev` or starting with `jev-` selects TypeSafe, regardless of case.
@@ -57,5 +61,11 @@ Cortana supports HTTP and SOCKS5 proxies through the standard `HTTPS_PROXY`, `HT
 Set `RUST_LOG` to change the log filter from its default of `info`.
 
 In `chat` and `telegram`, ask Cortana in conversation to schedule work for a local time, after a delay, or right away in the background. Tasks persist in `tasks.json` and send their replies back to the conversation that created them. Tasks can repeat at fixed minute intervals. Each process runs the tasks it can deliver.
+
+With `[claude_code]` enabled, Cortana can delegate local work in an absolute directory to the installed Claude Code CLI. It uses your Claude Code login, settings, and allow rules. You can set `command` to a path to the executable. Relative paths with a directory component resolve from Cortana's working directory.
+
+Cortana can resume recent sessions after a restart. The data directory holds the session list in `claude-code-sessions.json`. Claude Code keeps the conversation history in its own storage. You can also resume a listed session ID directly in Claude Code from its working directory.
+
+Permissions and questions arrive in the originating chat, including when Cortana runs the work in the background. In Telegram, use the prompt's buttons or reply directly to it with text. A text reply to a permission prompt denies it and tells Claude Code what to do instead. In the terminal, the next line answers the displayed prompt. For multiple choices, enter their numbers separated by commas.
 
 Live consolidates memory once you have been idle for the configured time and no task is running. Only conversations restart the idle timer. New messages and due tasks interrupt automatic sleep. `/dream` waits for active work and consolidates memory on demand while new work waits. Run the one-shot `dream` command between app sessions that share a data directory. Ctrl-C stops the running command.

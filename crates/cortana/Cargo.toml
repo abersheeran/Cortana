@@ -8,6 +8,7 @@ readme = "README.md"
 
 [dependencies]
 async-trait.workspace = true
+cortana-claude-code.workspace = true
 cortana-core.workspace = true
 cortana-live.workspace = true
 cortana-memory.workspace = true

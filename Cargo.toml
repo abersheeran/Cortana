@@ -9,6 +9,7 @@ rust-version = "1.89"
 
 [workspace.dependencies]
 async-trait = "0.1"
+cortana-claude-code = { path = "crates/cortana-claude-code" }
 cortana-core = { path = "crates/cortana-core" }
 cortana-live = { path = "crates/cortana-live" }
 cortana-memory = { path = "crates/cortana-memory" }

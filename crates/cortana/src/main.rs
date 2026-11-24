@@ -1,9 +1,11 @@
 mod app;
+mod claude_prompts;
 mod config;
+mod terminal;
 
 use std::{
     env,
-    io::{self, BufRead, IsTerminal, Write},
+    io::{self, IsTerminal, Write},
     path::PathBuf,
     process::ExitCode,
     sync::Arc,
@@ -11,16 +13,19 @@ use std::{
 
 use async_trait::async_trait;
 use cortana_channel_telegram::Client as TelegramClient;
+use cortana_claude_code::ClaudeCode;
 use cortana_core::{BoxError, JsonlTapeStore, Model, RunEvent};
 use cortana_live::Outbox;
 use cortana_memory::Memory;
 use cortana_provider_openai::OpenAiModel;
 use cortana_provider_typesafe::TypeSafeModel;
-use tokio::{signal, sync::mpsc};
+use tokio::signal;
 use tracing_subscriber::EnvFilter;
 
-use app::{App, consolidate};
+use app::{App, AppSettings, consolidate};
+use claude_prompts::{OwnerPrompts, telegram_chat_id};
 use config::{Command, Config, JudgeConfig};
+use terminal::Terminal;
 
 const CLI_TAPE: &str = "cli";
 
@@ -80,44 +85,49 @@ async fn run() -> Result<(), BoxError> {
         Some(JudgeConfig::TypeSafe(config)) => Arc::new(TypeSafeModel::new(config)?),
         None => model.clone(),
     };
-    let app = Arc::new(App::new(
-        model,
-        judge,
-        config.context_tokens,
-        store,
-        memory,
-        config.persona,
-        config.live,
-    )?);
-    let outbox: Arc<dyn Outbox> = match &command {
-        Command::Chat => Arc::new(ChatOutbox),
-        Command::Telegram => Arc::new(TelegramOutbox(TelegramClient::new(
+    let owner = match command {
+        Command::Chat => OwnerPrompts::Terminal(Terminal::default()),
+        Command::Telegram => OwnerPrompts::Telegram(TelegramClient::new(
             config
                 .telegram
                 .as_ref()
                 .expect("Telegram config was loaded"),
-        )?)),
+        )?),
         Command::Dream | Command::Help(_) => unreachable!(),
+    };
+    let claude_code = config
+        .claude_code
+        .map(|settings| ClaudeCode::open(settings, Arc::new(owner.clone())))
+        .transpose()?;
+    let app = Arc::new(App::new(
+        model,
+        judge,
+        store,
+        memory,
+        AppSettings {
+            context_tokens: config.context_tokens,
+            persona: config.persona,
+            live: config.live,
+            claude_code,
+        },
+    )?);
+    let outbox: Arc<dyn Outbox> = match &owner {
+        OwnerPrompts::Terminal(_) => Arc::new(ChatOutbox),
+        OwnerPrompts::Telegram(client) => Arc::new(TelegramOutbox(client.clone())),
     };
     let scheduler = tokio::spawn(app.live.clone().run(app.agent.clone(), outbox));
     let shutdown = async {
         shutdown.await;
         scheduler.abort();
     };
-    let result = match command {
-        Command::Chat => tokio::select! {
-            result = chat(&app) => result,
+    let result = match owner {
+        OwnerPrompts::Terminal(terminal) => tokio::select! {
+            result = chat(&app, terminal) => result,
             _ = shutdown => Ok(()),
         },
-        Command::Telegram => {
-            cortana_channel_telegram::run(
-                config.telegram.expect("Telegram config was loaded"),
-                app,
-                shutdown,
-            )
-            .await
+        OwnerPrompts::Telegram(client) => {
+            cortana_channel_telegram::run(client, app, shutdown).await
         }
-        Command::Dream | Command::Help(_) => unreachable!(),
     };
     scheduler.abort();
     let _ = scheduler.await;
@@ -142,40 +152,24 @@ impl Outbox for ChatOutbox {
 
 struct TelegramOutbox(TelegramClient);
 
-impl TelegramOutbox {
-    fn chat_id(tape: &str) -> Option<i64> {
-        tape.strip_prefix("telegram:")?.parse().ok()
-    }
-}
-
 #[async_trait]
 impl Outbox for TelegramOutbox {
     fn accepts(&self, tape: &str) -> bool {
-        Self::chat_id(tape).is_some()
+        telegram_chat_id(tape).is_some()
     }
 
     async fn send(&self, tape: &str, text: &str) -> Result<(), BoxError> {
         self.0
             .send(
-                Self::chat_id(tape).ok_or("Invalid Telegram conversation")?,
+                telegram_chat_id(tape).ok_or("Invalid Telegram conversation")?,
                 text,
             )
             .await
     }
 }
 
-async fn chat(app: &App) -> Result<(), BoxError> {
-    let (send, mut lines) = mpsc::channel(1);
-    // A blocked terminal read must not hold up runtime shutdown on Ctrl-C.
-    std::thread::Builder::new()
-        .name("cortana-stdin".into())
-        .spawn(move || {
-            for line in io::stdin().lock().lines() {
-                if send.blocking_send(line).is_err() {
-                    break;
-                }
-            }
-        })?;
+async fn chat(app: &App, terminal: Terminal) -> Result<(), BoxError> {
+    let mut lines = terminal.read_stdin()?;
     let mut stdout = io::stdout();
     loop {
         if stdout.is_terminal() {

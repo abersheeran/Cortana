@@ -11,6 +11,7 @@ Cortana is a personal agent for one owner. Talk to it from a terminal or through
 | [cortana-memory](crates/cortana-memory/README.md) | Markdown notes, transcript search, and dreaming |
 | [cortana-topic](crates/cortana-topic/README.md) | Automatic topic selection and summaries |
 | [cortana-live](crates/cortana-live/README.md) | Local time, scheduled and background tasks, and idle sleep |
+| [cortana-claude-code](crates/cortana-claude-code/README.md) | Resumable local Claude Code sessions and owner approvals |
 | [cortana](crates/cortana/README.md) | Terminal and Telegram application |
 
 ## Quick start

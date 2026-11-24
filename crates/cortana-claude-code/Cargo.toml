@@ -1,0 +1,17 @@
+[package]
+name = "cortana-claude-code"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Resumable local Claude Code sessions with owner approvals"
+readme = "README.md"
+
+[dependencies]
+async-trait.workspace = true
+cortana-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "process", "rt", "time"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["sync"] }

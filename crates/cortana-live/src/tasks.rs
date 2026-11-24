@@ -8,7 +8,9 @@ use std::{
     time::Duration,
 };
 
-use cortana_core::{Agent, AssistantMessage, BoxError, EntryKind, Message, RunOptions, Tool, tool};
+use cortana_core::{
+    Agent, AssistantMessage, BoxError, EntryKind, Message, RunContext, RunOptions, Tool, tool,
+};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value, json};
 use tokio::{
@@ -25,6 +27,33 @@ use crate::{
 const RECHECK: Duration = Duration::from_secs(60);
 const ORIGIN: &str = "cortana.live.origin";
 const TIME_RANGE: &str = "Task schedule is out of range";
+
+/// The conversation this run serves. Task runs use the original conversation;
+/// other runs use their own tape name.
+pub fn origin(run: &RunContext) -> &str {
+    run.state
+        .get(ORIGIN)
+        .and_then(Value::as_str)
+        .unwrap_or_else(|| run.tape.name())
+}
+
+#[cfg(test)]
+#[test]
+fn origin_uses_the_task_conversation_or_falls_back_to_the_tape() {
+    let mut run = RunContext {
+        run_id: "test".into(),
+        tape: cortana_core::Tape::new("cli", Arc::new(cortana_core::InMemoryTapeStore::default())),
+        state: Arc::default(),
+        step: 0,
+    };
+    assert_eq!(origin(&run), "cli");
+    run.tape = cortana_core::Tape::new(
+        "cortana:task:12",
+        Arc::new(cortana_core::InMemoryTapeStore::default()),
+    );
+    run.state = Arc::new(Map::from_iter([(ORIGIN.into(), json!("telegram:-42"))]));
+    assert_eq!(origin(&run), "telegram:-42");
+}
 
 pub(super) struct Tasks {
     path: PathBuf,
@@ -271,13 +300,7 @@ pub(super) fn tools(live: &Live) -> Vec<Arc<dyn Tool>> {
                 let live = create.clone();
                 async move {
                     let request: Create = serde_json::from_value(args)?;
-                    let origin = ctx
-                        .run
-                        .state
-                        .get(ORIGIN)
-                        .and_then(Value::as_str)
-                        .unwrap_or_else(|| ctx.run.tape.name())
-                        .to_owned();
+                    let origin = origin(&ctx.run).to_owned();
                     let offset = live.0.clock.0;
                     live.0
                         .tasks
