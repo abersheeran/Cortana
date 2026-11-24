@@ -9,7 +9,7 @@ use std::{
 };
 
 use cortana_core::{
-    Agent, AssistantMessage, BoxError, EntryKind, Message, RunContext, RunOptions, Tool, tool,
+    Agent, AssistantMessage, BoxError, EntryKind, Message, RunContext, RunOptions, Tape, Tool, tool,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value, json};
@@ -27,6 +27,9 @@ use crate::{
 const RECHECK: Duration = Duration::from_secs(60);
 const ORIGIN: &str = "cortana.live.origin";
 const TIME_RANGE: &str = "Task schedule is out of range";
+const TASK_ANCHOR: &str = "task";
+const TASK_REPLY: &str = "task_reply";
+const TASK_DELIVERED: &str = "task_delivered";
 
 /// The conversation this run serves. Task runs use the original conversation;
 /// other runs use their own tape name.
@@ -202,6 +205,21 @@ impl Task {
             self.prompt
         )
     }
+
+    fn resume_note(&self, offset: UtcOffset, has_prompt: bool) -> String {
+        let mut note = format!(
+            "[Cortana restarted at {} after this task (#{}) was interrupted.] Continue it from where you stopped. Tool calls that were cut off show as interrupted, so check what they already did before repeating them. Your final reply will be delivered to the owner in {}.",
+            offset.local(now()),
+            self.id,
+            self.origin,
+        );
+        if !has_prompt {
+            // The process can stop between writing the anchor and recording the input.
+            note.push_str("\n\n");
+            note.push_str(&self.prompt);
+        }
+        note
+    }
 }
 
 #[derive(Deserialize)]
@@ -375,9 +393,53 @@ fn task_tape(id: u64) -> String {
     format!("cortana:task:{id}")
 }
 
+enum Occurrence {
+    Fresh,
+    Finished,
+    Undelivered(Option<String>),
+    Interrupted { has_prompt: bool },
+}
+
+impl Occurrence {
+    async fn read(tape: &Tape) -> Result<Self, BoxError> {
+        let entries = tape.entries().await?;
+        let Some(anchor) = entries.iter().rposition(
+            |entry| matches!(&entry.kind, EntryKind::Anchor { name, .. } if name == TASK_ANCHOR),
+        ) else {
+            return Ok(Self::Fresh);
+        };
+
+        let mut reply = None;
+        let mut finished = false;
+        let mut has_prompt = false;
+        for entry in &entries[anchor + 1..] {
+            match &entry.kind {
+                EntryKind::Event { name, data } => match name.as_str() {
+                    TASK_DELIVERED => return Ok(Self::Finished),
+                    TASK_REPLY => reply = Some(data),
+                    "run" => finished = true,
+                    _ => (),
+                },
+                EntryKind::Message(Message::User(_)) => has_prompt = true,
+                _ => (),
+            }
+        }
+        if let Some(data) = reply {
+            return Ok(Self::Undelivered(serde_json::from_value(data.clone())?));
+        }
+        // A kernel run event alone is the completion record for older tasks.
+        Ok(if finished {
+            Self::Finished
+        } else {
+            Self::Interrupted { has_prompt }
+        })
+    }
+}
+
 impl Live {
     pub(super) async fn run_tasks(&self, agent: Arc<Agent>, outbox: Arc<dyn Outbox>) {
         let mut workers = JoinSet::new();
+        let mut startup = true;
         loop {
             let mut wait = RECHECK;
             match self.0.tasks.read().await {
@@ -394,7 +456,9 @@ impl Live {
                         let delay = task.next.saturating_sub(now);
                         if delay > 0 {
                             wait = wait.min(Duration::from_millis(delay as u64));
-                            continue;
+                            if !startup {
+                                continue;
+                            }
                         }
                         let id = task.id;
                         let flight = Flight {
@@ -404,12 +468,13 @@ impl Live {
                         let (agent, outbox) = (agent.clone(), outbox.clone());
                         entry.insert(workers.spawn(async move {
                             let flight = flight;
-                            if let Err(error) = flight.live.run_task(id, &agent, &outbox).await {
-                                tracing::error!(id, %error, "Could not start scheduled task");
+                            if let Err(error) = flight.live.run_task(task, &agent, &outbox).await {
+                                tracing::error!(id, %error, "Could not process scheduled task");
                                 time::sleep(RECHECK).await;
                             }
                         }));
                     }
+                    startup = false;
                 }
                 Err(error) => tracing::error!(%error, "Could not read scheduled tasks"),
             }
@@ -427,67 +492,81 @@ impl Live {
 
     async fn run_task(
         &self,
-        id: u64,
+        task: Task,
         agent: &Agent,
         outbox: &Arc<dyn Outbox>,
     ) -> Result<(), BoxError> {
+        let id = task.id;
         let tape = agent.tape(task_tape(id));
-        let (task, result) = {
-            let _turn = self.0.activity.turn(tape.name(), false).await;
-            let dest = outbox.clone();
-            let task = self
-                .0
-                .tasks
-                .edit(move |path, file| {
+        let occurrence = Occurrence::read(&tape).await?;
+        if matches!(occurrence, Occurrence::Finished) && task.every_minutes.is_none() {
+            // A one-shot can still be in the queue after its delivery was recorded.
+            self.remove_finished_task(id).await;
+            return Ok(());
+        }
+        let fresh = matches!(occurrence, Occurrence::Fresh | Occurrence::Finished);
+        if fresh && task.next > now() {
+            return Ok(());
+        }
+
+        let task_turn = if matches!(occurrence, Occurrence::Undelivered(_)) {
+            None
+        } else {
+            Some(self.0.activity.turn(tape.name(), false).await)
+        };
+        let dest = outbox.clone();
+        let Some(task) = self
+            .0
+            .tasks
+            .edit(move |path, file| {
+                let Some(task) = file
+                    .tasks
+                    .iter_mut()
+                    .find(|task| task.id == id && dest.accepts(&task.origin))
+                else {
+                    return Ok(None);
+                };
+                let selected = task.clone();
+                if fresh {
                     let now = now();
-                    let Some(task) = file.tasks.iter_mut().find(|task| {
-                        task.id == id && task.next <= now && dest.accepts(&task.origin)
-                    }) else {
+                    if task.next > now {
                         return Ok(None);
-                    };
-                    let occurrence = task.clone();
+                    }
                     if let Some(minutes) = task.every_minutes {
                         let period = minutes_ms(minutes)?;
                         let elapsed = i128::from(now) - i128::from(task.next);
                         task.next = after(now, period - (elapsed % i128::from(period)) as i64)?;
                         file.write(path)?;
                     }
-                    Ok(Some(occurrence))
-                })
-                .await?;
-            let Some(task) = task else {
-                return Ok(());
-            };
-            let result: Result<String, BoxError> = async {
-                tape.handoff("task", Value::Null).await?;
-                let state = Arc::new(Map::from_iter([(ORIGIN.to_owned(), json!(task.origin))]));
-                let prompt = task.frame(self.0.clock.0);
-                let options = RunOptions {
-                    state,
-                    ..Default::default()
-                };
-                Ok(agent.run(&tape, &prompt, options).await?.text)
-            }
-            .await;
-            (task, result)
+                }
+                Ok(Some(selected))
+            })
+            .await?
+        else {
+            return Ok(());
         };
 
-        // Release the task tape before waiting for the origin or a pending manual sleep.
-        let text = match result {
-            Ok(text) if text.trim().is_empty() => None,
-            Ok(text) => Some(format!("[Task #{id}] {text}")),
-            Err(error) => {
-                let detail: String = error
-                    .to_string()
-                    .lines()
-                    .next()
-                    .unwrap_or_default()
-                    .chars()
-                    .take(200)
-                    .collect();
-                Some(format!("[Task #{id}] failed: {detail}"))
+        let text = match occurrence {
+            Occurrence::Undelivered(text) => text,
+            occurrence => {
+                let offset = self.0.clock.0;
+                let prompt = if let Occurrence::Interrupted { has_prompt } = occurrence {
+                    task.resume_note(offset, has_prompt)
+                } else {
+                    tape.handoff(TASK_ANCHOR, Value::Null).await?;
+                    task.frame(offset)
+                };
+                let options = RunOptions {
+                    state: Arc::new(Map::from_iter([(ORIGIN.to_owned(), json!(task.origin))])),
+                    ..Default::default()
+                };
+                let text = task_reply(id, agent.run(&tape, &prompt, options).await);
+                tape.event(TASK_REPLY, json!(text)).await?;
+                text
             }
         };
+        // Release the task tape before waiting for the origin or a pending manual sleep.
+        drop(task_turn);
         if let Some(content) = text {
             let _turn = self.0.activity.turn(&task.origin, false).await;
             let origin = agent.tape(task.origin.as_str());
@@ -495,36 +574,57 @@ impl Live {
                 content: content.clone(),
                 ..Default::default()
             });
-            match origin
+            origin
                 .append(EntryKind::Message(message), Value::Null)
-                .await
-            {
-                Ok(_) => {
-                    if let Err(error) = outbox.send(&task.origin, &content).await {
-                        tracing::warn!(id, %error, "Scheduled task delivery failed");
-                    }
-                }
-                Err(error) => tracing::error!(id, %error, "Could not record scheduled task reply"),
+                .await?;
+            if let Err(error) = outbox.send(&task.origin, &content).await {
+                tracing::warn!(id, %error, "Scheduled task delivery failed");
             }
         }
+        tape.event(TASK_DELIVERED, Value::Null).await?;
         if task.every_minutes.is_none() {
-            // Retry a failed cleanup without repeating work or delivery in this process.
-            while let Err(error) = self
-                .0
-                .tasks
-                .edit(move |path, file| {
-                    if file.remove(id) {
-                        file.write(path)?;
-                    }
-                    Ok(())
-                })
-                .await
-            {
-                tracing::error!(id, %error, "Could not remove completed scheduled task");
-                time::sleep(RECHECK).await;
-            }
+            self.remove_finished_task(id).await;
         }
         Ok(())
+    }
+
+    async fn remove_finished_task(&self, id: u64) {
+        // Retry failed cleanup without repeating work or delivery.
+        while let Err(error) = self
+            .0
+            .tasks
+            .edit(move |path, file| {
+                if file.remove(id) {
+                    file.write(path)?;
+                }
+                Ok(())
+            })
+            .await
+        {
+            tracing::error!(id, %error, "Could not remove completed scheduled task");
+            time::sleep(RECHECK).await;
+        }
+    }
+}
+
+fn task_reply(
+    id: u64,
+    result: Result<cortana_core::RunOutput, cortana_core::Error>,
+) -> Option<String> {
+    match result {
+        Ok(output) if output.text.trim().is_empty() => None,
+        Ok(output) => Some(format!("[Task #{id}] {}", output.text)),
+        Err(error) => {
+            let detail: String = error
+                .to_string()
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .chars()
+                .take(200)
+                .collect();
+            Some(format!("[Task #{id}] failed: {detail}"))
+        }
     }
 }
 

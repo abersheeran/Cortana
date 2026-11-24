@@ -1,4 +1,40 @@
 use super::*;
+use cortana_core::{Hook, JsonlTapeStore, TapeEntry, tool};
+
+async fn wait_for_event(tape: &Tape, event: &str) -> Vec<TapeEntry> {
+    time::timeout(TIMEOUT, async {
+        loop {
+            let entries = tape.entries().await.unwrap();
+            if matches!(entries.last().map(|entry| &entry.kind),
+                Some(EntryKind::Event { name, .. }) if name == event)
+            {
+                return entries;
+            }
+            time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+async fn assert_delivery(tape: &Tape, reply: Value) -> Vec<TapeEntry> {
+    let entries = wait_for_event(tape, "task_delivered").await;
+    assert_eq!(
+        entries.last().unwrap().kind,
+        EntryKind::Event {
+            name: "task_delivered".into(),
+            data: Value::Null,
+        }
+    );
+    assert_eq!(
+        entries[entries.len() - 2].kind,
+        EntryKind::Event {
+            name: "task_reply".into(),
+            data: reply,
+        }
+    );
+    entries
+}
 
 #[tokio::test]
 async fn task_create_rejects_invalid_arguments() {
@@ -167,17 +203,13 @@ async fn due_tasks_handoff_deliver_success_and_failure_and_skip_empty_replies() 
     let origin = agent.tape(ORIGIN).entries().await.unwrap();
     assert_eq!(origin.len(), 3);
     assert!(replies.try_recv().is_err());
-    for (id, keyword) in [
-        (1, "success"),
-        (2, "failure"),
-        (3, "empty"),
-        (4, "outbox failure"),
+    for (id, keyword, reply) in [
+        (1, "success", json!(delivered[0])),
+        (2, "failure", json!(delivered[1])),
+        (3, "empty", Value::Null),
+        (4, "outbox failure", json!(delivered[2])),
     ] {
-        let entries = agent
-            .tape(format!("cortana:task:{id}"))
-            .entries()
-            .await
-            .unwrap();
+        let entries = assert_delivery(&agent.tape(format!("cortana:task:{id}")), reply).await;
         let anchor = usize::from(id == 1);
         assert!(matches!(&entries[anchor].kind, EntryKind::Anchor { name, .. } if name == "task"));
         assert!(
@@ -202,18 +234,28 @@ async fn overdue_recurring_task_runs_once_and_skips_missed_intervals_on_its_orig
     let original = now() - 4 * interval - 30_000;
     queue.set_next(original);
     let script = Script(|request: LlmRequest| async move {
+        assert_eq!(request.messages.len(), 1);
         assert!(
             matches!(&request.messages[0], Message::User(prompt) if prompt.contains("repeats every 3 minutes"))
         );
         Err("offline recurring failure".into())
     });
     let agent = agent(&live, Arc::default(), script);
+    let tape = agent.tape("cortana:task:1");
+    tape.handoff("task", Value::Null).await.unwrap();
+    tape.append(
+        EntryKind::Message(Message::User("previous occurrence".into())),
+        Value::Null,
+    )
+    .await
+    .unwrap();
+    tape.event("task_reply", Value::Null).await.unwrap();
+    tape.event("task_delivered", Value::Null).await.unwrap();
     let (_runner, mut replies) = Runner::start(&live, &agent);
-    assert!(
-        reply(&mut replies)
-            .await
-            .contains("failed: model call failed (offline recurring failure)")
-    );
+    let text = reply(&mut replies).await;
+    assert!(text.contains("failed: model call failed (offline recurring failure)"));
+    let entries = assert_delivery(&tape, json!(text)).await;
+    assert!(matches!(&entries[4].kind, EntryKind::Anchor { name, .. } if name == "task"));
     let file = queue.document();
     assert_eq!(file["tasks"][0]["next"], original + 5 * interval);
     assert_eq!(file["tasks"].as_array().unwrap().len(), 1);
@@ -368,24 +410,48 @@ async fn another_run_can_abort_a_task_that_already_removed_its_own_schedule() {
 }
 
 #[tokio::test]
-async fn an_interrupted_one_shot_runs_on_restart_with_a_fresh_context() {
+async fn an_interrupted_one_shot_resumes_on_restart_with_its_tool_history() {
     let queue = Queue::new();
     let live = queue.live();
+    let tape_dir = queue.0.join("tapes");
     let started = Arc::new(Notify::new());
     let stopped = Arc::new(Notify::new());
     let gates = (started.clone(), stopped.clone());
     create(&live, ORIGIN, json!({"prompt":"restart"})).await;
     queue.set_next(now() - MINUTE_MS);
-    let script = Script(move |_: LlmRequest| {
-        let (started, stopped) = gates.clone();
-        async move {
-            let _stop = NotifyDrop(stopped);
-            started.notify_one();
-            pending::<Result<LlmResponse, BoxError>>().await
-        }
+    let script = Script(|request: LlmRequest| async move {
+        assert_eq!(task_prompt(&request), "restart");
+        Ok(LlmResponse {
+            message: AssistantMessage {
+                content: "Already planned the work".into(),
+                tool_calls: vec![tool_call(
+                    "claude_code",
+                    json!({"session":"offline-session"}),
+                )],
+                ..Default::default()
+            },
+            ..Default::default()
+        })
     });
-    let store = Arc::new(InMemoryTapeStore::default());
-    let first = agent(&live, store.clone(), script);
+    let first = Arc::new(
+        Agent::builder(Arc::new(script))
+            .store(Arc::new(JsonlTapeStore::new(&tape_dir).unwrap()))
+            .hook(Arc::new(TaskOrigin))
+            .tool(tool(
+                "claude_code",
+                "Block the scripted Claude Code call",
+                json!({"type":"object"}),
+                move |_, _| {
+                    let (started, stopped) = gates.clone();
+                    async move {
+                        let _stop = NotifyDrop(stopped);
+                        started.notify_one();
+                        pending().await
+                    }
+                },
+            ))
+            .build(),
+    );
     let (runner, mut replies) = Runner::start(&live, &first);
     wait(started.notified()).await;
     runner.stop().await;
@@ -394,23 +460,263 @@ async fn an_interrupted_one_shot_runs_on_restart_with_a_fresh_context() {
     assert!(replies.try_recv().is_err());
 
     let reopened = queue.live();
-    let second = agent(
-        &reopened,
-        store,
-        Script(|request: LlmRequest| async move {
-            assert_eq!(request.messages.len(), 1);
-            assert_eq!(task_prompt(&request), "restart");
-            say("Restarted")
-        }),
+    let script = Script(|request: LlmRequest| async move {
+        assert_eq!(task_prompt(&request), "restart");
+        let [
+            Message::User(_),
+            Message::Assistant(earlier),
+            Message::Tool(interrupted),
+            Message::User(note),
+        ] = request.messages.as_slice()
+        else {
+            panic!("expected the prior tool call and resume note");
+        };
+        assert_eq!(earlier.content, "Already planned the work");
+        assert_eq!(
+            earlier.tool_calls[0].arguments["session"],
+            "offline-session"
+        );
+        assert_eq!(interrupted.call_id, earlier.tool_calls[0].id);
+        assert!(interrupted.is_error);
+        assert_eq!(
+            interrupted.content,
+            "tool call interrupted: no result recorded"
+        );
+        assert!(note.starts_with("[Cortana restarted at "));
+        assert!(note.contains("(UTC+08:00) after this task (#1) was interrupted."));
+        assert!(note.contains("check what they already did before repeating them"));
+        say("Resumed")
+    });
+    let second = Arc::new(
+        Agent::builder(Arc::new(script))
+            .store(Arc::new(JsonlTapeStore::new(&tape_dir).unwrap()))
+            .hook(Arc::new(TaskOrigin))
+            .build(),
     );
     let (_runner, mut replies) = Runner::start(&reopened, &second);
-    assert_eq!(reply(&mut replies).await, "[Task #1] Restarted");
+    assert_eq!(reply(&mut replies).await, "[Task #1] Resumed");
     wait_for_count(&queue, 0).await;
-    let tape = second.tape("cortana:task:1").entries().await.unwrap();
+    let tape = second.tape("cortana:task:1");
+    let entries = assert_delivery(&tape, json!("[Task #1] Resumed")).await;
     assert_eq!(
-        tape.iter()
+        entries
+            .iter()
             .filter(|entry| matches!(entry.kind, EntryKind::Anchor { .. }))
             .count(),
-        2
+        1
     );
+    assert_eq!(second.tape(ORIGIN).entries().await.unwrap().len(), 1);
+    assert!(replies.try_recv().is_err());
+}
+
+struct TaskOrigin;
+
+#[async_trait]
+impl Hook for TaskOrigin {
+    async fn on_run_start(&self, run: &RunContext, _: &str) -> Result<(), BoxError> {
+        assert_eq!(origin(run), ORIGIN);
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn an_interrupted_recurring_task_resumes_before_its_next_run() {
+    let queue = Queue::new();
+    let live = queue.live();
+    create(
+        &live,
+        ORIGIN,
+        json!({"prompt":"recurring work", "every_minutes":3}),
+    )
+    .await;
+    let before = queue.document();
+    assert!(before["tasks"][0]["next"].as_i64().unwrap() > now());
+    let agent = agent(
+        &live,
+        Arc::default(),
+        Script(|request: LlmRequest| async move {
+            let [Message::User(note)] = request.messages.as_slice() else {
+                panic!(
+                    "expected the resume note for a task interrupted before recording its prompt"
+                );
+            };
+            assert!(note.starts_with("[Cortana restarted at "));
+            assert!(note.ends_with("\n\nrecurring work"));
+            say("Recovered occurrence")
+        }),
+    );
+    let tape = agent.tape("cortana:task:1");
+    tape.handoff("task", Value::Null).await.unwrap();
+    tape.event("run", json!({"status":"ok"})).await.unwrap();
+    tape.handoff("task", Value::Null).await.unwrap();
+
+    let (_runner, mut replies) = Runner::start(&live, &agent);
+    let text = reply(&mut replies).await;
+    assert_eq!(text, "[Task #1] Recovered occurrence");
+    let entries = assert_delivery(&tape, json!(text)).await;
+    assert_eq!(entries.len(), 8);
+    assert_eq!(queue.document(), before);
+}
+
+fn no_model(live: &Live) -> Arc<Agent> {
+    agent(
+        live,
+        Arc::default(),
+        Script(|_: LlmRequest| async { panic!("unexpected model call") }),
+    )
+}
+
+#[tokio::test]
+async fn startup_delivers_pending_replies_without_running_the_model() {
+    let queue = Queue::new();
+    let live = queue.live();
+    create(&live, ORIGIN, json!({"prompt":"one shot"})).await;
+    let store = Arc::new(InMemoryTapeStore::default());
+    let first = agent(
+        &live,
+        store.clone(),
+        Script(|_: LlmRequest| async { say("Stored") }),
+    );
+    let turn = live.turn(ORIGIN).await;
+    let (runner, mut replies) = Runner::start(&live, &first);
+    let one_shot = first.tape("cortana:task:1");
+    let before_delivery = wait_for_event(&one_shot, "task_reply").await;
+    assert!(first.tape(ORIGIN).entries().await.unwrap().is_empty());
+    assert!(replies.try_recv().is_err());
+    runner.stop().await;
+    drop(turn);
+
+    let live = queue.live();
+    create(&live, ORIGIN, json!({"prompt":"repeat", "every_minutes":3})).await;
+    create(&live, ORIGIN, json!({"prompt":"empty reply"})).await;
+    let repeating = queue.document()["tasks"][1].clone();
+    let agent = agent(
+        &live,
+        store,
+        Script(|_: LlmRequest| async { panic!("unexpected model call") }),
+    );
+    let pending = [(2, json!("[Task #2] Also stored")), (3, Value::Null)];
+    for (id, text) in &pending {
+        let tape = agent.tape(format!("cortana:task:{id}"));
+        tape.handoff("task", Value::Null).await.unwrap();
+        tape.event("run", json!({"status":"ok"})).await.unwrap();
+        tape.event("task_reply", text.clone()).await.unwrap();
+    }
+
+    let (_runner, mut replies) = Runner::start(&live, &agent);
+    let mut sent = [reply(&mut replies).await, reply(&mut replies).await];
+    sent.sort();
+    assert_eq!(sent, ["[Task #1] Stored", "[Task #2] Also stored"]);
+    wait_for_count(&queue, 1).await;
+    assert_eq!(
+        assert_delivery(&one_shot, json!("[Task #1] Stored"))
+            .await
+            .len(),
+        before_delivery.len() + 1
+    );
+    for (id, text) in pending {
+        let tape = agent.tape(format!("cortana:task:{id}"));
+        assert_eq!(assert_delivery(&tape, text).await.len(), 4);
+    }
+    assert_eq!(queue.document()["tasks"], json!([repeating]));
+    assert_eq!(agent.tape(ORIGIN).entries().await.unwrap().len(), 2);
+    assert!(replies.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn startup_cleans_up_finished_one_shots_and_preserves_the_legacy_recurrence() {
+    let queue = Queue::new();
+    let live = queue.live();
+    create(&live, ORIGIN, json!({"prompt":"legacy one shot"})).await;
+    create(
+        &live,
+        ORIGIN,
+        json!({"prompt":"legacy repeat", "every_minutes":3}),
+    )
+    .await;
+    create(&live, ORIGIN, json!({"prompt":"already delivered"})).await;
+    let repeating = queue.document()["tasks"][1].clone();
+    let agent = no_model(&live);
+    for id in 1..=3 {
+        let tape = agent.tape(format!("cortana:task:{id}"));
+        tape.handoff("task", Value::Null).await.unwrap();
+        tape.event("run", json!({"status":"error"})).await.unwrap();
+        if id == 3 {
+            tape.event("task_reply", json!("[Task #3] Done"))
+                .await
+                .unwrap();
+            tape.event("task_delivered", Value::Null).await.unwrap();
+        }
+    }
+
+    let (_runner, mut replies) = Runner::start(&live, &agent);
+    wait_for_count(&queue, 1).await;
+    assert_eq!(queue.document()["tasks"], json!([repeating]));
+    for id in 1..=3 {
+        let tape = agent.tape(format!("cortana:task:{id}"));
+        assert_eq!(
+            tape.entries().await.unwrap().len(),
+            if id == 3 { 4 } else { 2 }
+        );
+    }
+    assert!(agent.tape(ORIGIN).entries().await.unwrap().is_empty());
+    assert!(replies.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn cancelling_a_task_after_multiple_restarts_aborts_it_and_removes_it() {
+    let queue = Queue::new();
+    let live = queue.live();
+    create(
+        &live,
+        ORIGIN,
+        json!({"prompt":"resume then hold", "every_minutes":3}),
+    )
+    .await;
+    let started = Arc::new(Notify::new());
+    let stopped = Arc::new(Notify::new());
+    let gates = (started.clone(), stopped.clone());
+    let script = move |request: LlmRequest| {
+        let (started, stopped) = gates.clone();
+        async move {
+            assert!(matches!(request.messages.last(), Some(Message::User(note))
+                if note.starts_with("[Cortana restarted at ")));
+            let _stop = NotifyDrop(stopped);
+            started.notify_one();
+            pending().await
+        }
+    };
+    let store = Arc::new(InMemoryTapeStore::default());
+    let first = agent(&live, store.clone(), Script(script.clone()));
+    let tape = first.tape("cortana:task:1");
+    tape.handoff("task", Value::Null).await.unwrap();
+    tape.append(
+        EntryKind::Message(Message::User("earlier input".into())),
+        Value::Null,
+    )
+    .await
+    .unwrap();
+
+    let (runner, mut replies) = Runner::start(&live, &first);
+    wait(started.notified()).await;
+    runner.stop().await;
+    wait(stopped.notified()).await;
+    assert!(replies.try_recv().is_err());
+
+    let live = queue.live();
+    let agent = agent(&live, store, Script(script));
+
+    let (_runner, mut replies) = Runner::start(&live, &agent);
+    wait(started.notified()).await;
+    assert_eq!(list(&live).await[0]["running"], true);
+    assert_eq!(
+        invoke(&live, ORIGIN, "task_cancel", json!({"id":1}))
+            .await
+            .unwrap(),
+        "Cancelled task #1."
+    );
+    wait(stopped.notified()).await;
+    assert_eq!(list(&live).await, json!([]));
+    assert_eq!(tape.entries().await.unwrap().len(), 4);
+    assert!(replies.try_recv().is_err());
 }

@@ -62,7 +62,7 @@ Set `RUST_LOG` to change the log filter from its default of `info`.
 
 In `chat` and `telegram`, you can send Cortana more messages while it works. It reads them before its next step and can send an update before the final reply. Messages that arrive during the final step are handled after that reply. `/dream` and `/start` wait in the queue along with the messages behind them.
 
-In `chat` and `telegram`, ask Cortana in conversation to schedule work for a local time, after a delay, or right away in the background. Tasks persist in `tasks.json` and send their replies back to the conversation that created them. Tasks can repeat at fixed minute intervals. Each process runs the tasks it can deliver.
+In `chat` and `telegram`, ask Cortana in conversation to schedule work for a local time, after a delay, or right away in the background. Tasks persist in `tasks.json` and send their replies back to the conversation that created them. After a restart, interrupted tasks pick up where they stopped, and finished replies awaiting delivery are sent. Tasks can repeat at fixed minute intervals. Each process runs the tasks it can deliver.
 
 With `[claude_code]` enabled, Cortana can delegate local work in an absolute directory to the installed Claude Code CLI. It uses your Claude Code login, settings, and allow rules. Cortana always drives Claude Code from a background task, so it keeps answering messages while the work runs and reports back when it is done. You can set `command` to a path to the executable. Relative paths with a directory component resolve from Cortana's working directory.
 

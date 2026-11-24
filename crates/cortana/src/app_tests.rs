@@ -465,6 +465,51 @@ async fn new_topic_in_the_app_excludes_the_previous_conversation_from_the_model_
     );
 }
 
+#[tokio::test]
+async fn resuming_a_task_keeps_its_context_without_judging_the_topic() {
+    let dir = Temp::new();
+    let model = Arc::new(Script::default());
+    let judge = Arc::new(Script {
+        reply: Some(Ok("new")),
+        ..Default::default()
+    });
+    let app = dir.app(
+        model.clone(),
+        judge.clone(),
+        Arc::new(InMemoryTapeStore::default()),
+    );
+    let task = app.agent.tape("cortana:task:1");
+    task.handoff("task", Value::Null).await.unwrap();
+    task.append(
+        EntryKind::Message(Message::User("Original task instructions".into())),
+        Value::Null,
+    )
+    .await
+    .unwrap();
+    app.agent
+        .run(
+            &task,
+            "Continue the interrupted task",
+            RunOptions {
+                state: Arc::new(serde_json::Map::from_iter([(
+                    "cortana.live.origin".into(),
+                    "cli".into(),
+                )])),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(judge.requests.lock().unwrap().is_empty());
+    assert_eq!(
+        model.requests.lock().unwrap()[0].messages,
+        [
+            Message::User("Original task instructions".into()),
+            Message::User("Continue the interrupted task".into()),
+        ]
+    );
+}
+
 /// Calls claude_code on the first step, then replies with text.
 #[derive(Default)]
 struct CallsClaudeCode(Mutex<Vec<LlmRequest>>);

@@ -10,7 +10,7 @@ use cortana_core::{
     Agent, BoxError, EntryKind, Hook, Message, Model, RunContext, RunEvent, RunOptions, TapeStore,
     Tool, ToolCall, ToolDecision, tool,
 };
-use cortana_live::{Live, LiveConfig, Sleeper};
+use cortana_live::{Live, LiveConfig, Sleeper, origin};
 use cortana_memory::{DreamReport, Memory};
 use cortana_topic::Topic;
 use serde_json::{Value, json};
@@ -66,7 +66,7 @@ impl App {
             .tool(memory.tool())
             .tool(memory.search_tool())
             .tool(conversations.reply_tool())
-            .hook(topic.hook())
+            .hook(Arc::new(ConversationTopic(topic)))
             .hook(memory.hook())
             .hook(live.hook())
             .hook(conversations.clone());
@@ -247,6 +247,18 @@ impl Hook for Conversations {
     }
 }
 
+struct ConversationTopic(Topic);
+
+#[async_trait]
+impl Hook for ConversationTopic {
+    async fn on_run_start(&self, run: &RunContext, prompt: &str) -> Result<(), BoxError> {
+        if origin(run) == run.tape.name() {
+            self.0.on_run_start(run, prompt).await?;
+        }
+        Ok(())
+    }
+}
+
 /// Keeps Claude Code turns in background tasks so they never block a conversation.
 struct BackgroundClaudeCode;
 
@@ -260,7 +272,7 @@ impl Hook for BackgroundClaudeCode {
         call: &mut ToolCall,
     ) -> Result<ToolDecision, BoxError> {
         // Task runs report the conversation they came from; a conversation is its own origin.
-        if call.name == "claude_code" && cortana_live::origin(run) == run.tape.name() {
+        if call.name == "claude_code" && origin(run) == run.tape.name() {
             return Ok(ToolDecision::Deny(FOREGROUND_CLAUDE_CODE.into()));
         }
         Ok(ToolDecision::Proceed)

@@ -96,7 +96,8 @@ impl Live {
     /// Run the process's task scheduler and idle sleep loop until dropped.
     ///
     /// Run one scheduler per handle and its clones. Dropping it cancels its
-    /// unfinished occurrences so unfinished one-shot tasks can run on restart.
+    /// workers. On startup, it resumes interrupted occurrences and delivers
+    /// replies still waiting to be sent.
     pub async fn run(self, agent: Arc<Agent>, outbox: Arc<dyn Outbox>) {
         tokio::join!(
             self.run_tasks(agent, outbox),
