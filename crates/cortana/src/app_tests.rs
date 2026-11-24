@@ -1,4 +1,5 @@
 use std::{
+    collections::VecDeque,
     fs,
     path::PathBuf,
     sync::{
@@ -8,9 +9,7 @@ use std::{
     time::Duration,
 };
 
-use cortana_core::{
-    AssistantMessage, Delta, EntryKind, InMemoryTapeStore, LlmRequest, LlmResponse, Message,
-};
+use cortana_core::{AssistantMessage, Delta, InMemoryTapeStore, LlmRequest, LlmResponse};
 use tokio::sync::Notify;
 
 use super::*;
@@ -64,6 +63,7 @@ struct Script {
     started: Notify,
     release: Notify,
     reply: Option<Result<&'static str, &'static str>>,
+    tool_calls: Vec<ToolCall>,
 }
 
 #[async_trait]
@@ -73,10 +73,24 @@ impl Model for Script {
         request: &LlmRequest,
         on_delta: &mut (dyn FnMut(Delta) + Send),
     ) -> Result<LlmResponse, BoxError> {
-        self.requests.lock().unwrap().push(request.clone());
+        let step = {
+            let mut requests = self.requests.lock().unwrap();
+            let step = requests.len();
+            requests.push(request.clone());
+            step
+        };
         if matches!(request.messages.last(), Some(Message::User(text)) if text == "hold") {
             self.started.notify_one();
             self.release.notified().await;
+        }
+        if let Some(call) = self.tool_calls.get(step) {
+            return Ok(LlmResponse {
+                message: AssistantMessage {
+                    tool_calls: vec![call.clone()],
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
         }
         let content = if let Some(reply) = self.reply {
             reply?
@@ -99,14 +113,43 @@ impl Model for Script {
     }
 }
 
-fn message(text: &str) -> Incoming {
-    Incoming {
-        chat_id: 123,
-        is_private: true,
-        message_id: 1,
-        user_id: 123,
-        username: None,
-        text: text.into(),
+#[derive(Default)]
+struct TestConversation {
+    queued: Mutex<VecDeque<String>>,
+    sent: Mutex<Vec<String>>,
+}
+
+impl TestConversation {
+    fn enqueue(&self, texts: &[&str]) {
+        self.queued
+            .lock()
+            .unwrap()
+            .extend(texts.iter().map(|&text| text.to_owned()));
+    }
+}
+
+#[async_trait]
+impl Conversation for TestConversation {
+    fn next_if(&self, accept: &dyn Fn(&str) -> bool) -> Option<String> {
+        let mut queue = self.queued.lock().unwrap();
+        if accept(queue.front()?) {
+            queue.pop_front()
+        } else {
+            None
+        }
+    }
+
+    async fn send(&self, text: &str) -> Result<(), BoxError> {
+        self.sent.lock().unwrap().push(text.into());
+        Ok(())
+    }
+}
+
+fn call(name: &str, arguments: serde_json::Value) -> ToolCall {
+    ToolCall {
+        id: format!("call-{name}"),
+        name: name.into(),
+        arguments,
     }
 }
 
@@ -120,18 +163,12 @@ async fn telegram_treats_new_as_text_and_supports_manual_dreaming() {
     });
     let store = Arc::new(InMemoryTapeStore::default());
     let app = dir.app(model.clone(), judge.clone(), store.clone());
-    assert!(
-        app.handle(message("/start payload"))
-            .await
-            .unwrap()
-            .contains("I'm Cortana")
-    );
+    let conversation = Arc::new(TestConversation::default());
+    let reply = |text| app.telegram_reply(123, text, conversation.clone());
+    assert!(reply("/start payload").await.contains("I'm Cortana"));
     assert!(model.requests.lock().unwrap().is_empty());
-    assert_eq!(
-        app.handle(message("remember my words")).await.unwrap(),
-        "Scripted reply"
-    );
-    assert_eq!(app.handle(message("/new")).await.unwrap(), "Scripted reply");
+    assert_eq!(reply("remember my words").await, "Scripted reply");
+    assert_eq!(reply("/new").await, "Scripted reply");
     {
         let calls = model.requests.lock().unwrap();
         let request = &calls[0];
@@ -152,6 +189,7 @@ async fn telegram_treats_new_as_text_and_supports_manual_dreaming() {
             [
                 "memory",
                 "memory_search",
+                "reply",
                 "task_cancel",
                 "task_create",
                 "task_list",
@@ -170,16 +208,222 @@ async fn telegram_treats_new_as_text_and_supports_manual_dreaming() {
         EntryKind::Message(Message::User("/new".into()))
     );
     assert_eq!(judge.requests.lock().unwrap().len(), 1);
-    let report = app.handle(message("/dream")).await.unwrap();
+    let report = reply("/dream").await;
     assert!(
         report.contains("Consolidated 6 entries across 1 conversation")
             && report.contains("Dreamed")
     );
     assert_eq!(
-        app.handle(message("/dream")).await.unwrap(),
+        reply("/dream").await,
         "No new conversations to consolidate."
     );
     assert_eq!(judge.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn reads_interjections_before_the_next_step_and_sends_an_early_reply() {
+    let dir = Temp::new();
+    let model = Arc::new(Script {
+        tool_calls: vec![
+            call("task_list", json!({})),
+            call("reply", json!({"text":"Still working"})),
+        ],
+        ..Default::default()
+    });
+    let store = Arc::new(InMemoryTapeStore::default());
+    let app = dir.app(model.clone(), model.clone(), store.clone());
+    let conversation = Arc::new(TestConversation::default());
+    let (result, ()) = tokio::join!(
+        app.respond("cli", "hold", Some(conversation.clone()), None),
+        async {
+            model.started.notified().await;
+            conversation.enqueue(&["How is it going?", "Keep going"]);
+            model.release.notify_one();
+        }
+    );
+    assert_eq!(result.unwrap(), "Scripted reply");
+    let interjections = ["How is it going?", "Keep going"]
+        .map(|text| Message::User(format!("{INTERJECTION_FRAME}{text}")));
+    {
+        let requests = model.requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[0].messages, [Message::User("hold".into())]);
+        assert_eq!(requests[1].messages[3..], interjections);
+        assert!(
+            matches!(requests[2].messages.last(), Some(Message::Tool(result))
+            if result.name == "reply" && !result.is_error)
+        );
+    }
+    let entries = store.read("cli").await.unwrap();
+    assert!(entries[0].meta["run_id"].is_string());
+    for (entry, message) in entries[3..5].iter().zip(interjections) {
+        assert_eq!(entry.kind, EntryKind::Message(message));
+        assert_eq!(entry.meta, entries[0].meta);
+    }
+    assert_eq!(*conversation.sent.lock().unwrap(), ["Still working"]);
+    assert!(conversation.queued.lock().unwrap().is_empty());
+    assert!(app.conversations.active.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn commands_and_the_messages_behind_them_stay_queued() {
+    let dir = Temp::new();
+    let model = Arc::new(Script::default());
+    let app = dir.app(
+        model.clone(),
+        model.clone(),
+        Arc::new(InMemoryTapeStore::default()),
+    );
+    for (tape, command) in [("cli", "/dream"), ("telegram:1", " /start payload")] {
+        let conversation = Arc::new(TestConversation::default());
+        conversation.enqueue(&[command, "hi"]);
+        app.respond(tape, "Check commands", Some(conversation.clone()), None)
+            .await
+            .unwrap();
+        let queued = conversation.queued.lock().unwrap();
+        assert!(queued.iter().map(String::as_str).eq([command, "hi"]));
+    }
+    let requests = model.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    for request in requests.iter() {
+        assert_eq!(request.messages, [Message::User("Check commands".into())]);
+    }
+}
+
+#[tokio::test]
+async fn lines_arriving_during_the_final_step_stay_queued() {
+    let dir = Temp::new();
+    let model = Arc::new(Script::default());
+    let app = dir.app(
+        model.clone(),
+        model.clone(),
+        Arc::new(InMemoryTapeStore::default()),
+    );
+    let conversation = Arc::new(TestConversation::default());
+    let (result, ()) = tokio::join!(
+        app.respond("cli", "hold", Some(conversation.clone()), None),
+        async {
+            model.started.notified().await;
+            conversation.enqueue(&["Next turn"]);
+            model.release.notify_one();
+        }
+    );
+    assert_eq!(result.unwrap(), "Scripted reply");
+    assert_eq!(
+        conversation.next_if(&|_| true).as_deref(),
+        Some("Next turn")
+    );
+}
+
+#[tokio::test]
+async fn reply_fails_on_a_task_tape_even_with_an_active_origin_conversation() {
+    let dir = Temp::new();
+    let model = Arc::new(Script {
+        tool_calls: vec![call("reply", json!({"text":"Progress"}))],
+        ..Default::default()
+    });
+    let app = dir.app(
+        model.clone(),
+        model.clone(),
+        Arc::new(InMemoryTapeStore::default()),
+    );
+    let conversation = Arc::new(TestConversation::default());
+    conversation.enqueue(&["For the conversation"]);
+    let _registered = app.conversations.register("cli", conversation.clone());
+    app.agent
+        .run(
+            &app.agent.tape("cortana:task:1"),
+            "Task prompt",
+            RunOptions {
+                state: Arc::new(serde_json::Map::from_iter([(
+                    "cortana.live.origin".into(),
+                    "cli".into(),
+                )])),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let requests = model.requests.lock().unwrap();
+    assert_eq!(requests[0].messages, [Message::User("Task prompt".into())]);
+    let Some(Message::Tool(result)) = requests[1].messages.last() else {
+        panic!("expected a tool result");
+    };
+    assert_eq!(result.name, "reply");
+    assert!(result.is_error);
+    assert!(
+        result
+            .content
+            .contains("only works while answering the owner in a conversation")
+    );
+    assert!(
+        result
+            .content
+            .contains("Final replies are delivered automatically")
+    );
+    assert!(conversation.sent.lock().unwrap().is_empty());
+    assert_eq!(
+        conversation.next_if(&|_| true).as_deref(),
+        Some("For the conversation")
+    );
+}
+
+#[tokio::test]
+async fn reply_rejects_arguments_outside_its_schema() {
+    let dir = Temp::new();
+    let model = Arc::new(Script {
+        tool_calls: [
+            json!(["array"]),
+            json!({}),
+            json!({"text":0}),
+            json!({"text":"extra field", "other":true}),
+        ]
+        .map(|args| call("reply", args))
+        .into(),
+        ..Default::default()
+    });
+    let app = dir.app(
+        model.clone(),
+        model.clone(),
+        Arc::new(InMemoryTapeStore::default()),
+    );
+    let conversation = Arc::new(TestConversation::default());
+    app.respond("cli", "Check arguments", Some(conversation.clone()), None)
+        .await
+        .unwrap();
+    let requests = model.requests.lock().unwrap();
+    assert_eq!(requests.len(), 5);
+    for request in &requests[1..] {
+        assert!(
+            matches!(request.messages.last(), Some(Message::Tool(result))
+            if result.name == "reply" && result.is_error)
+        );
+    }
+    assert!(conversation.sent.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn cancellation_unregisters_the_conversation() {
+    let dir = Temp::new();
+    let model = Arc::new(Script::default());
+    let app = dir.app(
+        model.clone(),
+        model.clone(),
+        Arc::new(InMemoryTapeStore::default()),
+    );
+    let mut response = Box::pin(app.respond(
+        "cli",
+        "hold",
+        Some(Arc::new(TestConversation::default())),
+        None,
+    ));
+    tokio::select! {
+        _ = &mut response => panic!("response completed while the model was held"),
+        _ = model.started.notified() => (),
+    }
+    assert!(app.conversations.get("cli").is_some());
+    drop(response);
+    assert!(app.conversations.active.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -196,12 +440,14 @@ async fn new_topic_in_the_app_excludes_the_previous_conversation_from_the_model_
         Arc::new(InMemoryTapeStore::default()),
     );
     assert_eq!(
-        app.respond("cli", "The first topic", None).await.unwrap(),
+        app.respond("cli", "The first topic", None, None)
+            .await
+            .unwrap(),
         "Scripted reply"
     );
     assert!(judge.requests.lock().unwrap().is_empty());
     assert_eq!(
-        app.respond("cli", "A separate question", None)
+        app.respond("cli", "A separate question", None, None)
             .await
             .unwrap(),
         "Scripted reply"
@@ -281,7 +527,10 @@ async fn conversations_hand_claude_code_to_background_tasks() {
         },
     )
     .unwrap();
-    assert_eq!(app.respond("cli", "Fix it", None).await.unwrap(), "Started");
+    assert_eq!(
+        app.respond("cli", "Fix it", None, None).await.unwrap(),
+        "Started"
+    );
     let results = store
         .read("cli")
         .await
@@ -364,7 +613,7 @@ async fn exposes_claude_code_tools_when_enabled() {
         },
     )
     .unwrap();
-    app.respond("cli", "Check tools", None).await.unwrap();
+    app.respond("cli", "Check tools", None, None).await.unwrap();
     let requests = model.requests.lock().unwrap();
     let names = requests[0]
         .tools
@@ -384,9 +633,9 @@ async fn dream_waits_for_an_active_conversation_and_sees_its_final_entries() {
         model.clone(),
         Arc::new(InMemoryTapeStore::default()),
     );
-    let (reply, dream) = tokio::join!(app.respond("cli", "hold", None), async {
+    let (reply, dream) = tokio::join!(app.respond("cli", "hold", None, None), async {
         model.started.notified().await;
-        let dream = app.respond("cli", "/dream", None);
+        let dream = app.respond("cli", "/dream", None, None);
         tokio::pin!(dream);
         tokio::select! {
             biased;

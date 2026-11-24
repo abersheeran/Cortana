@@ -7,7 +7,7 @@ mod prompts;
 use std::{
     collections::{HashMap, HashSet, VecDeque, hash_map::Entry},
     future::Future,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -62,11 +62,49 @@ pub struct Incoming {
     pub text: String,
 }
 
+/// A cheap-to-clone handle to the chat a handler is serving.
+#[derive(Clone)]
+pub struct Chat(Arc<ChatState>);
+
+struct ChatState {
+    id: i64,
+    bot: Bot,
+    queue: Mutex<VecDeque<Work>>,
+}
+
+impl Chat {
+    /// Return the Telegram chat ID.
+    pub fn id(&self) -> i64 {
+        self.0.id
+    }
+
+    /// Send plain text to this chat, splitting long messages at Telegram's limit.
+    /// The message is sent without replying to a specific message.
+    pub async fn send(&self, text: &str) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        Ok(send_text(&self.0.bot, self.id(), None, text).await?)
+    }
+
+    /// During a handler call, take the first queued message if it is text and
+    /// `accept` matches it. Otherwise leave the queue unchanged.
+    /// The predicate runs with the queue locked.
+    pub fn next_if(&self, accept: impl FnOnce(&Incoming) -> bool) -> Option<Incoming> {
+        let mut queue = self.0.queue.lock().unwrap();
+        if !matches!(&queue.front()?.action, Action::Handle(message) if accept(message)) {
+            return None;
+        }
+        let Action::Handle(message) = queue.pop_front().unwrap().action else {
+            unreachable!("the accepted queue head is a text message");
+        };
+        Some(message)
+    }
+}
+
 /// Application callback. Calls from different chats can run concurrently.
 #[async_trait]
 pub trait Handler: Send + Sync {
     /// Handle an incoming message and optionally return plain text to send back.
-    async fn handle(&self, message: Incoming) -> Option<String>;
+    /// Use `chat` to take queued text or send extra messages during this call.
+    async fn handle(&self, message: Incoming, chat: Chat) -> Option<String>;
 }
 
 /// Receive and handle Telegram updates until `shutdown` resolves. Use clones
@@ -95,7 +133,7 @@ pub async fn run(
     let mut backoff = 1;
     let mut workers = JoinSet::new();
     let mut callbacks = JoinSet::new();
-    let mut queues = HashMap::<i64, VecDeque<Work>>::new();
+    let mut chats = HashMap::<i64, Chat>::new();
     let mut poll = Box::pin(bot.poll(offset, Duration::ZERO));
     loop {
         tokio::select! {
@@ -104,10 +142,12 @@ pub async fn run(
             Some(joined) = callbacks.join_next() => joined?,
             Some(joined) = workers.join_next() => {
                 let id = joined?;
-                if let Some(job) = queues.get_mut(&id).and_then(VecDeque::pop_front) {
-                    workers.spawn(process(bot.clone(), handler.clone(), job));
+                let chat = &chats[&id];
+                let next = chat.0.queue.lock().unwrap().pop_front();
+                if let Some(job) = next {
+                    workers.spawn(process(chat.clone(), handler.clone(), job));
                 } else {
-                    queues.remove(&id);
+                    chats.remove(&id);
                 }
             }
             result = &mut poll => {
@@ -126,11 +166,18 @@ pub async fn run(
                                     classify(message, identity.id, username, client.allowed_users())
                                 }
                             }) {
-                                match queues.entry(job.chat_id) {
-                                    Entry::Occupied(mut queue) => queue.get_mut().push_back(job),
-                                    Entry::Vacant(queue) => {
-                                        queue.insert(VecDeque::new());
-                                        workers.spawn(process(bot.clone(), handler.clone(), job));
+                                match chats.entry(job.chat_id) {
+                                    Entry::Occupied(chat) => {
+                                        chat.get().0.queue.lock().unwrap().push_back(job);
+                                    }
+                                    Entry::Vacant(entry) => {
+                                        let chat = Chat(Arc::new(ChatState {
+                                            id: job.chat_id,
+                                            bot: bot.clone(),
+                                            queue: Mutex::default(),
+                                        }));
+                                        entry.insert(chat.clone());
+                                        workers.spawn(process(chat, handler.clone(), job));
                                     }
                                 }
                             }
@@ -152,7 +199,7 @@ pub async fn run(
         }
     }
     drop(poll);
-    drop(queues);
+    drop(chats);
     match time::timeout(Duration::from_secs(10), async {
         tokio::try_join!(
             async {
@@ -323,12 +370,12 @@ fn normalize(text: &str, bot_name: &str) -> (String, bool) {
     (normalized.trim().to_owned(), addressed)
 }
 
-async fn process(bot: Bot, handler: Arc<dyn Handler>, job: Work) -> i64 {
+async fn process(chat: Chat, handler: Arc<dyn Handler>, job: Work) -> i64 {
     let Work {
-        chat_id,
-        reply_to,
-        action,
+        reply_to, action, ..
     } = job;
+    let chat_id = chat.id();
+    let bot = &chat.0.bot;
     let reply = match action {
         Action::Reply(text) => Some(text),
         Action::Handle(message) => {
@@ -344,13 +391,13 @@ async fn process(bot: Bot, handler: Arc<dyn Handler>, job: Work) -> i64 {
             };
             tokio::select! {
                 biased;
-                reply = handler.handle(message) => reply,
+                reply = handler.handle(message, chat.clone()) => reply,
                 _ = typing => None,
             }
         }
     };
     if let Some(reply) = reply
-        && let Err(error) = send_text(&bot, chat_id, reply_to, &reply).await
+        && let Err(error) = send_text(bot, chat_id, reply_to, &reply).await
     {
         tracing::warn!(%error, chat_id, "Telegram reply failed");
     }

@@ -1,6 +1,8 @@
 # cortana-channel-telegram
 
-Create a `Client` with `Client::new(&config)` and pass a clone and an async `Handler` to `run`. It long-polls the Bot API and delivers authorized, addressed text as `Incoming`. Return `Some(text)` for a plain-text reply. The transport handles typing, splits long replies, and preserves arrival order within each chat while handling different chats concurrently.
+Create a `Client` with `Client::new(&config)` and pass a clone and an async `Handler` to `run`. It long-polls the Bot API and passes authorized, addressed text to `Handler::handle` as `Incoming` with a cloneable `Chat` handle. Return `Some(text)` for a plain-text reply. The transport handles typing, splits long replies, and preserves arrival order within each chat while handling different chats concurrently.
+
+While handling a message, use `Chat::id()` to get the chat ID and `Chat::next_if` to take the first queued text message if it matches your predicate. A declined message or a non-text item stays at the front and blocks access to later items. Use `Chat::send(text)` to send extra plain text to the chat without attaching it to a specific message.
 
 Use `Client::send(chat_id, text)` to send plain text. The client uses the same 4096 UTF-16 unit chunking as replies.
 

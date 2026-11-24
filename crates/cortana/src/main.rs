@@ -143,10 +143,7 @@ impl Outbox for ChatOutbox {
     }
 
     async fn send(&self, _: &str, text: &str) -> Result<(), BoxError> {
-        let mut stdout = io::stdout().lock();
-        writeln!(stdout, "\n{text}\n")?;
-        stdout.flush()?;
-        Ok(())
+        terminal::print_message(text)
     }
 }
 
@@ -169,14 +166,14 @@ impl Outbox for TelegramOutbox {
 }
 
 async fn chat(app: &App, terminal: Terminal) -> Result<(), BoxError> {
-    let mut lines = terminal.read_stdin()?;
+    let chat = Arc::new(terminal.read_stdin()?);
     let mut stdout = io::stdout();
     loop {
         if stdout.is_terminal() {
             write!(stdout, "> ")?;
             stdout.flush()?;
         }
-        let Some(line) = lines.recv().await else {
+        let Some(line) = chat.recv().await else {
             break;
         };
         let line = line?;
@@ -189,6 +186,7 @@ async fn chat(app: &App, terminal: Terminal) -> Result<(), BoxError> {
             .respond(
                 CLI_TAPE,
                 &line,
+                Some(chat.clone()),
                 Some(&mut |event| {
                     if let RunEvent::Text(delta) = event
                         && write_result.is_ok()

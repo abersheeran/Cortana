@@ -9,8 +9,8 @@ use std::{
 
 use async_trait::async_trait;
 use cortana_channel_telegram::{
-    Button, Client, Handler, Incoming, Prompt, Reply as PromptReply, TelegramConfig, escape_html,
-    run,
+    Button, Chat, Client, Handler, Incoming, Prompt, Reply as PromptReply, TelegramConfig,
+    escape_html, run,
 };
 use serde_json::{Value, json};
 use tokio::{
@@ -211,7 +211,7 @@ struct Recorder(Mutex<Vec<Incoming>>);
 
 #[async_trait]
 impl Handler for Recorder {
-    async fn handle(&self, message: Incoming) -> Option<String> {
+    async fn handle(&self, message: Incoming, _: Chat) -> Option<String> {
         let reply = format!("echo {}", message.text);
         self.0.lock().unwrap().push(message);
         Some(reply)
@@ -352,7 +352,7 @@ struct Fixed(String);
 
 #[async_trait]
 impl Handler for Fixed {
-    async fn handle(&self, _: Incoming) -> Option<String> {
+    async fn handle(&self, _: Incoming, _: Chat) -> Option<String> {
         Some(self.0.clone())
     }
 }
@@ -592,7 +592,7 @@ struct Gated {
 
 #[async_trait]
 impl Handler for Gated {
-    async fn handle(&self, message: Incoming) -> Option<String> {
+    async fn handle(&self, message: Incoming, _: Chat) -> Option<String> {
         self.started.send(message.text.clone()).unwrap();
         if message.text == "first" {
             self.release.notified().await;
@@ -634,6 +634,88 @@ async fn one_chat_runs_serially_while_another_replies_and_typing_is_sent() {
     assert_eq!(events.try_recv().unwrap(), "second");
     assert_eq!(replies[1].body["text"], "first");
     assert_eq!(replies[2].body["text"], "second");
+}
+
+#[derive(Default)]
+struct TakesQueuedText(Notify);
+
+#[async_trait]
+impl Handler for TakesQueuedText {
+    async fn handle(&self, message: Incoming, chat: Chat) -> Option<String> {
+        assert_eq!(chat.id(), message.chat_id);
+        if message.text == "first" {
+            self.0.notified().await;
+            let accept = |message: &Incoming| message.text != "ordinary";
+            for expected in ["second", "third"] {
+                let taken = chat.next_if(accept).unwrap();
+                assert_eq!(taken.chat_id, chat.id());
+                assert_eq!(taken.text, expected);
+            }
+            assert!(chat.next_if(accept).is_none());
+            chat.send("<progress>").await.unwrap();
+        }
+        if message.text == "before photo" {
+            assert!(chat.next_if(|_| true).is_none());
+        }
+        Some(format!("echo {}", message.text))
+    }
+}
+
+#[tokio::test]
+async fn takes_only_accepted_text_at_the_head_and_sends_extra_messages() {
+    let ready = Arc::new(AtomicBool::new(false));
+    let queued = Arc::new(Notify::new());
+    let mock = Mock::start({
+        let ready = ready.clone();
+        let queued = queued.clone();
+        move |call, _| {
+            if call.method == "getUpdates" {
+                if call.body["offset"] == 11 && ready.load(Ordering::SeqCst) {
+                    return ok(json!([
+                        replying(11, -1, Some("second")),
+                        replying(12, -1, Some("third")),
+                        replying(13, -1, Some("ordinary")),
+                        replying(14, -1, Some("before photo")),
+                        replying(15, -1, None),
+                        replying(16, -1, Some("after photo")),
+                    ]));
+                }
+                if call.body["offset"] == 17 {
+                    queued.notify_one();
+                }
+            }
+            normal(call, &[replying(10, -1, Some("first"))])
+        }
+    })
+    .await;
+    let handler = Arc::new(TakesQueuedText::default());
+    let running = Running::start(mock.config([1]), handler.clone());
+    mock.wait_for("sendChatAction", 1).await;
+    ready.store(true, Ordering::SeqCst);
+    time::timeout(Duration::from_secs(3), queued.notified())
+        .await
+        .unwrap();
+    assert!(mock.calls("sendMessage").is_empty());
+    handler.0.notify_one();
+
+    let replies = mock.wait_for("sendMessage", 6).await;
+    running.stop().await;
+    assert_eq!(replies[0].body, json!({"chat_id":-1,"text":"<progress>"}));
+    assert_eq!(replies[2].body["reply_parameters"]["message_id"], 113);
+    assert_eq!(
+        replies
+            .iter()
+            .map(|call| call.body["text"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        [
+            "<progress>",
+            "echo first",
+            "echo ordinary",
+            "echo before photo",
+            "Only text messages are supported for now.",
+            "echo after photo",
+        ]
+    );
 }
 
 #[tokio::test]
