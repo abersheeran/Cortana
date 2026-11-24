@@ -1,0 +1,16 @@
+[package]
+name = "cortana-topic"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Automatic topic selection and compaction for Cortana"
+readme = "README.md"
+
+[dependencies]
+async-trait.workspace = true
+cortana-core.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt"] }

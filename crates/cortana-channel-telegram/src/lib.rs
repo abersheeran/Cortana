@@ -1,0 +1,348 @@
+//! Long-polling Telegram transport with per-chat message ordering.
+#![warn(missing_docs)]
+
+mod api;
+
+use std::{
+    collections::{HashMap, HashSet, VecDeque, hash_map::Entry},
+    future::Future,
+    sync::Arc,
+    time::Duration,
+};
+
+use async_trait::async_trait;
+use tokio::{task::JoinSet, time};
+
+use api::{ApiError, Bot, Message, User};
+
+/// Connection settings and the users who may reach the handler.
+pub struct TelegramConfig {
+    /// Bot credential issued by BotFather.
+    pub token: String,
+    /// Bot API root. Defaults to `https://api.telegram.org`.
+    ///
+    /// The client uses the standard proxy environment variables. Loopback
+    /// endpoints (`localhost`, `127.0.0.0/8`, and `::1`) connect directly.
+    pub api_base: String,
+    /// Allowed Telegram user IDs. An empty set denies everyone.
+    pub allowed_users: HashSet<i64>,
+    /// How long Telegram should wait for updates in each poll.
+    pub poll_timeout: Duration,
+}
+
+impl TelegramConfig {
+    /// Create settings for Telegram's public Bot API with a 30-second poll.
+    pub fn new(token: impl Into<String>, allowed_users: HashSet<i64>) -> Self {
+        Self {
+            token: token.into(),
+            api_base: "https://api.telegram.org".into(),
+            allowed_users,
+            poll_timeout: Duration::from_secs(30),
+        }
+    }
+}
+
+/// An outbound Bot API client for sending messages without polling for updates.
+pub struct Client(Bot);
+
+impl Client {
+    /// Use the given settings and connect directly to any loopback endpoint.
+    pub fn new(config: &TelegramConfig) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        Ok(Self(Bot::new(config)?))
+    }
+
+    /// Send plain text to a chat, splitting long messages at Telegram's length limit.
+    pub async fn send(
+        &self,
+        chat_id: i64,
+        text: &str,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        Ok(send_text(&self.0, chat_id, None, text).await?)
+    }
+}
+
+/// An authorized and addressed text message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Incoming {
+    /// Chat where the message was sent.
+    pub chat_id: i64,
+    /// Whether the chat is one-to-one with the bot.
+    pub is_private: bool,
+    /// Message to reply to in a group.
+    pub message_id: i64,
+    /// Sender's Telegram user ID.
+    pub user_id: i64,
+    /// Sender's username, if available.
+    pub username: Option<String>,
+    /// Text with bot mentions removed and bot commands normalized.
+    pub text: String,
+}
+
+/// Application callback. Calls from different chats can run concurrently.
+#[async_trait]
+pub trait Handler: Send + Sync {
+    /// Handle an incoming message and optionally return plain text to send back.
+    async fn handle(&self, message: Incoming) -> Option<String>;
+}
+
+/// Receive and handle Telegram messages until `shutdown` resolves.
+///
+/// Shutdown stops polling and may drop queued, unhandled messages. Active
+/// handlers and their replies have up to ten seconds to finish.
+pub async fn run(
+    config: TelegramConfig,
+    handler: Arc<dyn Handler>,
+    shutdown: impl Future<Output = ()>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let bot = Bot::new(&config)?;
+    tokio::pin!(shutdown);
+    let identity = tokio::select! {
+        biased;
+        _ = &mut shutdown => return Ok(()),
+        identity = bot.get_me() => identity?,
+    };
+    let username = identity
+        .username
+        .as_deref()
+        .filter(|name| !name.is_empty() && name.chars().all(username_char))
+        .ok_or("Telegram bot has no valid username")?;
+    let mut offset = 0;
+    let mut backoff = 1;
+    let mut workers = JoinSet::new();
+    let mut queues = HashMap::<i64, VecDeque<Work>>::new();
+    let mut poll = Box::pin(bot.poll(offset, Duration::ZERO));
+    loop {
+        tokio::select! {
+            biased;
+            _ = &mut shutdown => break,
+            Some(joined) = workers.join_next() => {
+                let id = joined?;
+                if let Some(job) = queues.get_mut(&id).and_then(VecDeque::pop_front) {
+                    workers.spawn(process(bot.clone(), handler.clone(), job));
+                } else {
+                    queues.remove(&id);
+                }
+            }
+            result = &mut poll => {
+                let delay = match result {
+                    Ok(updates) => {
+                        let mut next_offset = offset;
+                        for update in updates.into_iter().filter(|update| update.update_id >= offset) {
+                            next_offset = next_offset.max(update.update_id.saturating_add(1));
+                            if let Some(job) = update.message.and_then(|message| classify(message, identity.id, username, &config.allowed_users)) {
+                                match queues.entry(job.chat_id) {
+                                    Entry::Occupied(mut queue) => queue.get_mut().push_back(job),
+                                    Entry::Vacant(queue) => {
+                                        queue.insert(VecDeque::new());
+                                        workers.spawn(process(bot.clone(), handler.clone(), job));
+                                    }
+                                }
+                            }
+                        }
+                        offset = next_offset;
+                        backoff = 1;
+                        Duration::ZERO
+                    }
+                    Err(error) if error.transient() => {
+                        let seconds = backoff.max(error.retry_after.unwrap_or(0));
+                        tracing::warn!(%error, seconds, "Telegram polling failed; retrying");
+                        backoff = (backoff * 2).min(30);
+                        Duration::from_secs(seconds)
+                    }
+                    Err(error) => return Err(error.into()),
+                };
+                poll.set(bot.poll(offset, delay));
+            }
+        }
+    }
+    drop(poll);
+    drop(queues);
+    match time::timeout(Duration::from_secs(10), async {
+        while let Some(joined) = workers.join_next().await {
+            joined?;
+        }
+        Ok::<_, tokio::task::JoinError>(())
+    })
+    .await
+    {
+        Ok(result) => result?,
+        Err(_) => workers.shutdown().await,
+    }
+    Ok(())
+}
+
+struct Work {
+    chat_id: i64,
+    reply_to: Option<i64>,
+    action: Action,
+}
+
+enum Action {
+    Handle(Incoming),
+    Reply(String),
+}
+
+fn classify(message: Message, bot_id: i64, bot_name: &str, allowed: &HashSet<i64>) -> Option<Work> {
+    let User {
+        id: user_id,
+        username,
+    } = message.from?;
+    let chat_id = message.chat.id;
+    let is_private = message.chat.kind == "private";
+    let action = if !allowed.contains(&user_id) {
+        if !is_private {
+            return None;
+        }
+        Action::Reply(format!(
+            "Not authorized. Your Telegram user ID is {user_id}."
+        ))
+    } else {
+        let input = message
+            .text
+            .as_deref()
+            .or(message.caption.as_deref())
+            .unwrap_or_default();
+        let (text, addressed) = normalize(input, bot_name);
+        let replied_to_bot = message
+            .reply_to_message
+            .and_then(|reply| reply.from)
+            .is_some_and(|author| author.id == bot_id);
+        if !(is_private || addressed || replied_to_bot) {
+            return None;
+        }
+        if message.text.is_some() {
+            Action::Handle(Incoming {
+                chat_id,
+                is_private,
+                message_id: message.message_id,
+                user_id,
+                username,
+                text,
+            })
+        } else {
+            Action::Reply("Only text messages are supported for now.".into())
+        }
+    };
+    Some(Work {
+        chat_id,
+        reply_to: (!is_private).then_some(message.message_id),
+        action,
+    })
+}
+
+fn username_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || ch == '_'
+}
+
+fn normalize(text: &str, bot_name: &str) -> (String, bool) {
+    let trimmed = text.trim_start();
+    let first = trimmed.split_whitespace().next().unwrap_or_default();
+    let command = first.strip_prefix('/').filter(|value| !value.is_empty());
+    let mut addressed = command.is_some_and(|value| value.chars().all(username_char));
+    let suffix = command
+        .and_then(|value| value.split_once('@'))
+        .filter(|(name, target)| {
+            !name.is_empty()
+                && name.chars().all(username_char)
+                && target.eq_ignore_ascii_case(bot_name)
+        })
+        .map(|(name, _)| text.len() - trimmed.len() + name.len() + 1);
+    let mut normalized = String::new();
+    let mut start = 0;
+    for (at, _) in text.match_indices('@') {
+        let after = &text[at + 1..];
+        let Some((candidate, rest)) = after.get(..bot_name.len()).zip(after.get(bot_name.len()..))
+        else {
+            continue;
+        };
+        if !candidate.eq_ignore_ascii_case(bot_name) || rest.starts_with(username_char) {
+            continue;
+        }
+        if suffix != Some(at) && text[..at].ends_with(username_char) {
+            continue;
+        }
+        let before = &text[start..at];
+        normalized.push_str(if rest.starts_with(' ') {
+            before.strip_suffix(' ').unwrap_or(before)
+        } else {
+            before
+        });
+        start = at + 1 + bot_name.len();
+        addressed = true;
+    }
+    if start == 0 {
+        return (text.to_owned(), addressed);
+    }
+    normalized.push_str(&text[start..]);
+    (normalized.trim().to_owned(), addressed)
+}
+
+async fn process(bot: Bot, handler: Arc<dyn Handler>, job: Work) -> i64 {
+    let Work {
+        chat_id,
+        reply_to,
+        action,
+    } = job;
+    let reply = match action {
+        Action::Reply(text) => Some(text),
+        Action::Handle(message) => {
+            let typing = async {
+                let mut ticks = time::interval(Duration::from_secs(4));
+                ticks.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+                loop {
+                    ticks.tick().await;
+                    if let Err(error) = bot.typing(chat_id).await {
+                        tracing::warn!(%error, chat_id, "Telegram typing action failed");
+                    }
+                }
+            };
+            tokio::select! {
+                biased;
+                reply = handler.handle(message) => reply,
+                _ = typing => None,
+            }
+        }
+    };
+    if let Some(reply) = reply
+        && let Err(error) = send_text(&bot, chat_id, reply_to, &reply).await
+    {
+        tracing::warn!(%error, chat_id, "Telegram reply failed");
+    }
+    chat_id
+}
+
+async fn send_text(
+    bot: &Bot,
+    chat_id: i64,
+    reply_to: Option<i64>,
+    text: &str,
+) -> Result<(), ApiError> {
+    for chunk in chunks(text) {
+        bot.send(chat_id, reply_to, chunk).await?;
+    }
+    Ok(())
+}
+
+fn chunks(mut text: &str) -> impl Iterator<Item = &str> {
+    std::iter::from_fn(move || {
+        if text.is_empty() {
+            return None;
+        }
+        let mut units = 0;
+        let mut newline = None;
+        let mut end = text.len();
+        for (index, ch) in text.char_indices() {
+            units += ch.len_utf16();
+            if units > 4096 {
+                end = newline.unwrap_or(index);
+                break;
+            }
+            if ch == '\n' {
+                newline = Some(index + 1);
+            }
+        }
+        let (chunk, remainder) = text.split_at(end);
+        text = remainder;
+        Some(chunk)
+    })
+}

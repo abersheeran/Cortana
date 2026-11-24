@@ -1,0 +1,856 @@
+use std::{
+    collections::VecDeque,
+    error::Error as _,
+    future::{Future, pending, poll_fn},
+    io,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    task::Poll,
+};
+
+use async_trait::async_trait;
+use cortana_core::{
+    Agent, AssistantMessage, BoxError, Delta, EntryKind, Error, Hook, InMemoryTapeStore,
+    LlmRequest, LlmResponse, Message, Model, RunContext, RunEvent, RunOptions, RunOutput,
+    TapeEntry, TapeStore, ToolCall, ToolDecision, ToolError, ToolResult, Usage, tool,
+};
+use futures::channel::oneshot;
+use serde_json::{Map, Value, json};
+
+struct Reply {
+    outcome: Result<LlmResponse, BoxError>,
+    deltas: Vec<Delta>,
+}
+
+fn reply(content: &str, calls: Vec<ToolCall>) -> Reply {
+    Reply {
+        outcome: Ok(LlmResponse {
+            message: AssistantMessage {
+                content: content.into(),
+                tool_calls: calls,
+                provider_data: None,
+            },
+            usage: Usage {
+                input_tokens: 3,
+                output_tokens: 2,
+            },
+        }),
+        deltas: Vec::new(),
+    }
+}
+
+struct ScriptedModel {
+    replies: Mutex<VecDeque<Reply>>,
+    requests: Mutex<Vec<LlmRequest>>,
+}
+
+impl ScriptedModel {
+    fn new(replies: impl IntoIterator<Item = Reply>) -> Arc<Self> {
+        Arc::new(Self {
+            replies: Mutex::new(replies.into_iter().collect()),
+            requests: Mutex::default(),
+        })
+    }
+}
+
+#[async_trait]
+impl Model for ScriptedModel {
+    async fn complete(
+        &self,
+        request: &LlmRequest,
+        on_delta: &mut (dyn FnMut(Delta) + Send),
+    ) -> Result<LlmResponse, BoxError> {
+        self.requests.lock().unwrap().push(request.clone());
+        let reply = self
+            .replies
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("unexpected model call");
+        for delta in reply.deltas {
+            on_delta(delta);
+        }
+        reply.outcome
+    }
+}
+
+fn call(id: &str, name: &str, arguments: Value) -> ToolCall {
+    ToolCall {
+        id: id.into(),
+        name: name.into(),
+        arguments,
+    }
+}
+
+fn result(call: &ToolCall, content: &str, is_error: bool) -> ToolResult {
+    ToolResult {
+        call_id: call.id.clone(),
+        name: call.name.clone(),
+        content: content.into(),
+        is_error,
+    }
+}
+
+fn audit_data(entries: &[TapeEntry]) -> &Value {
+    let EntryKind::Event { name, data } = &entries.last().unwrap().kind else {
+        panic!("final entry is not a run event");
+    };
+    assert_eq!(name, "run");
+    data
+}
+
+#[tokio::test]
+async fn single_step_answers_with_the_supplied_system_prompt() {
+    let model = ScriptedModel::new([reply("Hello", vec![])]);
+    let agent = Agent::builder(model.clone())
+        .system_prompt("Be concise")
+        .build();
+    let tape = agent.tape("hello");
+    let output = agent
+        .run(&tape, "Greet me", RunOptions::default())
+        .await
+        .unwrap();
+
+    assert_eq!(output.text, "Hello");
+    assert_eq!(output.steps, 1);
+    assert_eq!(
+        output.usage,
+        Usage {
+            input_tokens: 3,
+            output_tokens: 2
+        }
+    );
+    assert_eq!(
+        *model.requests.lock().unwrap(),
+        [LlmRequest {
+            system: "Be concise".into(),
+            messages: vec![Message::User("Greet me".into())],
+            tools: vec![],
+        }]
+    );
+    let entries = tape.entries().await.unwrap();
+    assert_eq!(entries.len(), 3);
+    assert_eq!(audit_data(&entries)["status"], "ok");
+    assert!(agent.tape("other").entries().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn tool_loop_records_exact_history_and_streams_events_in_order() {
+    let echo_call = call("echo-1", "echo", json!({"text": "hello"}));
+    let mut first = reply("Checking", vec![echo_call.clone()]);
+    let response = first.outcome.as_mut().unwrap();
+    response.message.provider_data = Some(json!({"signature": ["opaque", 5]}));
+    let first_message = response.message.clone();
+    first.deltas = vec![
+        Delta::Reasoning("Need a tool".into()),
+        Delta::Text("Checking".into()),
+    ];
+    let mut last = reply("It said hello", vec![]);
+    let response = last.outcome.as_mut().unwrap();
+    response.usage = Usage {
+        input_tokens: 7,
+        output_tokens: 1,
+    };
+    let last_message = response.message.clone();
+    last.deltas = vec![Delta::Text("It said hello".into())];
+    let model = ScriptedModel::new([first, last]);
+    let agent = Agent::builder(model.clone())
+        .tool(tool("echo", "Old", json!({}), |_, _| async {
+            panic!("old tool executed")
+        }))
+        .tool(tool(
+            "echo",
+            "Echo text",
+            json!({"type": "object"}),
+            |ctx, args| async move {
+                assert_eq!(ctx.run.tape.name(), "exact");
+                assert_eq!(ctx.run.step, 1);
+                assert_eq!(ctx.call.arguments, args);
+                Ok(args["text"].as_str().unwrap().to_owned())
+            },
+        ))
+        .build();
+    let tape = agent.tape("exact");
+    let mut events = Vec::new();
+    let output = agent
+        .run(
+            &tape,
+            "Use echo",
+            RunOptions {
+                on_event: Some(&mut |event| events.push(event)),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(output.text, "It said hello");
+    assert_eq!(output.steps, 2);
+    assert_eq!(
+        output.usage,
+        Usage {
+            input_tokens: 10,
+            output_tokens: 3
+        }
+    );
+    let tool_result = result(&echo_call, "hello", false);
+    assert_eq!(
+        events,
+        [
+            RunEvent::Reasoning("Need a tool".into()),
+            RunEvent::Text("Checking".into()),
+            RunEvent::ToolStart(echo_call),
+            RunEvent::ToolEnd(tool_result.clone()),
+            RunEvent::Text("It said hello".into()),
+        ]
+    );
+
+    let expected = [
+        EntryKind::Message(Message::User("Use echo".into())),
+        EntryKind::Message(Message::Assistant(first_message.clone())),
+        EntryKind::Message(Message::Tool(tool_result.clone())),
+        EntryKind::Message(Message::Assistant(last_message)),
+        EntryKind::Event {
+            name: "run".into(),
+            data: json!({
+                "run_id": output.run_id, "status": "ok", "steps": 2,
+                "usage": {"input_tokens": 10, "output_tokens": 3}
+            }),
+        },
+    ];
+    let entries = tape.entries().await.unwrap();
+    assert_eq!(entries.len(), expected.len());
+    for (index, (entry, kind)) in entries.iter().zip(expected).enumerate() {
+        assert_eq!(entry.id, index as u64 + 1);
+        assert!(entry.at > 0);
+        assert_eq!(entry.kind, kind);
+        assert_eq!(entry.meta, json!({"run_id": output.run_id}));
+    }
+
+    let requests = model.requests.lock().unwrap();
+    assert_eq!(requests[0].tools.len(), 1);
+    assert_eq!(requests[0].tools[0].description, "Echo text");
+    assert_eq!(
+        requests[1].messages,
+        [
+            Message::User("Use echo".into()),
+            Message::Assistant(first_message),
+            Message::Tool(tool_result),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn unknown_failed_and_malformed_calls_return_error_results() {
+    let unknown = call("1", "unknown", json!({}));
+    let invalid = call("2", "parse", json!({"number": "not a number"}));
+    let malformed = call("3", "parse", json!("{broken JSON"));
+    let model = ScriptedModel::new([
+        reply(
+            "",
+            vec![unknown.clone(), invalid.clone(), malformed.clone()],
+        ),
+        reply("Handled the failures", vec![]),
+    ]);
+    let invocations = Arc::new(AtomicUsize::new(0));
+    let parse = {
+        let invocations = invocations.clone();
+        tool("parse", "Parse an integer", json!({}), move |_, args| {
+            invocations.fetch_add(1, Ordering::Relaxed);
+            async move {
+                let number = args["number"].as_str().unwrap().parse::<u64>()?;
+                Ok(number.to_string())
+            }
+        })
+    };
+    let agent = Agent::builder(model.clone()).tool(parse).build();
+    let output = agent
+        .run(&agent.tape("errors"), "Try tools", RunOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(output.text, "Handled the failures");
+    assert_eq!(output.steps, 2);
+    assert_eq!(invocations.load(Ordering::Relaxed), 1);
+    let requests = model.requests.lock().unwrap();
+    assert_eq!(
+        requests[1].messages[2..],
+        [
+            Message::Tool(result(&unknown, "unknown tool 'unknown'", true)),
+            Message::Tool(result(&invalid, "invalid digit found in string", true)),
+            Message::Tool(result(
+                &malformed,
+                "tool arguments are not valid JSON",
+                true
+            )),
+        ]
+    );
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Phase {
+    Edit,
+    Decide,
+    Observe,
+}
+
+struct ToolHook {
+    phase: Phase,
+    log: Arc<Mutex<Vec<String>>>,
+}
+
+#[async_trait]
+impl Hook for ToolHook {
+    async fn before_tool_call(
+        &self,
+        run: &RunContext,
+        call: &mut ToolCall,
+    ) -> Result<ToolDecision, BoxError> {
+        self.log
+            .lock()
+            .unwrap()
+            .push(format!("{:?} before {}", self.phase, call.id));
+        match (self.phase, call.id.as_str()) {
+            (Phase::Edit, "allow") => {
+                call.arguments = json!({"value": run.state["value"]});
+                call.id = "attempted change".into();
+                call.name = "attempted change".into();
+            }
+            (Phase::Decide, "deny") => return Ok(ToolDecision::Deny("denied".into())),
+            (Phase::Decide, "replace") => return Ok(ToolDecision::Replace("cached".into())),
+            (Phase::Observe, "allow") => assert_eq!(call.arguments, json!({"value": "from state"})),
+            _ => {}
+        }
+        Ok(ToolDecision::Proceed)
+    }
+
+    async fn after_tool_call(
+        &self,
+        run: &RunContext,
+        call: &ToolCall,
+        result: &ToolResult,
+    ) -> Result<(), BoxError> {
+        let entries = run.tape.entries().await?;
+        assert_eq!(
+            entries.last().unwrap().kind,
+            EntryKind::Message(Message::Tool(result.clone()))
+        );
+        self.log
+            .lock()
+            .unwrap()
+            .push(format!("{:?} after {}", self.phase, call.id));
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn tool_hooks_edit_args_and_the_first_decision_wins() {
+    let allow = call("allow", "echo", json!("malformed"));
+    let deny = call("deny", "echo", json!({}));
+    let replace = call("replace", "echo", json!({}));
+    let model = ScriptedModel::new([
+        reply("", vec![allow.clone(), deny.clone(), replace.clone()]),
+        reply("Done", vec![]),
+    ]);
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let mut builder = Agent::builder(model.clone()).tool(tool(
+        "echo",
+        "Echo",
+        json!({}),
+        |ctx, args| async move {
+            assert_eq!(ctx.call.id, "allow");
+            assert_eq!(ctx.run.state["value"], "from state");
+            Ok(args["value"].as_str().unwrap().into())
+        },
+    ));
+    for phase in [Phase::Edit, Phase::Decide, Phase::Observe] {
+        builder = builder.hook(Arc::new(ToolHook {
+            phase,
+            log: log.clone(),
+        }));
+    }
+    let agent = builder.build();
+    let state = Arc::new(Map::from_iter([("value".into(), json!("from state"))]));
+    agent
+        .run(
+            &agent.tape("policy"),
+            "Call echo",
+            RunOptions {
+                state,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        *log.lock().unwrap(),
+        [
+            "Edit before allow",
+            "Decide before allow",
+            "Observe before allow",
+            "Edit before deny",
+            "Decide before deny",
+            "Edit before replace",
+            "Decide before replace",
+            "Edit after allow",
+            "Decide after allow",
+            "Observe after allow",
+            "Edit after deny",
+            "Decide after deny",
+            "Observe after deny",
+            "Edit after replace",
+            "Decide after replace",
+            "Observe after replace",
+        ]
+    );
+    let requests = model.requests.lock().unwrap();
+    assert_eq!(
+        requests[1].messages[2..],
+        [
+            Message::Tool(result(&allow, "from state", false)),
+            Message::Tool(result(&deny, "denied", true)),
+            Message::Tool(result(&replace, "cached", false)),
+        ]
+    );
+}
+
+struct ModelHook {
+    index: u8,
+    log: Arc<Mutex<Vec<(&'static str, u8)>>>,
+}
+
+#[async_trait]
+impl Hook for ModelHook {
+    async fn before_llm_call(
+        &self,
+        _run: &RunContext,
+        request: &mut LlmRequest,
+    ) -> Result<Option<String>, BoxError> {
+        self.log.lock().unwrap().push(("before", self.index));
+        match self.index {
+            1 => {
+                request.system.push_str(" with edit");
+                Ok(None)
+            }
+            2 => {
+                assert_eq!(request.system, "System with edit");
+                Ok(Some("Short-circuited".into()))
+            }
+            _ => panic!("before hook ran after a decision"),
+        }
+    }
+
+    async fn after_llm_call(
+        &self,
+        _run: &RunContext,
+        request: &LlmRequest,
+        response: &LlmResponse,
+    ) -> Result<(), BoxError> {
+        self.log.lock().unwrap().push(("after", self.index));
+        assert_eq!(request.system, "System with edit");
+        assert_eq!(response.message.content, "Short-circuited");
+        assert!(response.message.tool_calls.is_empty());
+        assert_eq!(response.usage, Usage::default());
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_model_hook_can_finish_the_call_without_contacting_the_model() {
+    let model = ScriptedModel::new([]);
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let mut builder = Agent::builder(model.clone()).system_prompt("System");
+    for index in 1..=3 {
+        builder = builder.hook(Arc::new(ModelHook {
+            index,
+            log: log.clone(),
+        }));
+    }
+    let agent = builder.build();
+    let tape = agent.tape("short");
+    let mut events = Vec::new();
+    let output = agent
+        .run(
+            &tape,
+            "Prompt",
+            RunOptions {
+                on_event: Some(&mut |event| events.push(event)),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(output.text, "Short-circuited");
+    assert_eq!(output.steps, 1);
+    assert_eq!(output.usage, Usage::default());
+    assert_eq!(events, [RunEvent::Text("Short-circuited".into())]);
+    assert!(model.requests.lock().unwrap().is_empty());
+    assert_eq!(
+        *log.lock().unwrap(),
+        [
+            ("before", 1),
+            ("before", 2),
+            ("after", 1),
+            ("after", 2),
+            ("after", 3)
+        ]
+    );
+    assert!(matches!(&tape.entries().await.unwrap()[1].kind,
+        EntryKind::Message(Message::Assistant(message)) if message.content == "Short-circuited"));
+}
+
+struct FailStart;
+
+#[async_trait]
+impl Hook for FailStart {
+    async fn on_run_start(&self, run: &RunContext, prompt: &str) -> Result<(), BoxError> {
+        assert_eq!(run.step, 0);
+        assert_eq!(prompt, "Block me");
+        Err("start blocked".into())
+    }
+
+    async fn on_run_end(
+        &self,
+        _run: &RunContext,
+        _outcome: Result<&RunOutput, &Error>,
+    ) -> Result<(), BoxError> {
+        panic!("run end called after failed start");
+    }
+}
+
+#[tokio::test]
+async fn a_start_hook_failure_leaves_the_tape_empty() {
+    let agent = Agent::builder(ScriptedModel::new([]))
+        .hook(Arc::new(FailStart))
+        .build();
+    let tape = agent.tape("blocked");
+    let error = agent
+        .run(&tape, "Block me", RunOptions::default())
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        Error::Hook {
+            stage: "on_run_start",
+            ..
+        }
+    ));
+    assert!(tape.entries().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_failed_prompt_append_stops_before_finalization() {
+    struct EndCheck;
+
+    #[async_trait]
+    impl Hook for EndCheck {
+        async fn on_run_end(
+            &self,
+            _run: &RunContext,
+            _outcome: Result<&RunOutput, &Error>,
+        ) -> Result<(), BoxError> {
+            panic!("run end called before the prompt was recorded");
+        }
+    }
+
+    let agent = Agent::builder(ScriptedModel::new([]))
+        .hook(Arc::new(EndCheck))
+        .build();
+    let error = agent
+        .run(&agent.tape(""), "Prompt", RunOptions::default())
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::Store(_)));
+    assert_eq!(error.source().unwrap().to_string(), "empty tape name");
+}
+
+struct FailAfterModel {
+    saw_end: AtomicBool,
+}
+
+#[async_trait]
+impl Hook for FailAfterModel {
+    async fn after_llm_call(
+        &self,
+        _run: &RunContext,
+        _request: &LlmRequest,
+        _response: &LlmResponse,
+    ) -> Result<(), BoxError> {
+        Err("primary hook failure".into())
+    }
+
+    async fn on_run_end(
+        &self,
+        run: &RunContext,
+        outcome: Result<&RunOutput, &Error>,
+    ) -> Result<(), BoxError> {
+        let error = outcome.unwrap_err();
+        assert!(matches!(
+            error,
+            Error::Hook {
+                stage: "after_llm_call",
+                ..
+            }
+        ));
+        assert_eq!(error.source().unwrap().to_string(), "primary hook failure");
+        let entries = run.tape.entries().await?;
+        assert_eq!(
+            audit_data(&entries),
+            &json!({
+                "run_id": run.run_id, "status": "error", "steps": 1,
+                "usage": {"input_tokens": 3, "output_tokens": 2}, "error": error.to_string()
+            })
+        );
+        self.saw_end.store(true, Ordering::Relaxed);
+        Err("secondary hook failure".into())
+    }
+}
+
+#[tokio::test]
+async fn hook_failure_aborts_and_run_end_observes_the_original_error() {
+    let hook = Arc::new(FailAfterModel {
+        saw_end: AtomicBool::new(false),
+    });
+    let agent = Agent::builder(ScriptedModel::new([reply("unused", vec![])]))
+        .hook(hook.clone())
+        .build();
+    let tape = agent.tape("hook-error");
+    let error = agent
+        .run(&tape, "Prompt", RunOptions::default())
+        .await
+        .unwrap_err();
+    assert_eq!(error.source().unwrap().to_string(), "primary hook failure");
+    assert!(hook.saw_end.load(Ordering::Relaxed));
+    assert_eq!(tape.entries().await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn reaching_the_step_limit_records_the_last_step_and_error() {
+    let invoked = call("one", "work", json!({}));
+    let model = ScriptedModel::new([reply("", vec![invoked.clone()])]);
+    let agent = Agent::builder(model.clone())
+        .max_steps(1)
+        .tool(tool("work", "Do work", json!({}), |_, _| async {
+            Ok("worked".into())
+        }))
+        .build();
+    let tape = agent.tape("limit");
+    let error = agent
+        .run(&tape, "Loop", RunOptions::default())
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::MaxSteps { limit: 1 }));
+    assert_eq!(model.requests.lock().unwrap().len(), 1);
+    let entries = tape.entries().await.unwrap();
+    assert_eq!(
+        entries[2].kind,
+        EntryKind::Message(Message::Tool(result(&invoked, "worked", false)))
+    );
+    assert_eq!(audit_data(&entries)["status"], "error");
+    assert_eq!(audit_data(&entries)["steps"], 1);
+    assert_eq!(audit_data(&entries)["error"], error.to_string());
+}
+
+#[derive(Default)]
+struct RejectEvents(InMemoryTapeStore);
+
+#[async_trait]
+impl TapeStore for RejectEvents {
+    async fn append(
+        &self,
+        tape: &str,
+        kind: EntryKind,
+        meta: Value,
+    ) -> Result<TapeEntry, BoxError> {
+        if matches!(kind, EntryKind::Event { .. }) {
+            return Err("audit storage unavailable".into());
+        }
+        self.0.append(tape, kind, meta).await
+    }
+
+    async fn read(&self, tape: &str) -> Result<Vec<TapeEntry>, BoxError> {
+        self.0.read(tape).await
+    }
+}
+
+#[tokio::test]
+async fn audit_write_failure_keeps_the_original_outcome() {
+    let model = ScriptedModel::new([
+        reply("Success", vec![]),
+        Reply {
+            outcome: Err(io::Error::other("model offline").into()),
+            deltas: vec![],
+        },
+    ]);
+    let agent = Agent::builder(model)
+        .store(Arc::new(RejectEvents::default()))
+        .build();
+    let tape = agent.tape("best-effort");
+    assert_eq!(
+        agent
+            .run(&tape, "First", RunOptions::default())
+            .await
+            .unwrap()
+            .text,
+        "Success"
+    );
+    let error = agent
+        .run(&tape, "Second", RunOptions::default())
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::Model(_)));
+    assert_eq!(error.source().unwrap().to_string(), "model offline");
+    assert_eq!(tape.entries().await.unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn tools_run_concurrently_and_record_results_in_call_order() {
+    let (signal, wait) = oneshot::channel();
+    let signal = Mutex::new(Some(signal));
+    let wait = Mutex::new(Some(wait));
+    let fast_finished = Arc::new(AtomicBool::new(false));
+    let slow = tool("slow", "Wait for fast", json!({}), move |_, _| {
+        let wait = wait.lock().unwrap().take().unwrap();
+        async move {
+            wait.await?;
+            Ok("slow completed".into())
+        }
+    });
+    let fast = {
+        let fast_finished = fast_finished.clone();
+        tool("fast", "Unblock slow", json!({}), move |_, _| {
+            let signal = signal.lock().unwrap().take().unwrap();
+            let fast_finished = fast_finished.clone();
+            async move {
+                fast_finished.store(true, Ordering::Relaxed);
+                signal.send(()).unwrap();
+                Ok("fast completed".into())
+            }
+        })
+    };
+    let slow_call = call("first", "slow", json!({}));
+    let fast_call = call("second", "fast", json!({}));
+    let model = ScriptedModel::new([
+        reply("", vec![slow_call.clone(), fast_call.clone()]),
+        reply("Finished both", vec![]),
+    ]);
+    let agent = Agent::builder(model).tool(slow).tool(fast).build();
+    let tape = agent.tape("parallel");
+    let mut run = Box::pin(agent.run(&tape, "Parallel work", RunOptions::default()));
+    let first_poll = poll_fn(|cx| Poll::Ready(run.as_mut().poll(cx))).await;
+    assert!(
+        fast_finished.load(Ordering::Relaxed),
+        "fast tool must run while slow is pending"
+    );
+    let output = match first_poll {
+        Poll::Ready(output) => output,
+        Poll::Pending => run.await,
+    }
+    .unwrap();
+    assert_eq!(output.text, "Finished both");
+    let entries = tape.entries().await.unwrap();
+    assert_eq!(
+        entries[2].kind,
+        EntryKind::Message(Message::Tool(result(&slow_call, "slow completed", false)))
+    );
+    assert_eq!(
+        entries[3].kind,
+        EntryKind::Message(Message::Tool(result(&fast_call, "fast completed", false)))
+    );
+}
+
+struct MarkDrop(Arc<AtomicBool>);
+
+impl Drop for MarkDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+#[tokio::test]
+async fn dropping_a_run_stops_pending_tools_and_the_next_run_repairs_context() {
+    let interrupted = call("stop", "wait", json!({}));
+    let model = ScriptedModel::new([
+        reply("", vec![interrupted.clone()]),
+        reply("Resumed", vec![]),
+    ]);
+    let dropped = Arc::new(AtomicBool::new(false));
+    let wait = {
+        let dropped = dropped.clone();
+        tool("wait", "Wait indefinitely", json!({}), move |_, _| {
+            let dropped = dropped.clone();
+            async move {
+                let _guard = MarkDrop(dropped);
+                pending::<Result<String, ToolError>>().await
+            }
+        })
+    };
+    let agent = Agent::builder(model.clone()).tool(wait).build();
+    let tape = agent.tape("cancelled");
+    let mut run = Box::pin(agent.run(&tape, "Start", RunOptions::default()));
+    assert!(
+        poll_fn(|cx| Poll::Ready(run.as_mut().poll(cx)))
+            .await
+            .is_pending()
+    );
+    drop(run);
+    assert!(dropped.load(Ordering::Relaxed));
+    assert_eq!(tape.entries().await.unwrap().len(), 2);
+
+    assert_eq!(
+        agent
+            .run(&tape, "Resume", RunOptions::default())
+            .await
+            .unwrap()
+            .text,
+        "Resumed"
+    );
+    let requests = model.requests.lock().unwrap();
+    assert_eq!(
+        requests[1].messages[2..],
+        [
+            Message::Tool(result(
+                &interrupted,
+                "tool call interrupted: no result recorded",
+                true
+            )),
+            Message::User("Resume".into()),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_handoff_tool_changes_the_next_model_context_from_tape() {
+    let model = ScriptedModel::new([
+        reply("", vec![call("handoff", "handoff", json!({}))]),
+        reply("Next phase", vec![]),
+    ]);
+    let handoff = tool(
+        "handoff",
+        "Start a new phase",
+        json!({}),
+        |ctx, _| async move {
+            ctx.run.tape.handoff("next", json!({"done": true})).await?;
+            Ok("phase changed".into())
+        },
+    );
+    let agent = Agent::builder(model.clone()).tool(handoff).build();
+    let tape = agent.tape("handoff");
+    agent
+        .run(&tape, "Begin", RunOptions::default())
+        .await
+        .unwrap();
+
+    assert_eq!(
+        model.requests.lock().unwrap()[1].messages,
+        [Message::User("[handoff: next]\n{\"done\":true}".into())]
+    );
+    let entries = tape.entries().await.unwrap();
+    assert!(matches!(entries[2].kind, EntryKind::Anchor { .. }));
+    assert!(matches!(
+        entries[3].kind,
+        EntryKind::Message(Message::Tool(_))
+    ));
+}

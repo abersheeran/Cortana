@@ -1,0 +1,186 @@
+//! Shared Markdown memory, searchable tape history, and between-run consolidation.
+#![warn(missing_docs)]
+
+mod dream;
+mod notes;
+mod transcript;
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::{self, Read},
+    path::Path,
+    sync::Arc,
+};
+
+use async_trait::async_trait;
+use cap_std::{ambient_authority, fs::Dir};
+use cortana_core::{BoxError, Hook, LlmRequest, RunContext};
+use serde::{Deserialize, Serialize};
+use tokio::sync::Mutex;
+
+pub use dream::DreamReport;
+
+const ROOT: &str = "/memories";
+const INDEX: &str = "MEMORY.md";
+const INDEX_LINES: usize = 200;
+const INDEX_BYTES: usize = 25_000;
+const DREAM_TAPE: &str = "cortana:dream";
+const STATE_FILE: &str = ".state.json";
+const GUIDANCE: &str = "Memory carries useful knowledge across conversations. A memory is a prediction that something will matter later. You decide what to save, how to organize it, and when to read or update it. Quote critical terms verbatim.
+
+Long-term memory is the notes and wiki you consolidate while you sleep. MEMORY.md below is its index. View notes with `memory` and search them with `memory_search`.
+Short-term memory is the raw record of recent conversations and work in every chat, including earlier topics that left your context and task runs. Use `transcript_search` (omit the query for the latest activity) and `transcript_read`.
+
+Your context holds only the current topic. When the owner refers to something outside it or recent work matters, search both memories before drawing conclusions or asking the owner. Keep conversation mechanics and internal record references out of replies to the owner.";
+
+/// A cheap-to-clone handle to one memory directory and its transcript registry.
+#[derive(Clone)]
+pub struct Memory {
+    dir: Arc<Mutex<Dir>>,
+    dreams: Arc<Mutex<()>>,
+}
+
+impl Memory {
+    /// Create or open a directory for notes and memory state.
+    pub fn open(dir: impl AsRef<Path>) -> io::Result<Self> {
+        std::fs::create_dir_all(dir.as_ref())?;
+        let dir = Dir::open_ambient_dir(dir, ambient_authority())?;
+        Ok(Self {
+            dir: Arc::new(Mutex::new(dir)),
+            dreams: Arc::default(),
+        })
+    }
+
+    /// Register conversation tapes and inject the current memory index each step.
+    pub fn hook(&self) -> Arc<dyn Hook> {
+        Arc::new(MemoryHook(self.clone()))
+    }
+
+    async fn access<T: Send + 'static>(
+        &self,
+        operation: impl FnOnce(&Dir) -> io::Result<T> + Send + 'static,
+    ) -> io::Result<T> {
+        let dir = self.dir.clone().lock_owned().await;
+        // Keep the lock through completion even if the caller cancels the future.
+        tokio::task::spawn_blocking(move || operation(&dir)).await?
+    }
+}
+
+struct MemoryHook(Memory);
+
+#[async_trait]
+impl Hook for MemoryHook {
+    async fn on_run_start(&self, run: &RunContext, _: &str) -> Result<(), BoxError> {
+        if run.tape.name() != DREAM_TAPE {
+            let tape = run.tape.name().to_owned();
+            self.0
+                .access(move |dir| {
+                    let mut state = State::load(dir)?;
+                    if state.tapes.insert(tape) {
+                        state.save(dir)?;
+                    }
+                    Ok(())
+                })
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn before_llm_call(
+        &self,
+        _: &RunContext,
+        request: &mut LlmRequest,
+    ) -> Result<Option<String>, BoxError> {
+        let index = self.0.access(index_preview).await?;
+        request.system.push_str(&format!(
+            "\n\n## Memory\n{GUIDANCE}\n\n### {INDEX}\n{index}"
+        ));
+        Ok(None)
+    }
+}
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(default)]
+struct State {
+    tapes: BTreeSet<String>,
+    dreamed_through: BTreeMap<String, u64>,
+}
+
+impl State {
+    fn load(dir: &Dir) -> io::Result<Self> {
+        let Some(file) = notes::optional_file(dir, STATE_FILE)? else {
+            return Ok(Self::default());
+        };
+        let mut state: Self = serde_json::from_reader(io::BufReader::new(file))?;
+        state.tapes.remove(DREAM_TAPE);
+        Ok(state)
+    }
+
+    fn save(&self, dir: &Dir) -> io::Result<()> {
+        notes::write_file(dir, Path::new(STATE_FILE), &serde_json::to_vec(self)?)
+    }
+}
+
+fn index_preview(dir: &Dir) -> io::Result<String> {
+    let Some(file) = notes::optional_file(dir, INDEX)? else {
+        return Ok("MEMORY.md does not exist yet.".into());
+    };
+    let mut bytes = Vec::new();
+    file.take((INDEX_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    let end = bytes
+        .iter()
+        .enumerate()
+        .filter(|(_, byte)| **byte == b'\n')
+        .nth(INDEX_LINES - 1)
+        .map_or(bytes.len(), |(i, _)| i + 1)
+        .min(INDEX_BYTES);
+    let truncated = end < bytes.len();
+    let visible = match std::str::from_utf8(&bytes[..end]) {
+        Ok(text) => text,
+        Err(error) if truncated && error.error_len().is_none() => {
+            std::str::from_utf8(&bytes[..error.valid_up_to()]).expect("valid UTF-8 prefix")
+        }
+        Err(error) => return Err(io::Error::new(io::ErrorKind::InvalidData, error)),
+    };
+    let mut text = visible.to_owned();
+    if truncated {
+        text.push_str("\n[MEMORY.md truncated to the first 200 lines or 25 KB.]");
+    }
+    Ok(text)
+}
+
+// Format milliseconds since the Unix epoch as YYYY-MM-DD HH:MM UTC.
+fn format_utc(unix_millis: u64) -> String {
+    let minutes = unix_millis / 60_000;
+    // Offset the civil calendar so leap days come at the end of each year.
+    let days = minutes / 1440 + 719_468;
+    let era = days / 146_097;
+    let day_of_era = days % 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_index = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_index + 2) / 5 + 1;
+    let month = (month_index + 2) % 12 + 1;
+    let year = era * 400 + year_of_era + u64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02} UTC",
+        minutes / 60 % 24,
+        minutes % 60
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn formats_utc_across_day_and_leap_year_boundaries() {
+    for (millis, date) in [
+        (0, "1970-01-01 00:00 UTC"),
+        (86_399_999, "1970-01-01 23:59 UTC"),
+        (86_400_000, "1970-01-02 00:00 UTC"),
+        (951_782_400_000, "2000-02-29 00:00 UTC"),
+        (4_107_542_400_000, "2100-03-01 00:00 UTC"),
+    ] {
+        assert_eq!(format_utc(millis), date);
+    }
+}

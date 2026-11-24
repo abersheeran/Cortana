@@ -1,0 +1,388 @@
+//! Agent assembly and the run loop over model calls, tools, hooks, and tape.
+
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+
+use futures::future::join_all;
+use serde_json::{Map, Value, json};
+
+use crate::{
+    AssistantMessage, BoxError, Context, Delta, EntryKind, Error, Hook, InMemoryTapeStore,
+    LastAnchor, LlmRequest, LlmResponse, Message, Model, RunContext, Tape, TapeStore, Tool,
+    ToolCall, ToolContext, ToolDecision, ToolResult, ToolSpec, Usage, tape::unix_millis,
+};
+
+/// Incremental output delivered to the caller during a run.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RunEvent {
+    /// A fragment of visible text.
+    Text(String),
+    /// A fragment of model reasoning.
+    Reasoning(String),
+    /// A tool call after before-hooks have run.
+    ToolStart(ToolCall),
+    /// A tool result after it has been recorded and observed by after-hooks.
+    ToolEnd(ToolResult),
+}
+
+/// Caller inputs for a single run.
+#[derive(Default)]
+pub struct RunOptions<'a> {
+    /// Read-only JSON state shared by hooks and tools.
+    pub state: Arc<Map<String, Value>>,
+    /// Optional synchronous callback for events, borrowed for the run's duration.
+    pub on_event: Option<&'a mut (dyn FnMut(RunEvent) + Send)>,
+}
+
+impl RunOptions<'_> {
+    fn emit(&mut self, event: RunEvent) {
+        if let Some(callback) = &mut self.on_event {
+            callback(event);
+        }
+    }
+}
+
+/// The final answer and accounting for a successful run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunOutput {
+    /// Identifier attached to the run's tape entries.
+    pub run_id: String,
+    /// Text of the final assistant reply.
+    pub text: String,
+    /// Number of steps taken.
+    pub steps: usize,
+    /// Total token usage across the run.
+    pub usage: Usage,
+}
+
+/// Assembled components for running conversations on tapes.
+pub struct Agent {
+    model: Arc<dyn Model>,
+    system_prompt: String,
+    tools: BTreeMap<String, RegisteredTool>,
+    hooks: Vec<Arc<dyn Hook>>,
+    store: Arc<dyn TapeStore>,
+    context: Arc<dyn Context>,
+    max_steps: usize,
+}
+
+struct RegisteredTool {
+    spec: ToolSpec,
+    tool: Arc<dyn Tool>,
+}
+
+/// Assembles an [Agent] from a model and optional components.
+#[must_use]
+pub struct AgentBuilder {
+    agent: Agent,
+}
+
+impl AgentBuilder {
+    /// Set the system prompt sent on every step.
+    pub fn system_prompt(mut self, prompt: impl Into<String>) -> Self {
+        self.agent.system_prompt = prompt.into();
+        self
+    }
+
+    /// Register a tool by its spec name. A later registration replaces it.
+    pub fn tool(mut self, tool: Arc<dyn Tool>) -> Self {
+        let spec = tool.spec();
+        let name = spec.name.clone();
+        self.agent.tools.insert(name, RegisteredTool { spec, tool });
+        self
+    }
+
+    /// Register a hook at the end of the dispatch order.
+    pub fn hook(mut self, hook: Arc<dyn Hook>) -> Self {
+        self.agent.hooks.push(hook);
+        self
+    }
+
+    /// Provide the store used by [Agent::tape].
+    pub fn store(mut self, store: Arc<dyn TapeStore>) -> Self {
+        self.agent.store = store;
+        self
+    }
+
+    /// Select how tape entries are projected into model context.
+    pub fn context(mut self, context: Arc<dyn Context>) -> Self {
+        self.agent.context = context;
+        self
+    }
+
+    /// Limit the number of steps in a run. A limit of zero permits no steps.
+    pub fn max_steps(mut self, max_steps: usize) -> Self {
+        self.agent.max_steps = max_steps;
+        self
+    }
+
+    /// Finish assembling the agent.
+    pub fn build(self) -> Agent {
+        self.agent
+    }
+}
+
+impl Agent {
+    /// Start a builder with an in-memory store, [LastAnchor] context, and a 100-step limit.
+    pub fn builder(model: Arc<dyn Model>) -> AgentBuilder {
+        AgentBuilder {
+            agent: Self {
+                model,
+                system_prompt: String::new(),
+                tools: BTreeMap::new(),
+                hooks: Vec::new(),
+                store: Arc::new(InMemoryTapeStore::default()),
+                context: Arc::new(LastAnchor),
+                max_steps: 100,
+            },
+        }
+    }
+
+    /// Open a named tape on the agent's store.
+    pub fn tape(&self, name: impl Into<Arc<str>>) -> Tape {
+        Tape::new(name, Arc::clone(&self.store))
+    }
+
+    /// Process a user prompt until the model supplies a final answer.
+    ///
+    /// Callers serialize runs on the same tape. Dropping the future cancels the
+    /// run and preserves tape records already written.
+    /// Once the input is recorded, the run event captures the loop outcome
+    /// before end hooks run.
+    pub async fn run(
+        &self,
+        tape: &Tape,
+        prompt: &str,
+        mut options: RunOptions<'_>,
+    ) -> Result<RunOutput, Error> {
+        let mut run = RunContext {
+            run_id: new_run_id(),
+            tape: tape.clone(),
+            state: Arc::clone(&options.state),
+            step: 0,
+        };
+        for hook in &self.hooks {
+            hook.on_run_start(&run, prompt)
+                .await
+                .map_err(hook_error("on_run_start"))?;
+        }
+
+        record(&run, EntryKind::Message(Message::User(prompt.to_owned()))).await?;
+        let mut usage = Usage::default();
+        let outcome = self
+            .run_steps(&mut run, &mut usage, &mut options)
+            .await
+            .map(|text| RunOutput {
+                run_id: run.run_id.clone(),
+                text,
+                steps: run.step,
+                usage,
+            });
+
+        let mut data = json!({
+            "run_id": run.run_id,
+            "status": if outcome.is_ok() { "ok" } else { "error" },
+            "steps": run.step,
+            "usage": usage,
+        });
+        if let Err(error) = &outcome {
+            data["error"] = json!(error.to_string());
+        }
+        let event = EntryKind::Event {
+            name: "run".into(),
+            data,
+        };
+        let _ = record(&run, event).await;
+
+        for hook in &self.hooks {
+            if let Err(error) = hook.on_run_end(&run, outcome.as_ref()).await {
+                return outcome.and(Err(hook_error("on_run_end")(error)));
+            }
+        }
+        outcome
+    }
+
+    async fn run_steps(
+        &self,
+        run: &mut RunContext,
+        usage: &mut Usage,
+        options: &mut RunOptions<'_>,
+    ) -> Result<String, Error> {
+        for step in 1..=self.max_steps {
+            run.step = step;
+            for hook in &self.hooks {
+                hook.on_step_start(run)
+                    .await
+                    .map_err(hook_error("on_step_start"))?;
+            }
+            let entries = run.tape.entries().await.map_err(Error::Store)?;
+            let request = LlmRequest {
+                system: self.system_prompt.clone(),
+                messages: self.context.messages(&entries),
+                tools: self
+                    .tools
+                    .values()
+                    .map(|entry| entry.spec.clone())
+                    .collect(),
+            };
+            let message = self.complete(run, request, usage, options).await?;
+            record(run, EntryKind::Message(Message::Assistant(message.clone()))).await?;
+            if message.tool_calls.is_empty() {
+                return Ok(message.content);
+            }
+            self.run_tools(run, message.tool_calls, options).await?;
+        }
+        Err(Error::MaxSteps {
+            limit: self.max_steps,
+        })
+    }
+
+    async fn complete(
+        &self,
+        run: &RunContext,
+        mut request: LlmRequest,
+        usage: &mut Usage,
+        options: &mut RunOptions<'_>,
+    ) -> Result<AssistantMessage, Error> {
+        let mut finish = None;
+        for hook in &self.hooks {
+            finish = hook
+                .before_llm_call(run, &mut request)
+                .await
+                .map_err(hook_error("before_llm_call"))?;
+            if finish.is_some() {
+                break;
+            }
+        }
+        let response = if let Some(text) = finish {
+            options.emit(RunEvent::Text(text.clone()));
+            LlmResponse {
+                message: AssistantMessage {
+                    content: text,
+                    ..Default::default()
+                },
+                usage: Usage::default(),
+            }
+        } else {
+            self.model
+                .complete(&request, &mut |delta| {
+                    options.emit(match delta {
+                        Delta::Text(text) => RunEvent::Text(text),
+                        Delta::Reasoning(text) => RunEvent::Reasoning(text),
+                    });
+                })
+                .await
+                .map_err(Error::Model)?
+        };
+        *usage += response.usage;
+        for hook in &self.hooks {
+            hook.after_llm_call(run, &request, &response)
+                .await
+                .map_err(hook_error("after_llm_call"))?;
+        }
+        Ok(response.message)
+    }
+
+    async fn run_tools(
+        &self,
+        run: &RunContext,
+        calls: Vec<ToolCall>,
+        options: &mut RunOptions<'_>,
+    ) -> Result<(), Error> {
+        let mut pending = Vec::with_capacity(calls.len());
+        for mut call in calls {
+            let (id, name) = (call.id.clone(), call.name.clone());
+            let mut decision = ToolDecision::Proceed;
+            for hook in &self.hooks {
+                decision = hook
+                    .before_tool_call(run, &mut call)
+                    .await
+                    .map_err(hook_error("before_tool_call"))?;
+                call.id.clone_from(&id);
+                call.name.clone_from(&name);
+                if decision != ToolDecision::Proceed {
+                    break;
+                }
+            }
+            pending.push((call, decision));
+        }
+        for (call, _) in &pending {
+            options.emit(RunEvent::ToolStart(call.clone()));
+        }
+        let results = join_all(pending.into_iter().map(|(call, decision)| async move {
+            let result = self.execute_tool(run, &call, decision).await;
+            (call, result)
+        }))
+        .await;
+        for (call, result) in results {
+            record(run, EntryKind::Message(Message::Tool(result.clone()))).await?;
+            for hook in &self.hooks {
+                hook.after_tool_call(run, &call, &result)
+                    .await
+                    .map_err(hook_error("after_tool_call"))?;
+            }
+            options.emit(RunEvent::ToolEnd(result));
+        }
+        Ok(())
+    }
+
+    async fn execute_tool(
+        &self,
+        run: &RunContext,
+        call: &ToolCall,
+        decision: ToolDecision,
+    ) -> ToolResult {
+        let outcome = match decision {
+            ToolDecision::Deny(reason) => Err(reason.into()),
+            ToolDecision::Replace(content) => Ok(content),
+            ToolDecision::Proceed if call.arguments.is_string() => {
+                Err("tool arguments are not valid JSON".into())
+            }
+            ToolDecision::Proceed => match self.tools.get(&call.name) {
+                Some(tool) => {
+                    let context = ToolContext {
+                        run: run.clone(),
+                        call: call.clone(),
+                    };
+                    tool.tool.call(&context, call.arguments.clone()).await
+                }
+                None => Err(format!("unknown tool '{}'", call.name).into()),
+            },
+        };
+        let (content, is_error) = match outcome {
+            Ok(content) => (content, false),
+            Err(error) => (error.to_string(), true),
+        };
+        ToolResult {
+            call_id: call.id.clone(),
+            name: call.name.clone(),
+            content,
+            is_error,
+        }
+    }
+}
+
+async fn record(run: &RunContext, kind: EntryKind) -> Result<(), Error> {
+    run.tape
+        .append(kind, json!({"run_id": run.run_id}))
+        .await
+        .map_err(Error::Store)?;
+    Ok(())
+}
+
+fn hook_error(stage: &'static str) -> impl FnOnce(BoxError) -> Error {
+    move |source| Error::Hook { stage, source }
+}
+
+fn new_run_id() -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let millis = unix_millis();
+    let pid = std::process::id();
+    let sequence = COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("{millis:x}-{pid:x}-{sequence:x}")
+}

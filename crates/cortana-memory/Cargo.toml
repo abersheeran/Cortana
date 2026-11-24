@@ -1,0 +1,22 @@
+[package]
+name = "cortana-memory"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Notes, transcripts, and dreaming for Cortana"
+readme = "README.md"
+
+[dependencies]
+async-trait.workspace = true
+cap-fs-ext = "4"
+cap-std = "4"
+cortana-core.workspace = true
+percent-encoding = "2"
+pulldown-cmark = { version = "0.13", default-features = false }
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["rt", "sync"] }
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros"] }

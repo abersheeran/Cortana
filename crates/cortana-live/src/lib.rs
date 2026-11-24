@@ -1,0 +1,110 @@
+//! Local time, queued tasks, and idle sleep for a Cortana process.
+#![warn(missing_docs)]
+
+mod activity;
+mod clock;
+mod tasks;
+
+use std::{path::PathBuf, sync::Arc, time::Duration};
+
+use async_trait::async_trait;
+use cortana_core::{Agent, BoxError, Hook, Tool};
+
+use activity::Activity;
+use clock::Clock;
+use tasks::Tasks;
+
+pub use activity::Turn;
+pub use clock::UtcOffset;
+
+/// Settings supplied by the application.
+pub struct LiveConfig {
+    /// Path to the JSON task file.
+    pub tasks_path: PathBuf,
+    /// Owner's fixed UTC offset.
+    pub offset: UtcOffset,
+    /// How long to remain idle before sleeping. Zero disables automatic sleep.
+    pub idle: Duration,
+}
+
+/// The application's destination for task replies.
+#[async_trait]
+pub trait Outbox: Send + Sync {
+    /// Whether this process can deliver to the given origin tape.
+    fn accepts(&self, tape: &str) -> bool;
+
+    /// Deliver a recorded task reply to the owner.
+    async fn send(&self, tape: &str, text: &str) -> Result<(), BoxError>;
+}
+
+/// Work supplied by the application for idle and manual sleep.
+#[async_trait]
+pub trait Sleeper: Send + Sync {
+    /// Perform one sleep pass and return a summary for the owner.
+    async fn sleep(&self) -> Result<String, BoxError>;
+}
+
+/// A cheap-to-clone handle to a process's task queue and activity state.
+#[derive(Clone)]
+pub struct Live(Arc<Inner>);
+
+struct Inner {
+    clock: Clock,
+    tasks: Tasks,
+    activity: Arc<Activity>,
+    idle: Duration,
+    sleeper: Arc<dyn Sleeper>,
+}
+
+impl Live {
+    /// Open the task queue and bind the sleep job. A missing file starts an empty queue.
+    pub fn open(config: LiveConfig, sleeper: Arc<dyn Sleeper>) -> Result<Self, BoxError> {
+        Ok(Self(Arc::new(Inner {
+            clock: Clock(config.offset),
+            tasks: Tasks::open(config.tasks_path)?,
+            activity: Arc::new(Activity::new()),
+            idle: config.idle,
+            sleeper,
+        })))
+    }
+
+    /// Supply the task creation, listing, and cancellation tools to the agent.
+    pub fn tools(&self) -> Vec<Arc<dyn Tool>> {
+        tasks::tools(self)
+    }
+
+    /// Supply a hook that adds the owner's current local time before each model call.
+    pub fn hook(&self) -> Arc<dyn Hook> {
+        Arc::new(self.0.clock)
+    }
+
+    /// Wait for exclusive access to a conversation tape and for any ongoing sleep to finish.
+    ///
+    /// Requesting a turn interrupts automatic sleep, and releasing it restarts
+    /// the idle timer. Task runs keep Cortana awake without restarting it.
+    /// Release a turn before taking another or requesting manual sleep.
+    pub async fn turn(&self, tape: &str) -> Turn {
+        self.0.activity.turn(tape, true).await
+    }
+
+    /// Wait for active turns, then run a sleep pass while new turns wait.
+    pub async fn sleep(&self) -> Result<String, BoxError> {
+        self.0.activity.sleep(&*self.0.sleeper).await
+    }
+
+    /// Run the process's task scheduler and idle sleep loop until dropped.
+    ///
+    /// Run one scheduler per handle and its clones. Dropping it cancels its
+    /// unfinished occurrences so unfinished one-shot tasks can run on restart.
+    pub async fn run(self, agent: Arc<Agent>, outbox: Arc<dyn Outbox>) {
+        tokio::join!(
+            self.run_tasks(agent, outbox),
+            self.0
+                .activity
+                .sleep_when_idle(self.0.idle, &*self.0.sleeper),
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,61 @@
+# cortana
+
+Run `cargo run -p cortana -- --help` for command usage. `chat` reads one turn per line and streams replies to stdout. `telegram` starts the bot. `dream` runs one memory consolidation pass and prints its coverage and summary.
+
+Cortana recognizes when the topic changes and summarizes long topics automatically. It can search its notes and transcripts to recall earlier conversations and task results.
+
+## Configuration
+
+Create `$HOME/.cortana/config.toml` or pass a different file before the command, for example `cortana --config ./config.toml chat`. The file can hold credentials, so restrict access with `chmod 600 ~/.cortana/config.toml` or apply that mode to your chosen path.
+
+Copy this example, replace the model and credentials, and remove optional settings you do not need.
+
+```toml
+# Optional directory for Cortana's data. Relative paths resolve from this
+# file's directory, which is also the default.
+data_dir = "."
+
+# Optional fixed UTC offset in ±HH:MM format. Defaults to +00:00.
+timezone = "+08:00"
+
+# Optional inline replacement for the default persona.
+system_prompt = """
+You are Cortana, a personal assistant to your owner.
+Help them think clearly and get things done.
+"""
+
+[model]                                 # Required for every command except help.
+name = "gpt-4.1"                        # Required Chat Completions model name.
+base_url = "https://api.openai.com/v1"  # Optional, defaults to this endpoint.
+api_key = "sk-..."                      # Optional bearer key.
+echo_reasoning = false                  # Optional, defaults to false.
+
+[model.extra]                           # Optional parameters merged into each request.
+temperature = 0.7
+
+[topic]                                 # Optional.
+provider = "typesafe"                   # Optional. Also accepts "openai".
+model = "jev-latest"                    # Default model for TypeSafe.
+base_url = "https://api.typesafe.ai/v1" # Default endpoint for TypeSafe.
+api_key = "..."                         # Optional bearer key for the judge.
+context_tokens = 64000                  # Optional positive budget. Defaults to 64000.
+
+[telegram]                              # Required for the telegram command.
+token = "123456:ABC-def_ghi"              # Required when this section is present.
+allowed_users = [123456789]              # Optional. Empty or omitted denies everyone.
+
+[sleep]                                 # Optional.
+idle_minutes = 30                       # Default 30. Use 0 to disable automatic sleep.
+```
+
+Omit the judge settings to reuse the main model. `model` accepts the alias `judge_model`. If you omit `provider`, a model named `jev` or starting with `jev-` selects TypeSafe, regardless of case.
+
+An OpenAI judge defaults to the main model name and API root. It inherits the main bearer key only when its API root is omitted or matches the main API root. An empty `api_key` is treated as unset.
+
+Cortana supports HTTP and SOCKS5 proxies through the standard `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, and `NO_PROXY` environment variables and their lowercase forms. Loopback endpoints (`localhost`, `127.0.0.0/8`, and `::1`) always connect directly.
+
+Set `RUST_LOG` to change the log filter from its default of `info`.
+
+In `chat` and `telegram`, ask Cortana in conversation to schedule work for a local time, after a delay, or right away in the background. Tasks persist in `tasks.json` and send their replies back to the conversation that created them. Tasks can repeat at fixed minute intervals. Each process runs the tasks it can deliver.
+
+Live consolidates memory once you have been idle for the configured time and no task is running. Only conversations restart the idle timer. New messages and due tasks interrupt automatic sleep. `/dream` waits for active work and consolidates memory on demand while new work waits. Run the one-shot `dream` command between app sessions that share a data directory. Ctrl-C stops the running command.

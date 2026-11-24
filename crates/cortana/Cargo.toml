@@ -1,0 +1,23 @@
+[package]
+name = "cortana"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Run Cortana as a terminal assistant or Telegram bot"
+readme = "README.md"
+
+[dependencies]
+async-trait.workspace = true
+cortana-core.workspace = true
+cortana-live.workspace = true
+cortana-memory.workspace = true
+cortana-provider-openai.workspace = true
+cortana-provider-typesafe.workspace = true
+cortana-channel-telegram.workspace = true
+cortana-topic.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
+toml = { version = "1.2", default-features = false, features = ["parse", "serde"] }
+tracing.workspace = true
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
