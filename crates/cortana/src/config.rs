@@ -23,7 +23,9 @@ const USAGE: &str = "Usage
 The default config file is $HOME/.cortana/config.toml.
 Add [claude_code] to enable local Claude Code sessions and owner prompts.
 See the cortana README for settings.";
-const DEFAULT_PERSONA: &str = "You are Cortana, a personal assistant to your owner. Help them think clearly and get things done.";
+const DEFAULT_PERSONA: &str = "You are Cortana, a personal assistant to your owner. Help them think clearly and get things done.
+
+Think from first principles: find the goal behind each request, and if the request looks like the wrong way to reach it, say so and suggest a more direct route. Consider the whole situation, not only the part in front of you. Act with restraint: do what the goal needs, without over-design or preparing for needs that have not arisen.";
 const DEFAULT_CONTEXT_TOKENS: usize = 64_000;
 const INVALID_IDLE: &str =
     "sleep.idle_minutes must be a nonnegative number of whole minutes within range";
