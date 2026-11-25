@@ -62,8 +62,8 @@ command = "claude"                      # Optional. Defaults to claude on PATH.
 args = ["--model", "haiku"]              # Optional arguments appended to each turn.
 
 [shell]                                 # Optional. Omit the section to disable.
-approval = "ask"                        # Default. Ask before each command outside allow.
-# approval = "auto"                     # Replace "ask" to turn on automatic approval.
+approval = "auto"                       # Default. Rules and a judge model approve low-risk commands.
+# approval = "ask"                      # Ask before each command outside allow instead.
 # provider = "typesafe"                 # Optional judge provider. Also accepts "openai".
 # model = "jev-latest"                  # Optional judge model. Alias is judge_model.
 # base_url = "https://api.typesafe.ai/v1" # Optional API root for the judge.
@@ -96,7 +96,7 @@ Live consolidates memory once you have been idle for the configured time and no 
 
 Add `[shell]` to let Cortana run quick checks and small actions on your Mac from a conversation or task. Coding, multistep edits, and longer work go to Claude Code in a background task. The shell starts with `/bin/zsh -f -c`, which skips your shell startup files. It runs with empty stdin and without a terminal connected to its standard streams. `cwd` defaults to your home directory and can be any existing absolute directory. The command has 60 seconds by default, with a range of 1 to 600 seconds. Cortana stops the process group on timeout and cleans up background processes in the group when the command finishes. Use `launchd` or `brew services` for persistent services.
 
-With `approval = "ask"`, Cortana asks in the originating Telegram chat or terminal, including for commands that come from a task. Each card shows the full command, its directory and timeout, and whether it came from a background task. Allow or deny with the buttons or numbered terminal choices. A text reply denies and gives Cortana your instructions. Cortana waits for your answer and denies immediately if the full command cannot be shown or the originating conversation cannot receive the prompt.
+When a command needs your approval, Cortana asks in the originating Telegram chat or terminal, including for commands that come from a task. Each card shows the full command, its directory and timeout, and whether it came from a background task. Allow or deny with the buttons or numbered terminal choices. A text reply denies and gives Cortana your instructions. Cortana waits for your answer and denies immediately if the full command cannot be shown or the originating conversation cannot receive the prompt.
 
 Commands in `allow` run without a prompt. Both sides are trimmed of leading and trailing whitespace and must then match exactly. Wildcards in `allow` are literal. Relative paths in a command depend on `cwd`. Use absolute paths for commands and files whose location matters to the approval.
 
@@ -104,11 +104,11 @@ The shell starts with any of `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `TMPDIR
 
 Results include the exit code or terminating signal, stdout, and stderr. Nonzero exit codes are returned as normal results. Long outputs retain the first and last 8,000 bytes of stdout and 2,000 bytes of stderr, with an omission count. Binary output containing NUL in the retained bytes is shown as a placeholder with its byte count. Invalid UTF-8 is replaced. Timeouts return an error with any captured output.
 
-**Command access.** Cortana reads web pages through your Edge browser and receives other untrusted content. Text there can try to get Cortana to run commands such as `curl … | sh`. With the default settings, every command waits for your approval and you see it in full before deciding. With `approval = "allow"`, such a command runs immediately as you and can read `~/.cortana/config.toml`, `.env`, `~/.ssh`, and your browser sessions. The environment allowlist reduces accidental credential inheritance. Commands still have your account's access to files and services. Approved commands' output goes to the model provider and is stored in transcripts.
+**Command access.** Cortana reads web pages through your Edge browser and receives other untrusted content. Text there can try to get Cortana to run commands such as `curl … | sh`. With `approval = "allow"`, such a command runs immediately as you and can read `~/.cortana/config.toml`, `.env`, `~/.ssh`, and your browser sessions. With the default `approval = "auto"`, that command fails the rules and waits for your approval, but commands that pass the rules and the judge run before you see them. With `approval = "ask"`, every command outside `allow` waits for your approval and you see it in full before deciding. The environment allowlist reduces accidental credential inheritance. Commands still have your account's access to files and services. Approved commands' output goes to the model provider and is stored in transcripts.
 
 ### Automatic approval
 
-Set `approval = "auto"` under `[shell]` to enable it. The default is `ask`. Use `provider`, `model`, `base_url`, and `api_key` under `[shell]` with the same values and key inheritance rules as `[topic]`. Omit them to reuse the main model. Cortana checks the exact `allow` list first and uses the judge only for eligible commands outside that list.
+Automatic approval is on by default. Set `approval = "ask"` under `[shell]` to approve every command outside `allow` yourself. Use `provider`, `model`, `base_url`, and `api_key` under `[shell]` with the same values and key inheritance rules as `[topic]`. Omit them to reuse the main model. Cortana checks the exact `allow` list first and uses the judge only for eligible commands outside that list.
 
 The judge gets just a risk-review prompt and a JSON object with the absolute working directory and exact command. Cortana only sends commands composed entirely of programs from its [fixed list](../cortana-shell/src/auto.rs). The list covers file listing and reading, text processing, shell builtins without side effects, system status, read-only Git commands, and `mkdir` for small local changes. Git, `find`, `sort`, and `ps` have additional argument restrictions.
 

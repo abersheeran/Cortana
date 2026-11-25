@@ -12,7 +12,7 @@ Cortana is a personal agent for one owner. Talk to it from a terminal or through
 | [cortana-topic](crates/cortana-topic/README.md) | Automatic topic selection and summaries |
 | [cortana-live](crates/cortana-live/README.md) | Local time, scheduled and background tasks, and idle sleep |
 | [cortana-claude-code](crates/cortana-claude-code/README.md) | Resumable local Claude Code sessions and owner approvals |
-| [cortana-shell](crates/cortana-shell/README.md) | Local shell commands with owner approval or optional model-assisted approval, bounded output, and process group cleanup |
+| [cortana-shell](crates/cortana-shell/README.md) | Local shell commands with model-assisted or owner approval, bounded output, and process group cleanup |
 | [cortana-mcp](crates/cortana-mcp/README.md) | Tools, resources, and prompts from owner-configured MCP servers, with owner approvals |
 | [cortana](crates/cortana/README.md) | Terminal and Telegram application |
 

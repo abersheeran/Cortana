@@ -554,7 +554,7 @@ fn shell_is_disabled_when_the_table_is_absent() {
 }
 
 #[test]
-fn shell_defaults_to_zsh_ask_and_the_environment_allow_list() {
+fn shell_defaults_to_zsh_auto_approval_and_the_environment_allow_list() {
     let lookup = |key: &str| match key {
         "HOME" => Some("/home/owner".to_owned()),
         "LC_ALL" => None,
@@ -564,7 +564,7 @@ fn shell_defaults_to_zsh_ask_and_the_environment_allow_list() {
     assert_eq!(shell.program, Path::new("/bin/zsh"));
     assert_eq!(shell.args, ["-f", "-c"]);
     assert_eq!(shell.home, Path::new("/home/owner"));
-    assert!(matches!(shell.approval, ShellApproval::Ask));
+    assert!(matches!(shell.approval, ShellApproval::Auto(None)));
     assert!(shell.allow.is_empty());
     let mut expected = [
         "PATH",
@@ -774,11 +774,12 @@ fn shell_typesafe_judge_uses_shell_choices() {
 }
 
 #[test]
-fn shell_judge_settings_do_not_enable_a_judge_in_other_modes() {
-    for (approval, ask) in [
-        ("", true),
-        ("approval = 'ask'", true),
-        ("approval = 'allow'", false),
+fn shell_judge_settings_apply_in_the_default_auto_mode_only() {
+    for (approval, expected) in [
+        ("", "auto"),
+        ("approval = 'auto'", "auto"),
+        ("approval = 'ask'", "ask"),
+        ("approval = 'allow'", "allow"),
     ] {
         let shell = parse_shell(
             &format!(
@@ -789,11 +790,16 @@ fn shell_judge_settings_do_not_enable_a_judge_in_other_modes() {
         .unwrap()
         .shell
         .unwrap();
-        assert!(match shell.approval {
-            ShellApproval::Ask => ask,
-            ShellApproval::Allow => !ask,
-            ShellApproval::Auto(_) => false,
-        });
+        let mode = match shell.approval {
+            ShellApproval::Ask => "ask",
+            ShellApproval::Allow => "allow",
+            ShellApproval::Auto(Some(JudgeConfig::TypeSafe(judge))) => {
+                assert_eq!(judge.model, "jev-fast");
+                "auto"
+            }
+            ShellApproval::Auto(_) => panic!("{approval:?} should use the configured judge"),
+        };
+        assert_eq!(mode, expected, "{approval:?}");
     }
 }
 

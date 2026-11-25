@@ -28,7 +28,7 @@ const USAGE: &str = "Usage
 
 The default config file is $HOME/.cortana/config.toml.
 Add [claude_code] to enable local Claude Code sessions and owner prompts.
-Add [shell] to let Cortana run shell commands with your approval.
+Add [shell] to let Cortana run shell commands. Low-risk ones run without asking.
 Add [mcp] with [mcp.servers.<name>] tables to use the owner's MCP servers.
 mcp-login logs in to an HTTP MCP server that sets auth = \"oauth\".
 See the cortana README for settings.";
@@ -402,9 +402,9 @@ struct ShellSettings {
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum ShellApprovalSetting {
-    #[default]
     Ask,
     Allow,
+    #[default]
     Auto,
 }
 
