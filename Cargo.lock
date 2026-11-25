@@ -266,10 +266,12 @@ dependencies = [
  "cortana-provider-openai",
  "cortana-provider-typesafe",
  "cortana-shell",
+ "cortana-skills",
  "cortana-store-sqlite",
  "cortana-topic",
  "serde",
  "serde_json",
+ "shlex",
  "tokio",
  "toml",
  "tracing",
@@ -391,6 +393,24 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "cortana-skills"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "cap-fs-ext",
+ "cap-std",
+ "cortana-core",
+ "percent-encoding",
+ "rand 0.10.4",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "tokio",
+ "url",
 ]
 
 [[package]]

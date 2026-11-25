@@ -5,6 +5,7 @@ mod expand;
 mod mcp_prompts;
 mod prompt_args;
 mod shell_prompts;
+mod skill_commands;
 mod terminal;
 mod transcripts;
 
@@ -27,6 +28,7 @@ use cortana_memory::Memory;
 use cortana_provider_openai::OpenAiModel;
 use cortana_provider_typesafe::TypeSafeModel;
 use cortana_shell::{ApprovalMode, Shell, ShellConfig};
+use cortana_skills::{Skills, SkillsConfig};
 use tokio::{signal, sync::mpsc, time};
 use tracing_subscriber::EnvFilter;
 
@@ -126,6 +128,17 @@ async fn run() -> Result<(), BoxError> {
     if let Some(mcp) = &mcp {
         mcp.preload().await;
     }
+    let skills = Skills::open(
+        SkillsConfig {
+            dir: config.data_dir.join("skills"),
+            records: config.data_dir.join("skills.json"),
+            git: "git".into(),
+        },
+        model.clone(),
+    )?;
+    let home = env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from);
     let app = Arc::new(App::new(
         model,
         judge,
@@ -138,6 +151,8 @@ async fn run() -> Result<(), BoxError> {
             claude_code,
             shell,
             mcp: mcp.clone(),
+            skills,
+            home,
             ask: Some(Arc::new(owner.clone())),
         },
     )?);

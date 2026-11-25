@@ -1,5 +1,6 @@
 use std::{
     collections::HashMap,
+    path::PathBuf,
     sync::{Arc, Mutex},
 };
 
@@ -14,13 +15,14 @@ use cortana_live::{Live, LiveConfig, Sleeper, origin};
 use cortana_mcp::{Authorization, Mcp, PromptInfo};
 use cortana_memory::{DreamReport, Memory};
 use cortana_shell::Shell;
+use cortana_skills::Skills;
 use cortana_topic::Topic;
 use serde_json::{Value, json};
 use tokio::{task::AbortHandle, time};
 
 use crate::{
     mcp_prompts::{clip, one_line},
-    prompt_args,
+    prompt_args, skill_commands,
 };
 
 pub(super) struct App {
@@ -28,6 +30,8 @@ pub(super) struct App {
     pub(super) live: Live,
     conversations: Arc<Conversations>,
     mcp: Option<Mcp>,
+    skills: Skills,
+    home: Option<PathBuf>,
     ask: Option<Arc<dyn Ask>>,
     logins: Arc<Logins>,
 }
@@ -39,6 +43,8 @@ pub(super) struct AppSettings {
     pub claude_code: Option<ClaudeCode>,
     pub shell: Option<Shell>,
     pub mcp: Option<Mcp>,
+    pub skills: Skills,
+    pub home: Option<PathBuf>,
     /// Asks the owner for the required arguments `/mcp prompt` leaves out.
     pub ask: Option<Arc<dyn Ask>>,
 }
@@ -98,6 +104,8 @@ impl App {
             builder = builder.hook(mcp.hook()).tool_source(mcp.tool_source());
         }
         builder = builder
+            .hook(settings.skills.hook())
+            .tool_source(settings.skills.tool_source())
             .hook(Arc::new(ConversationTopic(topic)))
             .hook(memory.hook())
             .hook(live.hook())
@@ -120,6 +128,8 @@ impl App {
             live,
             conversations,
             mcp: settings.mcp,
+            skills: settings.skills,
+            home: settings.home,
             ask: settings.ask,
             logins,
         })
@@ -141,6 +151,15 @@ impl App {
         let prompt;
         let input = match command(input) {
             Some(ChatCommand::Dream) => return self.live.sleep().await,
+            Some(ChatCommand::Skill) => {
+                return Ok(skill_commands::respond(
+                    &self.skills,
+                    self.home.as_deref(),
+                    skip_words(input, 1),
+                    conversation.as_deref(),
+                )
+                .await);
+            }
             // MCP commands never reach the model and do not count as activity, except that a
             // prompt from `/mcp prompt` runs as the owner's input.
             Some(ChatCommand::Mcp) => match self.mcp_command(tape, input).await {
@@ -371,18 +390,19 @@ fn skip_words(text: &str, count: usize) -> &str {
 enum ChatCommand {
     Dream,
     Mcp,
+    Skill,
     Start,
 }
 
 fn command(text: &str) -> Option<ChatCommand> {
     if text.trim() == "/dream" {
-        Some(ChatCommand::Dream)
-    } else if text.split_whitespace().next() == Some("/start") {
-        Some(ChatCommand::Start)
-    } else if text.split_whitespace().next() == Some("/mcp") {
-        Some(ChatCommand::Mcp)
-    } else {
-        None
+        return Some(ChatCommand::Dream);
+    }
+    match text.split_whitespace().next()? {
+        "/start" => Some(ChatCommand::Start),
+        "/mcp" => Some(ChatCommand::Mcp),
+        "/skill" => Some(ChatCommand::Skill),
+        _ => None,
     }
 }
 

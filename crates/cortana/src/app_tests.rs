@@ -38,6 +38,7 @@ impl Temp {
     }
 
     fn app(&self, model: Arc<dyn Model>, judge: Arc<dyn Model>, store: Arc<dyn TapeStore>) -> App {
+        let skills = self.skills(model.clone());
         App::new(
             model,
             judge,
@@ -50,8 +51,22 @@ impl Temp {
                 claude_code: None,
                 shell: None,
                 mcp: None,
+                skills,
+                home: Some(self.0.clone()),
                 ask: None,
             },
+        )
+        .unwrap()
+    }
+
+    fn skills(&self, model: Arc<dyn Model>) -> Skills {
+        Skills::open(
+            cortana_skills::SkillsConfig {
+                dir: self.0.join("installed-skills"),
+                records: self.0.join("skills.json"),
+                git: "git".into(),
+            },
+            model,
         )
         .unwrap()
     }
@@ -280,7 +295,11 @@ async fn commands_and_the_messages_behind_them_stay_queued() {
         model.clone(),
         Arc::new(InMemoryTapeStore::default()),
     );
-    for (tape, command) in [("cli", "/dream"), ("telegram:1", " /start payload")] {
+    for (tape, command) in [
+        ("cli", "/dream"),
+        ("telegram:1", " /start payload"),
+        ("telegram:2", "/skill install https://example.org/repo"),
+    ] {
         let conversation = Arc::new(TestConversation::default());
         conversation.enqueue(&[command, "hi"]);
         app.respond(tape, "Check commands", Some(conversation.clone()), None)
@@ -290,7 +309,7 @@ async fn commands_and_the_messages_behind_them_stay_queued() {
         assert!(queued.iter().map(String::as_str).eq([command, "hi"]));
     }
     let requests = model.requests.lock().unwrap();
-    assert_eq!(requests.len(), 2);
+    assert_eq!(requests.len(), 3);
     for request in requests.iter() {
         assert_eq!(request.messages, [Message::User("Check commands".into())]);
     }
@@ -577,6 +596,8 @@ async fn conversations_hand_claude_code_to_background_tasks() {
             claude_code: Some(claude_code),
             shell: None,
             mcp: None,
+            skills: dir.skills(model.clone()),
+            home: None,
             ask: None,
         },
     )
@@ -666,6 +687,8 @@ async fn exposes_claude_code_tools_when_enabled() {
             claude_code: Some(claude_code),
             shell: None,
             mcp: None,
+            skills: dir.skills(model.clone()),
+            home: None,
             ask: None,
         },
     )
@@ -761,6 +784,7 @@ impl Temp {
         mcp: Option<Mcp>,
         ask: Option<Arc<dyn Ask>>,
     ) -> App {
+        let skills = self.skills(model.clone());
         App::new(
             model.clone(),
             model,
@@ -773,6 +797,8 @@ impl Temp {
                 claude_code: None,
                 shell: None,
                 mcp,
+                skills,
+                home: Some(self.0.clone()),
                 ask,
             },
         )
@@ -816,6 +842,8 @@ async fn only_apps_with_shell_settings_offer_the_shell_tool() {
                 claude_code: None,
                 shell,
                 mcp: None,
+                skills: dir.skills(model.clone()),
+                home: None,
                 ask: None,
             },
         )
@@ -866,7 +894,7 @@ async fn auto_shell_uses_the_main_model_when_no_separate_judge_is_configured() {
     ));
     let app = App::new(
         main_model.clone(),
-        main_model,
+        main_model.clone(),
         Arc::new(InMemoryTapeStore::default()),
         Memory::open(&dir.0).unwrap(),
         AppSettings {
@@ -879,6 +907,8 @@ async fn auto_shell_uses_the_main_model_when_no_separate_judge_is_configured() {
                 Arc::new(crate::OwnerPrompts::Terminal(crate::Terminal::default())),
             )),
             mcp: None,
+            skills: dir.skills(main_model),
+            home: None,
             ask: None,
         },
     )
@@ -1005,6 +1035,131 @@ fn mcp_commands_are_recognized_by_their_first_word() {
     assert!(command("  /mcp revoke --all ") == Some(ChatCommand::Mcp));
     assert!(command("/mcpx").is_none());
     assert!(command("tell me about /mcp").is_none());
+}
+
+#[tokio::test]
+async fn skill_usage_and_owner_management_bypass_the_conversation_turn() {
+    assert!(command("  /skill install source") == Some(ChatCommand::Skill));
+    assert!(command("/skills").is_none());
+    assert!(command("explain /skill").is_none());
+    let dir = Temp::new();
+    let model = Arc::new(Script {
+        reply: Some(Ok(
+            r#"{"findings":[{"file":"scripts/run.sh","line":12,"risk":"需要确认","detail":"第一句\n第二句"}]}"#,
+        )),
+        ..Default::default()
+    });
+    let store = Arc::new(InMemoryTapeStore::default());
+    let app = dir.app(model.clone(), model.clone(), store.clone());
+    let conversation = Arc::new(TestConversation::default());
+    let source = dir.0.join("skill source");
+    fs::create_dir(&source).unwrap();
+    fs::write(
+        source.join("SKILL.md"),
+        "---\nname: sample\ndescription: Test skill\n---\nBody",
+    )
+    .unwrap();
+
+    let _turn = app.live.turn("telegram:7").await;
+    let reply = async |input: &str| {
+        time::timeout(
+            Duration::from_secs(3),
+            app.telegram_reply(7, input, conversation.clone()),
+        )
+        .await
+        .expect("skill command did not bypass the held Live turn")
+    };
+    assert!(reply("/skill").await.contains("还没有安装"));
+    for input in [
+        "/skill status",
+        "/skill install",
+        "/skill install a b c",
+        "/skill enable",
+        "/skill remove a b",
+        "/skill install 'unclosed",
+    ] {
+        assert_eq!(reply(input).await, crate::skill_commands::USAGE, "{input}");
+    }
+    for form in [
+        "/skill 查看",
+        "/skill install <",
+        "/skill enable <",
+        "/skill remove <",
+    ] {
+        assert!(crate::skill_commands::USAGE.contains(form));
+    }
+    assert!(model.requests.lock().unwrap().is_empty());
+
+    let report = reply("/skill install '~/skill source'").await;
+    assert!(
+        report.contains("暂不启用") && report.contains("scripts/run.sh:12 需要确认：第一句 第二句"),
+        "{report}"
+    );
+    assert_eq!(
+        *conversation.sent.lock().unwrap(),
+        ["正在安装并检查 skill，可能需要几分钟。"]
+    );
+    assert!(reply("/skill").await.contains("检查发现可能的风险"));
+    assert_eq!(
+        reply("/skill enable sample").await,
+        "已按你的确认启用 sample。"
+    );
+    assert!(reply("/skill").await.contains("由主人启用"));
+    assert_eq!(reply("/skill enable sample").await, "sample 已启用。");
+    fs::write(
+        dir.0.join("installed-skills/sample/SKILL.md"),
+        "unreviewed change",
+    )
+    .unwrap();
+    assert!(reply("/skill").await.contains("内容已改动"));
+    assert!(reply("/skill enable sample").await.contains("重新安装"));
+    assert_eq!(reply("/skill remove sample").await, "已删除 sample。");
+    assert!(reply("/skill").await.contains("还没有安装"));
+    let requests = model.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].tools.is_empty());
+    assert!(requests[0].system.starts_with("You review an Agent Skill"));
+    assert!(store.read("telegram:7").await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn skill_catalog_follows_mcp_and_dreaming_gets_no_skills() {
+    let dir = Temp::new();
+    let model = Arc::new(Script::default());
+    let app = dir.mcp_app(
+        model.clone(),
+        Arc::new(InMemoryTapeStore::default()),
+        Some(two_mcp_servers(&dir)),
+    );
+    let reviewer = Arc::new(Script {
+        reply: Some(Ok(r#"{"findings":[]}"#)),
+        ..Default::default()
+    });
+    let source = dir.0.join("source");
+    fs::create_dir(&source).unwrap();
+    fs::write(
+        source.join("SKILL.md"),
+        "---\nname: sample\ndescription: Test skill\n---\nBody",
+    )
+    .unwrap();
+    dir.skills(reviewer)
+        .install(source.to_str().unwrap(), None, None)
+        .await
+        .unwrap();
+    app.respond("cli", "Check tools", None, None).await.unwrap();
+    app.respond("cli", "/dream", None, None).await.unwrap();
+
+    let requests = model.requests.lock().unwrap();
+    let [chat, dream] = &requests[..] else {
+        panic!("expected chat and dreaming requests");
+    };
+    let catalog = chat.system.find("\n\n## Skills\n").unwrap();
+    assert!(chat.system.find("\n\n## MCP servers\n").unwrap() < catalog);
+    assert!(catalog < chat.system.find("\n\n## Memory\n").unwrap());
+    assert!(catalog < chat.system.find("\n\nCurrent time is ").unwrap());
+    assert!(chat.tools.iter().any(|tool| tool.name == "skill"));
+    assert!(!dream.tools.iter().any(|tool| tool.name == "skill"));
+    assert!(!dream.system.contains("## Skills"));
 }
 
 #[tokio::test]

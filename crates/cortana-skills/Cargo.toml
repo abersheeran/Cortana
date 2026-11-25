@@ -1,0 +1,21 @@
+[package]
+name = "cortana-skills"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Owner-installed Agent Skills with review and verified file reads"
+readme = "README.md"
+
+[dependencies]
+async-trait.workspace = true
+cap-fs-ext = "4"
+cap-std = "4"
+cortana-core.workspace = true
+percent-encoding = "2"
+rand = "0.10"
+rustix = { version = "1", features = ["process"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "process", "rt", "sync", "time"] }
+url = "2"

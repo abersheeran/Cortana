@@ -116,6 +116,23 @@ The judge has a 60-second deadline for each invocation. Cortana trims whitespace
 
 Cortana reuses the main model, including `[model.extra]`, by default. Set `provider`, `model`, `base_url`, or `api_key` under `[shell]` to configure a separate judge, using the same settings as `[topic]`. If your main model uses a high reasoning effort, set `model` under `[shell]` to a fast model. A separate OpenAI-compatible judge at the main API root inherits the main bearer key when its own key is unset. Its extra request parameters start empty.
 
+## Skills
+
+Skills are available in terminal chat, Telegram, and tasks without configuration. The owner manages them from chat.
+
+| Command | What it does |
+| --- | --- |
+| `/skill` | Show installed skills and their status, including changed or missing files and unrecorded directories. |
+| `/skill install <source> [path-in-repo]` | Install and review a skill. Reinstalling the same name keeps the current version available until review finishes. |
+| `/skill enable <name>` | Enable a reviewed skill after checking that its files still match the installation. |
+| `/skill remove <name>` | Delete a skill or an unrecorded directory under `skills/`. |
+
+Use a local absolute path, a path starting with `~/`, or a public HTTPS Git URL. GitHub tree URLs and blob URLs pointing at `SKILL.md` select the skill directly. Other Git URLs can take a repository-relative path. Quote a path containing spaces. Git fetches a shallow checkout without submodules. GitHub web URLs support refs without `/`.
+
+Each skill needs a root `SKILL.md` with frontmatter containing a name and description. Installation supports up to 500 regular files, 20 MiB total, and 2,000,000 bytes of UTF-8 text. Symlinks and special files cause installation to fail. The main model reviews every text file. Executable binaries and archives are flagged, and other binary files are listed in the report. A completed review with no findings enables the skill. Findings or an incomplete review leave it disabled.
+
+Read the install report before sending `/skill enable`. Cortana checks installed files against the recorded digest before the `skill` tool returns them. Skill scripts run through `shell` with its normal approvals, and owner-account programs with filesystem access can change the trusted installation records.
+
 ## Transcripts
 
 The data directory holds the raw records of conversations, tasks, and dreaming in `transcripts.db`. SQLite can keep `transcripts.db-wal` and `transcripts.db-shm` beside it while the database is open. Use a local filesystem for the data directory.
@@ -302,9 +319,11 @@ MCP server 'home': headers.Accept: is set by the MCP transport and cannot be con
 MCP server 'home': headers.Authorization: conflicts with auth = "oauth", which sends its own
 ```
 
-### Data directory
+## Data directory
 
 `mcp-catalog.json` keeps the server directory and definitions. To force discovery again, stop Cortana and remove that cache. Saved approvals live in `mcp-approvals.json`, OAuth logins in `mcp-credentials.json`, and downloaded binary resources under `mcp-resources/`. The three JSON files use format version 1. An unsupported version or malformed JSON is treated as empty.
+
+`skills/` holds installed copies. `skills.json` contains versioned installation records, review outcomes, activation state, and content digests. Manage these records through the owner commands.
 
 ## MCP commands
 
