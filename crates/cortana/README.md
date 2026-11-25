@@ -154,7 +154,7 @@ Cortana can drive the Edge you already use, with your profile and signed-in sess
 ```toml
 [mcp.servers.edge]
 command = "npx"
-args = ["-y", "@playwright/mcp@0.0.86", "--extension", "--browser", "msedge", "--background", "--session-name", "Cortana"]
+args = ["-y", "@playwright/mcp@0.0.86", "--extension", "--browser", "msedge", "--background", "--session-name", "Cortana", "--executable-path", "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"]
 env = { PLAYWRIGHT_MCP_EXTENSION_TOKEN = "${EDGE_EXTENSION_TOKEN}" }
 description = "My running Edge and its signed-in sessions"
 exclude = ["browser_run_code_unsafe", "browser_file_upload"]
@@ -162,7 +162,7 @@ allow = ["browser_snapshot", "browser_take_screenshot", "browser_find", "browser
 mount = true
 ```
 
-Playwright marks every browser tool as open-world, so the default rules ask before each call. The `allow` list lets Cortana read pages freely while navigation, clicks, typing, and tab changes still ask. `exclude` removes arbitrary code and uploads of local files. `--background` keeps Edge from taking focus.
+Playwright marks every browser tool as open-world, so the default rules ask before each call. The `allow` list lets Cortana read pages freely while navigation, clicks, typing, and tab changes still ask. `exclude` removes arbitrary code and uploads of local files. `--background` keeps Edge from taking focus. Without `--executable-path`, Playwright first looks for the extension in Edge's profile folder, which macOS can block for apps other than Edge, and then reports that the extension is not installed. With the path, it hands the connection to the running Edge directly.
 
 ### Environment expansion
 
