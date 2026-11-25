@@ -26,13 +26,13 @@ use cortana_mcp::Mcp;
 use cortana_memory::Memory;
 use cortana_provider_openai::OpenAiModel;
 use cortana_provider_typesafe::TypeSafeModel;
-use cortana_shell::Shell;
+use cortana_shell::{ApprovalMode, Shell, ShellConfig};
 use tokio::{signal, sync::mpsc, time};
 use tracing_subscriber::EnvFilter;
 
 use app::{App, AppSettings, consolidate};
 use claude_prompts::{OwnerPrompts, telegram_chat_id};
-use config::{Command, Config, JudgeConfig};
+use config::{Command, Config, JudgeConfig, ShellApproval, ShellSetup};
 use terminal::Terminal;
 
 const CLI_TAPE: &str = "cli";
@@ -98,11 +98,7 @@ async fn run() -> Result<(), BoxError> {
         };
     }
 
-    let judge: Arc<dyn Model> = match config.judge {
-        Some(JudgeConfig::OpenAi(config)) => Arc::new(OpenAiModel::new(config)?),
-        Some(JudgeConfig::TypeSafe(config)) => Arc::new(TypeSafeModel::new(config)?),
-        None => model.clone(),
-    };
+    let judge = build_judge(config.judge, &model)?;
     let owner = match command {
         Command::Chat => OwnerPrompts::Terminal(Terminal::default()),
         Command::Telegram => OwnerPrompts::Telegram(TelegramClient::new(
@@ -119,6 +115,8 @@ async fn run() -> Result<(), BoxError> {
         .transpose()?;
     let shell = config
         .shell
+        .map(|settings| build_shell_config(settings, &model))
+        .transpose()?
         .map(|settings| Shell::new(settings, Arc::new(owner.clone())));
     let mcp = config
         .mcp
@@ -168,6 +166,36 @@ async fn run() -> Result<(), BoxError> {
         mcp.shutdown().await;
     }
     result
+}
+
+fn build_judge(
+    config: Option<JudgeConfig>,
+    main_model: &Arc<dyn Model>,
+) -> Result<Arc<dyn Model>, BoxError> {
+    Ok(match config {
+        Some(JudgeConfig::OpenAi(config)) => Arc::new(OpenAiModel::new(config)?),
+        Some(JudgeConfig::TypeSafe(config)) => Arc::new(TypeSafeModel::new(config)?),
+        None => main_model.clone(),
+    })
+}
+
+fn build_shell_config(
+    settings: ShellSetup,
+    main_model: &Arc<dyn Model>,
+) -> Result<ShellConfig, BoxError> {
+    let approval = match settings.approval {
+        ShellApproval::Ask => ApprovalMode::Ask,
+        ShellApproval::Allow => ApprovalMode::Allow,
+        ShellApproval::Auto(judge) => ApprovalMode::Auto(build_judge(judge, main_model)?),
+    };
+    Ok(ShellConfig {
+        program: settings.program,
+        args: settings.args,
+        env: settings.env,
+        home: settings.home,
+        approval,
+        allow: settings.allow,
+    })
 }
 
 /// Logs in to one OAuth MCP server from the terminal. The browser can reach the loopback

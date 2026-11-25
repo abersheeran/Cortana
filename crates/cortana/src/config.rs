@@ -15,7 +15,7 @@ use cortana_mcp::{
 };
 use cortana_provider_openai::OpenAiConfig;
 use cortana_provider_typesafe::TypeSafeConfig;
-use cortana_shell::{ApprovalMode, ShellConfig};
+use cortana_shell::JUDGE_CHOICES;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
@@ -85,7 +85,7 @@ pub(super) struct Config {
     pub context_tokens: usize,
     pub telegram: Option<TelegramConfig>,
     pub claude_code: Option<ClaudeCodeConfig>,
-    pub shell: Option<ShellConfig>,
+    pub shell: Option<ShellSetup>,
     pub persona: String,
     pub live: LiveConfig,
     pub mcp: Option<McpConfig>,
@@ -94,6 +94,32 @@ pub(super) struct Config {
 pub(super) enum JudgeConfig {
     OpenAi(OpenAiConfig),
     TypeSafe(TypeSafeConfig),
+}
+
+/// Shell settings resolved before the application constructs a judge client.
+pub(super) struct ShellSetup {
+    /// Executable the shell tool will start.
+    pub program: PathBuf,
+    /// Arguments passed before the command string.
+    pub args: Vec<String>,
+    /// Complete environment for shell commands.
+    pub env: BTreeMap<String, String>,
+    /// Default working directory.
+    pub home: PathBuf,
+    /// Approval policy and any separate judge configuration.
+    pub approval: ShellApproval,
+    /// Exact commands that bypass approval.
+    pub allow: Vec<String>,
+}
+
+/// Shell approval settings after resolving the optional judge configuration.
+pub(super) enum ShellApproval {
+    /// Ask the owner for commands outside the allow list.
+    Ask,
+    /// Approve all commands.
+    Allow,
+    /// Use a separately configured judge or reuse the main model if absent.
+    Auto(Option<JudgeConfig>),
 }
 
 impl Config {
@@ -147,7 +173,17 @@ impl Config {
         if context_tokens == 0 {
             return Err("topic.context_tokens must be greater than zero".into());
         }
-        let judge = topic.resolve_judge(&openai)?;
+        let judge = resolve_judge(
+            "topic",
+            &openai,
+            JudgeSettings {
+                provider: topic.provider,
+                model: topic.model,
+                base_url: topic.base_url,
+                api_key: topic.api_key,
+            },
+            None,
+        )?;
         let telegram = match file.telegram {
             Some(settings) => {
                 let token = settings
@@ -196,7 +232,7 @@ impl Config {
         });
         let shell = file
             .shell
-            .map(|settings| settings.resolve(lookup))
+            .map(|settings| settings.resolve(&openai, lookup))
             .transpose()?;
         let mcp = file
             .mcp
@@ -246,7 +282,7 @@ struct ModelSettings {
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TopicSettings {
-    provider: Option<TopicProvider>,
+    provider: Option<JudgeProvider>,
     #[serde(alias = "judge_model")]
     model: Option<String>,
     base_url: Option<String>,
@@ -256,64 +292,79 @@ struct TopicSettings {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "lowercase")]
-enum TopicProvider {
+enum JudgeProvider {
     OpenAi,
     TypeSafe,
 }
 
-impl TopicSettings {
-    fn resolve_judge(self, openai: &OpenAiConfig) -> Result<Option<JudgeConfig>, BoxError> {
-        let Self {
-            provider,
-            model,
-            base_url,
-            api_key,
-            ..
-        } = self;
-        if model
-            .as_deref()
-            .is_some_and(|model| model.trim().is_empty())
-        {
-            return Err("topic.model must be nonempty when set".into());
-        }
-        if base_url.as_deref().is_some_and(|url| url.trim().is_empty()) {
-            return Err("topic.base_url must be nonempty when set".into());
-        }
-        let api_key = api_key.filter(|key| !key.is_empty());
-        let typesafe = match provider {
-            Some(TopicProvider::TypeSafe) => true,
-            Some(TopicProvider::OpenAi) => false,
-            None => model.as_deref().is_some_and(|model| {
-                model.eq_ignore_ascii_case("jev") || model.to_ascii_lowercase().starts_with("jev-")
-            }),
-        };
-        if typesafe {
-            let defaults = TypeSafeConfig::default();
-            return Ok(Some(JudgeConfig::TypeSafe(TypeSafeConfig {
-                model: model.unwrap_or(defaults.model),
-                base_url: base_url.unwrap_or(defaults.base_url),
-                api_key,
-                ..defaults
-            })));
-        }
-        if provider.is_none() && model.is_none() && base_url.is_none() && api_key.is_none() {
-            return Ok(None);
-        }
+struct JudgeSettings {
+    provider: Option<JudgeProvider>,
+    model: Option<String>,
+    base_url: Option<String>,
+    api_key: Option<String>,
+}
 
-        let api_key = api_key.or_else(|| {
-            if base_url.as_ref().is_none_or(|url| url == &openai.base_url) {
-                openai.api_key.clone()
-            } else {
-                None
-            }
-        });
-        Ok(Some(JudgeConfig::OpenAi(OpenAiConfig {
-            model: model.unwrap_or_else(|| openai.model.clone()),
-            base_url: base_url.unwrap_or_else(|| openai.base_url.clone()),
-            api_key,
-            ..OpenAiConfig::default()
-        })))
+fn resolve_judge(
+    section: &str,
+    openai: &OpenAiConfig,
+    settings: JudgeSettings,
+    choices: Option<&[(&str, &str)]>,
+) -> Result<Option<JudgeConfig>, BoxError> {
+    let JudgeSettings {
+        provider,
+        model,
+        base_url,
+        api_key,
+    } = settings;
+    if model
+        .as_deref()
+        .is_some_and(|model| model.trim().is_empty())
+    {
+        return Err(format!("{section}.model must be nonempty when set").into());
     }
+    if base_url.as_deref().is_some_and(|url| url.trim().is_empty()) {
+        return Err(format!("{section}.base_url must be nonempty when set").into());
+    }
+    let api_key = api_key.filter(|key| !key.is_empty());
+    let typesafe = match provider {
+        Some(JudgeProvider::TypeSafe) => true,
+        Some(JudgeProvider::OpenAi) => false,
+        None => model.as_deref().is_some_and(|model| {
+            model.eq_ignore_ascii_case("jev") || model.to_ascii_lowercase().starts_with("jev-")
+        }),
+    };
+    if typesafe {
+        let defaults = TypeSafeConfig::default();
+        return Ok(Some(JudgeConfig::TypeSafe(TypeSafeConfig {
+            model: model.unwrap_or(defaults.model),
+            base_url: base_url.unwrap_or(defaults.base_url),
+            api_key,
+            criteria: choices.map_or(defaults.criteria, |choices| {
+                choices
+                    .iter()
+                    .map(|&(name, description)| (name.into(), description.into()))
+                    .collect()
+            }),
+            ..defaults
+        })));
+    }
+    if provider.is_none() && model.is_none() && base_url.is_none() && api_key.is_none() {
+        return Ok(None);
+    }
+
+    let api_key = api_key.or_else(|| {
+        if base_url.as_ref().is_none_or(|url| url == &openai.base_url) {
+            openai.api_key.clone()
+        } else {
+            None
+        }
+    });
+    Ok(Some(JudgeConfig::OpenAi(OpenAiConfig {
+        model: model.unwrap_or_else(|| openai.model.clone()),
+        base_url: base_url.unwrap_or_else(|| openai.base_url.clone()),
+        api_key,
+        ..OpenAiConfig::default()
+    })))
 }
 
 #[derive(Deserialize)]
@@ -335,15 +386,34 @@ struct ClaudeCodeSettings {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ShellSettings {
-    approval: Option<ApprovalSetting>,
+    #[serde(default)]
+    approval: ShellApprovalSetting,
     #[serde(default)]
     allow: Vec<String>,
     #[serde(default)]
     env: BTreeMap<String, String>,
+    provider: Option<JudgeProvider>,
+    #[serde(alias = "judge_model")]
+    model: Option<String>,
+    base_url: Option<String>,
+    api_key: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum ShellApprovalSetting {
+    #[default]
+    Ask,
+    Allow,
+    Auto,
 }
 
 impl ShellSettings {
-    fn resolve(self, lookup: &dyn Fn(&str) -> Option<String>) -> Result<ShellConfig, BoxError> {
+    fn resolve(
+        self,
+        openai: &OpenAiConfig,
+        lookup: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<ShellSetup, BoxError> {
         const PASSTHROUGH: &[&str] = &[
             "PATH",
             "HOME",
@@ -387,14 +457,26 @@ impl ShellSettings {
                 .map_err(|error| format!("shell.env.{key}: {error}"))?;
             env.insert(key, value);
         }
-        Ok(ShellConfig {
+        let judge = resolve_judge(
+            "shell",
+            openai,
+            JudgeSettings {
+                provider: self.provider,
+                model: self.model,
+                base_url: self.base_url,
+                api_key: self.api_key,
+            },
+            Some(JUDGE_CHOICES),
+        )?;
+        Ok(ShellSetup {
             program: "/bin/zsh".into(),
             args: vec!["-f".into(), "-c".into()],
             env,
             home: home.into(),
             approval: match self.approval {
-                Some(ApprovalSetting::Allow) => ApprovalMode::Allow,
-                Some(ApprovalSetting::Ask) | None => ApprovalMode::Ask,
+                ShellApprovalSetting::Ask => ShellApproval::Ask,
+                ShellApprovalSetting::Allow => ShellApproval::Allow,
+                ShellApprovalSetting::Auto => ShellApproval::Auto(judge),
             },
             allow: self.allow,
         })

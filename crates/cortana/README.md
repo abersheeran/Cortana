@@ -63,6 +63,11 @@ args = ["--model", "haiku"]              # Optional arguments appended to each t
 
 [shell]                                 # Optional. Omit the section to disable.
 approval = "ask"                        # Default. Ask before each command outside allow.
+# approval = "auto"                     # Replace "ask" to turn on automatic approval.
+# provider = "typesafe"                 # Optional judge provider. Also accepts "openai".
+# model = "jev-latest"                  # Optional judge model. Alias is judge_model.
+# base_url = "https://api.typesafe.ai/v1" # Optional API root for the judge.
+# api_key = "<judge-api-key>"            # Optional bearer key for the judge.
 allow = ["df -h", "uptime"]              # Optional exact command strings allowed without asking.
 env = { LANG = "en_US.UTF-8" }           # Optional additions and overrides.
 ```
@@ -100,6 +105,18 @@ The shell starts with any of `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `TMPDIR
 Results include the exit code or terminating signal, stdout, and stderr. Nonzero exit codes are returned as normal results. Long outputs retain the first and last 8,000 bytes of stdout and 2,000 bytes of stderr, with an omission count. Binary output containing NUL in the retained bytes is shown as a placeholder with its byte count. Invalid UTF-8 is replaced. Timeouts return an error with any captured output.
 
 **Command access.** Cortana reads web pages through your Edge browser and receives other untrusted content. Text there can try to get Cortana to run commands such as `curl … | sh`. With the default settings, every command waits for your approval and you see it in full before deciding. With `approval = "allow"`, such a command runs immediately as you and can read `~/.cortana/config.toml`, `.env`, `~/.ssh`, and your browser sessions. The environment allowlist reduces accidental credential inheritance. Commands still have your account's access to files and services. Approved commands' output goes to the model provider and is stored in transcripts.
+
+### Automatic approval
+
+Set `approval = "auto"` under `[shell]` to enable it. The default is `ask`. Use `provider`, `model`, `base_url`, and `api_key` under `[shell]` with the same values and key inheritance rules as `[topic]`. Omit them to reuse the main model. Cortana checks the exact `allow` list first and uses the judge only for eligible commands outside that list.
+
+The judge gets just a risk-review prompt and a JSON object with the absolute working directory and exact command. Cortana only sends commands composed entirely of programs from its [fixed list](../cortana-shell/src/auto.rs). The list covers file listing and reading, text processing, shell builtins without side effects, system status, read-only Git commands, and `mkdir` for small local changes. Git, `find`, `sort`, and `ps` have additional argument restrictions.
+
+A dollar sign (`$`) or backtick anywhere, even inside quotes, sends the command straight to you. Globs, directory changes, commands over 1,000 bytes, and sensitive path matches also require approval outside `allow`. The only permitted redirections are the exact standalone forms `2>/dev/null`, `>/dev/null`, and `2>&1`. Pass `cwd` to choose the directory.
+
+The judge must answer with the single word `allow` to approve the command. An `ask` answer, an invalid or empty answer, or a failure sends the normal approval card with the reason it reached you. Eligible commands add the cost and latency of a judge call. The call has a 15-second deadline and Cortana judges each eligible invocation afresh.
+
+The rules are pattern-based and the judge can make mistakes. Automatically approved commands run before you see them. Prompt injection can still lead Cortana to read a private file the rules miss and send its output to the model provider. Prefer the exact `allow` list for frequently used commands you already trust.
 
 ## Transcripts
 

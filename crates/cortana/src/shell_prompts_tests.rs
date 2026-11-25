@@ -25,6 +25,7 @@ fn a_task_card_contains_the_complete_escaped_command_and_working_directory() {
         command,
         cwd: Path::new("/path/<directory>&"),
         timeout: Duration::from_secs(90),
+        escalation: None,
     };
     let task = run("cortana:task:1", Some("cli"));
     assert_eq!(
@@ -37,6 +38,35 @@ fn a_task_card_contains_the_complete_escaped_command_and_working_directory() {
     );
 }
 
+#[test]
+fn auto_approval_cards_explain_escalation_after_the_heading_or_task_origin() {
+    let mut request = ApprovalRequest {
+        command: "pwd",
+        cwd: Path::new("/path/to/dir"),
+        timeout: Duration::from_secs(60),
+        escalation: None,
+    };
+    let chat = run("cli", None);
+    let task = run("cortana:task:1", Some("cli"));
+    for (escalation, line) in [
+        (Escalation::Rule, "自动审批：命令不在自动批准范围内"),
+        (Escalation::Judge, "自动审批：判断模型认为需要你确认"),
+        (Escalation::Failed, "自动审批：判断模型没有给出有效答复"),
+    ] {
+        request.escalation = Some(escalation);
+        assert_eq!(
+            card(Format::Plain, &chat, &request).unwrap(),
+            format!("Shell 命令请求\n{line}\n目录：/path/to/dir\n超时：60 秒\npwd")
+        );
+        assert_eq!(
+            card(Format::Html, &task, &request).unwrap(),
+            format!(
+                "<b>Shell 命令请求</b>\n来源：后台任务\n{line}\n目录：/path/to/dir\n超时：60 秒\n<pre>pwd</pre>"
+            )
+        );
+    }
+}
+
 #[tokio::test]
 async fn the_owner_is_not_asked_if_the_full_command_does_not_fit() {
     let owner = OwnerPrompts::Terminal(crate::Terminal::default());
@@ -46,6 +76,7 @@ async fn the_owner_is_not_asked_if_the_full_command_does_not_fit() {
         command: &command,
         cwd: Path::new("/path/to/dir"),
         timeout: Duration::from_secs(60),
+        escalation: None,
     };
     let denial = tokio::time::timeout(Duration::from_secs(1), owner.approve(&run, &request))
         .await
@@ -95,6 +126,7 @@ async fn an_unavailable_channel_or_unrenderable_command_is_denied() {
         command: "pwd",
         cwd: Path::new("/path/to/dir"),
         timeout: Duration::from_secs(60),
+        escalation: None,
     };
     let unavailable_run = run("cortana:task:1", Some("other"));
     assert_eq!(

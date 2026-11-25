@@ -564,7 +564,7 @@ fn shell_defaults_to_zsh_ask_and_the_environment_allow_list() {
     assert_eq!(shell.program, Path::new("/bin/zsh"));
     assert_eq!(shell.args, ["-f", "-c"]);
     assert_eq!(shell.home, Path::new("/home/owner"));
-    assert_eq!(shell.approval, ApprovalMode::Ask);
+    assert!(matches!(shell.approval, ShellApproval::Ask));
     assert!(shell.allow.is_empty());
     let mut expected = [
         "PATH",
@@ -625,7 +625,7 @@ env = { PATH = "/example/bin:${PATH}", TERM = "vt100", LANG = "${LANG:-en_US.UTF
         "LANG" => Some(String::new()),
         _ => None,
     }).unwrap().shell.unwrap();
-    assert_eq!(shell.approval, ApprovalMode::Allow);
+    assert!(matches!(shell.approval, ShellApproval::Allow));
     assert_eq!(shell.allow, ["  df -h  ", "uptime"]);
     assert_eq!(shell.home, Path::new("/home/owner"));
     for (key, expected) in [
@@ -663,6 +663,7 @@ fn shell_rejects_unknown_fields_invalid_approval_and_blank_allow_entries() {
     for (settings, diagnostic) in [
         ("unexpected = true", "unknown field"),
         ("approval = 'always'", "approval"),
+        ("approval = 'yes'", "approval"),
         ("allow = [ 'true', '   ' ]", "shell.allow[1]"),
     ] {
         let error = parse_shell(&format!("[shell]\n{settings}"), &|_| {
@@ -672,6 +673,167 @@ fn shell_rejects_unknown_fields_invalid_approval_and_blank_allow_entries() {
         .unwrap()
         .to_string();
         assert!(error.contains(diagnostic), "{error}");
+    }
+}
+
+fn auto_shell_judge(settings: &str) -> Option<JudgeConfig> {
+    let config = Config::parse_with(
+        &format!("{MODEL_WITH_ENDPOINT}[shell]\napproval = 'auto'\n{settings}"),
+        Path::new(CONFIG_DIR),
+        false,
+        &|key| (key == "HOME").then(|| "/home/owner".into()),
+    )
+    .unwrap();
+    let ShellApproval::Auto(judge) = config.shell.unwrap().approval else {
+        panic!("expected auto approval");
+    };
+    judge
+}
+
+#[test]
+fn auto_shell_reuses_the_main_model_without_judge_overrides() {
+    assert!(auto_shell_judge("").is_none());
+    assert!(auto_shell_judge("api_key = ''").is_none());
+}
+
+#[test]
+fn shell_openai_judge_inherits_the_main_key_only_at_the_main_endpoint() {
+    for (settings, model, root, key) in [
+        (
+            "provider = 'openai'",
+            "example-model",
+            "http://localhost:8000/v1",
+            Some("main-key"),
+        ),
+        (
+            "model = 'fast-model'\nbase_url = 'http://localhost:8000/v1'",
+            "fast-model",
+            "http://localhost:8000/v1",
+            Some("main-key"),
+        ),
+        (
+            "base_url = 'http://localhost:9000/v1'\napi_key = ''",
+            "example-model",
+            "http://localhost:9000/v1",
+            None,
+        ),
+        (
+            "base_url = 'http://localhost:9000/v1'\napi_key = 'judge-key'",
+            "example-model",
+            "http://localhost:9000/v1",
+            Some("judge-key"),
+        ),
+        (
+            "provider = 'openai'\njudge_model = 'jev-fast'\napi_key = ''",
+            "jev-fast",
+            "http://localhost:8000/v1",
+            Some("main-key"),
+        ),
+    ] {
+        let Some(JudgeConfig::OpenAi(judge)) = auto_shell_judge(settings) else {
+            panic!("{settings} should use an OpenAI judge");
+        };
+        assert_eq!(judge.model, model);
+        assert_eq!(judge.base_url, root);
+        assert_eq!(judge.api_key.as_deref(), key);
+        assert!(judge.extra.is_empty());
+    }
+}
+
+#[test]
+fn shell_typesafe_judge_uses_shell_choices() {
+    for (settings, model, root, key) in [
+        (
+            "provider = 'typesafe'",
+            "jev-latest",
+            "https://api.typesafe.ai/v1",
+            None,
+        ),
+        ("model = 'JeV'", "JeV", "https://api.typesafe.ai/v1", None),
+        (
+            "judge_model = 'JEV-fast'\nbase_url = 'http://localhost:9000/v1'\napi_key = 'judge-key'",
+            "JEV-fast",
+            "http://localhost:9000/v1",
+            Some("judge-key"),
+        ),
+    ] {
+        let Some(JudgeConfig::TypeSafe(judge)) = auto_shell_judge(settings) else {
+            panic!("{settings} should use a TypeSafe judge");
+        };
+        assert_eq!(judge.model, model);
+        assert_eq!(judge.base_url, root);
+        assert_eq!(judge.api_key.as_deref(), key);
+        assert_eq!(
+            judge.criteria,
+            BTreeMap::from([
+                ("allow".into(), "The command is clearly low risk and can run without the owner seeing it first.".into()),
+                ("ask".into(), "The command could be risky, or it is unclear, so the owner must approve it.".into()),
+            ])
+        );
+    }
+}
+
+#[test]
+fn shell_judge_settings_do_not_enable_a_judge_in_other_modes() {
+    for (approval, ask) in [
+        ("", true),
+        ("approval = 'ask'", true),
+        ("approval = 'allow'", false),
+    ] {
+        let shell = parse_shell(
+            &format!(
+                "[shell]\n{approval}\nprovider = 'typesafe'\nmodel = 'jev-fast'\nbase_url = 'http://localhost:9000/v1'\napi_key = 'judge-key'"
+            ),
+            &|key| (key == "HOME").then(|| "/home/owner".into()),
+        )
+        .unwrap()
+        .shell
+        .unwrap();
+        assert!(match shell.approval {
+            ShellApproval::Ask => ask,
+            ShellApproval::Allow => !ask,
+            ShellApproval::Auto(_) => false,
+        });
+    }
+}
+
+#[test]
+fn shell_validates_judge_settings_for_every_approval_mode() {
+    let lookup = |key: &str| (key == "HOME").then(|| "/home/owner".into());
+    for approval in [
+        "",
+        "approval = 'ask'",
+        "approval = 'allow'",
+        "approval = 'auto'",
+    ] {
+        for (setting, expected) in [
+            ("model = ''", "shell.model must be nonempty when set"),
+            (
+                "judge_model = '  '",
+                "shell.model must be nonempty when set",
+            ),
+            (
+                "base_url = '  '",
+                "shell.base_url must be nonempty when set",
+            ),
+        ] {
+            let error = parse_shell(&format!("[shell]\n{approval}\n{setting}"), &lookup)
+                .err()
+                .unwrap()
+                .to_string();
+            assert_eq!(error, expected);
+        }
+        let error = parse_shell(
+            &format!("[shell]\n{approval}\nprovider = 'invalid'"),
+            &lookup,
+        )
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(
+            error.contains("shell.provider") && error.contains("typesafe"),
+            "{error}"
+        );
     }
 }
 
@@ -1106,8 +1268,15 @@ fn mcp_rejects_unknown_keys_values_and_bad_limits() {
         let error = mcp_error(text);
         assert!(error.contains("unknown field"), "{text}: {error}");
     }
-    let error = mcp_error("[mcp.servers.a]\ncommand = 'x'\napproval = 'maybe'\n");
-    assert!(error.contains("unknown variant `maybe`"), "{error}");
+    for approval in ["maybe", "auto"] {
+        let error = mcp_error(&format!(
+            "[mcp.servers.a]\ncommand = 'x'\napproval = '{approval}'\n"
+        ));
+        assert!(
+            error.contains(&format!("unknown variant `{approval}`")),
+            "{error}"
+        );
+    }
     let error = mcp_error("[mcp.servers.a]\ncommand = 'x'\nsites = 'true'\n");
     assert!(error.contains("expected a boolean"), "{error}");
     for (text, expected) in [

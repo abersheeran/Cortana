@@ -840,6 +840,64 @@ async fn only_apps_with_shell_settings_offer_the_shell_tool() {
 }
 
 #[tokio::test]
+async fn auto_shell_uses_the_main_model_when_no_separate_judge_is_configured() {
+    let dir = Temp::new();
+    let model = Arc::new(Script {
+        tool_calls: vec![call("shell", json!({"command": "echo ready"}))],
+        reply: Some(Ok("allow")),
+        ..Default::default()
+    });
+    let main_model: Arc<dyn Model> = model.clone();
+    let shell_settings = crate::build_shell_config(
+        crate::config::ShellSetup {
+            program: "/bin/zsh".into(),
+            args: vec!["-f".into(), "-c".into()],
+            env: Default::default(),
+            home: dir.0.clone(),
+            approval: crate::config::ShellApproval::Auto(None),
+            allow: Vec::new(),
+        },
+        &main_model,
+    )
+    .unwrap();
+    assert!(matches!(
+        &shell_settings.approval,
+        cortana_shell::ApprovalMode::Auto(judge) if Arc::ptr_eq(judge, &main_model)
+    ));
+    let app = App::new(
+        main_model.clone(),
+        main_model,
+        Arc::new(InMemoryTapeStore::default()),
+        Memory::open(&dir.0).unwrap(),
+        AppSettings {
+            context_tokens: 64_000,
+            persona: "Persona".into(),
+            live: dir.live_config(),
+            claude_code: None,
+            shell: Some(Shell::new(
+                shell_settings,
+                Arc::new(crate::OwnerPrompts::Terminal(crate::Terminal::default())),
+            )),
+            mcp: None,
+            ask: None,
+        },
+    )
+    .unwrap();
+    app.respond("cli", "Check tools", None, None).await.unwrap();
+
+    let requests = model.requests.lock().unwrap();
+    let [_, judgment, follow_up] = requests.as_slice() else {
+        panic!("expected two conversation steps and one judgment");
+    };
+    assert_eq!(judgment.system, cortana_shell::JUDGE_PROMPT);
+    assert!(matches!(
+        follow_up.messages.last(),
+        Some(Message::Tool(result))
+        if result.name == "shell" && !result.is_error && result.content == "exit code: 0\nstdout:\nready\n"
+    ));
+}
+
+#[tokio::test]
 async fn mcp_commands_explain_that_mcp_is_not_configured() {
     let dir = Temp::new();
     let model = Arc::new(Script::default());

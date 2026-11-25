@@ -3,7 +3,7 @@
 use async_trait::async_trait;
 use cortana_core::RunContext;
 use cortana_live::origin;
-use cortana_shell::{Approval, ApprovalRequest, Approver};
+use cortana_shell::{Approval, ApprovalRequest, Approver, Escalation};
 
 use crate::claude_prompts::{
     ApprovalChoice, ApprovalOptions, Destination, OwnerPrompts,
@@ -58,6 +58,14 @@ fn card(format: Format, run: &RunContext, request: &ApprovalRequest<'_>) -> Resu
     let mut body = Body::start(format, "Shell 命令请求");
     if origin(run) != run.tape.name() {
         body.line("来源：后台任务", 80);
+    }
+    if let Some(escalation) = request.escalation {
+        let line = match escalation {
+            Escalation::Rule => "自动审批：命令不在自动批准范围内",
+            Escalation::Judge => "自动审批：判断模型认为需要你确认",
+            Escalation::Failed => "自动审批：判断模型没有给出有效答复",
+        };
+        body.line(line, line.len());
     }
     let cwd = request.cwd.to_string_lossy();
     if !body.line_whole(&format!("目录：{cwd}")) {
