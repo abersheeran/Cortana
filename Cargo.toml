@@ -9,16 +9,20 @@ rust-version = "1.89"
 
 [workspace.dependencies]
 async-trait = "0.1"
+base64 = "0.23"
 cortana-claude-code = { path = "crates/cortana-claude-code" }
 cortana-core = { path = "crates/cortana-core" }
 cortana-live = { path = "crates/cortana-live" }
+cortana-mcp = { path = "crates/cortana-mcp" }
 cortana-memory = { path = "crates/cortana-memory" }
 cortana-provider-openai = { path = "crates/cortana-provider-openai" }
 cortana-provider-typesafe = { path = "crates/cortana-provider-typesafe" }
 cortana-channel-telegram = { path = "crates/cortana-channel-telegram" }
 cortana-topic = { path = "crates/cortana-topic" }
-reqwest = { version = "0.12.24", default-features = false, features = ["json", "rustls-tls", "socks"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls", "socks"] }
+rmcp = { version = "=3.11.0", default-features = false, features = ["auth", "client", "reqwest", "transport-child-process", "transport-streamable-http-client-reqwest"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.11"
 tokio = "1"
 tracing = "0.1"

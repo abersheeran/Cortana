@@ -1,6 +1,6 @@
 # cortana
 
-Run `cargo run -p cortana -- --help` for command usage. `chat` reads one turn per line and streams replies to stdout. `telegram` starts the bot. `dream` runs one memory consolidation pass and prints its coverage and summary.
+Run `cargo run -p cortana -- --help` for command usage. `chat` reads one turn per line and streams replies to stdout. `telegram` starts the bot. `dream` runs one memory consolidation pass and prints its coverage and summary. `mcp-login <server>` logs in to an HTTP MCP server that sets `auth = "oauth"`.
 
 Cortana recognizes when the topic changes and summarizes long topics automatically. It can search its notes and transcripts to recall earlier conversations and task results.
 
@@ -70,7 +70,7 @@ Cortana supports HTTP and SOCKS5 proxies through the standard `HTTPS_PROXY`, `HT
 
 Set `RUST_LOG` to change the log filter from its default of `info`.
 
-In `chat` and `telegram`, you can send Cortana more messages while it works. It reads them before its next step and can send an update before the final reply. Messages that arrive during the final step are handled after that reply. `/dream` and `/start` wait in the queue along with the messages behind them.
+In `chat` and `telegram`, you can send Cortana more messages while it works. It reads them before its next step and can send an update before the final reply. Messages that arrive during the final step are handled after that reply. `/dream`, `/start`, and `/mcp` wait in the queue along with the messages behind them.
 
 In `chat` and `telegram`, ask Cortana in conversation to schedule work for a local time, after a delay, or right away in the background. Tasks persist in `tasks.json` and send their replies back to the conversation that created them. After a restart, interrupted tasks pick up where they stopped, and finished replies awaiting delivery are sent. Tasks can repeat at fixed minute intervals. Each process runs the tasks it can deliver.
 
@@ -81,3 +81,132 @@ Cortana can resume recent sessions after a restart. The data directory holds the
 Permissions and questions arrive in the originating chat, including when Cortana runs the work in the background. In Telegram, use the prompt's buttons or reply directly to it with text. A text reply to a permission prompt denies it and tells Claude Code what to do instead. In the terminal, the next line answers the displayed prompt. For multiple choices, enter their numbers separated by commas.
 
 Live consolidates memory once you have been idle for the configured time and no task is running. Only conversations restart the idle timer. New messages and due tasks interrupt automatic sleep. `/dream` waits for active work and consolidates memory on demand while new work waits. Run the one-shot `dream` command between app sessions that share a data directory. Ctrl-C stops the running command.
+
+## MCP configuration
+
+Use `[mcp]` or add a server under `[mcp.servers.<name>]` to enable MCP in `chat` and `telegram`. A server table creates its parent table automatically. An empty `[mcp]` enables the three MCP meta-tools with an empty server list. Omit the table and all its subtables to disable MCP.
+
+```toml
+[mcp]
+max_mounted = 16
+
+[mcp.servers.github]
+command = "/opt/homebrew/bin/github-mcp-server"
+args = ["stdio"]
+env = { GITHUB_PERSONAL_ACCESS_TOKEN = "${GITHUB_TOKEN}" }
+description = "My GitHub issues"
+include = ["get_me", "*issue*"]
+exclude = ["delete_*"]
+always_load = ["get_me"]
+mount = true
+
+[mcp.servers.home]
+type = "http"
+url = "${HASS_URL:-http://homeassistant.local:8123}/api/mcp"
+headers = { Authorization = "Bearer ${HASS_TOKEN}" }
+description = "Lights, climate, and sensors at home"
+
+[mcp.servers.work]
+type = "streamable-http"
+url = "https://mcp.example.com/mcp"
+auth = "oauth"
+# client_id = "cortana-desktop"
+# redirect_uri = "http://127.0.0.1:8765/callback"
+```
+
+| `[mcp]` field | Default | Meaning |
+| --- | --- | --- |
+| `servers` | Empty table | Servers keyed by name. The app loads the enabled ones in name order. |
+| `call_timeout_seconds` | `300` | Positive whole seconds. This is the fixed deadline after connecting for a tool call, resource read, resource listing across all pages, or prompt fetch. Progress does not extend it. |
+| `idle_minutes` | `10` | Nonnegative whole minutes without an active request before a connection is eligible to close. `0` keeps it open. |
+| `max_result_chars` | `20000` | Positive character budget for tool results, resource reads, and rendered prompts. |
+| `max_mounted` | `16` | Positive cap on distinct mounted tools per topic. Set a server's `mount = false` to turn off its mounts. |
+
+| `[mcp.servers.<name>]` field | Default | Meaning |
+| --- | --- | --- |
+| `enabled` | `true` | Set `false` to skip the server. Only TOML keys, types, and enum values are checked for disabled entries. |
+| `type` | `"stdio"` | Use `"http"` or `"streamable-http"` for Streamable HTTP. A `url` requires an explicit type. |
+| `command` | Required for stdio | Executable on PATH or a path to it. An absolute path can help when the service starts with a limited PATH. |
+| `args`, `env`, `cwd` | Empty list, empty table, Cortana's working directory | Stdio command arguments, environment overrides, and working directory. The process inherits Cortana's environment before applying `env`. |
+| `url` | Required for HTTP | MCP endpoint with an `http` or `https` URL. |
+| `headers` | Empty table | Custom headers on MCP requests, such as a bearer token. |
+| `auth` | Unset | Set `"oauth"` on an HTTP server to log in and refresh the stored tokens automatically. |
+| `client_id`, `redirect_uri` | Unset | OAuth only. Use a registered client ID or callback URL. With either field omitted, Cortana registers a client at each login or uses a random loopback port, respectively. |
+| `description` | Unset | The owner's one-line description in the server catalog. Blank descriptions are omitted. |
+| `include`, `exclude` | Empty lists | Globs of original tool names to keep or block. An empty `include` keeps all tools that `exclude` permits. |
+| `max_tools` | `100` | Positive count of visible tools kept after filtering, in original name order. |
+| `ask`, `allow` | Empty lists | Approval globs on original tool names or on `resource:<URI>` for reads. `ask` takes precedence. |
+| `approval`, `trust_read_only` | `"ask"`, `true` | Fallback policy (also accepts `"allow"`) and whether the trusted read-only rule applies. |
+| `resources`, `prompts` | `true`, `true` | Turn off either server capability with `false`. |
+| `always_load` | Empty list | Globs on visible original tool names to register at startup. For a server without a matching cache, Cortana attempts a startup connection to discover these tools. |
+| `mount` | `false` | Enable topic mounts for tools that the server answers through `mcp_call`. |
+| `startup_timeout_seconds` | `30` | Positive whole seconds for startup or connection, protocol negotiation, and catalog listing. Also applies to catalog refreshes on an open connection. |
+| `call_timeout_seconds`, `idle_minutes` | Inherit `[mcp]` | Per-server overrides with the same units and limits. |
+
+Globs match the entire name, case-sensitively. `*` matches zero or more characters, `?` matches one, and other characters are literal. Use `exclude` to block a tool and `ask` to keep it available with approval.
+
+For a Claude `mcpServers` entry, copy the matching transport fields into a server table and write JSON objects such as `env` and `headers` as TOML inline tables. Use Cortana's field names and units, such as `always_load` and `call_timeout_seconds`.
+
+### Environment expansion
+
+On enabled servers, Cortana expands `command`, each `args` item, `env` values, `cwd`, `url`, `headers` values, and `redirect_uri` from its own process environment. Table keys and fields such as `client_id` stay literal.
+
+- `${VAR}` uses the value, including an empty string. An unset variable is an error.
+- `${VAR:-default}` uses the literal default when the variable is unset or empty.
+- `$$` inserts a literal `$`, so `$${VAR}` yields `${VAR}`. A single `$` outside an expansion is literal. Variable names use ASCII letters, digits, or underscores. Expansion scans the input once. Values and defaults are inserted verbatim.
+
+### Validation
+
+The app rejects unknown keys, including in disabled server tables. Enabled server names use 1–32 ASCII letters, digits, `_`, or `-`, with no `__` or final `_`. Durations must fit the platform's deadline range. For HTTP, `command`, `cwd`, and nonempty `args` or `env` are errors. Use the HTTP fields only with an HTTP transport. For a legacy SSE server, the transport error suggests a stdio bridge through `mcp-remote`. WebSocket is unsupported.
+
+HTTP endpoints must use a valid URL, and configured headers must have valid names and values. `Accept`, `Mcp-Session-Id`, and `Last-Event-ID` are reserved by the transport. With `auth = "oauth"`, Cortana provides `Authorization`. Set `client_id` or `redirect_uri` only with OAuth, and supply a nonblank value. A configured callback must be a valid URL. MCP HTTP endpoints use the proxy rules above and reject redirects.
+
+Representative diagnostics follow. Expansion errors identify the field and report the character position for syntax errors.
+
+```text
+mcp.max_mounted must be greater than zero
+mcp.max_result_chars must be greater than zero
+mcp.call_timeout_seconds must be a positive number of seconds within range
+mcp.idle_minutes must be a nonnegative number of whole minutes within range
+MCP server 'local': max_tools: must be greater than zero
+MCP server 'local': startup_timeout_seconds: must be a positive number of seconds within range
+MCP server 'local': command: must be set for the stdio transport
+MCP server 'local': args[1]: variable MISSING is not set
+MCP server 'local': env.B: unterminated ${ at character 1
+MCP server 'home' sets url without type. type is required when url is set.
+MCP server 'home': url: must be set for the http transport
+MCP server 'home': url: must be http or https, not ftp
+MCP server 'home': auth: must be "oauth" when set
+MCP server 'home': client_id: only applies with auth = "oauth"
+MCP server 'home': headers.Accept: is set by the MCP transport and cannot be configured
+MCP server 'home': headers.Authorization: conflicts with auth = "oauth", which sends its own
+```
+
+### Data directory
+
+`mcp-catalog.json` keeps the server directory and definitions. To force discovery again, stop Cortana and remove that cache. Saved approvals live in `mcp-approvals.json`, OAuth logins in `mcp-credentials.json`, and downloaded binary resources under `mcp-resources/`. The three JSON files use format version 1. An unsupported version or malformed JSON is treated as empty.
+
+## MCP commands
+
+These commands work in both terminal chat and Telegram.
+
+| Command | What it does |
+| --- | --- |
+| `/mcp` | Show enabled servers, discovery and login status, the topic's mounts, and saved approvals. The command works from saved and local state. |
+| `/mcp login <server>` | Start the OAuth login described below. |
+| `/mcp revoke <key>` | Remove one saved approval. Use the full tool ID (such as `github__add_issue_comment`) or the resource key shown by `/mcp` (such as `notes@notes://weekly/{week}`). Other approval rules still apply. |
+| `/mcp revoke --all` | Remove all saved approvals. |
+| `/mcp prompts [server]` | List server prompts and arguments, with `*` marking required arguments. Discovery may connect to servers. |
+| `/mcp prompt <server> <name> [key=value …]` | Run a server prompt as your own input. Supply the server and prompt names as listed. |
+
+Without MCP configuration, all forms of `/mcp` display setup instructions. With an empty configuration, `/mcp` displays `MCP 服务器：未配置`. Malformed commands display usage when MCP is enabled.
+
+For prompt arguments, use `key=value` or double-quote values with spaces in `key="two words"`. Inside the quotes, `\"`, `\\`, and `\n` insert a quote, backslash, or newline. Other backslash sequences stay literal. End a quoted value with whitespace or the end of the command. `key=` supplies an empty value. Unknown keys, duplicate keys, and words without an assignment report the accepted arguments. Cortana asks for each required argument you leave out. Reply to the question in Telegram or tap 取消. In the terminal, enter one line, with an empty or whitespace-only line to cancel.
+
+### OAuth login
+
+Run `cortana [--config PATH] mcp-login <server>` on the machine that runs Cortana, then open the printed link. With the default callback, Cortana listens at `http://127.0.0.1:<random port>/callback`. For a configured `redirect_uri`, automatic completion is available when Cortana can bind its non-default port on a loopback HTTP address. When the browser can reach the listener, authorization completes automatically. Otherwise, paste the full address the browser ends at, even if the page fails to load.
+
+Away from that terminal, start the login with `/mcp login <server>` and reply with the full address after authorizing if the browser cannot complete it automatically. Links expire after 10 minutes. A retryable error lets you paste the address again. An expired or rejected login needs a new link. Use the chat command if the server name begins with `-`.
+
+Set `client_id` if the authorization server needs a pre-registered client and `redirect_uri` if it needs a specific callback. Login requires an enabled HTTP server with `auth = "oauth"`. If `/mcp` reports refused credentials for a header-authenticated server, update the credential configured under `headers`. OAuth tokens are stored with mode 0600, and their parent directory uses mode 0700.

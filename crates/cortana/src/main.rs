@@ -1,12 +1,16 @@
 mod app;
 mod claude_prompts;
 mod config;
+mod expand;
+mod mcp_prompts;
+mod prompt_args;
 mod terminal;
 
 use std::{
     env,
-    io::{self, IsTerminal, Write},
+    io::{self, BufRead, IsTerminal, Write},
     path::PathBuf,
+    pin::pin,
     process::ExitCode,
     sync::Arc,
 };
@@ -16,10 +20,11 @@ use cortana_channel_telegram::Client as TelegramClient;
 use cortana_claude_code::ClaudeCode;
 use cortana_core::{BoxError, JsonlTapeStore, Model, RunEvent};
 use cortana_live::Outbox;
+use cortana_mcp::Mcp;
 use cortana_memory::Memory;
 use cortana_provider_openai::OpenAiModel;
 use cortana_provider_typesafe::TypeSafeModel;
-use tokio::signal;
+use tokio::{signal, sync::mpsc, time};
 use tracing_subscriber::EnvFilter;
 
 use app::{App, AppSettings, consolidate};
@@ -65,6 +70,16 @@ async fn run() -> Result<(), BoxError> {
         .with_writer(io::stderr)
         .with_env_filter(filter)
         .init();
+    if let Command::McpLogin(server) = &command {
+        let settings = config
+            .mcp
+            .ok_or("MCP is not configured. Add [mcp] and the server's [mcp.servers.<name>] table to the config file.")?;
+        let owner = OwnerPrompts::Terminal(Terminal::default());
+        let mcp = Mcp::open(settings, Arc::new(owner))?;
+        let result = mcp_login(&mcp, server).await;
+        mcp.shutdown().await;
+        return result;
+    }
     let model: Arc<dyn Model> = Arc::new(OpenAiModel::new(config.openai)?);
     let store = Arc::new(JsonlTapeStore::new(config.data_dir.join("tapes"))?);
     let memory = Memory::open(config.data_dir.join("memory"))?;
@@ -93,12 +108,20 @@ async fn run() -> Result<(), BoxError> {
                 .as_ref()
                 .expect("Telegram config was loaded"),
         )?),
-        Command::Dream | Command::Help(_) => unreachable!(),
+        Command::Dream | Command::Help(_) | Command::McpLogin(_) => unreachable!(),
     };
     let claude_code = config
         .claude_code
         .map(|settings| ClaudeCode::open(settings, Arc::new(owner.clone())))
         .transpose()?;
+    let mcp = config
+        .mcp
+        .map(|settings| Mcp::open(settings, Arc::new(owner.clone())))
+        .transpose()?;
+    // `always_load` tools are registered once, from the catalog, when the app is built.
+    if let Some(mcp) = &mcp {
+        mcp.preload().await;
+    }
     let app = Arc::new(App::new(
         model,
         judge,
@@ -109,6 +132,8 @@ async fn run() -> Result<(), BoxError> {
             persona: config.persona,
             live: config.live,
             claude_code,
+            mcp: mcp.clone(),
+            ask: Some(Arc::new(owner.clone())),
         },
     )?);
     let outbox: Arc<dyn Outbox> = match &owner {
@@ -131,7 +156,76 @@ async fn run() -> Result<(), BoxError> {
     };
     scheduler.abort();
     let _ = scheduler.await;
+    // Tasks have stopped, so nothing reconnects while the servers close.
+    if let Some(mcp) = &mcp {
+        mcp.shutdown().await;
+    }
     result
+}
+
+/// Logs in to one OAuth MCP server from the terminal. The browser can reach the loopback
+/// listener, or the owner pastes the address it ended at, for example over SSH.
+async fn mcp_login(mcp: &Mcp, server: &str) -> Result<(), BoxError> {
+    let login = mcp.authorize(server).await?;
+    println!(
+        "在浏览器中打开下面的链接登录 {}，10 分钟内有效：\n{}\n",
+        login.server(),
+        login.url()
+    );
+    if login.listens() {
+        println!(
+            "授权后会自动完成。浏览器不在这台机器上时，把授权后地址栏里的完整地址粘贴到这里。"
+        );
+    } else {
+        println!("授权后，把浏览器地址栏里的完整地址粘贴到这里。");
+    }
+    let (sender, mut lines) = mpsc::unbounded_channel();
+    // A blocked terminal read must not keep the process alive after the login.
+    std::thread::Builder::new()
+        .name("cortana-stdin".into())
+        .spawn(move || {
+            for line in io::stdin().lock().lines() {
+                if sender.send(line).is_err() {
+                    break;
+                }
+            }
+        })?;
+    let mut reading = true;
+    let mut callback = pin!(login.callback());
+    let mut expired = pin!(time::sleep_until(login.expires_at()));
+    loop {
+        let result = tokio::select! {
+            result = &mut callback => {
+                callback.set(login.callback());
+                result
+            }
+            line = lines.recv(), if reading => match line {
+                Some(Ok(line)) if line.trim().is_empty() => continue,
+                Some(Ok(line)) => login.complete(&line).await,
+                Some(Err(error)) => return Err(error.into()),
+                None if login.listens() => {
+                    reading = false;
+                    continue;
+                }
+                None => return Err("Terminal input closed before the login finished".into()),
+            },
+            () = &mut expired => {
+                return Err(format!(
+                    "The login link expired. Run cortana mcp-login {} again.",
+                    login.server()
+                )
+                .into());
+            }
+        };
+        match result {
+            Ok(()) => {
+                println!("已登录 {}。", login.server());
+                return Ok(());
+            }
+            Err(error) if error.can_retry() => eprintln!("还没有登录：{error}。请再试一次。"),
+            Err(error) => return Err(format!("Login failed: {error}").into()),
+        }
+    }
 }
 
 struct ChatOutbox;

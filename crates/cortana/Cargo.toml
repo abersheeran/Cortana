@@ -11,6 +11,7 @@ async-trait.workspace = true
 cortana-claude-code.workspace = true
 cortana-core.workspace = true
 cortana-live.workspace = true
+cortana-mcp.workspace = true
 cortana-memory.workspace = true
 cortana-provider-openai.workspace = true
 cortana-provider-typesafe.workspace = true

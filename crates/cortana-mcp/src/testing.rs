@@ -1,0 +1,600 @@
+use std::{
+    collections::{BTreeMap, VecDeque},
+    fs,
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+use async_trait::async_trait;
+use cortana_core::{
+    BoxError, EntryKind, InMemoryTapeStore, RunContext, Tape, ToolCall, ToolContext,
+};
+use rmcp::{
+    ErrorData, ServiceError,
+    model::{
+        CallToolResponse, CallToolResult, ContentBlock, GetPromptResponse, GetPromptResult,
+        InputRequiredResult, Prompt, PromptMessage, ReadResourceResponse, ReadResourceResult,
+        Resource, ResourceContents, ResourceTemplate, Tool,
+    },
+};
+use serde_json::{Map, Value, json};
+use tokio::sync::Notify;
+
+use crate::{
+    config::{McpConfig, ServerConfig, Transport},
+    connect::{Changes, ConnectError, Connection, Connector, Fetched, PeerInfo, ResourcePage},
+    gateway::Mcp,
+    policy::{Approval, ApprovalRequest, Owner},
+};
+
+/// A per-test directory under the system temp directory, removed on drop. Not created up
+/// front, so tests also cover creating missing parents.
+pub(crate) struct TempDir(PathBuf);
+
+impl TempDir {
+    pub(crate) fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        Self(std::env::temp_dir().join(format!(
+            "cortana-mcp-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed),
+        )))
+    }
+
+    pub(crate) fn path(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A connector whose servers live in memory.
+///
+/// Calls answer `called <name>`, except for these tool names: `invalid` fails with `-32602`,
+/// `slow` never answers, `elicit` asks for input, `failing` returns an `isError` result,
+/// and `big` returns 50,000 characters.
+///
+/// Prompts and resources come from its [`Offer`], whose `ttl` every listing carries. Reading `fake://slow` never answers,
+/// `fake://elicit` asks for input, and a URI with no contents fails with `-32002`. Getting the
+/// prompt `elicit` asks for input, and one with no messages fails with `-32602`.
+#[derive(Default)]
+pub(crate) struct FakeConnector {
+    /// Tools every connection lists, in this order, as they are when it answers.
+    tools: Arc<Mutex<Vec<Tool>>>,
+    /// Prompts and resources every connection offers, as they are when it answers.
+    offer: Arc<Mutex<Offer>>,
+    /// Connection attempts so far.
+    connects: AtomicUsize,
+    /// When set, attempts fail with this message.
+    fail: Mutex<Option<String>>,
+    /// When set, attempts signal `entered` and wait for `release` before settling.
+    hold: AtomicBool,
+    pub entered: Notify,
+    pub release: Notify,
+    links: Mutex<Vec<Arc<FakeLink>>>,
+}
+
+impl FakeConnector {
+    pub(crate) fn new(tools: &[&'static str]) -> Arc<Self> {
+        Self::with_tools(
+            tools
+                .iter()
+                .map(|&name| Tool::new(name, format!("The {name} tool."), Map::new()))
+                .collect(),
+        )
+    }
+
+    pub(crate) fn with_tools(tools: Vec<Tool>) -> Arc<Self> {
+        Arc::new(Self {
+            tools: Arc::new(Mutex::new(tools)),
+            ..Self::default()
+        })
+    }
+
+    /// Replaces the listed tools, for current and later connections.
+    pub(crate) fn set_tools(&self, tools: &[&'static str]) {
+        *self.tools.lock().unwrap() = tools
+            .iter()
+            .map(|&name| Tool::new(name, format!("The {name} tool."), Map::new()))
+            .collect();
+    }
+
+    /// Changes what the server offers, for current and later connections.
+    pub(crate) fn offer(&self, change: impl FnOnce(&mut Offer)) {
+        change(&mut self.offer.lock().unwrap());
+    }
+
+    pub(crate) fn connects(&self) -> usize {
+        self.connects.load(Ordering::SeqCst)
+    }
+
+    /// Makes later attempts wait for `release` after signalling `entered`.
+    pub(crate) fn hold(&self, hold: bool) {
+        self.hold.store(hold, Ordering::SeqCst);
+    }
+
+    pub(crate) fn fail(&self, message: Option<&str>) {
+        *self.fail.lock().unwrap() = message.map(str::to_owned);
+    }
+
+    /// The state of the `index`th successful connection.
+    pub(crate) fn link(&self, index: usize) -> Arc<FakeLink> {
+        self.links.lock().unwrap()[index].clone()
+    }
+}
+
+#[async_trait]
+impl Connector for FakeConnector {
+    async fn connect(
+        &self,
+        _server: &ServerConfig,
+        changes: Changes,
+    ) -> Result<Box<dyn Connection>, ConnectError> {
+        self.connects.fetch_add(1, Ordering::SeqCst);
+        if self.hold.load(Ordering::SeqCst) {
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
+        let fail = self.fail.lock().unwrap().clone();
+        if let Some(message) = fail {
+            return Err(ConnectError {
+                message,
+                stderr: "fake stderr".to_owned(),
+                denied: false,
+            });
+        }
+        let link = Arc::new(FakeLink {
+            changes,
+            ..FakeLink::default()
+        });
+        self.links.lock().unwrap().push(link.clone());
+        Ok(Box::new(FakeConnection {
+            tools: self.tools.clone(),
+            offer: self.offer.clone(),
+            link,
+        }))
+    }
+}
+
+/// The prompts and resources of a fake server.
+#[derive(Default)]
+pub(crate) struct Offer {
+    /// Listed prompts; `None` leaves the capability undeclared.
+    pub prompts: Option<Vec<Prompt>>,
+    /// Listed resources; `None` leaves the capability undeclared.
+    pub resources: Option<Vec<Resource>>,
+    /// Listed resource templates, when resources are declared.
+    pub templates: Vec<ResourceTemplate>,
+    /// Resources per page; 0 lists them on one page.
+    pub page_size: usize,
+    /// What reading each URI returns.
+    pub contents: BTreeMap<String, Vec<ResourceContents>>,
+    /// What getting each prompt returns.
+    pub messages: BTreeMap<String, Vec<PromptMessage>>,
+    /// The `ttlMs` hint of every list; `None` gives none.
+    pub ttl: Option<Duration>,
+}
+
+/// What a test can see and change about one fake connection.
+#[derive(Default)]
+pub(crate) struct FakeLink {
+    /// When set, calls fail as if the transport closed.
+    lost: AtomicBool,
+    /// Set once the connection is terminated.
+    terminated: AtomicBool,
+    /// Every call's tool name and arguments, in order.
+    calls: Mutex<Vec<(String, Map<String, Value>)>>,
+    /// Every URI read, in order.
+    reads: Mutex<Vec<String>>,
+    /// Every prompt got, with its arguments, in order.
+    prompts: Mutex<Vec<(String, Map<String, Value>)>>,
+    /// How many resource pages were listed.
+    pages: AtomicUsize,
+    /// How many times the tools were listed.
+    tool_lists: AtomicUsize,
+    /// What the server's list-changed notifications bump.
+    changes: Changes,
+}
+
+impl FakeLink {
+    pub(crate) fn lose(&self) {
+        self.lost.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn terminated(&self) -> bool {
+        self.terminated.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn calls(&self) -> Vec<(String, Map<String, Value>)> {
+        self.calls.lock().unwrap().clone()
+    }
+
+    pub(crate) fn reads(&self) -> Vec<String> {
+        self.reads.lock().unwrap().clone()
+    }
+
+    pub(crate) fn prompts(&self) -> Vec<(String, Map<String, Value>)> {
+        self.prompts.lock().unwrap().clone()
+    }
+
+    pub(crate) fn pages(&self) -> usize {
+        self.pages.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn tool_lists(&self) -> usize {
+        self.tool_lists.load(Ordering::SeqCst)
+    }
+
+    /// Sends a list-changed notification, as the server would on this connection.
+    pub(crate) fn notify(&self) {
+        self.changes.bump();
+    }
+
+    fn lost(&self) -> Result<(), BoxError> {
+        if self.lost.load(Ordering::SeqCst) {
+            return Err(Box::new(ServiceError::TransportClosed));
+        }
+        Ok(())
+    }
+}
+
+struct FakeConnection {
+    tools: Arc<Mutex<Vec<Tool>>>,
+    offer: Arc<Mutex<Offer>>,
+    link: Arc<FakeLink>,
+}
+
+#[async_trait]
+impl Connection for FakeConnection {
+    fn info(&self) -> PeerInfo {
+        let offer = self.offer.lock().unwrap();
+        PeerInfo {
+            protocol: Some("2025-11-25".to_owned()),
+            server_info: Some(json!({"name": "fake", "version": "1.0.0"})),
+            instructions: Some("A fake server.".to_owned()),
+            resources: offer.resources.is_some(),
+            prompts: offer.prompts.is_some(),
+        }
+    }
+
+    async fn list_tools(&self) -> Result<Fetched<Tool>, BoxError> {
+        self.link.lost()?;
+        self.link.tool_lists.fetch_add(1, Ordering::SeqCst);
+        let items = self.tools.lock().unwrap().clone();
+        let ttl = self.offer.lock().unwrap().ttl;
+        Ok(Fetched { items, ttl })
+    }
+
+    async fn call_tool(
+        &self,
+        name: &str,
+        arguments: Map<String, Value>,
+    ) -> Result<CallToolResponse, BoxError> {
+        self.link
+            .calls
+            .lock()
+            .unwrap()
+            .push((name.to_owned(), arguments));
+        if self.link.lost.load(Ordering::SeqCst) {
+            return Err(Box::new(ServiceError::TransportClosed));
+        }
+        let text = match name {
+            "invalid" => {
+                let error = ErrorData::invalid_params("bad arguments", None);
+                return Err(Box::new(ServiceError::McpError(error)));
+            }
+            "slow" => std::future::pending().await,
+            "elicit" => return Ok(elicitation("Which repository?").into()),
+            "failing" => {
+                let text = ContentBlock::text("boom");
+                return Ok(CallToolResult::error(vec![text]).into());
+            }
+            "big" => "x".repeat(50_000),
+            _ => format!("called {name}"),
+        };
+        Ok(CallToolResult::success(vec![ContentBlock::text(text)]).into())
+    }
+
+    async fn list_prompts(&self) -> Result<Fetched<Prompt>, BoxError> {
+        self.link.lost()?;
+        let offer = self.offer.lock().unwrap();
+        let items = offer.prompts.clone().unwrap_or_default();
+        Ok(Fetched {
+            items,
+            ttl: offer.ttl,
+        })
+    }
+
+    async fn list_resource_templates(&self) -> Result<Fetched<ResourceTemplate>, BoxError> {
+        self.link.lost()?;
+        let offer = self.offer.lock().unwrap();
+        Ok(Fetched {
+            items: offer.templates.clone(),
+            ttl: offer.ttl,
+        })
+    }
+
+    async fn list_resources(&self, cursor: Option<String>) -> Result<ResourcePage, BoxError> {
+        self.link.lost()?;
+        self.link.pages.fetch_add(1, Ordering::SeqCst);
+        let offer = self.offer.lock().unwrap();
+        let all = offer.resources.clone().unwrap_or_default();
+        let start = cursor.map_or(0, |cursor| cursor.parse().unwrap());
+        let size = match offer.page_size {
+            0 => all.len(),
+            size => size,
+        };
+        let end = all.len().min(start + size);
+        Ok(ResourcePage {
+            resources: all[start..end].to_vec(),
+            next_cursor: (end < all.len()).then(|| end.to_string()),
+        })
+    }
+
+    async fn read_resource(&self, uri: &str) -> Result<ReadResourceResponse, BoxError> {
+        self.link.reads.lock().unwrap().push(uri.to_owned());
+        self.link.lost()?;
+        match uri {
+            "fake://slow" => std::future::pending().await,
+            "fake://elicit" => return Ok(elicitation("Which week?").into()),
+            _ => (),
+        }
+        let contents = self.offer.lock().unwrap().contents.get(uri).cloned();
+        match contents {
+            Some(contents) => Ok(ReadResourceResult::new(contents).into()),
+            None => {
+                let error = ErrorData::resource_not_found(format!("no resource {uri}"), None);
+                Err(Box::new(ServiceError::McpError(error)))
+            }
+        }
+    }
+
+    async fn get_prompt(
+        &self,
+        name: &str,
+        arguments: Map<String, Value>,
+    ) -> Result<GetPromptResponse, BoxError> {
+        self.link
+            .prompts
+            .lock()
+            .unwrap()
+            .push((name.to_owned(), arguments));
+        self.link.lost()?;
+        if name == "elicit" {
+            return Ok(elicitation("Which week?").into());
+        }
+        let messages = self.offer.lock().unwrap().messages.get(name).cloned();
+        match messages {
+            Some(messages) => Ok(GetPromptResult::new(messages).into()),
+            None => {
+                let error = ErrorData::invalid_params(format!("no prompt {name}"), None);
+                Err(Box::new(ServiceError::McpError(error)))
+            }
+        }
+    }
+
+    fn stderr_tail(&self) -> String {
+        "fake stderr".to_owned()
+    }
+
+    async fn terminate(&self, _grace: Duration) {
+        self.link.terminated.store(true, Ordering::SeqCst);
+    }
+}
+
+/// An `input_required` answer holding one form elicitation with `message`.
+pub(crate) fn elicitation(message: &str) -> InputRequiredResult {
+    serde_json::from_value(json!({
+        "resultType": "input_required",
+        "inputRequests": {
+            "repo": {
+                "method": "elicitation/create",
+                "params": {
+                    "mode": "form",
+                    "message": message,
+                    "requestedSchema": {"type": "object", "properties": {}}
+                }
+            }
+        }
+    }))
+    .unwrap()
+}
+
+/// An owner that answers approvals from a script and records what it was asked and told.
+#[derive(Default)]
+pub(crate) struct FakeOwner {
+    /// Answers in order; an empty script denies.
+    answers: Mutex<VecDeque<Approval>>,
+    /// Original tool names of each approval request.
+    asked: Mutex<Vec<String>>,
+    /// Text of each notice.
+    notes: Mutex<Vec<String>>,
+}
+
+impl FakeOwner {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::default()
+    }
+
+    pub(crate) fn answer(&self, approval: Approval) {
+        self.answers.lock().unwrap().push_back(approval);
+    }
+
+    pub(crate) fn asked(&self) -> Vec<String> {
+        self.asked.lock().unwrap().clone()
+    }
+
+    pub(crate) fn notes(&self) -> Vec<String> {
+        self.notes.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl Owner for FakeOwner {
+    async fn approve(&self, _run: &RunContext, request: &ApprovalRequest<'_>) -> Approval {
+        self.asked
+            .lock()
+            .unwrap()
+            .push(request.target.name.to_owned());
+        self.answers
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or(Approval::Deny(None))
+    }
+
+    async fn notify(&self, _run: &RunContext, text: &str) -> Result<(), BoxError> {
+        self.notes.lock().unwrap().push(text.to_owned());
+        Ok(())
+    }
+}
+
+/// Sends each server to its own fake connector, by server name.
+pub(crate) struct Routes(pub Vec<(&'static str, Arc<FakeConnector>)>);
+
+#[async_trait]
+impl Connector for Routes {
+    async fn connect(
+        &self,
+        server: &ServerConfig,
+        changes: Changes,
+    ) -> Result<Box<dyn Connection>, ConnectError> {
+        let route = self
+            .0
+            .iter()
+            .find(|(name, _)| *name == server.name.as_ref());
+        match route {
+            Some((_, connector)) => connector.connect(server, changes).await,
+            None => Err(ConnectError::new("no fake server by that name")),
+        }
+    }
+}
+
+/// A stdio transport for `fake-mcp` with `args`; changing the arguments changes the catalog's
+/// config hash.
+pub(crate) fn transport(args: &[&str]) -> Transport {
+    Transport::Stdio {
+        command: "fake-mcp".into(),
+        args: args.iter().map(|&arg| arg.to_owned()).collect(),
+        env: BTreeMap::new(),
+        cwd: None,
+    }
+}
+
+/// A server called `name` with default settings.
+pub(crate) fn server(name: &str) -> ServerConfig {
+    ServerConfig::new(name.parse().unwrap(), transport(&[]))
+}
+
+/// Lets spawned tasks, such as owner notices, run.
+pub(crate) async fn settle() {
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+}
+
+/// A gateway over fake servers in its own directory, with a tool context on an in-memory tape.
+pub(crate) struct Harness {
+    pub dir: TempDir,
+    pub owner: Arc<FakeOwner>,
+    pub mcp: Mcp,
+    pub ctx: ToolContext,
+}
+
+impl Harness {
+    pub(crate) fn new(servers: Vec<ServerConfig>, connector: Arc<dyn Connector>) -> Self {
+        Self::with_config(servers, connector, |_| {})
+    }
+
+    /// A gateway whose config `edit` changes after the defaults are set.
+    pub(crate) fn with_config(
+        servers: Vec<ServerConfig>,
+        connector: Arc<dyn Connector>,
+        edit: impl FnOnce(&mut McpConfig),
+    ) -> Self {
+        Self::in_dir(TempDir::new(), servers, connector, edit)
+    }
+
+    /// A fresh gateway on the same catalog and approvals files.
+    pub(crate) fn reopen(self, servers: Vec<ServerConfig>, connector: Arc<dyn Connector>) -> Self {
+        Self::in_dir(self.dir, servers, connector, |_| {})
+    }
+
+    fn in_dir(
+        dir: TempDir,
+        servers: Vec<ServerConfig>,
+        connector: Arc<dyn Connector>,
+        edit: impl FnOnce(&mut McpConfig),
+    ) -> Self {
+        let mut config = McpConfig {
+            servers,
+            catalog_path: dir.path("catalog.json"),
+            approvals_path: dir.path("approvals.json"),
+            resources_dir: dir.path("resources"),
+            max_result_chars: 1_000,
+            ..McpConfig::default()
+        };
+        edit(&mut config);
+        let owner = FakeOwner::new();
+        let mcp = Mcp::open_with(config, owner.clone(), connector).unwrap();
+        let tape = Tape::new("test", Arc::new(InMemoryTapeStore::default()));
+        let ctx = ToolContext {
+            run: RunContext {
+                run_id: "run".to_owned(),
+                tape,
+                state: Arc::default(),
+                step: 1,
+            },
+            call: ToolCall {
+                id: "call".to_owned(),
+                name: "mcp_call".to_owned(),
+                arguments: Value::Null,
+            },
+        };
+        Self {
+            dir,
+            owner,
+            mcp,
+            ctx,
+        }
+    }
+
+    pub(crate) async fn search(&self, args: Value) -> Result<String, String> {
+        self.run(0, args).await
+    }
+
+    pub(crate) async fn call(&self, args: Value) -> Result<String, String> {
+        self.run(1, args).await
+    }
+
+    pub(crate) async fn read(&self, args: Value) -> Result<String, String> {
+        self.run(2, args).await
+    }
+
+    async fn run(&self, index: usize, args: Value) -> Result<String, String> {
+        let tool = self.mcp.tools()[index].clone();
+        tool.call(&self.ctx, args)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    /// Payloads of the tape events called `name`, in order.
+    pub(crate) async fn events(&self, name: &str) -> Vec<Value> {
+        let entries = self.ctx.run.tape.entries().await.unwrap();
+        entries
+            .into_iter()
+            .filter_map(|entry| match entry.kind {
+                EntryKind::Event { name: event, data } if event == name => Some(data),
+                _ => None,
+            })
+            .collect()
+    }
+}

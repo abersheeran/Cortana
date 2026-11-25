@@ -1,6 +1,6 @@
 use std::{
-    collections::HashSet,
-    fs, io,
+    collections::{BTreeMap, HashSet},
+    env, fs, io,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -9,6 +9,10 @@ use cortana_channel_telegram::TelegramConfig;
 use cortana_claude_code::ClaudeCodeConfig;
 use cortana_core::BoxError;
 use cortana_live::LiveConfig;
+use cortana_mcp::{
+    ApprovalDefault, HttpAuth, McpConfig, ServerConfig, ServerName, ServerPolicy, ToolFilter,
+    Transport,
+};
 use cortana_provider_openai::OpenAiConfig;
 use cortana_provider_typesafe::TypeSafeConfig;
 use serde::Deserialize;
@@ -18,10 +22,13 @@ const USAGE: &str = "Usage
   cortana [--config PATH] chat
   cortana [--config PATH] telegram
   cortana [--config PATH] dream
+  cortana [--config PATH] mcp-login SERVER
   cortana [--config PATH] --help
 
 The default config file is $HOME/.cortana/config.toml.
 Add [claude_code] to enable local Claude Code sessions and owner prompts.
+Add [mcp] with [mcp.servers.<name>] tables to use the owner's MCP servers.
+mcp-login logs in to an HTTP MCP server that sets auth = \"oauth\".
 See the cortana README for settings.";
 const DEFAULT_PERSONA: &str = "You are Cortana, a personal assistant to your owner. Help them think clearly and get things done.
 
@@ -38,6 +45,8 @@ pub(super) enum Command {
     Chat,
     Telegram,
     Dream,
+    /// Log in to the named OAuth MCP server.
+    McpLogin(String),
 }
 
 impl Command {
@@ -52,12 +61,15 @@ impl Command {
         };
         let command = match args {
             [] if config_path.is_none() => Self::Help(USAGE),
-            ["--help" | "-h"] | ["chat" | "telegram" | "dream", "--help" | "-h"] => {
-                Self::Help(USAGE)
-            }
+            ["--help" | "-h"]
+            | ["chat" | "telegram" | "dream" | "mcp-login", "--help" | "-h"]
+            | ["mcp-login", _, "--help" | "-h"] => Self::Help(USAGE),
             ["chat"] => Self::Chat,
             ["telegram"] => Self::Telegram,
             ["dream"] => Self::Dream,
+            ["mcp-login", server] if !server.trim().is_empty() && !server.starts_with('-') => {
+                Self::McpLogin((*server).to_owned())
+            }
             _ => return Err("Invalid command or arguments. Run cortana --help for usage.".into()),
         };
         Ok((command, config_path))
@@ -73,6 +85,7 @@ pub(super) struct Config {
     pub claude_code: Option<ClaudeCodeConfig>,
     pub persona: String,
     pub live: LiveConfig,
+    pub mcp: Option<McpConfig>,
 }
 
 pub(super) enum JudgeConfig {
@@ -98,6 +111,16 @@ impl Config {
     }
 
     fn parse(text: &str, config_dir: &Path, telegram: bool) -> Result<Self, BoxError> {
+        Self::parse_with(text, config_dir, telegram, &|name| env::var(name).ok())
+    }
+
+    /// Parses with `lookup` resolving `${VAR}` in MCP server settings.
+    fn parse_with(
+        text: &str,
+        config_dir: &Path,
+        telegram: bool,
+        lookup: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<Self, BoxError> {
         let file: ConfigFile = toml::from_str(text).map_err(|mut error| {
             // A TOML source excerpt can contain credentials.
             error.set_input(None);
@@ -168,6 +191,10 @@ impl Config {
             args: settings.args,
             sessions_path: data_dir.join("claude-code-sessions.json"),
         });
+        let mcp = file
+            .mcp
+            .map(|settings| settings.resolve(&data_dir, lookup))
+            .transpose()?;
         Ok(Self {
             data_dir,
             openai,
@@ -177,6 +204,7 @@ impl Config {
             claude_code,
             persona: file.system_prompt.unwrap_or_else(|| DEFAULT_PERSONA.into()),
             live,
+            mcp,
         })
     }
 }
@@ -192,6 +220,7 @@ struct ConfigFile {
     telegram: Option<TelegramSettings>,
     claude_code: Option<ClaudeCodeSettings>,
     sleep: Option<SleepSettings>,
+    mcp: Option<McpSettings>,
 }
 
 #[derive(Deserialize)]
@@ -298,6 +327,341 @@ struct ClaudeCodeSettings {
 #[serde(deny_unknown_fields)]
 struct SleepSettings {
     idle_minutes: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct McpSettings {
+    call_timeout_seconds: Option<u64>,
+    idle_minutes: Option<u64>,
+    max_result_chars: Option<usize>,
+    max_mounted: Option<usize>,
+    // TOML tables are unique by key. Without toml's `preserve_order` they arrive sorted by
+    // name, which is also the order servers appear in the catalog and `/mcp`.
+    #[serde(default)]
+    servers: BTreeMap<String, ServerSettings>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ServerSettings {
+    enabled: Option<bool>,
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    command: Option<String>,
+    #[serde(default)]
+    args: Vec<String>,
+    #[serde(default)]
+    env: BTreeMap<String, String>,
+    cwd: Option<String>,
+    url: Option<String>,
+    headers: Option<BTreeMap<String, String>>,
+    auth: Option<String>,
+    client_id: Option<String>,
+    redirect_uri: Option<String>,
+    description: Option<String>,
+    #[serde(default)]
+    include: Vec<String>,
+    #[serde(default)]
+    exclude: Vec<String>,
+    max_tools: Option<usize>,
+    approval: Option<ApprovalSetting>,
+    trust_read_only: Option<bool>,
+    #[serde(default)]
+    allow: Vec<String>,
+    #[serde(default)]
+    ask: Vec<String>,
+    resources: Option<bool>,
+    prompts: Option<bool>,
+    mount: Option<bool>,
+    #[serde(default)]
+    always_load: Vec<String>,
+    startup_timeout_seconds: Option<u64>,
+    call_timeout_seconds: Option<u64>,
+    idle_minutes: Option<u64>,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum ApprovalSetting {
+    Ask,
+    Allow,
+}
+
+/// Expands `${VAR}` in one field's value, with errors that name the field.
+type Expand<'a> = dyn Fn(&str, &str) -> Result<String, String> + 'a;
+/// An error that names the server and the field at fault.
+type Invalid<'a> = dyn Fn(&str, &str) -> String + 'a;
+
+/// Limits every server inherits unless it sets its own.
+struct ServerDefaults {
+    call_timeout: Duration,
+    idle_timeout: Option<Duration>,
+}
+
+impl McpSettings {
+    fn resolve(
+        self,
+        data_dir: &Path,
+        lookup: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<McpConfig, BoxError> {
+        let defaults = McpConfig::default();
+        let max_result_chars = self.max_result_chars.unwrap_or(defaults.max_result_chars);
+        if max_result_chars == 0 {
+            return Err("mcp.max_result_chars must be greater than zero".into());
+        }
+        let max_mounted = self.max_mounted.unwrap_or(defaults.max_mounted);
+        if max_mounted == 0 {
+            return Err("mcp.max_mounted must be greater than zero".into());
+        }
+        let inherited = ServerDefaults {
+            call_timeout: seconds(self.call_timeout_seconds.unwrap_or(300)).ok_or(
+                "mcp.call_timeout_seconds must be a positive number of seconds within range",
+            )?,
+            idle_timeout: idle(self.idle_minutes.unwrap_or(10)).ok_or(
+                "mcp.idle_minutes must be a nonnegative number of whole minutes within range",
+            )?,
+        };
+        let mut servers = Vec::new();
+        for (name, settings) in self.servers {
+            // A disabled server is only checked for its TOML shape, so it may hold settings
+            // for a later release and refer to variables that are not set.
+            if settings.enabled == Some(false) {
+                continue;
+            }
+            servers.push(settings.resolve(&name, &inherited, lookup)?);
+        }
+        Ok(McpConfig {
+            servers,
+            catalog_path: data_dir.join("mcp-catalog.json"),
+            approvals_path: data_dir.join("mcp-approvals.json"),
+            resources_dir: data_dir.join("mcp-resources"),
+            credentials_path: data_dir.join("mcp-credentials.json"),
+            max_result_chars,
+            max_mounted,
+        })
+    }
+}
+
+impl ServerSettings {
+    /// Builds an enabled server. Errors name the server, and the field when one is at fault.
+    fn resolve(
+        self,
+        name: &str,
+        inherited: &ServerDefaults,
+        lookup: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<ServerConfig, String> {
+        let unusable = |reason: &str| format!("MCP server '{name}' {reason}");
+        let invalid = |field: &str, reason: &str| format!("MCP server '{name}': {field}: {reason}");
+        let server_name = name
+            .parse::<ServerName>()
+            .map_err(|error| unusable(&format!("has an invalid name: {error}")))?;
+        let http = match (self.kind.as_deref(), &self.url) {
+            (None, Some(_)) => {
+                return Err(unusable(
+                    "sets url without type. type is required when url is set.",
+                ));
+            }
+            (None | Some("stdio"), _) => false,
+            (Some("http" | "streamable-http"), _) => true,
+            (Some("sse"), _) => {
+                return Err(unusable(
+                    "uses the sse transport, which is not supported. Run it as a stdio server through mcp-remote, e.g. command = \"npx\" and args = [\"mcp-remote\", \"<url>\"].",
+                ));
+            }
+            (Some(other), _) => {
+                return Err(unusable(&format!(
+                    "uses the {other} transport, which is not supported. Use stdio or http."
+                )));
+            }
+        };
+        let expand = |field: &str, text: &str| {
+            crate::expand::expand(text, lookup).map_err(|error| invalid(field, &error))
+        };
+        let transport = if http {
+            self.http(&expand, &invalid)?
+        } else {
+            self.stdio(&expand, &invalid)?
+        };
+
+        let mut server = ServerConfig::new(server_name, transport);
+        server.description = self.description.filter(|text| !text.trim().is_empty());
+        let max_tools = self.max_tools.unwrap_or(server.filter.max_tools);
+        if max_tools == 0 {
+            return Err(invalid("max_tools", "must be greater than zero"));
+        }
+        server.filter = ToolFilter {
+            include: self.include,
+            exclude: self.exclude,
+            max_tools,
+        };
+        server.policy = ServerPolicy {
+            approval: match self.approval {
+                Some(ApprovalSetting::Allow) => ApprovalDefault::Allow,
+                Some(ApprovalSetting::Ask) | None => ApprovalDefault::Ask,
+            },
+            trust_read_only: self
+                .trust_read_only
+                .unwrap_or(server.policy.trust_read_only),
+            allow: self.allow,
+            ask: self.ask,
+        };
+        server.resources = self.resources.unwrap_or(server.resources);
+        server.prompts = self.prompts.unwrap_or(server.prompts);
+        server.mount = self.mount.unwrap_or(server.mount);
+        server.always_load = self.always_load;
+        const SECONDS: &str = "must be a positive number of seconds within range";
+        if let Some(value) = self.startup_timeout_seconds {
+            server.startup_timeout =
+                seconds(value).ok_or_else(|| invalid("startup_timeout_seconds", SECONDS))?;
+        }
+        server.call_timeout = match self.call_timeout_seconds {
+            Some(value) => {
+                seconds(value).ok_or_else(|| invalid("call_timeout_seconds", SECONDS))?
+            }
+            None => inherited.call_timeout,
+        };
+        server.idle_timeout = match self.idle_minutes {
+            Some(value) => idle(value).ok_or_else(|| {
+                invalid(
+                    "idle_minutes",
+                    "must be a nonnegative number of whole minutes within range",
+                )
+            })?,
+            None => inherited.idle_timeout,
+        };
+        Ok(server)
+    }
+
+    /// The stdio transport, with `${VAR}` expanded in `command`, `args`, `env` values, and
+    /// `cwd`.
+    fn stdio(&self, expand: &Expand<'_>, invalid: &Invalid<'_>) -> Result<Transport, String> {
+        for (field, set) in [
+            ("url", self.url.is_some()),
+            ("headers", self.headers.is_some()),
+            ("auth", self.auth.is_some()),
+            ("client_id", self.client_id.is_some()),
+            ("redirect_uri", self.redirect_uri.is_some()),
+        ] {
+            if set {
+                return Err(invalid(
+                    field,
+                    "only applies to the http transport, not stdio",
+                ));
+            }
+        }
+        let command = expand("command", self.command.as_deref().unwrap_or_default())?;
+        if command.trim().is_empty() {
+            return Err(invalid("command", "must be set for the stdio transport"));
+        }
+        let args = self
+            .args
+            .iter()
+            .enumerate()
+            .map(|(index, arg)| expand(&format!("args[{index}]"), arg))
+            .collect::<Result<_, _>>()?;
+        let env = self
+            .env
+            .iter()
+            .map(|(key, value)| Ok((key.clone(), expand(&format!("env.{key}"), value)?)))
+            .collect::<Result<_, String>>()?;
+        let cwd = self
+            .cwd
+            .as_deref()
+            .map(|cwd| expand("cwd", cwd).map(PathBuf::from))
+            .transpose()?;
+        Ok(Transport::Stdio {
+            command: command.into(),
+            args,
+            env,
+            cwd,
+        })
+    }
+
+    /// The Streamable HTTP transport, with `${VAR}` expanded in `url`, header values, and
+    /// `redirect_uri`. The gateway checks that the URL and headers are usable.
+    fn http(&self, expand: &Expand<'_>, invalid: &Invalid<'_>) -> Result<Transport, String> {
+        for (field, set) in [
+            ("command", self.command.is_some()),
+            ("args", !self.args.is_empty()),
+            ("env", !self.env.is_empty()),
+            ("cwd", self.cwd.is_some()),
+        ] {
+            if set {
+                return Err(invalid(
+                    field,
+                    "only applies to the stdio transport, not http",
+                ));
+            }
+        }
+        let url = expand("url", self.url.as_deref().unwrap_or_default())?;
+        if url.trim().is_empty() {
+            return Err(invalid("url", "must be set for the http transport"));
+        }
+        let headers = self
+            .headers
+            .iter()
+            .flatten()
+            .map(|(name, value)| Ok((name.clone(), expand(&format!("headers.{name}"), value)?)))
+            .collect::<Result<_, String>>()?;
+        let auth = match self.auth.as_deref() {
+            None => {
+                for (field, set) in [
+                    ("client_id", self.client_id.is_some()),
+                    ("redirect_uri", self.redirect_uri.is_some()),
+                ] {
+                    if set {
+                        return Err(invalid(field, "only applies with auth = \"oauth\""));
+                    }
+                }
+                HttpAuth::None
+            }
+            Some("oauth") => {
+                if self
+                    .client_id
+                    .as_deref()
+                    .is_some_and(|id| id.trim().is_empty())
+                {
+                    return Err(invalid("client_id", "must be nonempty when set"));
+                }
+                let redirect_uri = self
+                    .redirect_uri
+                    .as_deref()
+                    .map(|uri| expand("redirect_uri", uri))
+                    .transpose()?;
+                if redirect_uri
+                    .as_deref()
+                    .is_some_and(|uri| uri.trim().is_empty())
+                {
+                    return Err(invalid("redirect_uri", "must be nonempty when set"));
+                }
+                HttpAuth::OAuth {
+                    client_id: self.client_id.clone(),
+                    redirect_uri,
+                }
+            }
+            Some(_) => return Err(invalid("auth", "must be \"oauth\" when set")),
+        };
+        Ok(Transport::Http { url, headers, auth })
+    }
+}
+
+/// A positive number of seconds that a deadline can be computed from.
+fn seconds(value: u64) -> Option<Duration> {
+    Some(Duration::from_secs(value)).filter(|&duration| !duration.is_zero() && in_range(duration))
+}
+
+/// An idle limit in minutes, where zero keeps connections open.
+fn idle(minutes: u64) -> Option<Option<Duration>> {
+    if minutes == 0 {
+        return Some(None);
+    }
+    let duration = Duration::from_secs(minutes.checked_mul(60)?);
+    in_range(duration).then_some(Some(duration))
+}
+
+fn in_range(duration: Duration) -> bool {
+    Instant::now().checked_add(duration).is_some()
 }
 
 #[cfg(test)]

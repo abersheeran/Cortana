@@ -45,6 +45,8 @@ impl Temp {
                 persona: "Persona".into(),
                 live: self.live_config(),
                 claude_code: None,
+                mcp: None,
+                ask: None,
             },
         )
         .unwrap()
@@ -569,6 +571,8 @@ async fn conversations_hand_claude_code_to_background_tasks() {
             persona: "Persona".into(),
             live: dir.live_config(),
             claude_code: Some(claude_code),
+            mcp: None,
+            ask: None,
         },
     )
     .unwrap();
@@ -655,6 +659,8 @@ async fn exposes_claude_code_tools_when_enabled() {
             persona: "Persona".into(),
             live: dir.live_config(),
             claude_code: Some(claude_code),
+            mcp: None,
+            ask: None,
         },
     )
     .unwrap();
@@ -695,4 +701,949 @@ async fn dream_waits_for_an_active_conversation_and_sees_its_final_entries() {
         dream.contains("Consolidated 3 entries across 1 conversation")
             && dream.ends_with("Dreamed")
     );
+}
+
+/// Opens MCP with `github` and `notes` stdio servers that are never started, and the given
+/// "always allow" keys already recorded.
+fn two_mcp_servers(dir: &Temp, approved: &[&str]) -> Mcp {
+    fs::create_dir_all(&dir.0).unwrap();
+    let approvals_path = dir.0.join("mcp-approvals.json");
+    let records = approved
+        .iter()
+        .map(|&key| (key.to_owned(), json!({"hash": "approved", "at": 0})))
+        .collect::<serde_json::Map<_, _>>();
+    fs::write(
+        &approvals_path,
+        json!({"version": 1, "tools": records}).to_string(),
+    )
+    .unwrap();
+    let server = |name: &str| {
+        cortana_mcp::ServerConfig::new(
+            name.parse().unwrap(),
+            cortana_mcp::Transport::Stdio {
+                command: dir.0.join("missing-mcp-server"),
+                args: Vec::new(),
+                env: Default::default(),
+                cwd: None,
+            },
+        )
+    };
+    Mcp::open(
+        cortana_mcp::McpConfig {
+            servers: vec![server("github"), server("notes")],
+            catalog_path: dir.0.join("mcp-catalog.json"),
+            approvals_path,
+            resources_dir: dir.0.join("mcp-resources"),
+            credentials_path: dir.0.join("mcp-credentials.json"),
+            ..Default::default()
+        },
+        Arc::new(crate::OwnerPrompts::Terminal(crate::Terminal::default())),
+    )
+    .unwrap()
+}
+
+impl Temp {
+    fn mcp_app(&self, model: Arc<dyn Model>, store: Arc<dyn TapeStore>, mcp: Option<Mcp>) -> App {
+        self.asking_app(model, store, mcp, None)
+    }
+
+    fn asking_app(
+        &self,
+        model: Arc<dyn Model>,
+        store: Arc<dyn TapeStore>,
+        mcp: Option<Mcp>,
+        ask: Option<Arc<dyn Ask>>,
+    ) -> App {
+        App::new(
+            model.clone(),
+            model,
+            store,
+            Memory::open(&self.0).unwrap(),
+            AppSettings {
+                context_tokens: 64_000,
+                persona: "Persona".into(),
+                live: self.live_config(),
+                claude_code: None,
+                mcp,
+                ask,
+            },
+        )
+        .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn mcp_commands_explain_that_mcp_is_not_configured() {
+    let dir = Temp::new();
+    let model = Arc::new(Script::default());
+    let store = Arc::new(InMemoryTapeStore::default());
+    let app = dir.mcp_app(model.clone(), store.clone(), None);
+    for input in ["/mcp", " /mcp revoke --all", "/mcp help"] {
+        assert_eq!(
+            app.respond("cli", input, None, None).await.unwrap(),
+            "MCP 未配置。在 ~/.cortana/config.toml 里添加 [mcp] 段。"
+        );
+    }
+    assert!(model.requests.lock().unwrap().is_empty());
+    assert!(store.read("cli").await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn mcp_shows_status_and_revokes_approvals_without_running_the_model() {
+    let dir = Temp::new();
+    let model = Arc::new(Script::default());
+    let store = Arc::new(InMemoryTapeStore::default());
+    let mcp = two_mcp_servers(&dir, &["github__create_issue", "notes__append_note"]);
+    let app = dir.mcp_app(model.clone(), store.clone(), Some(mcp));
+    let conversation = Arc::new(TestConversation::default());
+    let reply = async |input: &str| app.respond("cli", input, None, None).await.unwrap();
+
+    assert_eq!(
+        app.telegram_reply(7, "/mcp", conversation.clone()).await,
+        "MCP 服务器：2 个启用\n\
+         - github  stdio  未连接 · 工具尚未发现\n\
+         - notes   stdio  未连接 · 工具尚未发现\n\
+         始终允许：github__create_issue、notes__append_note\n\
+         撤销：/mcp revoke <名字>，或 /mcp revoke --all"
+    );
+    assert_eq!(
+        reply("/mcp revoke github__create_issue").await,
+        "已撤销始终允许：\n- github__create_issue"
+    );
+    assert_eq!(
+        reply("/mcp revoke github__create_issue").await,
+        "没有找到 github__create_issue 的始终允许记录。"
+    );
+    assert!(
+        reply("/mcp revoke create_issue")
+            .await
+            .starts_with("撤销失败：'create_issue' is not a tool name")
+    );
+    assert_eq!(
+        reply("/mcp").await,
+        "MCP 服务器：2 个启用\n\
+         - github  stdio  未连接 · 工具尚未发现\n\
+         - notes   stdio  未连接 · 工具尚未发现\n\
+         始终允许：notes__append_note\n\
+         撤销：/mcp revoke <名字>，或 /mcp revoke --all"
+    );
+    assert_eq!(
+        reply("/mcp revoke --all").await,
+        "已撤销始终允许：\n- notes__append_note"
+    );
+    assert_eq!(reply("/mcp revoke --all").await, "没有始终允许记录。");
+    let usage = reply("/mcp help").await;
+    assert!(usage.starts_with("用法：") && usage.contains("/mcp revoke --all"));
+    for input in [
+        "/mcp bogus",
+        "/mcp revoke",
+        "/mcp revoke a b",
+        "/mcp status now",
+    ] {
+        assert_eq!(reply(input).await, usage, "{input}");
+    }
+
+    assert!(model.requests.lock().unwrap().is_empty());
+    assert!(store.read("cli").await.unwrap().is_empty());
+    assert!(store.read("telegram:7").await.unwrap().is_empty());
+    assert!(conversation.sent.lock().unwrap().is_empty());
+}
+
+#[test]
+fn mcp_commands_are_recognized_by_their_first_word() {
+    assert!(command("/mcp") == Some(ChatCommand::Mcp));
+    assert!(command("  /mcp revoke --all ") == Some(ChatCommand::Mcp));
+    assert!(command("/mcpx").is_none());
+    assert!(command("tell me about /mcp").is_none());
+}
+
+#[tokio::test]
+async fn mcp_adds_its_catalog_before_memory_and_the_clock_and_its_three_tools() {
+    let dir = Temp::new();
+    let model = Arc::new(Script::default());
+    let mcp = two_mcp_servers(&dir, &[]);
+    let app = dir.mcp_app(
+        model.clone(),
+        Arc::new(InMemoryTapeStore::default()),
+        Some(mcp),
+    );
+    let conversation = Arc::new(TestConversation::default());
+    conversation.enqueue(&["/mcp"]);
+    app.respond("cli", "Check tools", Some(conversation.clone()), None)
+        .await
+        .unwrap();
+    let requests = model.requests.lock().unwrap();
+    let system = &requests[0].system;
+    let catalog = system.find("\n\n## MCP servers\n").unwrap();
+    assert!(
+        system.starts_with("Persona\n\n## MCP servers\n"),
+        "{system}"
+    );
+    assert!(
+        system.contains("- github: Tools not discovered yet.\n- notes: Tools not discovered yet.")
+    );
+    assert!(catalog < system.find("\n\n## Memory\n").unwrap());
+    assert!(catalog < system.find("\n\nCurrent time is ").unwrap());
+    let names = requests[0]
+        .tools
+        .iter()
+        .map(|tool| tool.name.as_str())
+        .collect::<Vec<_>>();
+    for name in ["mcp_search", "mcp_call", "mcp_read"] {
+        assert!(names.contains(&name), "{name} in {names:?}");
+    }
+    // A queued /mcp is a command, not an interjection.
+    assert_eq!(requests[0].messages, [Message::User("Check tools".into())]);
+    assert_eq!(conversation.next_if(&|_| true).as_deref(), Some("/mcp"));
+}
+
+/// A blocking MCP endpoint and authorization server that only lets Cortana log in, one
+/// request per connection. Token requests are recorded; only `good-code` gets tokens.
+struct FakeOAuth {
+    base: String,
+    exchanges: Arc<Mutex<Vec<String>>>,
+}
+
+impl FakeOAuth {
+    fn start() -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let exchanges = Arc::new(Mutex::new(Vec::new()));
+        let (serving, recorded) = (base.clone(), exchanges.clone());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { break };
+                Self::serve(stream, &serving, &recorded);
+            }
+        });
+        Self { base, exchanges }
+    }
+
+    fn serve(mut stream: std::net::TcpStream, base: &str, exchanges: &Mutex<Vec<String>>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let mut words = line.split_whitespace();
+        let (method, path) = (
+            words.next().unwrap_or_default(),
+            words.next().unwrap_or_default(),
+        );
+        let mut length = 0;
+        loop {
+            let mut header = String::new();
+            reader.read_line(&mut header).unwrap();
+            let header = header.trim_end();
+            if header.is_empty() {
+                break;
+            }
+            if let Some((name, value)) = header.split_once(':')
+                && name.eq_ignore_ascii_case("content-length")
+            {
+                length = value.trim().parse().unwrap();
+            }
+        }
+        let mut body = vec![0; length];
+        reader.read_exact(&mut body).unwrap();
+        let body = String::from_utf8(body).unwrap();
+        let mut extra = String::new();
+        let (status, json) = match (method, path) {
+            ("GET", "/.well-known/oauth-protected-resource/mcp") => (
+                200,
+                json!({"resource": format!("{base}/mcp"), "authorization_servers": [base]}),
+            ),
+            ("GET", "/.well-known/oauth-authorization-server") => (
+                200,
+                json!({
+                    "issuer": base,
+                    "authorization_endpoint": format!("{base}/authorize"),
+                    "token_endpoint": format!("{base}/token"),
+                    "registration_endpoint": format!("{base}/register"),
+                    "response_types_supported": ["code"],
+                    "code_challenge_methods_supported": ["S256"],
+                }),
+            ),
+            ("POST", "/register") => {
+                let request: Value = serde_json::from_str(&body).unwrap();
+                (
+                    201,
+                    json!({"client_id": "registered-client", "redirect_uris": request["redirect_uris"]}),
+                )
+            }
+            ("POST", "/token") => {
+                exchanges.lock().unwrap().push(body.clone());
+                if body.split('&').any(|pair| pair == "code=good-code") {
+                    (
+                        200,
+                        json!({"access_token": "access-1", "token_type": "Bearer",
+                               "expires_in": 3600, "refresh_token": "refresh-1"}),
+                    )
+                } else {
+                    (400, json!({"error": "invalid_grant"}))
+                }
+            }
+            (_, "/mcp") => {
+                extra = format!(
+                    "WWW-Authenticate: Bearer resource_metadata=\"{base}/.well-known/oauth-protected-resource/mcp\"\r\n"
+                );
+                (401, json!({}))
+            }
+            _ => (404, json!({})),
+        };
+        let text = json.to_string();
+        let _ = write!(
+            stream,
+            "HTTP/1.1 {status} Fake\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{extra}\r\n{text}",
+            text.len()
+        );
+    }
+
+    fn exchanges(&self) -> Vec<String> {
+        self.exchanges.lock().unwrap().clone()
+    }
+}
+
+/// Opens MCP with a stdio `github` server and an OAuth `linear` server at `base`.
+fn oauth_mcp(dir: &Temp, base: &str) -> Mcp {
+    fs::create_dir_all(&dir.0).unwrap();
+    let github = cortana_mcp::ServerConfig::new(
+        "github".parse().unwrap(),
+        cortana_mcp::Transport::Stdio {
+            command: dir.0.join("missing-mcp-server"),
+            args: Vec::new(),
+            env: Default::default(),
+            cwd: None,
+        },
+    );
+    let linear = cortana_mcp::ServerConfig::new(
+        "linear".parse().unwrap(),
+        cortana_mcp::Transport::Http {
+            url: format!("{base}/mcp"),
+            headers: Default::default(),
+            auth: cortana_mcp::HttpAuth::OAuth {
+                client_id: None,
+                redirect_uri: None,
+            },
+        },
+    );
+    Mcp::open(
+        cortana_mcp::McpConfig {
+            servers: vec![github, linear],
+            catalog_path: dir.0.join("mcp-catalog.json"),
+            approvals_path: dir.0.join("mcp-approvals.json"),
+            resources_dir: dir.0.join("mcp-resources"),
+            credentials_path: dir.0.join("mcp-credentials.json"),
+            ..Default::default()
+        },
+        Arc::new(crate::OwnerPrompts::Terminal(crate::Terminal::default())),
+    )
+    .unwrap()
+}
+
+/// The decoded value of `name` in the query of `link`, for the few characters links here use.
+fn link_param(link: &str, name: &str) -> String {
+    let (_, query) = link.split_once('?').unwrap();
+    let prefix = format!("{name}=");
+    query
+        .split('&')
+        .find_map(|pair| pair.strip_prefix(&prefix))
+        .unwrap()
+        .replace("%3A", ":")
+        .replace("%2F", "/")
+}
+
+/// The link line of a `/mcp login` reply.
+fn login_link(reply: &str) -> &str {
+    reply.lines().nth(1).unwrap()
+}
+
+#[tokio::test]
+async fn mcp_login_completes_from_a_pasted_address_that_never_reaches_the_model() {
+    let dir = Temp::new();
+    let fake = FakeOAuth::start();
+    let model = Arc::new(Script::default());
+    let store = Arc::new(InMemoryTapeStore::default());
+    let app = dir.mcp_app(
+        model.clone(),
+        store.clone(),
+        Some(oauth_mcp(&dir, &fake.base)),
+    );
+    let reply = async |input: &str| app.respond("cli", input, None, None).await.unwrap();
+
+    assert_eq!(reply("/mcp login").await, MCP_USAGE);
+    assert!(MCP_USAGE.contains("/mcp login <服务器>"));
+    assert_eq!(
+        reply("/mcp login nope").await,
+        "无法开始登录：Unknown MCP server 'nope'. Configured servers: github, linear."
+    );
+    assert_eq!(
+        reply("/mcp login github").await,
+        "无法开始登录：MCP server 'github' is a stdio server, which needs no login"
+    );
+
+    let first = reply("/mcp login linear").await;
+    assert!(
+        first.starts_with(&format!(
+            "在浏览器中打开下面的链接登录 linear，10 分钟内有效：\n{}/authorize?",
+            fake.base
+        )),
+        "{first}"
+    );
+    assert!(first.ends_with(
+        "把地址栏里的完整地址回复给我。浏览器和 Cortana 在同一台机器上时，授权后会自动完成。"
+    ));
+    let first_state = link_param(login_link(&first), "state");
+    let second = reply("/mcp login linear").await;
+    let state = link_param(login_link(&second), "state");
+    assert_ne!(state, first_state);
+    let address = |query: &str| format!("http://127.0.0.1:9/callback?{query}");
+
+    // A newer login replaces the earlier one in this conversation.
+    assert_eq!(
+        reply(&address(&format!("code=good-code&state={first_state}"))).await,
+        "还没有登录 linear：the address belongs to another login; use the newest login link。请回复授权后浏览器地址栏里的完整地址。"
+    );
+    assert_eq!(
+        reply(&address(&format!("error=access_denied&state={state}"))).await,
+        "登录 linear 失败：the authorization server refused the login: access_denied。发送 /mcp login linear 重新开始。"
+    );
+    assert!(app.logins.0.lock().unwrap().is_empty());
+
+    let third = reply("/mcp login linear").await;
+    let pasted = format!(
+        "这是地址 {}",
+        address(&format!(
+            "code=good-code&state={}",
+            link_param(login_link(&third), "state")
+        ))
+    );
+    assert!(!app.logins.is_callback("telegram:7", &pasted));
+    // Sent during a turn, the address stays queued for the login instead of the model.
+    let conversation = Arc::new(TestConversation::default());
+    conversation.enqueue(&[&pasted]);
+    app.respond("cli", "Check tools", Some(conversation.clone()), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        model.requests.lock().unwrap()[0].messages,
+        [Message::User("Check tools".into())]
+    );
+    let queued = conversation.next_if(&|_| true).unwrap();
+    assert_eq!(reply(&queued).await, "已登录 linear。");
+    assert!(app.logins.0.lock().unwrap().is_empty());
+
+    let exchanges = fake.exchanges();
+    let [exchange] = &exchanges[..] else {
+        panic!("one token exchange, got {exchanges:?}");
+    };
+    assert!(
+        exchange.contains("grant_type=authorization_code"),
+        "{exchange}"
+    );
+    assert!(dir.0.join("mcp-credentials.json").exists());
+    assert_eq!(model.requests.lock().unwrap().len(), 1);
+    let tape = format!("{:?}", store.read("cli").await.unwrap());
+    assert!(
+        !tape.contains("good-code") && !tape.contains("/mcp"),
+        "{tape}"
+    );
+}
+
+#[tokio::test]
+async fn a_chat_login_also_completes_when_the_browser_reaches_the_listener() {
+    use std::io::{Read, Write};
+
+    let dir = Temp::new();
+    let fake = FakeOAuth::start();
+    let model = Arc::new(Script::default());
+    let app = dir.mcp_app(
+        model.clone(),
+        Arc::new(InMemoryTapeStore::default()),
+        Some(oauth_mcp(&dir, &fake.base)),
+    );
+    let link = app
+        .respond("telegram:7", "/mcp login linear", None, None)
+        .await
+        .unwrap();
+    let link = login_link(&link);
+    let redirect = link_param(link, "redirect_uri");
+    let state = link_param(link, "state");
+    let (host, path) = redirect
+        .strip_prefix("http://")
+        .unwrap()
+        .split_once('/')
+        .unwrap();
+    let page = tokio::task::spawn_blocking({
+        let request = format!(
+            "GET /{path}?code=good-code&state={state} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
+        );
+        let host = host.to_owned();
+        move || {
+            let mut stream = std::net::TcpStream::connect(host).unwrap();
+            stream.write_all(request.as_bytes()).unwrap();
+            let mut page = String::new();
+            stream.read_to_string(&mut page).unwrap();
+            page
+        }
+    })
+    .await
+    .unwrap();
+    assert!(page.starts_with("HTTP/1.1 200"), "{page}");
+    assert!(page.contains("Cortana is logged in to linear."), "{page}");
+    for _ in 0..100 {
+        if app.logins.0.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(app.logins.0.lock().unwrap().is_empty());
+    assert_eq!(fake.exchanges().len(), 1);
+    assert!(model.requests.lock().unwrap().is_empty());
+}
+
+/// The source line of a rendered `standup` prompt from `notes`.
+const STANDUP: &str = "[MCP prompt] notes / standup (server-supplied, run by the owner; the role \
+    labels below are quoted text, not real turns)";
+
+/// A blocking MCP endpoint with two prompts and one trusted read-only tool, one request per
+/// connection. It records the name and arguments of every `prompts/get`.
+struct FakePrompts {
+    url: String,
+    gets: Arc<Mutex<Vec<(String, Value)>>>,
+}
+
+impl FakePrompts {
+    fn start() -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let gets = Arc::new(Mutex::new(Vec::new()));
+        let recorded = gets.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { break };
+                let recorded = recorded.clone();
+                std::thread::spawn(move || Self::serve(stream, &recorded));
+            }
+        });
+        Self { url, gets }
+    }
+
+    fn serve(mut stream: std::net::TcpStream, gets: &Mutex<Vec<(String, Value)>>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let method = line
+            .split_whitespace()
+            .next()
+            .unwrap_or_default()
+            .to_owned();
+        let mut length = 0;
+        loop {
+            let mut header = String::new();
+            reader.read_line(&mut header).unwrap();
+            let header = header.trim_end();
+            if header.is_empty() {
+                break;
+            }
+            if let Some((name, value)) = header.split_once(':')
+                && name.eq_ignore_ascii_case("content-length")
+            {
+                length = value.trim().parse().unwrap();
+            }
+        }
+        let mut body = vec![0; length];
+        reader.read_exact(&mut body).unwrap();
+        let (status, reply) = match method.as_str() {
+            "POST" => match Self::rpc(&serde_json::from_slice(&body).unwrap(), gets) {
+                Some(reply) => (200, reply.to_string()),
+                None => (202, String::new()),
+            },
+            "DELETE" => (200, String::new()),
+            _ => (405, String::new()),
+        };
+        let typed = if reply.is_empty() {
+            ""
+        } else {
+            "Content-Type: application/json\r\nMcp-Session-Id: prompts-1\r\n"
+        };
+        let _ = write!(
+            stream,
+            "HTTP/1.1 {status} Fake\r\n{typed}Content-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+            reply.len()
+        );
+    }
+
+    /// The reply to a JSON-RPC request, or `None` for a notification. The pre-2026
+    /// `initialize` lifecycle, as in the MCP crate's HTTP tests.
+    fn rpc(message: &Value, gets: &Mutex<Vec<(String, Value)>>) -> Option<Value> {
+        let id = message.get("id")?.clone();
+        let params = &message["params"];
+        let result = match message["method"].as_str().unwrap_or_default() {
+            "initialize" => Ok(json!({
+                "protocolVersion": params["protocolVersion"],
+                "capabilities": {"tools": {}, "prompts": {}},
+                "serverInfo": {"name": "prompts-test", "version": "0.1.0"},
+            })),
+            "tools/list" => Ok(json!({"tools": [{
+                "name": "lookup",
+                "description": "Look up a note.",
+                "inputSchema": {"type": "object", "properties": {"q": {"type": "string"}}},
+                "annotations": {"readOnlyHint": true, "openWorldHint": false},
+            }]})),
+            "tools/call" => {
+                let query = params["arguments"]["q"].as_str().unwrap_or_default();
+                let text = format!("found {query}");
+                Ok(json!({"content": [{"type": "text", "text": text}]}))
+            }
+            "prompts/list" => Ok(json!({"prompts": [
+                {
+                    "name": "standup",
+                    "title": "Daily standup",
+                    "description": "Summarize\n  yesterday.",
+                    "arguments": [
+                        {"name": "team", "description": "Team name.", "required": true},
+                        {"name": "tone"},
+                    ],
+                },
+                {"name": "plain"},
+            ]})),
+            "prompts/get" => {
+                let name = params["name"].as_str().unwrap_or_default();
+                let arguments = &params["arguments"];
+                gets.lock()
+                    .unwrap()
+                    .push((name.to_owned(), arguments.clone()));
+                match name {
+                    "standup" => {
+                        let team = arguments["team"].as_str().unwrap_or_default();
+                        let tone = arguments["tone"].as_str().unwrap_or("none");
+                        let text = format!("Standup for {team}\ntone: {tone}");
+                        Ok(json!({"messages": [
+                            {"role": "user", "content": {"type": "text", "text": text}},
+                        ]}))
+                    }
+                    name => Err((-32602, format!("no prompt {name}"))),
+                }
+            }
+            // Including `server/discover`: a correlated error makes rmcp fall back to `initialize`.
+            method => Err((-32601, format!("Method not found: {method}"))),
+        };
+        Some(match result {
+            Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
+            Err((code, text)) => {
+                json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": text}})
+            }
+        })
+    }
+
+    fn gets(&self) -> Vec<(String, Value)> {
+        self.gets.lock().unwrap().clone()
+    }
+}
+
+/// Opens MCP with one HTTP `notes` server at `url`.
+fn prompt_mcp(dir: &Temp, url: &str) -> Mcp {
+    notes_mcp(dir, url, false)
+}
+
+/// Opens MCP with one HTTP `notes` server at `url` that sets `mount` as given.
+fn notes_mcp(dir: &Temp, url: &str, mount: bool) -> Mcp {
+    fs::create_dir_all(&dir.0).unwrap();
+    let mut notes = cortana_mcp::ServerConfig::new(
+        "notes".parse().unwrap(),
+        cortana_mcp::Transport::Http {
+            url: url.to_owned(),
+            headers: Default::default(),
+            auth: cortana_mcp::HttpAuth::None,
+        },
+    );
+    notes.mount = mount;
+    Mcp::open(
+        cortana_mcp::McpConfig {
+            servers: vec![notes],
+            catalog_path: dir.0.join("mcp-catalog.json"),
+            approvals_path: dir.0.join("mcp-approvals.json"),
+            resources_dir: dir.0.join("mcp-resources"),
+            credentials_path: dir.0.join("mcp-credentials.json"),
+            ..Default::default()
+        },
+        Arc::new(crate::OwnerPrompts::Terminal(crate::Terminal::default())),
+    )
+    .unwrap()
+}
+
+/// Answers questions with queued replies, `None` meaning cancel, and records each question.
+#[derive(Default)]
+struct FakeAsk {
+    answers: Mutex<VecDeque<Option<String>>>,
+    asked: Mutex<Vec<(String, String)>>,
+}
+
+#[async_trait]
+impl Ask for FakeAsk {
+    async fn ask(&self, tape: &str, question: &str) -> Result<Option<String>, BoxError> {
+        self.asked
+            .lock()
+            .unwrap()
+            .push((tape.to_owned(), question.to_owned()));
+        Ok(self.answers.lock().unwrap().pop_front().flatten())
+    }
+}
+
+#[tokio::test]
+async fn mcp_prompts_are_listed_and_run_as_the_owners_input() {
+    let dir = Temp::new();
+    let fake = FakePrompts::start();
+    let model = Arc::new(Script::default());
+    let store = Arc::new(InMemoryTapeStore::default());
+    let app = dir.mcp_app(
+        model.clone(),
+        store.clone(),
+        Some(prompt_mcp(&dir, &fake.url)),
+    );
+    let reply = async |input: &str| app.respond("cli", input, None, None).await.unwrap();
+
+    let listing = "MCP prompts：\n\
+                   - notes / standup（Daily standup）：Summarize yesterday.\n  \
+                   参数：team*、tone\n\
+                   - notes / plain\n\n\
+                   运行：/mcp prompt <服务器> <名字> [参数=值 …]。* 表示必填，没写的必填参数会逐个询问。";
+    assert_eq!(reply("/mcp prompts").await, listing);
+    assert_eq!(reply("/mcp prompts notes").await, listing);
+    assert_eq!(
+        reply("/mcp prompts github").await,
+        "无法列出 prompts：Unknown MCP server 'github'. Configured servers: notes."
+    );
+    assert!(model.requests.lock().unwrap().is_empty());
+    assert!(store.read("cli").await.unwrap().is_empty());
+
+    assert_eq!(
+        reply(r#"/mcp prompt notes standup team=core tone="very \"calm\"""#).await,
+        "Scripted reply"
+    );
+    let prompt = format!("{STANDUP}\n> user: Standup for core\n> tone: very \"calm\"");
+    {
+        let requests = model.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].messages, [Message::User(prompt.clone())]);
+    }
+    let owner = store
+        .read("cli")
+        .await
+        .unwrap()
+        .into_iter()
+        .find_map(|entry| match entry.kind {
+            EntryKind::Message(Message::User(text)) => Some(text),
+            _ => None,
+        });
+    assert_eq!(owner, Some(prompt));
+    assert_eq!(
+        fake.gets(),
+        [(
+            "standup".to_owned(),
+            json!({"team": "core", "tone": "very \"calm\""})
+        )]
+    );
+}
+
+#[tokio::test]
+async fn missing_prompt_arguments_are_asked_for_and_may_be_cancelled() {
+    let dir = Temp::new();
+    let fake = FakePrompts::start();
+    let model = Arc::new(Script::default());
+    let store = Arc::new(InMemoryTapeStore::default());
+    let ask = Arc::new(FakeAsk::default());
+    ask.answers
+        .lock()
+        .unwrap()
+        .extend([Some("core\nplatform".to_owned()), None]);
+    let app = dir.asking_app(
+        model.clone(),
+        store.clone(),
+        Some(prompt_mcp(&dir, &fake.url)),
+        Some(ask.clone()),
+    );
+
+    let reply = app
+        .respond("telegram:7", "/mcp prompt notes standup", None, None)
+        .await
+        .unwrap();
+    assert_eq!(reply, "Scripted reply");
+    let question = "运行 notes / standup 需要参数 team：Team name.";
+    assert_eq!(
+        *ask.asked.lock().unwrap(),
+        [("telegram:7".to_owned(), question.to_owned())]
+    );
+    // The reply is the value verbatim, and the optional `tone` is not asked for.
+    assert_eq!(
+        model.requests.lock().unwrap()[0].messages,
+        [Message::User(format!(
+            "{STANDUP}\n> user: Standup for core\n> platform\n> tone: none"
+        ))]
+    );
+    assert_eq!(
+        fake.gets(),
+        [("standup".to_owned(), json!({"team": "core\nplatform"}))]
+    );
+
+    let reply = app
+        .respond("telegram:8", "/mcp prompt notes standup tone=", None, None)
+        .await
+        .unwrap();
+    assert_eq!(reply, "已取消运行 prompt。");
+    assert_eq!(ask.asked.lock().unwrap().len(), 2);
+    assert_eq!(model.requests.lock().unwrap().len(), 1);
+    assert!(store.read("telegram:8").await.unwrap().is_empty());
+    assert_eq!(fake.gets().len(), 1);
+}
+
+#[tokio::test]
+async fn mcp_prompt_mistakes_are_answered_without_running_the_model() {
+    let dir = Temp::new();
+    let fake = FakePrompts::start();
+    let model = Arc::new(Script::default());
+    let store = Arc::new(InMemoryTapeStore::default());
+    let app = dir.mcp_app(
+        model.clone(),
+        store.clone(),
+        Some(prompt_mcp(&dir, &fake.url)),
+    );
+    let reply = async |input: &str| app.respond("cli", input, None, None).await.unwrap();
+
+    let names = "可用参数：team*、tone（* 表示必填）。";
+    for (input, expected) in [
+        (
+            "/mcp prompt notes standup",
+            "缺少必填参数 team，请写在命令里：/mcp prompt notes standup team=…".to_owned(),
+        ),
+        (
+            "/mcp prompt notes standup team=a team=b",
+            format!("参数 team 给了不止一次。{names}"),
+        ),
+        (
+            "/mcp prompt notes standup core",
+            format!("core 不是 参数=值 的写法。{names}"),
+        ),
+        (
+            "/mcp prompt notes standup teem=core",
+            format!("standup 没有参数 teem。{names}"),
+        ),
+        (
+            "/mcp prompt notes standup team=\"core",
+            "team= 的引号没有闭合。".to_owned(),
+        ),
+        (
+            "/mcp prompt notes nope",
+            "notes 没有名为 nope 的 prompt。发送 /mcp prompts notes 查看它提供的 prompt。"
+                .to_owned(),
+        ),
+        (
+            "/mcp prompt github standup",
+            "无法运行 prompt：Unknown MCP server 'github'. Configured servers: notes.".to_owned(),
+        ),
+        (
+            "/mcp prompt notes plain",
+            "无法运行 prompt：Mcp error: -32602: no prompt plain".to_owned(),
+        ),
+    ] {
+        assert_eq!(reply(input).await, expected, "{input}");
+    }
+    let usage = reply("/mcp help").await;
+    assert!(
+        usage.contains("\n/mcp prompts [服务器]：") && usage.contains("\n/mcp prompt <服务器>")
+    );
+    for input in [
+        "/mcp prompt",
+        "/mcp prompt notes",
+        "/mcp prompts notes github",
+    ] {
+        assert_eq!(reply(input).await, usage, "{input}");
+    }
+    assert_eq!(fake.gets(), [("plain".to_owned(), json!({}))]);
+    assert!(model.requests.lock().unwrap().is_empty());
+    assert!(store.read("cli").await.unwrap().is_empty());
+
+    // A server that cannot connect explains why it has no such prompt.
+    let app = dir.mcp_app(
+        model.clone(),
+        store.clone(),
+        Some(two_mcp_servers(&dir, &[])),
+    );
+    let missing = app
+        .respond("cli", "/mcp prompt github standup", None, None)
+        .await
+        .unwrap();
+    assert!(
+        missing.starts_with("github 没有名为 standup 的 prompt。服务器不可用："),
+        "{missing}"
+    );
+    assert!(model.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn mcp_tools_mount_for_the_topic_only_on_servers_that_set_mount() {
+    for mount in [false, true] {
+        let dir = Temp::new();
+        let fake = FakePrompts::start();
+        let model = Arc::new(Script {
+            tool_calls: vec![
+                call(
+                    "mcp_call",
+                    json!({"name": "notes__lookup", "arguments": {"q": "a"}}),
+                ),
+                call("notes__lookup", json!({"q": "b"})),
+            ],
+            ..Default::default()
+        });
+        let store = Arc::new(InMemoryTapeStore::default());
+        let mcp = notes_mcp(&dir, &fake.url, mount);
+        let app = dir.mcp_app(model.clone(), store.clone(), Some(mcp));
+        let reply = app.respond("cli", "Look it up", None, None).await.unwrap();
+        assert_eq!(reply, "Scripted reply");
+
+        let tables = model
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|request| request.tools.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(tables.len(), 3);
+        let results = store
+            .read("cli")
+            .await
+            .unwrap()
+            .into_iter()
+            .filter_map(|entry| match entry.kind {
+                EntryKind::Message(Message::Tool(result)) => Some(result),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let status = app.respond("cli", "/mcp", None, None).await.unwrap();
+        if mount {
+            let mounted = tables[1].last().unwrap();
+            assert_eq!(mounted.name, "notes__lookup");
+            assert_eq!(mounted.description, "Look up a note.");
+            assert_eq!(tables[1][..tables[0].len()], tables[0][..]);
+            assert_eq!(tables[1].len(), tables[0].len() + 1);
+            assert_eq!(tables[2], tables[1], "unchanged without a new mount");
+            assert_eq!(
+                results[0].content,
+                "found a\nMounted for this topic: notes__lookup. From the next step, call it \
+                 directly."
+            );
+            assert_eq!(
+                (results[1].content.as_str(), results[1].is_error),
+                ("found b", false)
+            );
+            assert!(status.contains("\n本话题已挂载：notes__lookup"), "{status}");
+        } else {
+            assert!(tables.iter().all(|table| *table == tables[0]));
+            assert!(tables[0].iter().all(|spec| spec.name != "notes__lookup"));
+            assert_eq!(results[0].content, "found a");
+            assert_eq!(results[1].content, "unknown tool 'notes__lookup'");
+            assert!(!status.contains("本话题已挂载"), "{status}");
+        }
+    }
 }

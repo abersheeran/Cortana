@@ -1,0 +1,22 @@
+[package]
+name = "cortana-mcp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Owner-configured MCP servers behind on-demand meta-tools"
+readme = "README.md"
+
+[dependencies]
+async-trait.workspace = true
+base64.workspace = true
+cortana-core.workspace = true
+reqwest.workspace = true
+rmcp.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }

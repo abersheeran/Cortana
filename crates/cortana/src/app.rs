@@ -11,14 +11,24 @@ use cortana_core::{
     Tool, ToolCall, ToolDecision, tool,
 };
 use cortana_live::{Live, LiveConfig, Sleeper, origin};
+use cortana_mcp::{Authorization, Mcp, PromptInfo};
 use cortana_memory::{DreamReport, Memory};
 use cortana_topic::Topic;
 use serde_json::{Value, json};
+use tokio::{task::AbortHandle, time};
+
+use crate::{
+    mcp_prompts::{clip, one_line},
+    prompt_args,
+};
 
 pub(super) struct App {
     pub(super) agent: Arc<Agent>,
     pub(super) live: Live,
     conversations: Arc<Conversations>,
+    mcp: Option<Mcp>,
+    ask: Option<Arc<dyn Ask>>,
+    logins: Arc<Logins>,
 }
 
 pub(super) struct AppSettings {
@@ -26,6 +36,9 @@ pub(super) struct AppSettings {
     pub persona: String,
     pub live: LiveConfig,
     pub claude_code: Option<ClaudeCode>,
+    pub mcp: Option<Mcp>,
+    /// Asks the owner for the required arguments `/mcp prompt` leaves out.
+    pub ask: Option<Arc<dyn Ask>>,
 }
 
 /// Owner input and delivery for a conversation during a response.
@@ -36,6 +49,13 @@ pub(super) trait Conversation: Send + Sync {
 
     /// Send a message to the owner during the response.
     async fn send(&self, text: &str) -> Result<(), BoxError>;
+}
+
+/// A question to the owner of a conversation, answered with free text.
+#[async_trait]
+pub(super) trait Ask: Send + Sync {
+    /// The owner's reply in the conversation on `tape`, verbatim, or `None` when they cancel.
+    async fn ask(&self, tape: &str, question: &str) -> Result<Option<String>, BoxError>;
 }
 
 impl App {
@@ -59,13 +79,23 @@ impl App {
             summarizer: model.clone(),
             context_tokens: settings.context_tokens,
         };
-        let conversations = Arc::new(Conversations::default());
+        let logins = Arc::new(Logins::default());
+        let conversations = Arc::new(Conversations {
+            active: Mutex::default(),
+            logins: logins.clone(),
+        });
         let mut builder = Agent::builder(model)
             .store(store.clone())
             .system_prompt(settings.persona)
             .tool(memory.tool())
             .tool(memory.search_tool())
-            .tool(conversations.reply_tool())
+            .tool(conversations.reply_tool());
+        if let Some(mcp) = &settings.mcp {
+            // The catalog changes only with config and its cache, so it goes ahead of the
+            // memory index and the clock to stay in the cached prompt prefix.
+            builder = builder.hook(mcp.hook()).tool_source(mcp.tool_source());
+        }
+        builder = builder
             .hook(Arc::new(ConversationTopic(topic)))
             .hook(memory.hook())
             .hook(live.hook())
@@ -78,6 +108,7 @@ impl App {
             .into_iter()
             .chain(live.tools())
             .chain(settings.claude_code.iter().flat_map(ClaudeCode::tools))
+            .chain(settings.mcp.iter().flat_map(Mcp::tools))
         {
             builder = builder.tool(tool);
         }
@@ -85,6 +116,9 @@ impl App {
             agent: Arc::new(builder.build()),
             live,
             conversations,
+            mcp: settings.mcp,
+            ask: settings.ask,
+            logins,
         })
     }
 
@@ -96,9 +130,25 @@ impl App {
         conversation: Option<Arc<dyn Conversation>>,
         on_event: Option<&mut (dyn FnMut(RunEvent) + Send)>,
     ) -> Result<String, BoxError> {
-        if command(input) == Some(ChatCommand::Dream) {
-            return self.live.sleep().await;
+        // The address from an OAuth login carries an authorization code, so it never
+        // reaches the model.
+        if let Some(reply) = self.logins.finish(tape, input).await {
+            return Ok(reply);
         }
+        let prompt;
+        let input = match command(input) {
+            Some(ChatCommand::Dream) => return self.live.sleep().await,
+            // MCP commands never reach the model and do not count as activity, except that a
+            // prompt from `/mcp prompt` runs as the owner's input.
+            Some(ChatCommand::Mcp) => match self.mcp_command(tape, input).await {
+                McpReply::Text(text) => return Ok(text),
+                McpReply::Run(text) => {
+                    prompt = text;
+                    &prompt
+                }
+            },
+            _ => input,
+        };
         let _turn = self.live.turn(tape).await;
         let _conversation =
             conversation.map(|conversation| self.conversations.register(tape, conversation));
@@ -115,6 +165,89 @@ impl App {
             )
             .await?;
         Ok(result.text)
+    }
+
+    /// Answers `/mcp`, `/mcp login <server>`, `/mcp revoke <key>`, `/mcp revoke --all`, and
+    /// `/mcp prompts [server]`, and renders `/mcp prompt <server> <name> [key=value …]` for a
+    /// run; anything else gets usage.
+    async fn mcp_command(&self, tape: &str, input: &str) -> McpReply {
+        let Some(mcp) = &self.mcp else {
+            return McpReply::Text(MCP_UNCONFIGURED.into());
+        };
+        let key = match input.split_whitespace().skip(1).collect::<Vec<_>>()[..] {
+            [] => {
+                let mut status = mcp.status();
+                status.mounted = mcp.mounted(&self.agent.tape(tape)).await;
+                return McpReply::Text(status.render());
+            }
+            ["login", server] => return McpReply::Text(self.logins.start(mcp, tape, server).await),
+            ["revoke", "--all"] => None,
+            ["revoke", key] => Some(key),
+            ["prompts"] => return McpReply::Text(list_prompts(mcp, None).await),
+            ["prompts", server] => return McpReply::Text(list_prompts(mcp, Some(server)).await),
+            ["prompt", server, name, ..] => {
+                let words = skip_words(input, 4);
+                return match self.prompt(mcp, tape, server, name, words).await {
+                    Ok(text) => McpReply::Run(text),
+                    Err(text) => McpReply::Text(text),
+                };
+            }
+            _ => return McpReply::Text(MCP_USAGE.into()),
+        };
+        McpReply::Text(match mcp.revoke(key).await {
+            Ok(removed) if removed.is_empty() => match key {
+                Some(key) => format!("没有找到 {key} 的始终允许记录。"),
+                None => "没有始终允许记录。".into(),
+            },
+            Ok(removed) => format!("已撤销始终允许：\n- {}", removed.join("\n- ")),
+            Err(error) => format!("撤销失败：{error}"),
+        })
+    }
+
+    /// Renders the prompt `name` of `server` with the inline arguments in `words`, asking
+    /// the owner for each required argument they leave out. The error is the reply.
+    async fn prompt(
+        &self,
+        mcp: &Mcp,
+        tape: &str,
+        server: &str,
+        name: &str,
+        words: &str,
+    ) -> Result<String, String> {
+        let words = prompt_args::parse(words)?;
+        let prompts = mcp
+            .prompts(Some(server))
+            .await
+            .map_err(|error| format!("无法运行 prompt：{error}"))?;
+        let Some(prompt) = prompts.into_iter().find(|prompt| prompt.name == name) else {
+            return Err(missing_prompt(mcp, server, name));
+        };
+        let mut arguments = prompt_args::check(words, &prompt)?;
+        for arg in &prompt.arguments {
+            if !arg.required || arguments.contains_key(&arg.name) {
+                continue;
+            }
+            let Some(ask) = &self.ask else {
+                return Err(format!(
+                    "缺少必填参数 {}，请写在命令里：/mcp prompt {server} {name} {}=…",
+                    arg.name, arg.name
+                ));
+            };
+            let mut question = format!("运行 {server} / {name} 需要参数 {}", arg.name);
+            if let Some(description) = arg.description.as_deref().map(one_line)
+                && !description.is_empty()
+            {
+                question.push_str(&format!("：{}", clip(&description, 500)));
+            }
+            match ask.ask(tape, &question).await {
+                Ok(Some(value)) => arguments.insert(arg.name.clone(), value),
+                Ok(None) => return Err("已取消运行 prompt。".into()),
+                Err(error) => return Err(format!("无法询问参数 {}：{error}", arg.name)),
+            };
+        }
+        mcp.render_prompt(server, name, arguments)
+            .await
+            .map_err(|error| format!("无法运行 prompt：{error}"))
     }
 
     async fn telegram_reply(
@@ -149,9 +282,92 @@ impl App {
     }
 }
 
+const MCP_UNCONFIGURED: &str = "MCP 未配置。在 ~/.cortana/config.toml 里添加 [mcp] 段。";
+const MCP_USAGE: &str = "用法：
+/mcp：查看 MCP 服务器和始终允许的工具
+/mcp login <服务器>：登录使用 OAuth 的 HTTP 服务器，例如 /mcp login linear
+/mcp revoke <名字>：撤销一条始终允许，例如 /mcp revoke github__create_issue
+/mcp revoke --all：撤销全部始终允许
+/mcp prompts [服务器]：列出 MCP 服务器提供的 prompt
+/mcp prompt <服务器> <名字> [参数=值 …]：运行一个 prompt，例如 /mcp prompt notes standup team=core";
+
+/// What an `/mcp` command answers.
+enum McpReply {
+    /// A reply to send as is.
+    Text(String),
+    /// A rendered prompt to run as the owner's input.
+    Run(String),
+}
+
+/// The `/mcp prompts` reply for `server`, or for every server.
+async fn list_prompts(mcp: &Mcp, server: Option<&str>) -> String {
+    let prompts = match mcp.prompts(server).await {
+        Ok(prompts) => prompts,
+        Err(error) => return format!("无法列出 prompts：{error}"),
+    };
+    if prompts.is_empty() {
+        return "没有可用的 MCP prompt。".into();
+    }
+    let mut text = String::from("MCP prompts：");
+    for prompt in &prompts {
+        text.push_str(&prompt_line(prompt));
+    }
+    text.push_str(
+        "\n\n运行：/mcp prompt <服务器> <名字> [参数=值 …]。* 表示必填，没写的必填参数会逐个询问。",
+    );
+    text
+}
+
+/// One prompt in the `/mcp prompts` list, with its arguments on a second line.
+fn prompt_line(prompt: &PromptInfo) -> String {
+    let mut line = format!("\n- {} / {}", prompt.server, prompt.name);
+    if let Some(title) = prompt.title.as_deref().map(one_line)
+        && !title.is_empty()
+        && title != prompt.name
+    {
+        line.push_str(&format!("（{}）", clip(&title, 100)));
+    }
+    if let Some(description) = prompt.description.as_deref().map(one_line)
+        && !description.is_empty()
+    {
+        line.push_str(&format!("：{}", clip(&description, 200)));
+    }
+    if !prompt.arguments.is_empty() {
+        line.push_str(&format!("\n  参数：{}", prompt_args::signature(prompt)));
+    }
+    line
+}
+
+/// Why `server` has no prompt `name`, with the server's failure when it could not connect.
+fn missing_prompt(mcp: &Mcp, server: &str, name: &str) -> String {
+    let mut text = format!("{server} 没有名为 {name} 的 prompt。");
+    let failure = mcp
+        .status()
+        .servers
+        .into_iter()
+        .find(|status| status.name == server)
+        .and_then(|status| status.last_error);
+    match failure {
+        Some(error) => text.push_str(&format!("服务器不可用：{error}")),
+        None => text.push_str(&format!("发送 /mcp prompts {server} 查看它提供的 prompt。")),
+    }
+    text
+}
+
+/// `text` after its first `count` whitespace-separated words.
+fn skip_words(text: &str, count: usize) -> &str {
+    let mut rest = text;
+    for _ in 0..count {
+        rest = rest.trim_start();
+        rest = &rest[rest.find(char::is_whitespace).unwrap_or(rest.len())..];
+    }
+    rest
+}
+
 #[derive(PartialEq, Eq)]
 enum ChatCommand {
     Dream,
+    Mcp,
     Start,
 }
 
@@ -160,14 +376,135 @@ fn command(text: &str) -> Option<ChatCommand> {
         Some(ChatCommand::Dream)
     } else if text.split_whitespace().next() == Some("/start") {
         Some(ChatCommand::Start)
+    } else if text.split_whitespace().next() == Some("/mcp") {
+        Some(ChatCommand::Mcp)
     } else {
         None
     }
 }
 
+/// OAuth logins started with `/mcp login`, at most one per conversation.
 #[derive(Default)]
+struct Logins(Mutex<HashMap<String, Arc<Login>>>);
+
+/// A login waiting for the owner to paste the address, or for the browser to reach the
+/// loopback listener when it runs on the same machine.
+struct Login {
+    authorization: Authorization,
+    listener: Mutex<Option<AbortHandle>>,
+}
+
+impl Login {
+    /// Stops listening for the browser, which frees the loopback port.
+    fn stop(&self) {
+        if let Some(listener) = self.listener.lock().unwrap().take() {
+            listener.abort();
+        }
+    }
+}
+
+impl Logins {
+    /// Starts a login to `server` in this conversation, replacing an earlier one, and
+    /// returns the link for the owner.
+    async fn start(self: &Arc<Self>, mcp: &Mcp, tape: &str, server: &str) -> String {
+        let authorization = match mcp.authorize(server).await {
+            Ok(authorization) => authorization,
+            Err(error) => return format!("无法开始登录：{error}"),
+        };
+        let mut text = format!(
+            "在浏览器中打开下面的链接登录 {}，10 分钟内有效：\n{}\n\n授权后浏览器会跳到一个新地址，页面打不开也没关系，把地址栏里的完整地址回复给我。",
+            authorization.server(),
+            authorization.url()
+        );
+        let listens = authorization.listens();
+        if listens {
+            text.push_str("浏览器和 Cortana 在同一台机器上时，授权后会自动完成。");
+        }
+        let login = Arc::new(Login {
+            authorization,
+            listener: Mutex::default(),
+        });
+        if listens {
+            let logins = Arc::downgrade(self);
+            let tape = tape.to_owned();
+            let serving = Arc::downgrade(&login);
+            let task = tokio::spawn(async move {
+                let Some(login) = serving.upgrade() else {
+                    return;
+                };
+                let deadline = login.authorization.expires_at();
+                let served = time::timeout_at(deadline, async {
+                    loop {
+                        match login.authorization.callback().await {
+                            Err(error) if error.can_retry() => continue,
+                            result => return result,
+                        }
+                    }
+                })
+                .await;
+                // An expired link stays so that a late paste still gets an answer.
+                if let (Ok(_), Some(logins)) = (served, logins.upgrade()) {
+                    logins.remove(&tape, &login);
+                }
+            });
+            *login.listener.lock().unwrap() = Some(task.abort_handle());
+        }
+        if let Some(earlier) = self.0.lock().unwrap().insert(tape.to_owned(), login) {
+            earlier.stop();
+        }
+        text
+    }
+
+    /// Whether `text` is the address of this conversation's login.
+    fn is_callback(&self, tape: &str, text: &str) -> bool {
+        self.0
+            .lock()
+            .unwrap()
+            .get(tape)
+            .is_some_and(|login| login.authorization.is_callback(text))
+    }
+
+    /// Completes this conversation's login when `text` is its address, and returns the reply.
+    async fn finish(&self, tape: &str, text: &str) -> Option<String> {
+        let login = self
+            .0
+            .lock()
+            .unwrap()
+            .get(tape)
+            .filter(|login| login.authorization.is_callback(text))
+            .cloned()?;
+        let server = login.authorization.server();
+        let reply = match login.authorization.complete(text).await {
+            Ok(()) => format!("已登录 {server}。"),
+            Err(error) if error.can_retry() => {
+                return Some(format!(
+                    "还没有登录 {server}：{error}。请回复授权后浏览器地址栏里的完整地址。"
+                ));
+            }
+            Err(error) => {
+                format!("登录 {server} 失败：{error}。发送 /mcp login {server} 重新开始。")
+            }
+        };
+        self.remove(tape, &login);
+        Some(reply)
+    }
+
+    /// Forgets `login` unless a newer login replaced it.
+    fn remove(&self, tape: &str, login: &Arc<Login>) {
+        let mut logins = self.0.lock().unwrap();
+        if logins
+            .get(tape)
+            .is_some_and(|current| Arc::ptr_eq(current, login))
+        {
+            logins.remove(tape);
+        }
+        login.stop();
+    }
+}
+
 struct Conversations {
     active: Mutex<HashMap<String, Arc<dyn Conversation>>>,
+    logins: Arc<Logins>,
 }
 
 impl Conversations {
@@ -235,7 +572,10 @@ impl Hook for Conversations {
         let Some(conversation) = self.get(run.tape.name()) else {
             return Ok(());
         };
-        while let Some(text) = conversation.next_if(&|text| command(text).is_none()) {
+        let tape = run.tape.name();
+        while let Some(text) = conversation
+            .next_if(&|text| command(text).is_none() && !self.logins.is_callback(tape, text))
+        {
             run.tape
                 .append(
                     EntryKind::Message(Message::User(format!("{INTERJECTION_FRAME}{text}"))),

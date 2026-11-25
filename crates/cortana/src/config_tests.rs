@@ -455,6 +455,10 @@ fn cli_routes_chat_telegram_and_dream_with_or_without_config() {
         (&["chat"][..], Command::Chat),
         (&["telegram"], Command::Telegram),
         (&["dream"], Command::Dream),
+        (
+            &["mcp-login", "linear"],
+            Command::McpLogin("linear".to_owned()),
+        ),
     ] {
         assert_eq!(parse_command(args).unwrap(), (command, None));
     }
@@ -462,6 +466,10 @@ fn cli_routes_chat_telegram_and_dream_with_or_without_config() {
         (&["--config", "custom.toml", "chat"][..], Command::Chat),
         (&["--config", "custom.toml", "telegram"], Command::Telegram),
         (&["--config", "custom.toml", "dream"], Command::Dream),
+        (
+            &["--config", "custom.toml", "mcp-login", "linear"],
+            Command::McpLogin("linear".to_owned()),
+        ),
     ] {
         assert_eq!(
             parse_command(args).unwrap(),
@@ -479,13 +487,16 @@ fn cli_keeps_global_and_subcommand_help() {
         &["chat", "--help"],
         &["telegram", "-h"],
         &["dream", "--help"],
+        &["mcp-login", "--help"],
+        &["mcp-login", "linear", "-h"],
         &["--config", "missing.toml", "--help"],
         &["--config", "missing.toml", "chat", "-h"],
     ] {
         let (command, _) = parse_command(args).unwrap();
         assert!(
             matches!(command, Command::Help(text) if text.contains("[--config PATH]")
-            && text.contains("$HOME/.cortana/config.toml") && !text.contains("--tape")
+            && text.contains("$HOME/.cortana/config.toml") && text.contains("mcp-login SERVER")
+            && !text.contains("--tape")
             && !text.contains("cortana:"))
         );
     }
@@ -507,6 +518,10 @@ fn cli_rejects_missing_config_path_and_invalid_arguments() {
         &["chat", "--tape", "  "][..],
         &["chat", "--tape"],
         &["telegram", "unexpected"],
+        &["mcp-login"],
+        &["mcp-login", " "],
+        &["mcp-login", "--all"],
+        &["mcp-login", "a", "b"],
         &["--config", "custom.toml"],
         &["chat", "--config", "custom.toml"],
     ] {
@@ -522,4 +537,468 @@ fn cli_rejects_removed_tape_argument() {
             .to_string(),
         "Invalid command or arguments. Run cortana --help for usage."
     );
+}
+
+fn parse_mcp(text: &str) -> Result<Config, BoxError> {
+    let lookup = |name: &str| match name {
+        "GITHUB_TOKEN" => Some("ghp-secret-value".to_owned()),
+        "HASS_TOKEN" => Some("hass-secret-value".to_owned()),
+        "HOME" => Some("/home/owner".to_owned()),
+        _ => None,
+    };
+    Config::parse_with(
+        &format!("{MINIMAL}{text}"),
+        Path::new(CONFIG_DIR),
+        false,
+        &lookup,
+    )
+}
+
+fn mcp_error(text: &str) -> String {
+    parse_mcp(text)
+        .err()
+        .expect("invalid MCP config should be rejected")
+        .to_string()
+}
+
+fn stdio(server: &ServerConfig) -> (&Path, &[String], &BTreeMap<String, String>, Option<&Path>) {
+    let Transport::Stdio {
+        command,
+        args,
+        env,
+        cwd,
+    } = &server.transport
+    else {
+        panic!("{} is not a stdio server", server.name);
+    };
+    (command, args, env, cwd.as_deref())
+}
+
+#[test]
+fn mcp_is_off_without_its_table() {
+    assert!(parse(MINIMAL, false).unwrap().mcp.is_none());
+}
+
+#[test]
+fn full_mcp_config_maps_every_field() {
+    let config = parse_mcp(
+        r#"
+[mcp]
+call_timeout_seconds = 120
+idle_minutes = 5
+max_result_chars = 9000
+max_mounted = 4
+
+[mcp.servers.github]
+type = "stdio"
+command = "/opt/homebrew/bin/github-mcp-server"
+args = ["stdio", "--home=${HOME}"]
+env = { GITHUB_PERSONAL_ACCESS_TOKEN = "${GITHUB_TOKEN}", LITERAL = "$$5" }
+cwd = "${HOME}/work"
+description = "主人的 GitHub 仓库"
+include = ["*issue*"]
+exclude = ["delete_*"]
+max_tools = 60
+approval = "allow"
+trust_read_only = false
+allow = ["add_issue_comment"]
+ask = ["create_*"]
+resources = false
+prompts = false
+mount = true
+always_load = ["list_*", "get_me"]
+startup_timeout_seconds = 45
+call_timeout_seconds = 600
+idle_minutes = 0
+enabled = true
+"#,
+    )
+    .unwrap();
+    let mcp = config.mcp.unwrap();
+    let data_dir = Path::new(CONFIG_DIR);
+    assert_eq!(mcp.catalog_path, data_dir.join("mcp-catalog.json"));
+    assert_eq!(mcp.approvals_path, data_dir.join("mcp-approvals.json"));
+    assert_eq!(mcp.resources_dir, data_dir.join("mcp-resources"));
+    assert_eq!(mcp.credentials_path, data_dir.join("mcp-credentials.json"));
+    assert_eq!((mcp.max_result_chars, mcp.max_mounted), (9000, 4));
+    let [server] = &mcp.servers[..] else {
+        panic!("expected one server: {:?}", mcp.servers);
+    };
+    assert_eq!(server.name.as_ref(), "github");
+    let (command, args, env, cwd) = stdio(server);
+    assert_eq!(command, Path::new("/opt/homebrew/bin/github-mcp-server"));
+    assert_eq!(args, ["stdio", "--home=/home/owner"]);
+    assert_eq!(
+        env,
+        &BTreeMap::from([
+            (
+                "GITHUB_PERSONAL_ACCESS_TOKEN".to_owned(),
+                "ghp-secret-value".to_owned()
+            ),
+            ("LITERAL".to_owned(), "$5".to_owned()),
+        ])
+    );
+    assert_eq!(cwd, Some(Path::new("/home/owner/work")));
+    assert_eq!(server.description.as_deref(), Some("主人的 GitHub 仓库"));
+    assert_eq!(
+        server.filter,
+        ToolFilter {
+            include: vec!["*issue*".into()],
+            exclude: vec!["delete_*".into()],
+            max_tools: 60,
+        }
+    );
+    assert_eq!(
+        server.policy,
+        ServerPolicy {
+            approval: ApprovalDefault::Allow,
+            trust_read_only: false,
+            allow: vec!["add_issue_comment".into()],
+            ask: vec!["create_*".into()],
+        }
+    );
+    assert_eq!(
+        (server.resources, server.prompts, server.mount),
+        (false, false, true)
+    );
+    assert_eq!(server.always_load, ["list_*", "get_me"]);
+    assert_eq!(server.startup_timeout, Duration::from_secs(45));
+    assert_eq!(server.call_timeout, Duration::from_secs(600));
+    assert_eq!(server.idle_timeout, None);
+    // Secrets never show in debug output.
+    assert!(!format!("{server:?}").contains("ghp-secret-value"));
+}
+
+#[test]
+fn mcp_defaults_apply_to_the_table_and_each_server() {
+    let config = parse_mcp("[mcp]\n[mcp.servers.notes]\ncommand = 'notes-mcp'\n").unwrap();
+    let mcp = config.mcp.unwrap();
+    let defaults = McpConfig::default();
+    assert_eq!(mcp.max_result_chars, defaults.max_result_chars);
+    assert_eq!(mcp.max_mounted, defaults.max_mounted);
+    let expected = ServerConfig::new(
+        "notes".parse().unwrap(),
+        Transport::Stdio {
+            command: "notes-mcp".into(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            cwd: None,
+        },
+    );
+    assert_eq!(mcp.servers, [expected]);
+    assert_eq!(mcp.servers[0].call_timeout, Duration::from_secs(300));
+    assert_eq!(
+        mcp.servers[0].idle_timeout,
+        Some(Duration::from_secs(10 * 60))
+    );
+    assert_eq!(mcp.servers[0].startup_timeout, Duration::from_secs(30));
+    assert_eq!(mcp.servers[0].policy.approval, ApprovalDefault::Ask);
+
+    let empty = parse_mcp("[mcp]\n").unwrap().mcp.unwrap();
+    assert!(empty.servers.is_empty());
+    assert_eq!(
+        empty.catalog_path,
+        Path::new(CONFIG_DIR).join("mcp-catalog.json")
+    );
+}
+
+#[test]
+fn mcp_servers_inherit_global_limits_unless_they_override_them() {
+    let config = parse_mcp(
+        "
+[mcp]
+call_timeout_seconds = 60
+idle_minutes = 0
+
+[mcp.servers.a]
+command = 'a'
+
+[mcp.servers.b]
+command = 'b'
+call_timeout_seconds = 5
+idle_minutes = 2
+",
+    )
+    .unwrap();
+    let servers = config.mcp.unwrap().servers;
+    let limits = servers
+        .iter()
+        .map(|server| {
+            (
+                server.name.as_ref(),
+                server.call_timeout,
+                server.idle_timeout,
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        limits,
+        [
+            ("a", Duration::from_secs(60), None),
+            ("b", Duration::from_secs(5), Some(Duration::from_secs(120))),
+        ]
+    );
+}
+
+#[test]
+fn disabled_mcp_servers_are_dropped_without_expanding_variables() {
+    let config = parse_mcp(
+        r#"
+[mcp.servers.linear]
+enabled = false
+type = "http"
+url = "${LINEAR_URL}"
+auth = "oauth"
+description = "工作任务和项目"
+
+[mcp.servers.notes]
+enabled = false
+command = "${NOTES_COMMAND}"
+
+[mcp.servers.github]
+command = "github-mcp-server"
+"#,
+    )
+    .unwrap();
+    let names = config
+        .mcp
+        .unwrap()
+        .servers
+        .iter()
+        .map(|server| server.name.to_string())
+        .collect::<Vec<_>>();
+    assert_eq!(names, ["github"]);
+
+    assert_eq!(
+        mcp_error("[mcp.servers.notes]\ncommand = '${NOTES_COMMAND}'\n"),
+        "MCP server 'notes': command: variable NOTES_COMMAND is not set"
+    );
+    // A disabled server still has to have a valid TOML shape.
+    let error = mcp_error("[mcp.servers.notes]\nenabled = false\ncolor = 'blue'\n");
+    assert!(error.contains("unknown field `color`"), "{error}");
+}
+
+#[test]
+fn mcp_expansion_errors_name_the_server_and_field_but_no_values() {
+    for (setting, field) in [
+        ("command = '${MISSING}'", "command"),
+        ("command = 'x'\nargs = ['ok', '${MISSING}']", "args[1]"),
+        (
+            "command = 'x'\nenv = { GITHUB_TOKEN = '${MISSING}' }",
+            "env.GITHUB_TOKEN",
+        ),
+        ("command = 'x'\ncwd = '${MISSING}'", "cwd"),
+    ] {
+        assert_eq!(
+            mcp_error(&format!("[mcp.servers.github]\n{setting}\n")),
+            format!("MCP server 'github': {field}: variable MISSING is not set")
+        );
+    }
+    let error = mcp_error(
+        "[mcp.servers.github]\ncommand = 'x'\nenv = { A = '${GITHUB_TOKEN}', B = '${oops' }\n",
+    );
+    assert_eq!(
+        error,
+        "MCP server 'github': env.B: unterminated ${ at character 1"
+    );
+    assert!(!error.contains("ghp-secret-value"));
+}
+
+#[test]
+fn mcp_supports_stdio_and_http_transports_only() {
+    let sse = mcp_error("[mcp.servers.home]\ntype = 'sse'\nurl = 'http://localhost/sse'\n");
+    assert!(
+        sse.starts_with("MCP server 'home' uses the sse transport") && sse.contains("mcp-remote"),
+        "{sse}"
+    );
+    assert_eq!(
+        mcp_error("[mcp.servers.home]\ntype = 'ws'\nurl = 'ws://localhost'\n"),
+        "MCP server 'home' uses the ws transport, which is not supported. Use stdio or http."
+    );
+    assert_eq!(
+        mcp_error("[mcp.servers.home]\nurl = 'http://localhost/mcp'\n"),
+        "MCP server 'home' sets url without type. type is required when url is set."
+    );
+}
+
+fn http(server: &ServerConfig) -> (&str, &BTreeMap<String, String>, &HttpAuth) {
+    let Transport::Http { url, headers, auth } = &server.transport else {
+        panic!("{} is not an http server", server.name);
+    };
+    (url, headers, auth)
+}
+
+#[test]
+fn http_servers_expand_their_url_headers_and_redirect() {
+    let config = parse_mcp(
+        r#"
+[mcp.servers.home]
+type = "http"
+url = "${HASS_URL:-http://homeassistant.local:8123}/api/mcp"
+headers = { Authorization = "Bearer ${HASS_TOKEN}", X-Plain = "${HOME}" }
+
+[mcp.servers.linear]
+type = "streamable-http"
+url = "https://mcp.linear.app/mcp"
+auth = "oauth"
+
+[mcp.servers.work]
+type = "http"
+url = "https://mcp.example.com/mcp"
+auth = "oauth"
+client_id = "${not-expanded}"
+redirect_uri = "${HOME}/callback"
+"#,
+    )
+    .unwrap();
+    let servers = config.mcp.unwrap().servers;
+    let (url, headers, auth) = http(&servers[0]);
+    assert_eq!(url, "http://homeassistant.local:8123/api/mcp");
+    assert_eq!(headers["Authorization"], "Bearer hass-secret-value");
+    assert_eq!(headers["X-Plain"], "/home/owner");
+    assert_eq!(auth, &HttpAuth::None);
+    assert_eq!(
+        http(&servers[1]),
+        (
+            "https://mcp.linear.app/mcp",
+            &BTreeMap::new(),
+            &HttpAuth::OAuth {
+                client_id: None,
+                redirect_uri: None,
+            }
+        )
+    );
+    assert_eq!(
+        http(&servers[2]).2,
+        &HttpAuth::OAuth {
+            client_id: Some("${not-expanded}".to_owned()),
+            redirect_uri: Some("/home/owner/callback".to_owned()),
+        }
+    );
+    let debug = format!("{:?}", servers[0].transport);
+    assert!(!debug.contains("hass-secret-value"), "{debug}");
+}
+
+#[test]
+fn http_server_errors_name_the_field_but_no_values() {
+    for (setting, expected) in [
+        ("", "url: must be set for the http transport"),
+        (
+            "url = '${EMPTY:-}'",
+            "url: must be set for the http transport",
+        ),
+        ("url = '${MISSING}'", "url: variable MISSING is not set"),
+        (
+            "url = 'http://x'\nheaders = { Authorization = 'Bearer ${MISSING}' }",
+            "headers.Authorization: variable MISSING is not set",
+        ),
+        (
+            "url = 'http://x'\nauth = 'bearer'",
+            "auth: must be \"oauth\" when set",
+        ),
+        (
+            "url = 'http://x'\nclient_id = 'id'",
+            "client_id: only applies with auth = \"oauth\"",
+        ),
+        (
+            "url = 'http://x'\nredirect_uri = 'http://127.0.0.1/cb'",
+            "redirect_uri: only applies with auth = \"oauth\"",
+        ),
+        (
+            "url = 'http://x'\nauth = 'oauth'\nclient_id = ' '",
+            "client_id: must be nonempty when set",
+        ),
+        (
+            "url = 'http://x'\nauth = 'oauth'\nredirect_uri = '${MISSING}'",
+            "redirect_uri: variable MISSING is not set",
+        ),
+        (
+            "url = 'http://x'\ncommand = 'npx'",
+            "command: only applies to the stdio transport, not http",
+        ),
+        (
+            "url = 'http://x'\nargs = ['a']",
+            "args: only applies to the stdio transport, not http",
+        ),
+        (
+            "url = 'http://x'\nenv = { A = 'b' }",
+            "env: only applies to the stdio transport, not http",
+        ),
+        (
+            "url = 'http://x'\ncwd = '/tmp'",
+            "cwd: only applies to the stdio transport, not http",
+        ),
+    ] {
+        assert_eq!(
+            mcp_error(&format!("[mcp.servers.home]\ntype = 'http'\n{setting}\n")),
+            format!("MCP server 'home': {expected}"),
+            "{setting}"
+        );
+    }
+    let error = mcp_error(
+        "[mcp.servers.home]\ntype = 'http'\nurl = 'http://x'\nheaders = { A = '${GITHUB_TOKEN}', B = '${oops' }\n",
+    );
+    assert_eq!(
+        error,
+        "MCP server 'home': headers.B: unterminated ${ at character 1"
+    );
+    assert!(!error.contains("ghp-secret-value"));
+}
+
+#[test]
+fn mcp_server_names_must_be_valid() {
+    assert_eq!(
+        mcp_error("[mcp.servers.\"my server\"]\ncommand = 'x'\n"),
+        "MCP server 'my server' has an invalid name: invalid character ' ' in server name (use A-Z, a-z, 0-9, '_', '-')"
+    );
+    assert!(
+        mcp_error("[mcp.servers.a__b]\ncommand = 'x'\n").contains("server name contains \"__\"")
+    );
+    assert!(mcp_error("[mcp.servers.\"\"]\ncommand = 'x'\n").contains("empty server name"));
+}
+
+#[test]
+fn mcp_rejects_unknown_keys_values_and_bad_limits() {
+    for text in [
+        "[mcp]\nunknown = 1\n",
+        "[mcp.servers.a]\ncommand = 'x'\nunknown = 1\n",
+        "[mcp.servers.a]\ncommand = 'x'\ntimeout = 1000\n",
+    ] {
+        let error = mcp_error(text);
+        assert!(error.contains("unknown field"), "{text}: {error}");
+    }
+    let error = mcp_error("[mcp.servers.a]\ncommand = 'x'\napproval = 'maybe'\n");
+    assert!(error.contains("unknown variant `maybe`"), "{error}");
+    for (text, expected) in [
+        (
+            "[mcp]\nmax_mounted = 0\n",
+            "mcp.max_mounted must be greater than zero",
+        ),
+        (
+            "[mcp]\nmax_result_chars = 0\n",
+            "mcp.max_result_chars must be greater than zero",
+        ),
+        (
+            "[mcp]\ncall_timeout_seconds = 0\n",
+            "mcp.call_timeout_seconds must be a positive number of seconds within range",
+        ),
+        (
+            "[mcp]\nidle_minutes = 18446744073709551615\n",
+            "mcp.idle_minutes must be a nonnegative number of whole minutes within range",
+        ),
+        (
+            "[mcp.servers.a]\ncommand = 'x'\nmax_tools = 0\n",
+            "MCP server 'a': max_tools: must be greater than zero",
+        ),
+        (
+            "[mcp.servers.a]\ncommand = 'x'\nstartup_timeout_seconds = 0\n",
+            "MCP server 'a': startup_timeout_seconds: must be a positive number of seconds within range",
+        ),
+        (
+            "[mcp.servers.a]\ncommand = 'x'\ncall_timeout_seconds = 0\n",
+            "MCP server 'a': call_timeout_seconds: must be a positive number of seconds within range",
+        ),
+    ] {
+        assert_eq!(mcp_error(text), expected, "{text}");
+    }
 }

@@ -4,10 +4,11 @@ use cortana_channel_telegram::escape_html;
 use cortana_claude_code::{Permission, Question, SessionInfo};
 use serde_json::Value;
 
-const BODY_LIMIT: usize = 3300;
+pub(crate) const BODY_LIMIT: usize = 3300;
 
+/// How owner prompt text is rendered.
 #[derive(Clone, Copy)]
-pub(super) enum Format {
+pub(crate) enum Format {
     Html,
     Plain,
 }
@@ -30,7 +31,8 @@ impl Format {
         }
     }
 
-    pub(super) fn excerpt(self, text: &str, limit: usize) -> String {
+    /// `text` escaped for this format and cut to `limit` bytes, ending with `…` when cut.
+    pub(crate) fn excerpt(self, text: &str, limit: usize) -> String {
         let text = self.literal(text);
         if text.len() <= limit {
             return text;
@@ -53,29 +55,38 @@ impl Format {
     }
 }
 
-struct Body {
-    text: String,
+/// A prompt body that keeps Telegram HTML within one message.
+pub(crate) struct Body {
+    pub(crate) text: String,
     format: Format,
 }
 
 impl Body {
-    fn new(format: Format, session: &SessionInfo, heading: &str) -> Self {
+    /// A body that starts with a bold heading.
+    pub(crate) fn start(format: Format, heading: &str) -> Self {
         let mut body = Self {
             text: String::new(),
             format,
         };
         body.add(heading, 230, ("<b>", "</b>"));
+        body
+    }
+
+    fn new(format: Format, session: &SessionInfo, heading: &str) -> Self {
+        let mut body = Self::start(format, heading);
         body.line(&format!("会话：{}", session.title), 210);
         body.line(&format!("目录：{}", session.cwd.to_string_lossy()), 450);
         body.text.push('\n');
         body
     }
 
-    fn line(&mut self, text: &str, limit: usize) {
+    /// Adds a line of literal text cut to `limit` bytes and to the room left.
+    pub(crate) fn line(&mut self, text: &str, limit: usize) {
         self.add(text, limit, ("", ""));
     }
 
-    fn code(&mut self, text: &str, limit: usize) {
+    /// Adds preformatted literal text cut to `limit` bytes and to the room left.
+    pub(crate) fn code(&mut self, text: &str, limit: usize) {
         self.add(text, limit, ("<pre>", "</pre>"));
     }
 

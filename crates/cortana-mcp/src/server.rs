@@ -1,0 +1,886 @@
+//! Per-server connection state: lazy connect, backoff, idle close, and a status for `/mcp`.
+
+use std::{
+    future::Future,
+    mem,
+    ops::Deref,
+    sync::{Arc, Mutex as StdMutex},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use cortana_core::BoxError;
+use rmcp::model::{CallToolResponse, GetPromptResponse, ReadResourceResponse, Resource};
+use serde_json::{Map, Value};
+use tokio::{
+    sync::Mutex,
+    time::{self, Instant},
+};
+
+use crate::{
+    catalog::{self, CatalogStore, ServerEntry},
+    config::{HttpAuth, ServerConfig, Transport},
+    connect::{self, Changes, ConnectError, Connection, Connector, Fetched, PeerInfo},
+};
+
+/// Longest wait between connection attempts.
+const MAX_BACKOFF: Duration = Duration::from_secs(60);
+/// How long an idle or lost connection has to close cleanly.
+const CLOSE_GRACE: Duration = Duration::from_secs(2);
+/// Most resources taken from one server's `resources/list`, across pages.
+pub(crate) const MAX_RESOURCES: usize = 200;
+
+/// Where a server's single connection stands.
+enum State {
+    /// Not connected; the next use connects.
+    Idle,
+    /// Connected and listed.
+    Ready(Ready),
+    /// The last attempt failed, or the connection broke; no retry before `retry_at`.
+    Failed(Failure),
+}
+
+struct Ready {
+    conn: Arc<dyn Connection>,
+    usage: Arc<StdMutex<Usage>>,
+}
+
+impl Ready {
+    fn guard(&self) -> Guard {
+        let mut usage = self.usage.lock().unwrap();
+        usage.in_flight += 1;
+        usage.last_used = Instant::now();
+        Guard {
+            conn: self.conn.clone(),
+            usage: self.usage.clone(),
+        }
+    }
+}
+
+struct Failure {
+    message: String,
+    stderr: String,
+    /// The server refused the credentials, or there were none, so only the owner can fix it.
+    denied: bool,
+    attempts: u32,
+    retry_at: Instant,
+}
+
+/// Uses of one connection, shared with its guards so they can release it without the state
+/// lock.
+struct Usage {
+    in_flight: usize,
+    last_used: Instant,
+}
+
+impl Usage {
+    /// How long the connection has been unused, or `None` while a call is in flight.
+    fn idle(&self, now: Instant) -> Option<Duration> {
+        (self.in_flight == 0).then(|| now.saturating_duration_since(self.last_used))
+    }
+}
+
+/// A connection in use. Dropping it marks the use finished, which restarts the idle timer.
+pub(crate) struct Guard {
+    conn: Arc<dyn Connection>,
+    usage: Arc<StdMutex<Usage>>,
+}
+
+impl Deref for Guard {
+    type Target = dyn Connection;
+
+    fn deref(&self) -> &Self::Target {
+        &*self.conn
+    }
+}
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        let mut usage = self.usage.lock().unwrap();
+        usage.in_flight -= 1;
+        usage.last_used = Instant::now();
+    }
+}
+
+/// A point-in-time view of a server for `/mcp`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StatusSnapshot {
+    /// `idle`, `connecting`, `ready`, or `failed`.
+    pub state: &'static str,
+    /// Tools in the latest listing, live or cached.
+    pub tools: usize,
+    /// Negotiated protocol version while connected.
+    pub protocol: Option<String>,
+    /// Why the server is failed.
+    pub last_error: Option<String>,
+    /// Whether the server is failed because it refused the credentials or there were none.
+    pub denied: bool,
+    /// Time until the next connection attempt is allowed.
+    pub retry_in: Option<Duration>,
+    /// How long an open connection has been unused; `None` while a call is in flight.
+    pub idle: Option<Duration>,
+    /// When the latest listing was fetched, in milliseconds since the Unix epoch.
+    pub fetched_at: Option<u64>,
+    /// The server said a list changed since the latest listing, so the next use lists again.
+    pub changed: bool,
+    /// The `ttlMs` of a list in the latest listing has run out, so the next use lists again.
+    pub expired: bool,
+}
+
+/// The latest `resources/list` of one server, capped at [`MAX_RESOURCES`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct ResourceListing {
+    /// The listed resources, in the server's order.
+    pub resources: Vec<Resource>,
+    /// The cap cut the listing short while the server had more.
+    pub truncated: bool,
+}
+
+/// What a request bounded by `call_timeout` does, for its error messages.
+#[derive(Clone, Copy)]
+enum Request<'a> {
+    /// `tools/call` of this tool, which may have side effects.
+    Call(&'a str),
+    /// `resources/read` of this URI.
+    Read(&'a str),
+    /// `prompts/get` of this prompt.
+    Prompt(&'a str),
+    /// `resources/list`.
+    List,
+    /// Listing the catalog again on an open connection, bounded by `startup_timeout`.
+    Catalog,
+}
+
+/// What [`Server::status`] reads, kept apart from the connection lock.
+struct Status {
+    state: &'static str,
+    tools: usize,
+    protocol: Option<String>,
+    last_error: Option<String>,
+    denied: bool,
+    retry_at: Option<Instant>,
+    usage: Option<Arc<StdMutex<Usage>>>,
+    fetched_at: Option<u64>,
+    /// [`Changes::count`] when the latest listing started; a higher count means a list
+    /// changed since.
+    seen: u64,
+    /// When the first list of the latest listing to give a `ttlMs` expires.
+    expires: Option<Instant>,
+}
+
+/// One configured server and its connection.
+pub(crate) struct Server {
+    pub(crate) config: ServerConfig,
+    catalog: Arc<CatalogStore>,
+    connector: Arc<dyn Connector>,
+    /// Held across a connect, so concurrent first uses share one connection.
+    state: Mutex<State>,
+    /// Never held across an await, so status never waits for a connect.
+    status: StdMutex<Status>,
+    /// The latest resource listing in this process; never cached on disk.
+    resources: StdMutex<Option<Arc<ResourceListing>>>,
+    /// The server's list-changed notifications, across its connections.
+    changes: Changes,
+    /// Held across a refresh, so concurrent uses of an out-of-date catalog list it once.
+    refreshing: Mutex<()>,
+}
+
+impl Server {
+    /// A server that has not connected. Only reads the catalog cache.
+    pub(crate) fn new(
+        config: ServerConfig,
+        catalog: Arc<CatalogStore>,
+        connector: Arc<dyn Connector>,
+    ) -> Self {
+        let hash = catalog::config_hash(&config.transport);
+        let cached = catalog
+            .get(config.name.as_ref())
+            .filter(|entry| entry.config_hash == hash);
+        let status = Status {
+            state: "idle",
+            tools: cached.as_ref().map_or(0, |entry| entry.tools.len()),
+            protocol: None,
+            last_error: None,
+            denied: false,
+            retry_at: None,
+            usage: None,
+            fetched_at: cached.as_ref().map(|entry| entry.fetched_at),
+            seen: 0,
+            expires: cached
+                .as_ref()
+                .and_then(|entry| deadline(entry, unix_millis())),
+        };
+        Self {
+            config,
+            catalog,
+            connector,
+            state: Mutex::new(State::Idle),
+            status: StdMutex::new(status),
+            resources: StdMutex::default(),
+            changes: Changes::default(),
+            refreshing: Mutex::new(()),
+        }
+    }
+
+    /// The open connection, connecting first if needed.
+    ///
+    /// Connecting starts the server, negotiates, lists its tools within `startup_timeout`,
+    /// and writes them to the catalog cache. While a failed server backs off, this fails at
+    /// once without connecting.
+    pub(crate) async fn ensure_ready(&self) -> Result<Guard, BoxError> {
+        let mut state = self.state.lock().await;
+        let now = Instant::now();
+        let attempts = match &*state {
+            State::Ready(ready) => return Ok(ready.guard()),
+            State::Failed(failure) if now < failure.retry_at => {
+                return Err(self.unavailable(failure, now).into());
+            }
+            State::Failed(failure) => failure.attempts,
+            State::Idle => 0,
+        };
+        let _connecting = self.connecting();
+        let started = Instant::now();
+        let generation = self.changes.count();
+        match self.connect().await {
+            Ok((conn, entry)) => {
+                tracing::info!(
+                    server = %self.config.name,
+                    protocol = entry.protocol.as_deref().unwrap_or("unknown"),
+                    tools = entry.tools.len(),
+                    duration_ms = started.elapsed().as_millis(),
+                    "connected to MCP server"
+                );
+                let ready = Ready {
+                    conn: Arc::from(conn),
+                    usage: Arc::new(StdMutex::new(Usage {
+                        in_flight: 0,
+                        last_used: Instant::now(),
+                    })),
+                };
+                let guard = ready.guard();
+                self.show_ready(&entry, &ready.usage, generation);
+                self.catalog.put(self.config.name.as_ref(), entry);
+                *state = State::Ready(ready);
+                drop(state);
+                if let Err(error) = self.catalog.flush().await {
+                    tracing::warn!(
+                        server = %self.config.name,
+                        %error,
+                        "cannot write the MCP catalog"
+                    );
+                }
+                Ok(guard)
+            }
+            Err(error) => {
+                let attempts = attempts.saturating_add(1);
+                let now = Instant::now();
+                tracing::warn!(
+                    server = %self.config.name,
+                    attempts,
+                    error = %error.message,
+                    duration_ms = started.elapsed().as_millis(),
+                    "cannot connect to MCP server"
+                );
+                let failure = Failure {
+                    message: error.message,
+                    stderr: error.stderr,
+                    denied: error.denied,
+                    attempts,
+                    retry_at: now + backoff(attempts),
+                };
+                let message = self.unavailable(&failure, now);
+                self.show_failed(&failure);
+                *state = State::Failed(failure);
+                Err(message.into())
+            }
+        }
+    }
+
+    /// Whether the server said a list changed, or a list's `ttlMs` ran out, since the
+    /// latest listing.
+    pub(crate) fn needs_refresh(&self) -> bool {
+        let status = self.status.lock().unwrap();
+        self.changed(&status) || expired(&status)
+    }
+
+    /// Lists the catalog again if [`Server::needs_refresh`]: on the open connection, or by
+    /// connecting. Concurrent callers share one refresh.
+    ///
+    /// A failure keeps the cached entry, which stays out of date so a later use tries again,
+    /// and is only logged. A timeout, a lost connection, or refused credentials close the
+    /// connection as a failed call does, so a failed server does not retry before its
+    /// backoff ends.
+    pub(crate) async fn refresh(&self) {
+        if !self.needs_refresh() {
+            return;
+        }
+        let _refreshing = self.refreshing.lock().await;
+        if !self.needs_refresh() {
+            return;
+        }
+        let open = match &*self.state.lock().await {
+            State::Ready(ready) => Some(ready.guard()),
+            State::Idle | State::Failed(_) => None,
+        };
+        let server = &self.config.name;
+        let Some(conn) = open else {
+            // Connecting lists everything into the catalog.
+            if let Err(error) = self.ensure_ready().await {
+                tracing::warn!(
+                    server = %server,
+                    %error,
+                    "cannot refresh the MCP catalog; keeping the cached one"
+                );
+            }
+            return;
+        };
+        let generation = self.changes.count();
+        match self
+            .bounded(&conn, Request::Catalog, self.list(&*conn))
+            .await
+        {
+            Ok(entry) => {
+                tracing::info!(
+                    server = %server,
+                    tools = entry.tools.len(),
+                    "refreshed the MCP catalog"
+                );
+                self.show_listed(&entry, generation);
+                self.catalog.put(server.as_ref(), entry);
+                if let Err(error) = self.catalog.flush().await {
+                    tracing::warn!(server = %server, %error, "cannot write the MCP catalog");
+                }
+            }
+            Err(error) => {
+                tracing::warn!(
+                    server = %server,
+                    %error,
+                    "cannot refresh the MCP catalog; keeping the cached one"
+                );
+            }
+        }
+    }
+
+    /// Calls one tool, connecting first if needed.
+    ///
+    /// The request, not the connect, gets `call_timeout`. A request that times out, whose
+    /// connection breaks, or that the server refuses for its credentials closes the
+    /// connection and marks the server failed, so a hung server restarts on next use. The
+    /// call is not retried, since it may have run.
+    pub(crate) async fn call_tool(
+        &self,
+        name: &str,
+        arguments: Map<String, Value>,
+    ) -> Result<CallToolResponse, BoxError> {
+        let conn = self.ensure_ready().await?;
+        let request = conn.call_tool(name, arguments);
+        self.bounded(&conn, Request::Call(name), request).await
+    }
+
+    /// Reads one resource, connecting first if needed. Bounded like [`Server::call_tool`].
+    pub(crate) async fn read_resource(&self, uri: &str) -> Result<ReadResourceResponse, BoxError> {
+        let conn = self.ensure_ready().await?;
+        let request = conn.read_resource(uri);
+        self.bounded(&conn, Request::Read(uri), request).await
+    }
+
+    /// Gets one prompt with `arguments`, connecting first if needed. Bounded like
+    /// [`Server::call_tool`].
+    pub(crate) async fn get_prompt(
+        &self,
+        name: &str,
+        arguments: Map<String, Value>,
+    ) -> Result<GetPromptResponse, BoxError> {
+        let conn = self.ensure_ready().await?;
+        let request = conn.get_prompt(name, arguments);
+        self.bounded(&conn, Request::Prompt(name), request).await
+    }
+
+    /// Lists the server's resources live, following `nextCursor` up to [`MAX_RESOURCES`],
+    /// and keeps the result as the latest listing. One `call_timeout` bounds every page.
+    pub(crate) async fn list_resources(&self) -> Result<Arc<ResourceListing>, BoxError> {
+        let conn = self.ensure_ready().await?;
+        let request = async {
+            let mut listing = ResourceListing::default();
+            let mut cursor = None;
+            // A page may be empty, so the page count is capped too.
+            for _ in 0..MAX_RESOURCES {
+                let page = conn.list_resources(cursor.take()).await?;
+                listing.resources.extend(page.resources);
+                cursor = page.next_cursor;
+                if listing.resources.len() >= MAX_RESOURCES || cursor.is_none() {
+                    break;
+                }
+            }
+            listing.truncated = listing.resources.len() > MAX_RESOURCES || cursor.is_some();
+            listing.resources.truncate(MAX_RESOURCES);
+            Ok(listing)
+        };
+        let listing = Arc::new(self.bounded(&conn, Request::List, request).await?);
+        *self.resources.lock().unwrap() = Some(listing.clone());
+        Ok(listing)
+    }
+
+    /// The latest resource listing in this process, if any.
+    pub(crate) fn latest_resources(&self) -> Option<Arc<ResourceListing>> {
+        self.resources.lock().unwrap().clone()
+    }
+
+    /// Runs one request on `conn` within `call_timeout`.
+    ///
+    /// A request that times out, whose connection breaks, or that the server refuses for its
+    /// credentials closes the connection and marks the server failed, so a hung server
+    /// restarts on next use. The request is not retried.
+    async fn bounded<T>(
+        &self,
+        conn: &Guard,
+        request: Request<'_>,
+        future: impl Future<Output = Result<T, BoxError>>,
+    ) -> Result<T, BoxError> {
+        let limit = match request {
+            Request::Catalog => self.config.startup_timeout,
+            _ => self.config.call_timeout,
+        };
+        let server = &self.config.name;
+        // Progress notifications do not extend the fixed deadline.
+        match time::timeout(limit, future).await {
+            Err(_) => {
+                let stderr = conn.stderr_tail();
+                let reason = match request {
+                    Request::Call(_) => "a call timed out",
+                    Request::Read(_) | Request::Prompt(_) | Request::List | Request::Catalog => {
+                        "a request timed out"
+                    }
+                };
+                self.lose(conn, reason, &stderr, false).await;
+                let limit = seconds(limit);
+                let message = match request {
+                    Request::Call(name) => format!(
+                        "calling '{name}' on '{server}' timed out after {limit} s; it may or may \
+                         not have completed"
+                    ),
+                    Request::Read(uri) => {
+                        format!("reading '{uri}' from '{server}' timed out after {limit} s")
+                    }
+                    Request::Prompt(name) => {
+                        format!("getting prompt '{name}' from '{server}' timed out after {limit} s")
+                    }
+                    Request::List => {
+                        format!("listing resources on '{server}' timed out after {limit} s")
+                    }
+                    Request::Catalog => {
+                        format!("listing the catalog of '{server}' timed out after {limit} s")
+                    }
+                };
+                Err(message.into())
+            }
+            Ok(Err(error)) if connect::is_denied(&*error) => {
+                let reason = error.to_string();
+                self.lose(conn, &reason, "", true).await;
+                Err(self.refused(&reason).into())
+            }
+            Ok(Err(error)) if connect::is_lost(&error) => {
+                let stderr = conn.stderr_tail();
+                self.lose(conn, "the connection was lost", &stderr, false)
+                    .await;
+                let message = match request {
+                    Request::Call(_) => format!(
+                        "connection to '{server}' was lost during the call; it may or may not \
+                         have completed"
+                    ),
+                    Request::Read(_) | Request::Prompt(_) | Request::List | Request::Catalog => {
+                        format!("connection to '{server}' was lost during the request")
+                    }
+                };
+                Err(with_stderr(message, &stderr).into())
+            }
+            Ok(result) => result,
+        }
+    }
+
+    /// The current status. Never waits for a connect in progress.
+    pub(crate) fn status(&self) -> StatusSnapshot {
+        let status = self.status.lock().unwrap();
+        let now = Instant::now();
+        StatusSnapshot {
+            state: status.state,
+            tools: status.tools,
+            protocol: status.protocol.clone(),
+            last_error: status.last_error.clone(),
+            denied: status.denied,
+            retry_in: status
+                .retry_at
+                .map(|retry_at| retry_at.saturating_duration_since(now)),
+            idle: status
+                .usage
+                .as_ref()
+                .and_then(|usage| usage.lock().unwrap().idle(now)),
+            fetched_at: status.fetched_at,
+            changed: self.changed(&status),
+            expired: expired(&status),
+        }
+    }
+
+    /// Whether a list-changed notification arrived since the latest listing started.
+    fn changed(&self, status: &Status) -> bool {
+        self.changes.count() != status.seen
+    }
+
+    /// Closes an open connection, giving it `grace` to exit cleanly.
+    pub(crate) async fn shutdown(&self, grace: Duration) {
+        let Some(ready) = take_ready(&mut *self.state.lock().await) else {
+            return;
+        };
+        self.show_idle();
+        ready.conn.terminate(grace).await;
+    }
+
+    /// Lets a server that failed connect again on next use, as after the owner logs in.
+    pub(crate) async fn reset(&self) {
+        let mut state = self.state.lock().await;
+        if matches!(&*state, State::Failed(_)) {
+            *state = State::Idle;
+            self.show_idle();
+        }
+    }
+
+    /// Closes the connection if nothing is in flight and it has been unused for longer than
+    /// `idle_timeout` at `now`. Returns whether it closed. Skips a server that is connecting.
+    pub(crate) async fn reap(&self, now: Instant) -> bool {
+        let Some(limit) = self.config.idle_timeout else {
+            return false;
+        };
+        let Ok(mut state) = self.state.try_lock() else {
+            return false;
+        };
+        let idle = match &*state {
+            State::Ready(ready) => ready.usage.lock().unwrap().idle(now),
+            State::Idle | State::Failed(_) => None,
+        };
+        if idle.is_none_or(|idle| idle <= limit) {
+            return false;
+        }
+        let Some(ready) = take_ready(&mut state) else {
+            return false;
+        };
+        drop(state);
+        self.show_idle();
+        tracing::debug!(server = %self.config.name, "closing idle MCP connection");
+        ready.conn.terminate(CLOSE_GRACE).await;
+        true
+    }
+
+    /// Starts, negotiates, and lists tools, prompts, resource templates, and the first page of
+    /// resources within `startup_timeout`.
+    async fn connect(&self) -> Result<(Box<dyn Connection>, ServerEntry), ConnectError> {
+        let startup = self.config.startup_timeout;
+        let attempt = async {
+            let conn = self
+                .connector
+                .connect(&self.config, self.changes.clone())
+                .await?;
+            match self.list(&*conn).await {
+                Ok(entry) => Ok((conn, entry)),
+                Err(error) => Err(ConnectError {
+                    message: format!("listing tools failed: {error}"),
+                    stderr: conn.stderr_tail(),
+                    denied: connect::is_denied(&*error),
+                }),
+            }
+        };
+        time::timeout(startup, attempt).await.map_err(|_| {
+            ConnectError::new(format!("did not start within {} s", seconds(startup)))
+        })?
+    }
+
+    /// Lists tools, prompts, resource templates, and the first page of resources on `conn`
+    /// into a catalog entry. It expires with the first of its lists whose `ttlMs` runs out,
+    /// and never when none gives one. Fails only when listing tools fails.
+    async fn list(&self, conn: &dyn Connection) -> Result<ServerEntry, BoxError> {
+        let Fetched {
+            items: mut tools,
+            ttl,
+        } = conn.list_tools().await?;
+        let info = conn.info();
+        let discovered = self.discover(conn, &info).await;
+        tools.sort_by(|a, b| a.name.cmp(&b.name));
+        let listed = tools.len();
+        tools.dedup_by(|later, first| later.name == first.name);
+        if tools.len() < listed {
+            tracing::warn!(
+                server = %self.config.name,
+                dropped = listed - tools.len(),
+                "MCP server listed duplicate tool names; keeping the first of each"
+            );
+        }
+        let fetched_at = unix_millis();
+        let ttl = earliest(ttl, discovered.ttl);
+        Ok(ServerEntry {
+            config_hash: catalog::config_hash(&self.config.transport),
+            fetched_at,
+            expires_at: ttl.map(|ttl| {
+                let ttl = u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX);
+                fetched_at.saturating_add(ttl)
+            }),
+            protocol: info.protocol,
+            server_info: info.server_info,
+            instructions: info.instructions,
+            tools: tools
+                .iter()
+                .filter_map(|tool| serde_json::to_value(tool).ok())
+                .collect(),
+            prompts: discovered.prompts,
+            resource_templates: discovered.resource_templates,
+            has_resources: discovered.has_resources,
+        })
+    }
+
+    /// Lists what the server declared and the config allows: every prompt, every resource
+    /// template, and the first page of resources, which only tells whether there are any.
+    /// A failed listing counts as empty, so tools still work.
+    async fn discover(&self, conn: &dyn Connection, info: &PeerInfo) -> Discovered {
+        let server = &self.config.name;
+        let mut discovered = Discovered::default();
+        if self.config.prompts && info.prompts {
+            match conn.list_prompts().await {
+                Ok(Fetched { items, ttl }) => {
+                    discovered.prompts = items
+                        .iter()
+                        .filter_map(|prompt| serde_json::to_value(prompt).ok())
+                        .collect();
+                    discovered.ttl = earliest(discovered.ttl, ttl);
+                }
+                Err(error) => {
+                    tracing::warn!(server = %server, %error, "cannot list MCP prompts");
+                }
+            }
+        }
+        if self.config.resources && info.resources {
+            match conn.list_resource_templates().await {
+                Ok(Fetched { items, ttl }) => {
+                    discovered.resource_templates = items
+                        .iter()
+                        .filter_map(|template| serde_json::to_value(template).ok())
+                        .collect();
+                    discovered.ttl = earliest(discovered.ttl, ttl);
+                }
+                Err(error) => {
+                    tracing::warn!(server = %server, %error, "cannot list MCP resource templates");
+                }
+            }
+            let listed = match conn.list_resources(None).await {
+                Ok(page) => !page.resources.is_empty(),
+                Err(error) => {
+                    tracing::warn!(server = %server, %error, "cannot list MCP resources");
+                    false
+                }
+            };
+            discovered.has_resources = listed || !discovered.resource_templates.is_empty();
+        }
+        discovered
+    }
+
+    /// Closes `conn` and marks the server failed for `reason`, unless the connection was
+    /// already replaced.
+    async fn lose(&self, conn: &Guard, reason: &str, stderr: &str, denied: bool) {
+        let mut state = self.state.lock().await;
+        let current =
+            matches!(&*state, State::Ready(ready) if Arc::ptr_eq(&ready.usage, &conn.usage));
+        if !current {
+            return;
+        }
+        let failure = Failure {
+            message: reason.to_owned(),
+            stderr: stderr.to_owned(),
+            denied,
+            attempts: 1,
+            retry_at: Instant::now() + backoff(1),
+        };
+        self.show_failed(&failure);
+        tracing::warn!(server = %self.config.name, reason, "closing MCP connection after a call");
+        let State::Ready(ready) = mem::replace(&mut *state, State::Failed(failure)) else {
+            return;
+        };
+        drop(state);
+        ready.conn.terminate(CLOSE_GRACE).await;
+    }
+
+    fn unavailable(&self, failure: &Failure, now: Instant) -> String {
+        if failure.denied {
+            return self.refused(&failure.message);
+        }
+        let message = format!(
+            "MCP server '{}' is unavailable: {}. Retrying after {} s.",
+            self.config.name,
+            failure.message,
+            seconds(failure.retry_at.saturating_duration_since(now))
+        );
+        with_stderr(message, &failure.stderr)
+    }
+
+    /// What the model hears when only the owner can restore access: how to log in for an
+    /// OAuth server, or which setting holds the refused token otherwise.
+    fn refused(&self, reason: &str) -> String {
+        let name = &self.config.name;
+        let oauth = matches!(
+            &self.config.transport,
+            Transport::Http {
+                auth: HttpAuth::OAuth { .. },
+                ..
+            }
+        );
+        if oauth {
+            format!(
+                "MCP server '{name}' needs the owner to log in ({reason}). Ask the owner to run \
+                 `cortana mcp-login {name}` on the machine running Cortana, or to send \
+                 `/mcp login {name}` in Telegram. Do not retry until they have."
+            )
+        } else {
+            format!(
+                "MCP server '{name}' refused Cortana's credentials ({reason}). Ask the owner to \
+                 update the token in the server's headers, or to set auth = \"oauth\" and log in \
+                 with `cortana mcp-login {name}`. Do not retry until they have."
+            )
+        }
+    }
+
+    /// Shows `connecting` until dropped. A connect that is cancelled before it settles puts
+    /// the previous state back.
+    fn connecting(&self) -> Connecting<'_> {
+        let mut status = self.status.lock().unwrap();
+        let previous = mem::replace(&mut status.state, "connecting");
+        Connecting {
+            status: &self.status,
+            previous,
+        }
+    }
+
+    /// Shows a new connection, whose listing started at `generation` of the changes.
+    fn show_ready(&self, entry: &ServerEntry, usage: &Arc<StdMutex<Usage>>, generation: u64) {
+        *self.status.lock().unwrap() = Status {
+            state: "ready",
+            tools: entry.tools.len(),
+            protocol: entry.protocol.clone(),
+            last_error: None,
+            denied: false,
+            retry_at: None,
+            usage: Some(usage.clone()),
+            fetched_at: Some(entry.fetched_at),
+            seen: generation,
+            expires: deadline(entry, entry.fetched_at),
+        };
+    }
+
+    /// Shows a listing of the open connection that started at `generation` of the changes.
+    fn show_listed(&self, entry: &ServerEntry, generation: u64) {
+        let mut status = self.status.lock().unwrap();
+        status.tools = entry.tools.len();
+        status.fetched_at = Some(entry.fetched_at);
+        status.seen = generation;
+        status.expires = deadline(entry, entry.fetched_at);
+    }
+
+    fn show_failed(&self, failure: &Failure) {
+        let mut status = self.status.lock().unwrap();
+        status.state = "failed";
+        status.protocol = None;
+        status.last_error = Some(failure.message.clone());
+        status.denied = failure.denied;
+        status.retry_at = Some(failure.retry_at);
+        status.usage = None;
+    }
+
+    fn show_idle(&self) {
+        let mut status = self.status.lock().unwrap();
+        status.state = "idle";
+        status.protocol = None;
+        status.last_error = None;
+        status.denied = false;
+        status.retry_at = None;
+        status.usage = None;
+    }
+}
+
+/// What [`Server::discover`] found besides tools.
+#[derive(Default)]
+struct Discovered {
+    prompts: Vec<Value>,
+    resource_templates: Vec<Value>,
+    has_resources: bool,
+    /// The earliest `ttlMs` of the prompt and template lists.
+    ttl: Option<Duration>,
+}
+
+/// Whether the latest listing has expired.
+fn expired(status: &Status) -> bool {
+    status.expires.is_some_and(|at| Instant::now() >= at)
+}
+
+/// The shorter of two list lifetimes; a list without one never expires.
+fn earliest(a: Option<Duration>, b: Option<Duration>) -> Option<Duration> {
+    [a, b].into_iter().flatten().min()
+}
+
+/// When `entry` expires on the process clock, given that it is `now` in milliseconds since
+/// the Unix epoch. `None` when it never expires, or so late the clock cannot hold it.
+fn deadline(entry: &ServerEntry, now: u64) -> Option<Instant> {
+    let left = entry.expires_at?.saturating_sub(now);
+    Instant::now().checked_add(Duration::from_millis(left))
+}
+
+struct Connecting<'a> {
+    status: &'a StdMutex<Status>,
+    previous: &'static str,
+}
+
+impl Drop for Connecting<'_> {
+    fn drop(&mut self) {
+        let mut status = self.status.lock().unwrap();
+        if status.state == "connecting" {
+            status.state = self.previous;
+        }
+    }
+}
+
+/// Takes the open connection out of `state`, leaving it idle. Other states stay as they are.
+fn take_ready(state: &mut State) -> Option<Ready> {
+    match mem::replace(state, State::Idle) {
+        State::Ready(ready) => Some(ready),
+        other => {
+            *state = other;
+            None
+        }
+    }
+}
+
+/// Wait before the next attempt after `attempts` consecutive failures: 1 s doubling up to
+/// 60 s.
+pub(crate) fn backoff(attempts: u32) -> Duration {
+    let seconds = 1_u64
+        .checked_shl(attempts.saturating_sub(1))
+        .unwrap_or(u64::MAX);
+    Duration::from_secs(seconds).min(MAX_BACKOFF)
+}
+
+fn with_stderr(message: String, stderr: &str) -> String {
+    match stderr.trim() {
+        "" => message,
+        stderr => format!("{message}\nServer stderr:\n{stderr}"),
+    }
+}
+
+/// Whole seconds, rounded up.
+fn seconds(duration: Duration) -> u64 {
+    duration.as_secs() + u64::from(duration.subsec_nanos() > 0)
+}
+
+/// Now, in milliseconds since the Unix epoch.
+pub(crate) fn unix_millis() -> u64 {
+    let elapsed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+#[path = "server_tests.rs"]
+mod tests;

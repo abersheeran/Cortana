@@ -1,9 +1,9 @@
-mod format;
+pub(super) mod format;
 
 use std::fmt::Write;
 
 use async_trait::async_trait;
-use cortana_channel_telegram::{Asking, Button, Client, Prompt, Reply};
+use cortana_channel_telegram::{Asking, Button, Client, Prompt, Reply, escape_html};
 use cortana_claude_code::{Approval, Approver, Permission, Question, SessionInfo};
 use cortana_core::{BoxError, RunContext};
 use cortana_live::origin;
@@ -17,7 +17,7 @@ pub(super) enum OwnerPrompts {
     Terminal(Terminal),
 }
 
-enum Destination<'a> {
+pub(super) enum Destination<'a> {
     Telegram(&'a Client, i64),
     Terminal(&'a Terminal),
 }
@@ -27,8 +27,13 @@ pub(super) fn telegram_chat_id(tape: &str) -> Option<i64> {
 }
 
 impl OwnerPrompts {
-    fn destination(&self, run: &RunContext) -> Option<Destination<'_>> {
-        let tape = origin(run);
+    /// Where to reach the owner of the run's origin conversation.
+    pub(super) fn destination(&self, run: &RunContext) -> Option<Destination<'_>> {
+        self.reach(origin(run))
+    }
+
+    /// Where to reach the owner of the conversation on `tape`.
+    pub(super) fn reach(&self, tape: &str) -> Option<Destination<'_>> {
         match self {
             Self::Telegram(client) => Some(Destination::Telegram(client, telegram_chat_id(tape)?)),
             Self::Terminal(terminal) if tape == CLI_TAPE => Some(Destination::Terminal(terminal)),
@@ -45,26 +50,27 @@ impl Approver for OwnerPrompts {
         session: &SessionInfo,
         request: &Permission,
     ) -> Approval {
-        let buttons = permission_buttons(request.can_always);
         let decision = match self.destination(run) {
             Some(Destination::Telegram(client, chat_id)) => {
-                telegram_permission(client, chat_id, session, request, buttons).await
+                let body = format::permission(Format::Html, session, request);
+                telegram_approval(
+                    client,
+                    chat_id,
+                    &body,
+                    "回复这条消息：拒绝，并告诉 Claude Code 应该怎么做。",
+                    request.can_always,
+                )
+                .await
             }
             Some(Destination::Terminal(terminal)) => {
-                let mut body = format::permission(Format::Plain, session, request);
-                for (index, button) in buttons.iter().enumerate() {
-                    let _ = write!(body, "\n{}. {}", index + 1, button.label);
-                }
-                body.push_str(
-                    "\n输入选项编号；或者输入文字，表示拒绝并告诉 Claude Code 应该怎么做。",
-                );
-                terminal.ask(&body).await.map(|line| {
-                    let reply = match choice_index(&line, buttons.len()) {
-                        Some(index) => Reply::Button(buttons[index].data.clone()),
-                        None => Reply::Text(line),
-                    };
-                    permission_reply(reply, request.can_always).expect("valid terminal reply")
-                })
+                let body = format::permission(Format::Plain, session, request);
+                terminal_approval(
+                    terminal,
+                    body,
+                    "输入选项编号；或者输入文字，表示拒绝并告诉 Claude Code 应该怎么做。",
+                    request.can_always,
+                )
+                .await
             }
             None => return Approval::Deny(Some(unavailable(run))),
         };
@@ -110,11 +116,11 @@ impl Approver for OwnerPrompts {
     }
 }
 
-fn unavailable(run: &RunContext) -> String {
+pub(super) fn unavailable(run: &RunContext) -> String {
     format!("No owner prompt channel is available for {}.", origin(run))
 }
 
-fn button(label: impl Into<String>, data: impl Into<String>) -> Button {
+pub(super) fn button(label: impl Into<String>, data: impl Into<String>) -> Button {
     Button {
         label: label.into(),
         data: data.into(),
@@ -143,21 +149,24 @@ fn permission_reply(reply: Reply, can_always: bool) -> Option<Approval> {
     }
 }
 
-async fn telegram_permission(
+/// Asks for a decision on Telegram with the approval buttons until the owner answers.
+///
+/// `body` is Telegram HTML and `hint` plain text shown under it. A text reply denies with
+/// that text as the reason.
+pub(super) async fn telegram_approval(
     client: &Client,
     chat_id: i64,
-    session: &SessionInfo,
-    request: &Permission,
-    buttons: Vec<Button>,
+    body: &str,
+    hint: &str,
+    can_always: bool,
 ) -> Result<Approval, BoxError> {
-    let body = format::permission(Format::Html, session, request);
     let prompt = Prompt {
-        html: format!("{body}\n\n<i>回复这条消息：拒绝，并告诉 Claude Code 应该怎么做。</i>"),
-        buttons: vec![buttons],
+        html: format!("{body}\n\n<i>{}</i>", escape_html(hint)),
+        buttons: vec![permission_buttons(can_always)],
     };
     let mut asking = client.ask(chat_id, &prompt).await?;
     let approval = loop {
-        if let Some(approval) = permission_reply(asking.reply().await, request.can_always) {
+        if let Some(approval) = permission_reply(asking.reply().await, can_always) {
             break approval;
         }
     };
@@ -167,8 +176,36 @@ async fn telegram_permission(
         Approval::Deny(None) => "已拒绝".to_owned(),
         Approval::Deny(Some(reason)) => format!("已拒绝：{reason}"),
     };
-    close(asking, &body, &outcome).await;
+    close(asking, body, &outcome).await;
     Ok(approval)
+}
+
+/// Asks for a decision in the terminal with numbered approval choices.
+///
+/// `body` is plain text and `hint` follows the choices.
+pub(super) async fn terminal_approval(
+    terminal: &Terminal,
+    mut body: String,
+    hint: &str,
+    can_always: bool,
+) -> Result<Approval, BoxError> {
+    for (index, button) in permission_buttons(can_always).iter().enumerate() {
+        let _ = write!(body, "\n{}. {}", index + 1, button.label);
+    }
+    body.push('\n');
+    body.push_str(hint);
+    let line = terminal.ask(&body).await?;
+    Ok(terminal_approval_reply(line, can_always))
+}
+
+/// The decision for a terminal line: a choice number, or text that denies with a reason.
+pub(super) fn terminal_approval_reply(line: String, can_always: bool) -> Approval {
+    let buttons = permission_buttons(can_always);
+    let reply = match choice_index(&line, buttons.len()) {
+        Some(index) => Reply::Button(buttons[index].data.clone()),
+        None => Reply::Text(line),
+    };
+    permission_reply(reply, can_always).expect("valid terminal reply")
 }
 
 fn question_buttons(question: &Question, selected: &[bool]) -> Vec<Vec<Button>> {
@@ -248,13 +285,14 @@ async fn telegram_question(
     Ok(answer)
 }
 
-async fn close(asking: Asking, original: &str, outcome: &str) {
+/// Replaces the prompt with `original` and the bold `outcome`, removing its buttons.
+pub(super) async fn close(asking: Asking, original: &str, outcome: &str) {
     let final_html = format!(
         "{original}\n\n<b>{}</b>",
         Format::Html.excerpt(outcome, 450)
     );
     if let Err(error) = asking.close(&final_html).await {
-        tracing::warn!(%error, "Could not close Claude Code prompt");
+        tracing::warn!(%error, "Could not close the owner prompt");
     }
 }
 

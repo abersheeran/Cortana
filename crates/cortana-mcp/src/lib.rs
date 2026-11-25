@@ -1,0 +1,35 @@
+//! Owner-configured MCP servers behind on-demand meta-tools.
+#![warn(missing_docs)]
+
+mod approvals;
+mod auth;
+mod catalog;
+mod config;
+mod connect;
+mod credentials;
+mod files;
+mod gateway;
+mod glob;
+mod http;
+mod mount;
+mod names;
+mod policy;
+mod prompts;
+mod render;
+mod resources;
+mod server;
+mod stdio;
+#[cfg(test)]
+mod testing;
+mod tools;
+
+pub use auth::{Authorization, LoginError};
+pub use config::{
+    ApprovalDefault, HttpAuth, McpConfig, ServerConfig, ServerPolicy, ToolFilter, Transport,
+};
+pub use gateway::{Mcp, ServerStatus, Status};
+pub use names::{NameError, ServerName, resource_key, split_id, tool_id};
+pub use policy::{
+    Approval, ApprovalRequest, Basis, Decision, Owner, ResourceTarget, Target, Warning,
+};
+pub use prompts::{PromptArg, PromptInfo};
