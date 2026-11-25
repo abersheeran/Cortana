@@ -245,11 +245,12 @@ async fn advances_offset_and_applies_allowlist_and_private_notice() {
     let denied = sent.iter().find(|call| call.body["chat_id"] == 9).unwrap();
     assert_eq!(
         denied.body,
-        json!({"chat_id":9,"text":"Not authorized. Your Telegram user ID is 9."})
+        json!({"chat_id":9,"text":"Not authorized. Your Telegram user ID is 9.","parse_mode":"HTML"})
     );
     assert!(
-        sent.iter()
-            .any(|call| call.body == json!({"chat_id":1,"text":"echo accepted"}))
+        sent.iter().any(
+            |call| call.body == json!({"chat_id":1,"text":"echo accepted","parse_mode":"HTML"})
+        )
     );
     assert_eq!(mock.calls("sendMessage").len(), 2);
     let handled = handler.0.lock().unwrap();
@@ -316,7 +317,7 @@ async fn routes_only_addressed_group_text_and_normalizes_mentions_and_commands()
         assert!(!message.is_private);
         assert_eq!(
             call.body,
-            json!({"text":format!("echo {}",message.text),"chat_id":-1,"reply_parameters": {
+            json!({"text":format!("echo {}",message.text),"chat_id":-1,"parse_mode":"HTML","reply_parameters": {
                 "message_id":message.message_id, "allow_sending_without_reply":true
             }})
         );
@@ -358,7 +359,7 @@ impl Handler for Fixed {
 }
 
 #[tokio::test]
-async fn splits_plain_text_at_last_newline_and_utf16_boundaries() {
+async fn splits_long_replies_at_last_newline_and_utf16_boundaries() {
     let mock = Mock::start(|call, _| normal(call, &[update(1, -1, 1, Some("/long"))])).await;
     let text = format!("{}\n{}é", "x".repeat(4089), "🙂".repeat(2100));
     let running = Running::start(mock.config([1]), Arc::new(Fixed(text.clone())));
@@ -377,16 +378,12 @@ async fn splits_plain_text_at_last_newline_and_utf16_boundaries() {
             .collect::<Vec<_>>(),
         [4090, 4096, 105]
     );
-    assert!(
-        calls
-            .iter()
-            .all(|call| call.body.get("parse_mode").is_none()
-                && call.body["reply_parameters"]["message_id"] == 101)
-    );
+    assert!(calls.iter().all(|call| call.body["parse_mode"] == "HTML"
+        && call.body["reply_parameters"]["message_id"] == 101));
 }
 
 #[tokio::test]
-async fn outbound_client_sends_plain_text_chunks_without_polling() {
+async fn outbound_client_sends_html_chunks_without_polling() {
     let mock = Mock::start(|call, _| {
         assert_eq!(call.method, "sendMessage");
         ok(json!({"message_id": 20}))
@@ -404,11 +401,100 @@ async fn outbound_client_sends_plain_text_chunks_without_polling() {
     assert_eq!(
         calls.iter().map(|call| &call.body).collect::<Vec<_>>(),
         [
-            &json!({"chat_id": -123, "text": first}),
-            &json!({"chat_id": -123, "text": second}),
-            &json!({"chat_id": -123, "text": "end"}),
+            &json!({"chat_id": -123, "text": first, "parse_mode": "HTML"}),
+            &json!({"chat_id": -123, "text": second, "parse_mode": "HTML"}),
+            &json!({"chat_id": -123, "text": "end", "parse_mode": "HTML"}),
         ]
     );
+}
+
+#[tokio::test]
+async fn renders_markdown_replies_as_telegram_html() {
+    let mock = Mock::start(|call, _| normal(call, &[update(1, 1, 1, Some("/md"))])).await;
+    let reply = "# Plan\n\n**Bold** and `a<b`\n\n```rust\nfn main() {}\n```";
+    let running = Running::start(mock.config([1]), Arc::new(Fixed(reply.into())));
+    let sent = mock.wait_for("sendMessage", 1).await;
+    running.stop().await;
+    assert_eq!(
+        sent[0].body,
+        json!({
+            "chat_id": 1,
+            "text": "<b>Plan</b>\n\n<b>Bold</b> and <code>a&lt;b</code>\n\n\
+                     <pre><code class=\"language-rust\">fn main() {}</code></pre>",
+            "parse_mode": "HTML",
+        })
+    );
+}
+
+#[tokio::test]
+async fn resends_a_part_as_plain_text_when_telegram_cannot_parse_it() {
+    let mock = Mock::start(|call, index| {
+        if call.method == "sendMessage" && index == 0 {
+            reply(
+                "400 Bad Request",
+                json!({"ok":false,"error_code":400,
+                    "description":"Bad Request: can't parse entities: unexpected end tag"}),
+            )
+        } else {
+            ok(json!({"message_id": 20}))
+        }
+    })
+    .await;
+    let client = Client::new(&mock.config([])).unwrap();
+    client.send(-1, "**a & b**").await.unwrap();
+    client.send(-1, "*next*").await.unwrap();
+    let calls = mock.calls("sendMessage");
+    assert_eq!(
+        calls.iter().map(|call| &call.body).collect::<Vec<_>>(),
+        [
+            &json!({"chat_id": -1, "text": "<b>a &amp; b</b>", "parse_mode": "HTML"}),
+            &json!({"chat_id": -1, "text": "a & b"}),
+            &json!({"chat_id": -1, "text": "<i>next</i>", "parse_mode": "HTML"}),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn keeps_the_reply_target_when_resending_plain_text() {
+    let mock = Mock::start(|call, index| {
+        if call.method == "sendMessage" && index == 0 {
+            reply(
+                "400 Bad Request",
+                json!({"ok":false,"error_code":400,
+                    "description":"Bad Request: can't parse entities: unsupported start tag"}),
+            )
+        } else {
+            normal(call, &[update(1, -1, 1, Some("/md"))])
+        }
+    })
+    .await;
+    let running = Running::start(mock.config([1]), Arc::new(Fixed("_hi_".into())));
+    let sent = mock.wait_for("sendMessage", 2).await;
+    running.stop().await;
+    let reply_to = json!({"message_id": 101, "allow_sending_without_reply": true});
+    assert_eq!(
+        sent.iter().map(|call| &call.body).collect::<Vec<_>>(),
+        [
+            &json!({"chat_id": -1, "text": "<i>hi</i>", "parse_mode": "HTML",
+                "reply_parameters": reply_to}),
+            &json!({"chat_id": -1, "text": "hi", "reply_parameters": reply_to}),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn reports_other_send_errors_without_resending() {
+    let mock = Mock::start(|_, _| {
+        reply(
+            "400 Bad Request",
+            json!({"ok":false,"error_code":400,"description":"Bad Request: chat not found"}),
+        )
+    })
+    .await;
+    let client = Client::new(&mock.config([])).unwrap();
+    let error = client.send(-1, "**hi**").await.unwrap_err().to_string();
+    assert!(error.contains("chat not found"), "{error}");
+    assert_eq!(mock.calls("sendMessage").len(), 1);
 }
 
 fn prompt(text: &str, data: &str) -> Prompt {
@@ -700,7 +786,10 @@ async fn takes_only_accepted_text_at_the_head_and_sends_extra_messages() {
 
     let replies = mock.wait_for("sendMessage", 6).await;
     running.stop().await;
-    assert_eq!(replies[0].body, json!({"chat_id":-1,"text":"<progress>"}));
+    assert_eq!(
+        replies[0].body,
+        json!({"chat_id":-1,"text":"&lt;progress&gt;","parse_mode":"HTML"})
+    );
     assert_eq!(replies[2].body["reply_parameters"]["message_id"], 113);
     assert_eq!(
         replies
@@ -708,7 +797,7 @@ async fn takes_only_accepted_text_at_the_head_and_sends_extra_messages() {
             .map(|call| call.body["text"].as_str().unwrap())
             .collect::<Vec<_>>(),
         [
-            "<progress>",
+            "&lt;progress&gt;",
             "echo first",
             "echo ordinary",
             "echo before photo",

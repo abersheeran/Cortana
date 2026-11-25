@@ -90,7 +90,8 @@ impl Client {
         })))
     }
 
-    /// Send plain text to a chat, splitting long messages at Telegram's length limit.
+    /// Send Markdown to a chat as Telegram HTML, splitting long messages at
+    /// Telegram's length limit.
     pub async fn send(&self, chat_id: i64, text: &str) -> Result<(), Error> {
         Ok(send_text(self.bot(), chat_id, None, text).await?)
     }

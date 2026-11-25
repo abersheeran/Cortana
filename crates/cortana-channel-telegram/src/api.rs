@@ -91,6 +91,11 @@ impl ApiError {
     pub(super) fn transient(&self) -> bool {
         matches!(self.code, None | Some(408 | 409 | 429 | 500..=599))
     }
+
+    /// Whether Telegram rejected the message's formatting.
+    pub(super) fn unparsable(&self) -> bool {
+        self.code == Some(400) && self.message.to_ascii_lowercase().contains("parse entities")
+    }
 }
 
 impl fmt::Display for ApiError {
@@ -168,8 +173,12 @@ impl Bot {
         chat_id: i64,
         reply_to: Option<i64>,
         text: &str,
+        parse_mode: Option<&str>,
     ) -> Result<(), ApiError> {
         let mut body = json!({"chat_id": chat_id, "text": text});
+        if let Some(mode) = parse_mode {
+            body["parse_mode"] = json!(mode);
+        }
         if let Some(message_id) = reply_to {
             body["reply_parameters"] =
                 json!({"message_id": message_id, "allow_sending_without_reply": true});

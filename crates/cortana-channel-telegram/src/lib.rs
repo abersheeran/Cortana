@@ -2,6 +2,7 @@
 #![warn(missing_docs)]
 
 mod api;
+mod markdown;
 mod prompts;
 
 use std::{
@@ -78,8 +79,8 @@ impl Chat {
         self.0.id
     }
 
-    /// Send plain text to this chat, splitting long messages at Telegram's limit.
-    /// The message is sent without replying to a specific message.
+    /// Send Markdown to this chat as Telegram HTML, splitting long messages at
+    /// Telegram's limit. The message is sent without replying to a specific message.
     pub async fn send(&self, text: &str) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         Ok(send_text(&self.0.bot, self.id(), None, text).await?)
     }
@@ -102,7 +103,7 @@ impl Chat {
 /// Application callback. Calls from different chats can run concurrently.
 #[async_trait]
 pub trait Handler: Send + Sync {
-    /// Handle an incoming message and optionally return plain text to send back.
+    /// Handle an incoming message and optionally return Markdown to send back.
     /// Use `chat` to take queued text or send extra messages during this call.
     async fn handle(&self, message: Incoming, chat: Chat) -> Option<String>;
 }
@@ -410,32 +411,20 @@ async fn send_text(
     reply_to: Option<i64>,
     text: &str,
 ) -> Result<(), ApiError> {
-    for chunk in chunks(text) {
-        bot.send(chat_id, reply_to, chunk).await?;
+    for (part, html) in markdown::split(&markdown::render(text)).iter().enumerate() {
+        match bot.send(chat_id, reply_to, html, Some("HTML")).await {
+            Err(error) if error.unparsable() => {
+                tracing::warn!(
+                    %error,
+                    chat_id,
+                    part,
+                    "Telegram could not parse rendered Markdown; resending as plain text"
+                );
+                bot.send(chat_id, reply_to, &markdown::plain(html), None)
+                    .await?;
+            }
+            result => result?,
+        }
     }
     Ok(())
-}
-
-fn chunks(mut text: &str) -> impl Iterator<Item = &str> {
-    std::iter::from_fn(move || {
-        if text.is_empty() {
-            return None;
-        }
-        let mut units = 0;
-        let mut newline = None;
-        let mut end = text.len();
-        for (index, ch) in text.char_indices() {
-            units += ch.len_utf16();
-            if units > 4096 {
-                end = newline.unwrap_or(index);
-                break;
-            }
-            if ch == '\n' {
-                newline = Some(index + 1);
-            }
-        }
-        let (chunk, remainder) = text.split_at(end);
-        text = remainder;
-        Some(chunk)
-    })
 }
