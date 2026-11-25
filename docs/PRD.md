@@ -21,11 +21,12 @@ Cortana 是一个个人 agent。架构沿用 [bub](https://github.com/bubbuild/b
 | `cortana-topic` | 话题模块：判断每条消息延续当前话题还是开启新话题，话题过长时自动压缩 |
 | `cortana-live` | 时间感知与主动行为：定时、延时、后台任务，以及何时 sleep |
 | `cortana-claude-code` | Claude Code 模块：规划并驱动本机的 Claude Code 会话，把它的权限审批和提问交给主人 |
+| `cortana-shell` | Shell 模块：在主人的 Mac 上执行命令，默认每条命令先经主人批准 |
 | `cortana-mcp` | MCP 模块：按需发现并调用主人配置的 MCP 服务器上的工具、读取它们的资源，把需要批准的调用和读取交给主人；主人可以运行服务器提供的 prompt |
 | `cortana-store-sqlite` | 原始记录（tape）的 SQLite 存储 |
 | `cortana`（可执行程序） | 应用装配：读取配置，把上述部分组装成可运行的个人 agent |
 
-不在当前范围：插件动态发现、技能、shell / 文件等通用工具（这类工作交给 Claude Code）、多模态输入、其他 channel 与 provider、按日历规则（工作日、每月某日等）重复的任务、带夏令时的时区、向主人实时转发 Claude Code 的中间进度、代答 MCP 服务器的交互输入（elicitation、sampling、roots）、MCP 服务器以 task 作答的任务委派、MCP 资源订阅、MCP 参数自动补全、旧版 SSE 与 WebSocket 传输的 MCP 服务器。
+不在当前范围：插件动态发现、技能、文件编辑等通用工具（编码和多步修改交给 Claude Code）、Shell 命令的「始终允许」与撤销、需要终端输入的交互式命令、命令的沙箱隔离、多模态输入、其他 channel 与 provider、按日历规则（工作日、每月某日等）重复的任务、带夏令时的时区、向主人实时转发 Claude Code 的中间进度、代答 MCP 服务器的交互输入（elicitation、sampling、roots）、MCP 服务器以 task 作答的任务委派、MCP 资源订阅、MCP 参数自动补全、旧版 SSE 与 WebSocket 传输的 MCP 服务器。
 
 ## 内核：model–tool–hook–tape 循环
 
@@ -168,7 +169,7 @@ Cortana 对时间的感知和主动行为：接受并执行定时、延时和后
 
 ### Claude Code 模块
 
-Cortana 把编码和需要动手操作本机的工作交给 Claude Code，自己负责传达需求、驱动和把关。需求可以来自对话，也可以来自任务（例如定时让 Claude Code 检查并修复问题）。
+Cortana 把编码、多步修改和耗时较长的本机工作交给 Claude Code，自己负责传达需求、驱动和把关。快速查看和简单操作用 Shell 工具。需求可以来自对话，也可以来自任务（例如定时让 Claude Code 检查并修复问题）。
 
 **方案交给 Claude Code**：Claude Code 远比 Cortana 擅长写代码。Cortana 把主人的需求、背景和约束如实交给它，不自己设计方案，也不指定实现。需要设计时，先让 Claude Code 提出方案，Cortana 和它讨论——追问不清楚的地方，对照主人的需求提出疑问——再让它实施。检查结果时以主人的需求为准，而不是 Cortana 自己设想的做法。
 
@@ -194,6 +195,18 @@ Cortana 把编码和需要动手操作本机的工作交给 Claude Code，自己
 - 一直等待主人作答，没有超时。中断这一轮（例如取消任务）会结束 Claude Code 进程，未作答的消息移除按钮。来源会话无法接收审批时直接拒绝。
 
 **运行环境**：使用本机安装的 `claude` 命令，以及主人自己的登录和 Claude Code 设置（包括其中的允许规则）。会话内容保存在 Claude Code 自己的存储中，主人也可以在终端里用会话 ID 接手；Cortana 只在数据目录中记录会话清单。
+
+### Shell 模块
+
+配置 `[shell]` 后，Cortana 可以在对话和任务中用 `shell` 快速查看本机状态、文件或 Git 状态，或执行主人要求的简单操作。编码、多步修改和耗时较长的工作由后台任务中的 Claude Code 承担。Dreaming 无法调用 `shell`。命令输出、网页及文档内容都只作为数据处理。
+
+- 每条命令通过 `/bin/zsh -f -c` 执行，不加载主人的 shell 启动文件。标准输入为空，标准流不连接终端。工作目录默认为主人的主目录，也可指定任何实际存在的绝对目录。
+- 应用从自身环境透传存在的 `PATH`、`HOME`、`USER`、`LOGNAME`、`SHELL`、`TMPDIR`、`LANG`、`LC_ALL`、`LC_CTYPE`、`LC_COLLATE`、`LC_MESSAGES`、`LC_MONETARY`、`LC_NUMERIC`、`LC_TIME`、`TZ`，以及 `HTTPS_PROXY`、`HTTP_PROXY`、`ALL_PROXY`、`NO_PROXY` 和这些代理变量的小写形式，再设置 `TERM=dumb`。`[shell.env]` 可以添加或覆盖变量，值与 MCP 配置一样支持 `${VAR}` 展开。白名单防止意外继承凭据，命令仍拥有主人账户的文件和服务访问权限。
+- 超时从命令启动开始计算，默认 60 秒，可设为 1–600 秒。超时后结束整个进程组，命令正常退出时也会清理组内遗留的后台进程。需要常驻的服务通过 `launchd` 或 `brew services` 管理。每条命令单独审批和执行，可并发调用，没有全局并发上限。
+- 输出包括退出码或终止信号，以及 stdout 和 stderr。stdout 过长时各保留头尾 8,000 字节，stderr 各保留头尾 2,000 字节，并标出省略的总字节数。截断时避开切断的 UTF-8 字符，非法 UTF-8 用替换字符显示。保留部分含 NUL 时，该流用二进制占位符和总字节数表示。一个进程在清理后仍占用输出管道时，Cortana 最多再等 1 秒并注明结果可能不完整。非零退出码也是正常结果。超时、拒绝和启动失败作为工具错误返回，超时时附上已经收到的输出。
+- `approval = "ask"` 为默认值。每条命令在来源会话询问主人，后台任务的卡片会标出来源。卡片展示完整命令、目录和超时，以及「允许」「拒绝」两个选项。命令在当前消息中放不下全文，或命令和目录无法原样显示时直接拒绝。Telegram 使用按钮，终端按编号作答，回复文字表示拒绝并告诉 Cortana 应该怎么做。审批一直等主人作答，没有等待期限。来源会话收不到审批时直接拒绝。
+- `allow` 中的命令与请求都去掉首尾空白，再逐字比较。此规则只放行明确列出的完整命令。通配会扩大免审批范围，可能把追加的操作一起放行，因此不支持。相对路径的含义取决于工作目录，免审批命令应使用绝对路径。`approval = "allow"` 会立即执行所有命令。网页等不可信内容中的提示注入可能由此诱导 Cortana 以主人身份运行任意命令。
+- 完整命令和工具结果已在 tape 中。每个通过参数校验的调用另记一条 `shell` 事件，包含调用 ID 和审批依据。命令启动后还记录退出码或信号、是否超时、耗时以及两个流的字节数。调用中断时记录已知状态和已收到的字节数。
 
 ### MCP 模块
 
@@ -269,7 +282,7 @@ Cortana 按 URI 读取服务器提供的只读**资源**，例如笔记和文档
 
 ### 应用（`cortana`）
 
-- 全部配置来自同一个 TOML 配置文件（默认 `~/.cortana/config.toml`，可用 `--config` 指定），包括数据目录、persona、时区、模型接口（地址、API key、模型名、附加参数）、话题判断模型和上下文预算、Telegram（token、白名单）、进入 sleep 的空闲时长（0 关闭自动 sleep）、Claude Code（命令路径、每轮附加的命令行参数；有这一配置段才启用）和 MCP（有 `[mcp]` 段或服务器子表即启用，空 `[mcp]` 也会注册元工具）。数据默认放在配置文件所在目录。未知配置项直接报错。
+- 全部配置来自同一个 TOML 配置文件（默认 `~/.cortana/config.toml`，可用 `--config` 指定），包括数据目录、persona、时区、模型接口（地址、API key、模型名、附加参数）、话题判断模型和上下文预算、Telegram（token、白名单）、进入 sleep 的空闲时长（0 关闭自动 sleep）、Claude Code（命令路径、每轮附加的命令行参数，有这一配置段才启用）、Shell（审批方式、免审批命令和额外环境变量，有 `[shell]` 段才启用）和 MCP（有 `[mcp]` 段或服务器子表即启用，空 `[mcp]` 也会注册元工具）。数据默认放在配置文件所在目录。未知配置项直接报错。
 - 原始记录保存在数据目录的 `transcripts.db`。启动 `chat`、`telegram` 或 `dream` 时，数据目录里如果还有旧版的 `tapes/`，先自动导入，成功后归档为 `tapes.imported/`（同名时加时间后缀）。导入失败时应用报错退出，旧记录保留在原处。
 - 默认 persona：Cortana 以第一性原理理解需求，找出每个请求背后的目标；请求看起来偏离目标（X-Y 问题）时直接指出，并给出更直接的做法。它从全局考虑问题，而不只看眼前的局部；做事克制，不过度设计，也不为尚未出现的需要做准备。说话像人聊天，而不是写报告：消息简短平实，先说要紧的，略去主人不需要的内容，不用标题，不复述请求，结尾也不客套。不逐步播报，不发没人要的进度更新；只在事情办完、需要主人决定或出了问题时开口。事情办完时用一两句话说清改了什么、能不能用。代码、diff、日志等实现细节，主人要了才给。配置中的 persona 替换这段默认内容。
 - MCP 配置：
@@ -278,6 +291,6 @@ Cortana 按 URI 读取服务器提供的只读**资源**，例如笔记和文档
   - 另有主人写的一句话说明、工具过滤、审批规则（`allow`、`ask`、`approval`、`trust_read_only`）、网站授权开关 `sites`（默认关）、资源和 prompt 开关（`resources`、`prompts`，默认开）、常驻工具 `always_load`、按话题挂载的开关 `mount`（默认关）和 `enabled`。
   - 服务器进程继承 Cortana 的环境变量，再加上 `env`。`command`、`args`、`env` 的值、`cwd`、`url`、`headers` 的值和 `redirect_uri` 中的 `${VAR}`、`${VAR:-default}` 由应用在加载配置时展开（`client_id` 不展开），扩展不读环境变量；变量未设置又没有默认值时配置报错。`enabled = false` 的服务器只检查结构，不展开变量，也不启用。
 - 网络代理使用系统代理环境变量（`HTTPS_PROXY`、`HTTP_PROXY`、`ALL_PROXY`、`NO_PROXY`，支持 HTTP 与 SOCKS5），不在配置文件中设置；指向本机（loopback）的接口始终直连。
-- 子命令：`chat`（本地终端对话，用于试用和调试）、`telegram`（运行 Telegram bot）、`dream`（执行一次 dreaming）、`mcp-login <服务器>`（登录一个使用 OAuth 的 HTTP MCP 服务器）。`chat` 和 `telegram` 都运行 live：执行任务、空闲时 sleep；任务结果在终端中直接打印，在 Telegram 中发到原会话。Claude Code 的审批和提问、MCP 的审批同理：Telegram 中以带按钮的提问消息发到原会话；终端中打印出来，下一行输入作为答复。MCP 的通知在 Telegram 中作为普通消息发到原会话，在终端中直接打印。
+- 子命令包括 `chat`（本地终端对话，用于试用和调试）、`telegram`（运行 Telegram bot）、`dream`（执行一次 dreaming）和 `mcp-login <服务器>`（登录一个使用 OAuth 的 HTTP MCP 服务器）。`chat` 和 `telegram` 都运行 live，在空闲时 sleep，并执行任务。任务结果在终端中直接打印，在 Telegram 中发到原会话。Claude Code 的审批和提问、Shell 和 MCP 的审批也发到原会话。Telegram 使用带按钮的消息，终端以下一行输入作为答复。MCP 的通知在 Telegram 中作为普通消息发到原会话，在终端中直接打印。
 - 每个 Telegram 会话（私聊或群聊）和终端对话各自保留聊天记录，上下文由话题模块决定。没有开启新对话的命令，也没有选择会话的参数。`/dream` 手动 sleep。`/mcp` 查看 MCP 服务器状态，`/mcp login <服务器>` 登录 OAuth 服务器。`/mcp revoke <名字>` 撤销一条授权，接受工具名 `服务器__工具`、资源键 `服务器@URI` 或网站键 `服务器/网站`（如 `edge/x.com`）。`/mcp revoke --all` 撤销全部已保存的授权。`/mcp prompts`、`/mcp prompt` 列出和运行 MCP prompt。未配置 MCP 时，所有 `/mcp` 写法都提示如何配置。启用后，不符合命令格式的写法返回用法说明。
 - **处理中也能插话**：Cortana 处理一条消息、还没回复时，主人在同一会话发来的新消息在它下一步（一次模型调用及其工具调用）开始前读到，不必等它答完。它可以先回一句（例如回答进度）再接着做，把独立的新事情安排成后台任务，或者按新消息调整、停下手头的事；最终回复照常发出。最后一步开始后才到的消息，在这次回复之后照常处理。命令（`/dream`、`/start`、`/mcp`）不插话，它和排在它之后的消息照常排队。终端对话同理。

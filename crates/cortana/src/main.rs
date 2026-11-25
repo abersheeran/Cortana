@@ -4,6 +4,7 @@ mod config;
 mod expand;
 mod mcp_prompts;
 mod prompt_args;
+mod shell_prompts;
 mod terminal;
 mod transcripts;
 
@@ -25,6 +26,7 @@ use cortana_mcp::Mcp;
 use cortana_memory::Memory;
 use cortana_provider_openai::OpenAiModel;
 use cortana_provider_typesafe::TypeSafeModel;
+use cortana_shell::Shell;
 use tokio::{signal, sync::mpsc, time};
 use tracing_subscriber::EnvFilter;
 
@@ -115,6 +117,9 @@ async fn run() -> Result<(), BoxError> {
         .claude_code
         .map(|settings| ClaudeCode::open(settings, Arc::new(owner.clone())))
         .transpose()?;
+    let shell = config
+        .shell
+        .map(|settings| Shell::new(settings, Arc::new(owner.clone())));
     let mcp = config
         .mcp
         .map(|settings| Mcp::open(settings, Arc::new(owner.clone())))
@@ -133,6 +138,7 @@ async fn run() -> Result<(), BoxError> {
             persona: config.persona,
             live: config.live,
             claude_code,
+            shell,
             mcp: mcp.clone(),
             ask: Some(Arc::new(owner.clone())),
         },

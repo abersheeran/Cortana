@@ -48,6 +48,7 @@ impl Temp {
                 persona: "Persona".into(),
                 live: self.live_config(),
                 claude_code: None,
+                shell: None,
                 mcp: None,
                 ask: None,
             },
@@ -574,6 +575,7 @@ async fn conversations_hand_claude_code_to_background_tasks() {
             persona: "Persona".into(),
             live: dir.live_config(),
             claude_code: Some(claude_code),
+            shell: None,
             mcp: None,
             ask: None,
         },
@@ -662,6 +664,7 @@ async fn exposes_claude_code_tools_when_enabled() {
             persona: "Persona".into(),
             live: dir.live_config(),
             claude_code: Some(claude_code),
+            shell: None,
             mcp: None,
             ask: None,
         },
@@ -768,11 +771,71 @@ impl Temp {
                 persona: "Persona".into(),
                 live: self.live_config(),
                 claude_code: None,
+                shell: None,
                 mcp,
                 ask,
             },
         )
         .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn only_apps_with_shell_settings_offer_the_shell_tool() {
+    for enabled in [false, true] {
+        let dir = Temp::new();
+        let model = Arc::new(Script {
+            tool_calls: enabled
+                .then(|| call("shell", json!({"command": "printf 'ready'"})))
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        });
+        let shell = enabled.then(|| {
+            Shell::new(
+                cortana_shell::ShellConfig {
+                    program: "/bin/sh".into(),
+                    args: vec!["-c".into()],
+                    env: Default::default(),
+                    home: dir.0.clone(),
+                    approval: cortana_shell::ApprovalMode::Allow,
+                    allow: Vec::new(),
+                },
+                Arc::new(crate::OwnerPrompts::Terminal(crate::Terminal::default())),
+            )
+        });
+        let app = App::new(
+            model.clone(),
+            model.clone(),
+            Arc::new(InMemoryTapeStore::default()),
+            Memory::open(&dir.0).unwrap(),
+            AppSettings {
+                context_tokens: 64_000,
+                persona: "Persona".into(),
+                live: dir.live_config(),
+                claude_code: None,
+                shell,
+                mcp: None,
+                ask: None,
+            },
+        )
+        .unwrap();
+        app.respond("cli", "Check tools", None, None).await.unwrap();
+        let requests = model.requests.lock().unwrap();
+        assert_eq!(
+            requests[0]
+                .tools
+                .iter()
+                .filter(|tool| tool.name == "shell")
+                .count(),
+            usize::from(enabled)
+        );
+        if enabled {
+            assert!(
+                matches!(requests[1].messages.last(), Some(Message::Tool(result))
+                if result.name == "shell" && !result.is_error && result.content == "exit code: 0\nstdout:\nready")
+            );
+        }
     }
 }
 

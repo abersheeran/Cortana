@@ -539,6 +539,142 @@ fn cli_rejects_removed_tape_argument() {
     );
 }
 
+fn parse_shell(text: &str, lookup: &dyn Fn(&str) -> Option<String>) -> Result<Config, BoxError> {
+    Config::parse_with(
+        &format!("{MINIMAL}{text}"),
+        Path::new(CONFIG_DIR),
+        false,
+        lookup,
+    )
+}
+
+#[test]
+fn shell_is_disabled_when_the_table_is_absent() {
+    assert!(parse_shell("", &|_| None).unwrap().shell.is_none());
+}
+
+#[test]
+fn shell_defaults_to_zsh_ask_and_the_environment_allow_list() {
+    let lookup = |key: &str| match key {
+        "HOME" => Some("/home/owner".to_owned()),
+        "LC_ALL" => None,
+        _ => Some(format!("fixture-{key}")),
+    };
+    let shell = parse_shell("[shell]\n", &lookup).unwrap().shell.unwrap();
+    assert_eq!(shell.program, Path::new("/bin/zsh"));
+    assert_eq!(shell.args, ["-f", "-c"]);
+    assert_eq!(shell.home, Path::new("/home/owner"));
+    assert_eq!(shell.approval, ApprovalMode::Ask);
+    assert!(shell.allow.is_empty());
+    let mut expected = [
+        "PATH",
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "SHELL",
+        "TMPDIR",
+        "LANG",
+        "LC_CTYPE",
+        "LC_COLLATE",
+        "LC_MESSAGES",
+        "LC_MONETARY",
+        "LC_NUMERIC",
+        "LC_TIME",
+        "TZ",
+        "HTTPS_PROXY",
+        "HTTP_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "https_proxy",
+        "http_proxy",
+        "all_proxy",
+        "no_proxy",
+    ]
+    .into_iter()
+    .map(|key| (key.to_owned(), lookup(key).unwrap()))
+    .collect::<BTreeMap<_, _>>();
+    expected.insert("TERM".into(), "dumb".into());
+    assert_eq!(shell.env, expected);
+    for key in ["OPENROUTER_APIKEY", "EDGE_EXTENSION_TOKEN", "EXAMPLE_TOKEN"] {
+        assert!(lookup(key).is_some());
+        assert!(!shell.env.contains_key(key));
+    }
+}
+
+#[test]
+fn shell_requires_a_nonempty_home() {
+    for home in [None, Some("")] {
+        let error = parse_shell("[shell]\n", &|_| home.map(str::to_owned))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("[shell] requires HOME"));
+    }
+}
+
+#[test]
+fn shell_environment_expansion_can_override_the_baseline() {
+    let shell = parse_shell(r#"
+[shell]
+approval = "allow"
+allow = ["  df -h  ", "uptime"]
+env = { PATH = "/example/bin:${PATH}", TERM = "vt100", LANG = "${LANG:-en_US.UTF-8}", HOME = "/other/home", LITERAL = "$${HOME}" }
+"#, &|key| match key {
+        "HOME" => Some("/home/owner".into()),
+        "PATH" => Some("/usr/bin:/bin".into()),
+        "LANG" => Some(String::new()),
+        _ => None,
+    }).unwrap().shell.unwrap();
+    assert_eq!(shell.approval, ApprovalMode::Allow);
+    assert_eq!(shell.allow, ["  df -h  ", "uptime"]);
+    assert_eq!(shell.home, Path::new("/home/owner"));
+    for (key, expected) in [
+        ("PATH", "/example/bin:/usr/bin:/bin"),
+        ("TERM", "vt100"),
+        ("LANG", "en_US.UTF-8"),
+        ("HOME", "/other/home"),
+        ("LITERAL", "${HOME}"),
+    ] {
+        assert_eq!(shell.env[key], expected);
+    }
+}
+
+#[test]
+fn shell_environment_errors_name_the_field_without_echoing_values() {
+    let error = parse_shell(
+        r#"
+[shell.env]
+EXAMPLE = "literal-marker-${VALUE}-${MISSING}"
+"#,
+        &|key| match key {
+            "HOME" => Some("/home/owner".into()),
+            "VALUE" => Some("expanded-marker".into()),
+            _ => None,
+        },
+    )
+    .err()
+    .unwrap()
+    .to_string();
+    assert_eq!(error, "shell.env.EXAMPLE: variable MISSING is not set");
+}
+
+#[test]
+fn shell_rejects_unknown_fields_invalid_approval_and_blank_allow_entries() {
+    for (settings, diagnostic) in [
+        ("unexpected = true", "unknown field"),
+        ("approval = 'always'", "approval"),
+        ("allow = [ 'true', '   ' ]", "shell.allow[1]"),
+    ] {
+        let error = parse_shell(&format!("[shell]\n{settings}"), &|_| {
+            Some("/home/owner".into())
+        })
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(error.contains(diagnostic), "{error}");
+    }
+}
+
 fn parse_mcp(text: &str) -> Result<Config, BoxError> {
     let lookup = |name: &str| match name {
         "GITHUB_TOKEN" => Some("ghp-secret-value".to_owned()),

@@ -13,6 +13,7 @@ use cortana_core::{
 use cortana_live::{Live, LiveConfig, Sleeper, origin};
 use cortana_mcp::{Authorization, Mcp, PromptInfo};
 use cortana_memory::{DreamReport, Memory};
+use cortana_shell::Shell;
 use cortana_topic::Topic;
 use serde_json::{Value, json};
 use tokio::{task::AbortHandle, time};
@@ -36,6 +37,7 @@ pub(super) struct AppSettings {
     pub persona: String,
     pub live: LiveConfig,
     pub claude_code: Option<ClaudeCode>,
+    pub shell: Option<Shell>,
     pub mcp: Option<Mcp>,
     /// Asks the owner for the required arguments `/mcp prompt` leaves out.
     pub ask: Option<Arc<dyn Ask>>,
@@ -108,6 +110,7 @@ impl App {
             .into_iter()
             .chain(live.tools())
             .chain(settings.claude_code.iter().flat_map(ClaudeCode::tools))
+            .chain(settings.shell.iter().map(Shell::tool))
             .chain(settings.mcp.iter().flat_map(Mcp::tools))
         {
             builder = builder.tool(tool);

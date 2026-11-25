@@ -15,6 +15,7 @@ use cortana_mcp::{
 };
 use cortana_provider_openai::OpenAiConfig;
 use cortana_provider_typesafe::TypeSafeConfig;
+use cortana_shell::{ApprovalMode, ShellConfig};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
@@ -27,6 +28,7 @@ const USAGE: &str = "Usage
 
 The default config file is $HOME/.cortana/config.toml.
 Add [claude_code] to enable local Claude Code sessions and owner prompts.
+Add [shell] to let Cortana run shell commands with your approval.
 Add [mcp] with [mcp.servers.<name>] tables to use the owner's MCP servers.
 mcp-login logs in to an HTTP MCP server that sets auth = \"oauth\".
 See the cortana README for settings.";
@@ -83,6 +85,7 @@ pub(super) struct Config {
     pub context_tokens: usize,
     pub telegram: Option<TelegramConfig>,
     pub claude_code: Option<ClaudeCodeConfig>,
+    pub shell: Option<ShellConfig>,
     pub persona: String,
     pub live: LiveConfig,
     pub mcp: Option<McpConfig>,
@@ -114,7 +117,7 @@ impl Config {
         Self::parse_with(text, config_dir, telegram, &|name| env::var(name).ok())
     }
 
-    /// Parses with `lookup` resolving `${VAR}` in MCP server settings.
+    /// Parses with `lookup` resolving shell environment variables and MCP settings.
     fn parse_with(
         text: &str,
         config_dir: &Path,
@@ -191,6 +194,10 @@ impl Config {
             args: settings.args,
             sessions_path: data_dir.join("claude-code-sessions.json"),
         });
+        let shell = file
+            .shell
+            .map(|settings| settings.resolve(lookup))
+            .transpose()?;
         let mcp = file
             .mcp
             .map(|settings| settings.resolve(&data_dir, lookup))
@@ -202,6 +209,7 @@ impl Config {
             context_tokens,
             telegram,
             claude_code,
+            shell,
             persona: file.system_prompt.unwrap_or_else(|| DEFAULT_PERSONA.into()),
             live,
             mcp,
@@ -219,6 +227,7 @@ struct ConfigFile {
     topic: Option<TopicSettings>,
     telegram: Option<TelegramSettings>,
     claude_code: Option<ClaudeCodeSettings>,
+    shell: Option<ShellSettings>,
     sleep: Option<SleepSettings>,
     mcp: Option<McpSettings>,
 }
@@ -321,6 +330,75 @@ struct ClaudeCodeSettings {
     command: Option<PathBuf>,
     #[serde(default)]
     args: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ShellSettings {
+    approval: Option<ApprovalSetting>,
+    #[serde(default)]
+    allow: Vec<String>,
+    #[serde(default)]
+    env: BTreeMap<String, String>,
+}
+
+impl ShellSettings {
+    fn resolve(self, lookup: &dyn Fn(&str) -> Option<String>) -> Result<ShellConfig, BoxError> {
+        const PASSTHROUGH: &[&str] = &[
+            "PATH",
+            "HOME",
+            "USER",
+            "LOGNAME",
+            "SHELL",
+            "TMPDIR",
+            "LANG",
+            "LC_ALL",
+            "LC_CTYPE",
+            "LC_COLLATE",
+            "LC_MESSAGES",
+            "LC_MONETARY",
+            "LC_NUMERIC",
+            "LC_TIME",
+            "TZ",
+            "HTTPS_PROXY",
+            "HTTP_PROXY",
+            "ALL_PROXY",
+            "NO_PROXY",
+            "https_proxy",
+            "http_proxy",
+            "all_proxy",
+            "no_proxy",
+        ];
+        let home = lookup("HOME")
+            .filter(|home| !home.is_empty())
+            .ok_or("[shell] requires HOME to be set to the owner's home directory")?;
+        for (index, command) in self.allow.iter().enumerate() {
+            if command.trim().is_empty() {
+                return Err(format!("shell.allow[{index}] must be a nonempty command").into());
+            }
+        }
+        let mut env: BTreeMap<_, _> = PASSTHROUGH
+            .iter()
+            .filter_map(|&key| lookup(key).map(|value| (key.to_owned(), value)))
+            .collect();
+        env.insert("TERM".into(), "dumb".into());
+        for (key, value) in self.env {
+            let value = crate::expand::expand(&value, lookup)
+                .map_err(|error| format!("shell.env.{key}: {error}"))?;
+            env.insert(key, value);
+        }
+        Ok(ShellConfig {
+            program: "/bin/zsh".into(),
+            args: vec!["-f".into(), "-c".into()],
+            env,
+            home: home.into(),
+            approval: match self.approval {
+                Some(ApprovalSetting::Allow) => ApprovalMode::Allow,
+                Some(ApprovalSetting::Ask) | None => ApprovalMode::Ask,
+            },
+            allow: self.allow,
+        })
+    }
 }
 
 #[derive(Deserialize)]

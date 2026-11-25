@@ -90,6 +90,42 @@ impl Body {
         self.add(text, limit, ("<pre>", "</pre>"));
     }
 
+    /// Adds a complete literal line if it fits in the remaining message space.
+    pub(crate) fn line_whole(&mut self, text: &str) -> bool {
+        self.add_whole(text, ("", ""))
+    }
+
+    /// Adds a complete preformatted block if it fits after escaping.
+    pub(crate) fn code_whole(&mut self, text: &str) -> bool {
+        self.add_whole(text, ("<pre>", "</pre>"))
+    }
+
+    fn add_whole(&mut self, text: &str, tags: (&str, &str)) -> bool {
+        let (open, close) = match self.format {
+            Format::Html => tags,
+            Format::Plain => ("", ""),
+        };
+        let newline = !self.text.is_empty();
+        let used = self.text.len() + usize::from(newline) + open.len() + close.len();
+        if used.saturating_add(text.len()) > BODY_LIMIT {
+            return false;
+        }
+        let literal: Cow<'_, str> = match self.format {
+            Format::Html => escape_html(text).into(),
+            Format::Plain => text.into(),
+        };
+        if used + literal.len() > BODY_LIMIT {
+            return false;
+        }
+        if newline {
+            self.text.push('\n');
+        }
+        self.text.push_str(open);
+        self.text.push_str(&literal);
+        self.text.push_str(close);
+        true
+    }
+
     fn add(&mut self, text: &str, limit: usize, tags: (&str, &str)) {
         let (open, close) = match self.format {
             Format::Html => tags,

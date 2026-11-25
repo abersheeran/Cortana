@@ -1,0 +1,94 @@
+//! Shell approvals in the conversation where the command originated.
+
+use async_trait::async_trait;
+use cortana_core::RunContext;
+use cortana_live::origin;
+use cortana_shell::{Approval, ApprovalRequest, Approver};
+
+use crate::claude_prompts::{
+    ApprovalChoice, ApprovalOptions, Destination, OwnerPrompts,
+    format::{Body, Format},
+    telegram_approval, terminal_approval, unavailable,
+};
+
+const TELEGRAM_HINT: &str = "回复这条消息：拒绝，并告诉 Cortana 应该怎么做。";
+const TERMINAL_HINT: &str = "输入选项编号；或者输入文字，表示拒绝并告诉 Cortana 应该怎么做。";
+
+#[async_trait]
+impl Approver for OwnerPrompts {
+    async fn approve(&self, run: &RunContext, request: &ApprovalRequest<'_>) -> Approval {
+        let Some(destination) = self.destination(run) else {
+            return Approval::Deny(Some(unavailable(run)));
+        };
+        let format = match destination {
+            Destination::Telegram(..) => Format::Html,
+            Destination::Terminal(_) => Format::Plain,
+        };
+        let body = match card(format, run, request) {
+            Ok(body) => body,
+            Err(reason) => return Approval::Deny(Some(reason)),
+        };
+        let options = ApprovalOptions::Once;
+        let decision = match destination {
+            Destination::Telegram(client, chat_id) => {
+                telegram_approval(client, chat_id, &body, TELEGRAM_HINT, options).await
+            }
+            Destination::Terminal(terminal) => {
+                terminal_approval(terminal, body, TERMINAL_HINT, options).await
+            }
+        };
+        match decision {
+            Ok(decision) => approval(decision),
+            Err(error) => Approval::Deny(Some(format!(
+                "Could not ask the owner for approval ({error})."
+            ))),
+        }
+    }
+}
+
+fn approval(decision: ApprovalChoice<'_>) -> Approval {
+    match decision {
+        ApprovalChoice::Allow => Approval::Allow,
+        ApprovalChoice::Deny(reason) => Approval::Deny(reason),
+        ApprovalChoice::AllowAlways | ApprovalChoice::AllowSite(_) => Approval::Deny(None),
+    }
+}
+
+fn card(format: Format, run: &RunContext, request: &ApprovalRequest<'_>) -> Result<String, String> {
+    let mut body = Body::start(format, "Shell 命令请求");
+    if origin(run) != run.tape.name() {
+        body.line("来源：后台任务", 80);
+    }
+    let cwd = request.cwd.to_string_lossy();
+    if !body.line_whole(&format!("目录：{cwd}")) {
+        return Err("The working directory is too long to show in full for approval.".into());
+    }
+    let timeout = format!("超时：{} 秒", request.timeout.as_secs());
+    if !body.line_whole(&timeout) || !body.code_whole(request.command) {
+        return Err(format!(
+            "The command is too long to show the owner in full for approval ({} bytes). Split it into shorter commands.",
+            request.command.len()
+        ));
+    }
+    // A carriage return or ANSI escape can overwrite text in the terminal, and a bidirectional
+    // control can show characters in a different order than the shell reads them.
+    if [cwd.as_ref(), request.command]
+        .into_iter()
+        .any(|text| text.chars().any(hides_text))
+    {
+        return Err("The command or working directory contains control characters that cannot be shown verbatim for approval.".into());
+    }
+    Ok(body.text)
+}
+
+fn hides_text(ch: char) -> bool {
+    (ch.is_control() && !matches!(ch, '\n' | '\t'))
+        || matches!(
+            ch,
+            '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        )
+}
+
+#[cfg(test)]
+#[path = "shell_prompts_tests.rs"]
+mod tests;

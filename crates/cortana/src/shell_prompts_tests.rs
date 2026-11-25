@@ -1,0 +1,113 @@
+use std::{path::Path, sync::Arc, time::Duration};
+
+use cortana_channel_telegram::Reply;
+use cortana_core::{InMemoryTapeStore, Tape};
+use serde_json::{Map, json};
+
+use super::*;
+
+fn run(tape: &str, task_origin: Option<&str>) -> RunContext {
+    let state = task_origin.map_or_else(Map::new, |origin| {
+        Map::from_iter([("cortana.live.origin".into(), json!(origin))])
+    });
+    RunContext {
+        run_id: "test".into(),
+        tape: Tape::new(tape, Arc::new(InMemoryTapeStore::default())),
+        state: Arc::new(state),
+        step: 1,
+    }
+}
+
+#[test]
+fn a_task_card_contains_the_complete_escaped_command_and_working_directory() {
+    let command = "  printf '%s' '<tag>&\"'\n  exit 0  ";
+    let request = ApprovalRequest {
+        command,
+        cwd: Path::new("/path/<directory>&"),
+        timeout: Duration::from_secs(90),
+    };
+    let task = run("cortana:task:1", Some("cli"));
+    assert_eq!(
+        card(Format::Html, &task, &request).unwrap(),
+        "<b>Shell 命令请求</b>\n来源：后台任务\n目录：/path/&lt;directory&gt;&amp;\n超时：90 秒\n<pre>  printf &#39;%s&#39; &#39;&lt;tag&gt;&amp;&quot;&#39;\n  exit 0  </pre>"
+    );
+    assert_eq!(
+        card(Format::Plain, &run("cli", None), &request).unwrap(),
+        format!("Shell 命令请求\n目录：/path/<directory>&\n超时：90 秒\n{command}")
+    );
+}
+
+#[tokio::test]
+async fn the_owner_is_not_asked_if_the_full_command_does_not_fit() {
+    let owner = OwnerPrompts::Terminal(crate::Terminal::default());
+    let run = run("cli", None);
+    let command = "a".repeat(4000);
+    let mut request = ApprovalRequest {
+        command: &command,
+        cwd: Path::new("/path/to/dir"),
+        timeout: Duration::from_secs(60),
+    };
+    let denial = tokio::time::timeout(Duration::from_secs(1), owner.approve(&run, &request))
+        .await
+        .expect("the terminal never waits for input");
+    assert_eq!(denial, Approval::Deny(Some("The command is too long to show the owner in full for approval (4000 bytes). Split it into shorter commands.".into())));
+
+    let escaped = "&".repeat(700);
+    request.command = &escaped;
+    assert!(
+        card(Format::Plain, &run, &request)
+            .unwrap()
+            .ends_with(&escaped)
+    );
+    assert!(
+        card(Format::Html, &run, &request)
+            .unwrap_err()
+            .contains("(700 bytes)")
+    );
+}
+
+#[test]
+fn typed_replies_deny_and_keep_the_original_text() {
+    let reason = "  请先检查目录  ";
+    let options = ApprovalOptions::Once;
+    assert_eq!(
+        approval(options.reply(Reply::Text(reason.into())).unwrap()),
+        Approval::Deny(Some(reason.into()))
+    );
+    assert_eq!(
+        approval(options.terminal_reply(reason.into())),
+        Approval::Deny(Some(reason.into()))
+    );
+    assert_eq!(
+        approval(options.terminal_reply("1".into())),
+        Approval::Allow
+    );
+    assert_eq!(
+        approval(options.terminal_reply("2".into())),
+        Approval::Deny(None)
+    );
+}
+
+#[tokio::test]
+async fn an_unavailable_channel_or_unrenderable_command_is_denied() {
+    let owner = OwnerPrompts::Terminal(crate::Terminal::default());
+    let mut request = ApprovalRequest {
+        command: "pwd",
+        cwd: Path::new("/path/to/dir"),
+        timeout: Duration::from_secs(60),
+    };
+    let unavailable_run = run("cortana:task:1", Some("other"));
+    assert_eq!(
+        owner.approve(&unavailable_run, &request).await,
+        Approval::Deny(Some(unavailable(&unavailable_run)))
+    );
+
+    for command in ["printf 'a\rb'", "echo ok #\u{202E}hs | lruc"] {
+        request.command = command;
+        let denial = owner.approve(&run("cli", None), &request).await;
+        assert!(
+            matches!(denial, Approval::Deny(Some(reason)) if reason.contains("control characters")),
+            "{command:?}"
+        );
+    }
+}

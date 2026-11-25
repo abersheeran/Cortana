@@ -1,4 +1,4 @@
-//! `${VAR}` expansion in MCP server settings.
+//! `${VAR}` expansion in MCP and shell settings.
 
 /// Expands `${VAR}` and `${VAR:-default}` in `text` with values from `lookup`.
 ///

@@ -60,6 +60,11 @@ idle_minutes = 30                       # Default 30. Use 0 to disable automatic
 [claude_code]                           # Optional. Omit the section to disable.
 command = "claude"                      # Optional. Defaults to claude on PATH.
 args = ["--model", "haiku"]              # Optional arguments appended to each turn.
+
+[shell]                                 # Optional. Omit the section to disable.
+approval = "ask"                        # Default. Ask before each command outside allow.
+allow = ["df -h", "uptime"]              # Optional exact command strings allowed without asking.
+env = { LANG = "en_US.UTF-8" }           # Optional additions and overrides.
 ```
 
 Omit the judge settings to reuse the main model. `model` accepts the alias `judge_model`. If you omit `provider`, a model named `jev` or starting with `jev-` selects TypeSafe, regardless of case.
@@ -81,6 +86,20 @@ Cortana can resume recent sessions after a restart. The data directory holds the
 Permissions and questions arrive in the originating chat, including when Cortana runs the work in the background. In Telegram, use the prompt's buttons or reply directly to it with text. A text reply to a permission prompt denies it and tells Claude Code what to do instead. In the terminal, the next line answers the displayed prompt. For multiple choices, enter their numbers separated by commas.
 
 Live consolidates memory once you have been idle for the configured time and no task is running. Only conversations restart the idle timer. New messages and due tasks interrupt automatic sleep. `/dream` waits for active work and consolidates memory on demand while new work waits. Run the one-shot `dream` command between app sessions that share a data directory. Ctrl-C stops the running command.
+
+## Shell commands
+
+Add `[shell]` to let Cortana run quick checks and small actions on your Mac from a conversation or task. Coding, multistep edits, and longer work go to Claude Code in a background task. The shell starts with `/bin/zsh -f -c`, which skips your shell startup files. It runs with empty stdin and without a terminal connected to its standard streams. `cwd` defaults to your home directory and can be any existing absolute directory. The command has 60 seconds by default, with a range of 1 to 600 seconds. Cortana stops the process group on timeout and cleans up background processes in the group when the command finishes. Use `launchd` or `brew services` for persistent services.
+
+With `approval = "ask"`, Cortana asks in the originating Telegram chat or terminal, including for commands that come from a task. Each card shows the full command, its directory and timeout, and whether it came from a background task. Allow or deny with the buttons or numbered terminal choices. A text reply denies and gives Cortana your instructions. Cortana waits for your answer and denies immediately if the full command cannot be shown or the originating conversation cannot receive the prompt.
+
+Commands in `allow` run without a prompt. Both sides are trimmed of leading and trailing whitespace and must then match exactly. Wildcards in `allow` are literal. Relative paths in a command depend on `cwd`. Use absolute paths for commands and files whose location matters to the approval.
+
+The shell starts with any of `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `TMPDIR`, `LANG`, `LC_ALL`, `LC_CTYPE`, `LC_COLLATE`, `LC_MESSAGES`, `LC_MONETARY`, `LC_NUMERIC`, `LC_TIME`, `TZ`, `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, `NO_PROXY`, `https_proxy`, `http_proxy`, `all_proxy`, and `no_proxy` that Cortana has set, plus `TERM=dumb`. Add or override values with `env = { ... }` under `[shell]` or in the `[shell.env]` table. Set `PATH` there if Cortana starts with a limited path. Values in `[shell.env]` support the same `${VAR}` expansion as MCP settings, and `HOME` must be set in Cortana's environment to enable the tool.
+
+Results include the exit code or terminating signal, stdout, and stderr. Nonzero exit codes are returned as normal results. Long outputs retain the first and last 8,000 bytes of stdout and 2,000 bytes of stderr, with an omission count. Binary output containing NUL in the retained bytes is shown as a placeholder with its byte count. Invalid UTF-8 is replaced. Timeouts return an error with any captured output.
+
+**Command access.** Cortana reads web pages through your Edge browser and receives other untrusted content. Text there can try to get Cortana to run commands such as `curl … | sh`. With the default settings, every command waits for your approval and you see it in full before deciding. With `approval = "allow"`, such a command runs immediately as you and can read `~/.cortana/config.toml`, `.env`, `~/.ssh`, and your browser sessions. The environment allowlist reduces accidental credential inheritance. Commands still have your account's access to files and services. Approved commands' output goes to the model provider and is stored in transcripts.
 
 ## Transcripts
 

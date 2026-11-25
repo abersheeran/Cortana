@@ -265,6 +265,7 @@ dependencies = [
  "cortana-memory",
  "cortana-provider-openai",
  "cortana-provider-typesafe",
+ "cortana-shell",
  "cortana-store-sqlite",
  "cortana-topic",
  "serde",
@@ -376,6 +377,17 @@ dependencies = [
  "cortana-topic",
  "reqwest",
  "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "cortana-shell"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "cortana-core",
  "serde_json",
  "tokio",
  "tracing",

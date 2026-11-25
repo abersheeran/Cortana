@@ -18,6 +18,7 @@ cortana-memory = { path = "crates/cortana-memory" }
 cortana-provider-openai = { path = "crates/cortana-provider-openai" }
 cortana-provider-typesafe = { path = "crates/cortana-provider-typesafe" }
 cortana-channel-telegram = { path = "crates/cortana-channel-telegram" }
+cortana-shell = { path = "crates/cortana-shell" }
 cortana-store-sqlite = { path = "crates/cortana-store-sqlite" }
 cortana-topic = { path = "crates/cortana-topic" }
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls", "socks"] }
