@@ -843,7 +843,7 @@ async fn only_apps_with_shell_settings_offer_the_shell_tool() {
 async fn auto_shell_uses_the_main_model_when_no_separate_judge_is_configured() {
     let dir = Temp::new();
     let model = Arc::new(Script {
-        tool_calls: vec![call("shell", json!({"command": "echo ready"}))],
+        tool_calls: vec![call("shell", json!({"command": r"printf 'ready\n'"}))],
         reply: Some(Ok("allow")),
         ..Default::default()
     });

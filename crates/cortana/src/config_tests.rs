@@ -742,6 +742,10 @@ fn shell_openai_judge_inherits_the_main_key_only_at_the_main_endpoint() {
 
 #[test]
 fn shell_typesafe_judge_uses_shell_choices() {
+    let expected: BTreeMap<_, _> = cortana_shell::JUDGE_CHOICES
+        .iter()
+        .map(|&(name, description)| (name.to_owned(), description.to_owned()))
+        .collect();
     for (settings, model, root, key) in [
         (
             "provider = 'typesafe'",
@@ -763,13 +767,7 @@ fn shell_typesafe_judge_uses_shell_choices() {
         assert_eq!(judge.model, model);
         assert_eq!(judge.base_url, root);
         assert_eq!(judge.api_key.as_deref(), key);
-        assert_eq!(
-            judge.criteria,
-            BTreeMap::from([
-                ("allow".into(), "The command is clearly low risk and can run without the owner seeing it first.".into()),
-                ("ask".into(), "The command could be risky, or it is unclear, so the owner must approve it.".into()),
-            ])
-        );
+        assert_eq!(judge.criteria, expected);
     }
 }
 

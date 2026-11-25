@@ -1,7 +1,16 @@
+use std::{
+    ffi::OsStr,
+    os::unix::ffi::OsStrExt,
+    sync::atomic::{AtomicUsize, Ordering},
+};
+
+use async_trait::async_trait;
+use cortana_core::{AssistantMessage, BoxError, Delta, LlmResponse};
+
 use super::*;
 
 #[test]
-fn risky_commands_require_the_owner() {
+fn risky_commands_are_not_routine() {
     for command in [
         "rm -rf ~/x",
         "RM -rf x",
@@ -45,20 +54,17 @@ fn risky_commands_require_the_owner() {
         "echo 'unterminated",
         "echo \"unterminated",
     ] {
-        assert!(requires_owner(command, "/tmp"), "{command:?}");
+        assert!(!is_routine(command, "/tmp"), "{command:?}");
     }
-    assert!(requires_owner("cat id_rsa", "/home/owner/.ssh"));
-    assert!(requires_owner("ls", "/home/owner/.SSH"));
-    assert!(requires_owner("cat .ZPROFILE", "/tmp"));
-    assert!(requires_owner(
-        r#"ls Library/"Application Support""#,
-        "/tmp"
-    ));
-    assert!(requires_owner("cat Login Data", "/tmp"));
+    assert!(!is_routine("cat id_rsa", "/home/owner/.ssh"));
+    assert!(!is_routine("ls", "/home/owner/.SSH"));
+    assert!(!is_routine("cat .ZPROFILE", "/tmp"));
+    assert!(!is_routine(r#"ls Library/"Application Support""#, "/tmp"));
+    assert!(!is_routine("cat Login Data", "/tmp"));
 }
 
 #[test]
-fn ordinary_commands_can_go_to_the_judge() {
+fn ordinary_commands_are_routine() {
     for command in [
         "df -h",
         "uptime",
@@ -86,7 +92,7 @@ fn ordinary_commands_can_go_to_the_judge() {
         "mkdir -p /tmp/new-dir",
         "echo '|| ;'",
     ] {
-        assert!(!requires_owner(command, "/tmp"), "{command:?}");
+        assert!(is_routine(command, "/tmp"), "{command:?}");
     }
 }
 
@@ -103,8 +109,8 @@ fn words_preserve_quoting_and_skip_only_exact_redirects() {
             vec!["pwd"],
         ]
     );
-    assert!(!requires_owner("ls\t/tmp 2>&1| head", "/tmp"));
-    assert!(!requires_owner("ls 2>/dev/null; pwd", "/tmp"));
+    assert!(is_routine("ls\t/tmp 2>&1| head", "/tmp"));
+    assert!(is_routine("ls 2>/dev/null; pwd", "/tmp"));
 
     for command in [
         "| ls",
@@ -144,7 +150,7 @@ fn words_preserve_quoting_and_skip_only_exact_redirects() {
         "ls 2>&1& pwd",
         "ls </dev/null",
     ] {
-        assert!(requires_owner(command, "/tmp"), "{command:?}");
+        assert!(!is_routine(command, "/tmp"), "{command:?}");
     }
 }
 
@@ -177,12 +183,12 @@ fn program_checks_apply_to_every_command_after_removing_quotes() {
         "sed -Ei '1d' file",
         "sed --in-place=.bak '1d' file",
     ] {
-        assert!(requires_owner(command, "/tmp"), "{command:?}");
+        assert!(!is_routine(command, "/tmp"), "{command:?}");
     }
 }
 
 #[test]
-fn programs_and_options_outside_auto_approval_require_the_owner() {
+fn other_programs_and_options_are_not_routine() {
     for command in [
         "printf '%d' 'path[$(echo x)]'",
         "let 'path[$(echo x)]'",
@@ -213,7 +219,7 @@ fn programs_and_options_outside_auto_approval_require_the_owner() {
         "tree -o x",
         "unknowncmd",
     ] {
-        assert!(requires_owner(command, "/tmp"), "{command:?}");
+        assert!(!is_routine(command, "/tmp"), "{command:?}");
     }
 }
 
@@ -232,9 +238,9 @@ fn sensitive_paths_use_the_working_directory_and_normalize_components() {
         ("cat ~/Library/Caches/../Messages/chat.db", "/tmp"),
         ("cat ../Messages/chat.db", "/Users/owner/Library/Caches"),
     ] {
-        assert!(requires_owner(command, cwd), "{command:?} in {cwd}");
+        assert!(!is_routine(command, cwd), "{command:?} in {cwd}");
     }
-    assert!(!requires_owner(
+    assert!(is_routine(
         "cat ../Messages/chat.db",
         "/Users/owner/Library"
     ));
@@ -244,6 +250,83 @@ fn sensitive_paths_use_the_working_directory_and_normalize_components() {
 fn the_command_limit_counts_utf8_bytes() {
     let command = format!("echo {}aa", "字".repeat(331));
     assert_eq!(command.len(), 1000);
-    assert!(!requires_owner(&command, "/tmp"));
-    assert!(requires_owner(&format!("{command}b"), "/tmp"));
+    assert!(is_routine(&command, "/tmp"));
+    assert!(!is_routine(&format!("{command}b"), "/tmp"));
+}
+
+#[derive(Default)]
+struct AllowJudge {
+    calls: AtomicUsize,
+}
+
+#[async_trait]
+impl Model for AllowJudge {
+    async fn complete(
+        &self,
+        _: &LlmRequest,
+        _: &mut (dyn FnMut(Delta) + Send),
+    ) -> Result<LlmResponse, BoxError> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        Ok(LlmResponse {
+            message: AssistantMessage {
+                content: "allow".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+    }
+}
+
+#[tokio::test]
+async fn hidden_characters_or_invalid_utf8_escalate_without_calling_the_judge() {
+    let judge = AllowJudge::default();
+    for (command, cwd) in [
+        ("echo 'a\u{202E}b'", Path::new("/tmp")),
+        ("echo 'a\u{200B}b'", Path::new("/tmp")),
+        ("ls\r", Path::new("/tmp")),
+        ("ls", Path::new("/tmp/a\u{200B}b")),
+        ("ls", Path::new(OsStr::from_bytes(b"/tmp/\xff"))),
+    ] {
+        assert_eq!(
+            decide(&judge, command, cwd).await,
+            ("rule", Some(Escalation::Rule)),
+            "{command:?} in {cwd:?}"
+        );
+    }
+    assert_eq!(judge.calls.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn routine_commands_skip_the_judge() {
+    let judge = AllowJudge::default();
+    for command in ["ls -la /tmp", "git status"] {
+        assert_eq!(
+            decide(&judge, command, Path::new("/tmp")).await,
+            ("routine", None),
+            "{command:?}"
+        );
+    }
+    assert_eq!(judge.calls.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn nonroutine_commands_follow_the_judges_decision() {
+    for command in [
+        "ls ~/.cortana/",
+        "cat ~/.cortana/memory/.state.json",
+        "sqlite3 -readonly ~/.cortana/transcripts.db 'select count(*) from entries'",
+        "python3 -c 'print(1)'",
+        "cat notes.txt |\n  sed -n '1,5p'",
+        r#"grep -n "say \"hi\"" notes.txt"#,
+        "ls\npwd",
+        "echo 'first\nsecond'",
+    ] {
+        let judge = AllowJudge::default();
+        assert_eq!(
+            decide(&judge, command, Path::new("/tmp")).await,
+            ("allow", None),
+            "{command:?}"
+        );
+        assert_eq!(judge.calls.load(Ordering::Relaxed), 1, "{command:?}");
+    }
 }
