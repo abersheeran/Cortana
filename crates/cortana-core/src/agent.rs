@@ -14,7 +14,8 @@ use serde_json::{Map, Value, json};
 use crate::{
     AssistantMessage, BoxError, Context, Delta, EntryKind, Error, Hook, InMemoryTapeStore,
     LastAnchor, LlmRequest, LlmResponse, Message, Model, RunContext, Tape, TapeStore, Tool,
-    ToolCall, ToolContext, ToolDecision, ToolResult, ToolSpec, Usage, tape::unix_millis,
+    ToolCall, ToolContext, ToolDecision, ToolResult, ToolSource, ToolSpec, Usage,
+    tape::unix_millis,
 };
 
 /// Incremental output delivered to the caller during a run.
@@ -65,6 +66,7 @@ pub struct Agent {
     model: Arc<dyn Model>,
     system_prompt: String,
     tools: BTreeMap<String, RegisteredTool>,
+    tool_sources: Vec<Arc<dyn ToolSource>>,
     hooks: Vec<Arc<dyn Hook>>,
     store: Arc<dyn TapeStore>,
     context: Arc<dyn Context>,
@@ -94,6 +96,12 @@ impl AgentBuilder {
         let spec = tool.spec();
         let name = spec.name.clone();
         self.agent.tools.insert(name, RegisteredTool { spec, tool });
+        self
+    }
+
+    /// Register a source of per-step tools after the earlier ones. See [ToolSource].
+    pub fn tool_source(mut self, source: Arc<dyn ToolSource>) -> Self {
+        self.agent.tool_sources.push(source);
         self
     }
 
@@ -135,6 +143,7 @@ impl Agent {
                 model,
                 system_prompt: String::new(),
                 tools: BTreeMap::new(),
+                tool_sources: Vec::new(),
                 hooks: Vec::new(),
                 store: Arc::new(InMemoryTapeStore::default()),
                 context: Arc::new(LastAnchor),
@@ -221,12 +230,14 @@ impl Agent {
                     .map_err(hook_error("on_step_start"))?;
             }
             let entries = run.tape.entries().await.map_err(Error::Store)?;
+            let added = self.source_tools(run).await?;
             let request = LlmRequest {
                 system: self.system_prompt.clone(),
                 messages: self.context.messages(&entries),
                 tools: self
                     .tools
                     .values()
+                    .chain(&added)
                     .map(|entry| entry.spec.clone())
                     .collect(),
             };
@@ -235,11 +246,28 @@ impl Agent {
             if message.tool_calls.is_empty() {
                 return Ok(message.content);
             }
-            self.run_tools(run, message.tool_calls, options).await?;
+            self.run_tools(run, &added, message.tool_calls, options)
+                .await?;
         }
         Err(Error::MaxSteps {
             limit: self.max_steps,
         })
+    }
+
+    /// The source tools of this step, in source order, without names already taken.
+    async fn source_tools(&self, run: &RunContext) -> Result<Vec<RegisteredTool>, Error> {
+        let mut added: Vec<RegisteredTool> = Vec::new();
+        for source in &self.tool_sources {
+            for tool in source.tools(run).await.map_err(Error::ToolSource)? {
+                let spec = tool.spec();
+                let taken = self.tools.contains_key(&spec.name)
+                    || added.iter().any(|entry| entry.spec.name == spec.name);
+                if !taken {
+                    added.push(RegisteredTool { spec, tool });
+                }
+            }
+        }
+        Ok(added)
     }
 
     async fn complete(
@@ -291,6 +319,7 @@ impl Agent {
     async fn run_tools(
         &self,
         run: &RunContext,
+        added: &[RegisteredTool],
         calls: Vec<ToolCall>,
         options: &mut RunOptions<'_>,
     ) -> Result<(), Error> {
@@ -315,7 +344,7 @@ impl Agent {
             options.emit(RunEvent::ToolStart(call.clone()));
         }
         let results = join_all(pending.into_iter().map(|(call, decision)| async move {
-            let result = self.execute_tool(run, &call, decision).await;
+            let result = self.execute_tool(run, added, &call, decision).await;
             (call, result)
         }))
         .await;
@@ -334,6 +363,7 @@ impl Agent {
     async fn execute_tool(
         &self,
         run: &RunContext,
+        added: &[RegisteredTool],
         call: &ToolCall,
         decision: ToolDecision,
     ) -> ToolResult {
@@ -343,7 +373,11 @@ impl Agent {
             ToolDecision::Proceed if call.arguments.is_string() => {
                 Err("tool arguments are not valid JSON".into())
             }
-            ToolDecision::Proceed => match self.tools.get(&call.name) {
+            ToolDecision::Proceed => match self
+                .tools
+                .get(&call.name)
+                .or_else(|| added.iter().find(|entry| entry.spec.name == call.name))
+            {
                 Some(tool) => {
                     let context = ToolContext {
                         run: run.clone(),

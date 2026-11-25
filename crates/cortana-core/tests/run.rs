@@ -14,7 +14,8 @@ use async_trait::async_trait;
 use cortana_core::{
     Agent, AssistantMessage, BoxError, Delta, EntryKind, Error, Hook, InMemoryTapeStore,
     LlmRequest, LlmResponse, Message, Model, RunContext, RunEvent, RunOptions, RunOutput,
-    TapeEntry, TapeStore, ToolCall, ToolDecision, ToolError, ToolResult, Usage, tool,
+    TapeEntry, TapeStore, Tool, ToolCall, ToolDecision, ToolError, ToolResult, ToolSource, Usage,
+    tool,
 };
 use futures::channel::oneshot;
 use serde_json::{Map, Value, json};
@@ -853,4 +854,188 @@ async fn a_handoff_tool_changes_the_next_model_context_from_tape() {
         entries[3].kind,
         EntryKind::Message(Message::Tool(_))
     ));
+}
+
+/// A tool that answers with its name and description.
+fn named(name: &str, description: &str) -> Arc<dyn Tool> {
+    let answer = format!("{name}: {description}");
+    tool(name, description, json!({"type": "object"}), move |_, _| {
+        let answer = answer.clone();
+        async move { Ok(answer) }
+    })
+}
+
+/// Returns the tools listed for each step, repeating the last list, and counts its calls.
+struct StepSource {
+    steps: Vec<Vec<Arc<dyn Tool>>>,
+    calls: AtomicUsize,
+}
+
+impl StepSource {
+    fn new(steps: Vec<Vec<Arc<dyn Tool>>>) -> Arc<Self> {
+        Arc::new(Self {
+            steps,
+            calls: AtomicUsize::new(0),
+        })
+    }
+}
+
+#[async_trait]
+impl ToolSource for StepSource {
+    async fn tools(&self, run: &RunContext) -> Result<Vec<Arc<dyn Tool>>, BoxError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let index = (run.step - 1).min(self.steps.len() - 1);
+        Ok(self.steps[index].clone())
+    }
+}
+
+fn tool_names(request: &LlmRequest) -> Vec<(&str, &str)> {
+    request
+        .tools
+        .iter()
+        .map(|spec| (spec.name.as_str(), spec.description.as_str()))
+        .collect()
+}
+
+#[tokio::test]
+async fn tool_sources_extend_each_step_after_the_static_tools() {
+    let zeta = call("zeta", "zeta", json!({}));
+    let beta = call("beta", "beta", json!({}));
+    let echo = call("echo", "echo", json!({}));
+    let model = ScriptedModel::new([
+        reply("", vec![zeta.clone()]),
+        reply("", vec![beta.clone(), echo.clone()]),
+        reply("Done", vec![]),
+    ]);
+    let first = StepSource::new(vec![
+        vec![named("zeta", "first")],
+        vec![
+            named("zeta", "first"),
+            named("echo", "first"),
+            named("beta", "first"),
+        ],
+    ]);
+    let second = StepSource::new(vec![vec![
+        named("beta", "second"),
+        named("gamma", "second"),
+    ]]);
+    let agent = Agent::builder(model.clone())
+        .tool(named("echo", "static"))
+        .tool_source(first.clone())
+        .tool(named("alpha", "static"))
+        .tool_source(second.clone())
+        .build();
+    let tape = agent.tape("sources");
+    agent.run(&tape, "Go", RunOptions::default()).await.unwrap();
+
+    let requests = model.requests.lock().unwrap().clone();
+    assert_eq!(
+        tool_names(&requests[0]),
+        [
+            ("alpha", "static"),
+            ("echo", "static"),
+            ("zeta", "first"),
+            ("beta", "second"),
+            ("gamma", "second"),
+        ]
+    );
+    assert_eq!(
+        tool_names(&requests[1]),
+        [
+            ("alpha", "static"),
+            ("echo", "static"),
+            ("zeta", "first"),
+            ("beta", "first"),
+            ("gamma", "second"),
+        ]
+    );
+    assert_eq!(requests[2].tools, requests[1].tools);
+    assert_eq!(first.calls.load(Ordering::SeqCst), 3);
+    assert_eq!(second.calls.load(Ordering::SeqCst), 3);
+    let results = tape
+        .entries()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|entry| match entry.kind {
+            EntryKind::Message(Message::Tool(result)) => Some(result),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        results,
+        [
+            result(&zeta, "zeta: first", false),
+            result(&beta, "beta: first", false),
+            result(&echo, "echo: static", false),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_step_runs_only_the_source_tools_it_listed() {
+    let first = call("first", "mounted", json!({}));
+    let second = call("second", "mounted", json!({}));
+    let model = ScriptedModel::new([
+        reply("", vec![first.clone()]),
+        reply("", vec![second.clone()]),
+        reply("Done", vec![]),
+    ]);
+    let source = StepSource::new(vec![vec![named("mounted", "source")], vec![]]);
+    let agent = Agent::builder(model.clone()).tool_source(source).build();
+    let tape = agent.tape("dropped");
+    agent.run(&tape, "Go", RunOptions::default()).await.unwrap();
+
+    let requests = model.requests.lock().unwrap().clone();
+    assert_eq!(tool_names(&requests[0]), [("mounted", "source")]);
+    assert!(requests[1].tools.is_empty());
+    let entries = tape.entries().await.unwrap();
+    let results = entries
+        .iter()
+        .filter_map(|entry| match &entry.kind {
+            EntryKind::Message(Message::Tool(result)) => Some(result.clone()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        results,
+        [
+            result(&first, "mounted: source", false),
+            result(&second, "unknown tool 'mounted'", true),
+        ]
+    );
+}
+
+struct FailingSource;
+
+#[async_trait]
+impl ToolSource for FailingSource {
+    async fn tools(&self, _: &RunContext) -> Result<Vec<Arc<dyn Tool>>, BoxError> {
+        Err("catalog unavailable".into())
+    }
+}
+
+#[tokio::test]
+async fn a_failing_tool_source_stops_the_run_before_the_model_call() {
+    let model = ScriptedModel::new([]);
+    let agent = Agent::builder(model.clone())
+        .tool_source(Arc::new(FailingSource))
+        .build();
+    let tape = agent.tape("failing");
+    let error = agent
+        .run(&tape, "Go", RunOptions::default())
+        .await
+        .unwrap_err();
+
+    assert!(matches!(error, Error::ToolSource(_)));
+    assert_eq!(
+        error.to_string(),
+        "tool source failed (catalog unavailable)"
+    );
+    assert_eq!(error.source().unwrap().to_string(), "catalog unavailable");
+    assert!(model.requests.lock().unwrap().is_empty());
+    let entries = tape.entries().await.unwrap();
+    let data = audit_data(&entries);
+    assert_eq!(data["status"], "error");
+    assert_eq!(data["error"], "tool source failed (catalog unavailable)");
 }

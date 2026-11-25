@@ -22,4 +22,4 @@ pub use message::{AssistantMessage, Message, ToolCall, ToolResult};
 pub use model::{Delta, LlmRequest, LlmResponse, Model, ToolSpec, Usage};
 pub use store::{InMemoryTapeStore, JsonlTapeStore};
 pub use tape::{EntryKind, Tape, TapeEntry, TapeStore};
-pub use tool::{Tool, ToolContext, ToolError, tool};
+pub use tool::{Tool, ToolContext, ToolError, ToolSource, tool};

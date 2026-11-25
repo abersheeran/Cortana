@@ -21,6 +21,9 @@ pub enum Error {
         #[source]
         source: BoxError,
     },
+    /// A tool source could not supply the tools of a step.
+    #[error("tool source failed ({0})")]
+    ToolSource(#[source] BoxError),
     /// The model did not produce a final answer within the step limit.
     #[error("maximum steps exceeded (limit {limit})")]
     MaxSteps {

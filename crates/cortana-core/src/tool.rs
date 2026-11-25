@@ -29,6 +29,20 @@ pub trait Tool: Send + Sync {
     async fn call(&self, ctx: &ToolContext, args: Value) -> Result<String, ToolError>;
 }
 
+/// Supplies tools that can change between steps, in addition to the static tools.
+///
+/// The agent calls every source once at the start of each step, after `on_step_start`, and
+/// merges the result into that step's tool table: the static tools in name order, then each
+/// source's tools in the order it returns them. The model request and the step's tool
+/// execution use the same table. A static tool wins a name collision, then the first source
+/// tool with that name.
+#[async_trait]
+pub trait ToolSource: Send + Sync {
+    /// Extra tools for this step, called once before each model call.
+    /// Static tools win on a name collision. An error stops the run.
+    async fn tools(&self, run: &RunContext) -> Result<Vec<Arc<dyn Tool>>, BoxError>;
+}
+
 /// Build a tool from an async-producing closure, such as `|ctx, args| async move { … }`.
 ///
 /// The closure receives an owned context so its future can keep it across awaits.
