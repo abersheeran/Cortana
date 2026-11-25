@@ -82,6 +82,70 @@ Permissions and questions arrive in the originating chat, including when Cortana
 
 Live consolidates memory once you have been idle for the configured time and no task is running. Only conversations restart the idle timer. New messages and due tasks interrupt automatic sleep. `/dream` waits for active work and consolidates memory on demand while new work waits. Run the one-shot `dream` command between app sessions that share a data directory. Ctrl-C stops the running command.
 
+## Transcripts
+
+The data directory holds the raw records of conversations, tasks, and dreaming in `transcripts.db`. SQLite can keep `transcripts.db-wal` and `transcripts.db-shm` beside it while the database is open. Use a local filesystem for the data directory.
+
+When `chat`, `telegram`, or `dream` starts and finds a legacy `tapes/` directory, Cortana imports it before running. After a successful import, Cortana renames the directory to `tapes.imported/`, adding a timestamp suffix when that name is taken. If import fails, Cortana reports the reason and exits with the old files in place. Stop older Cortana processes before upgrading. The JSONL and SQLite versions cannot share a data directory while running.
+
+Open the database with `sqlite3 -readonly /path/to/data/transcripts.db` and query the `transcript` view. After Cortana exits, SQLite removes those two files, and `sqlite3 -readonly` may then fail to open the database. In that case, open it with `sqlite3 /path/to/data/transcripts.db` and run `PRAGMA query_only = ON;` before querying.
+
+```sql
+-- Search by keyword, newest first.
+SELECT local_time, tape, id, role, substr(text, 1, 80) FROM transcript
+WHERE text LIKE '%sqlite%' ORDER BY seq DESC LIMIT 20;
+
+-- Read the latest 50 entries in a conversation.
+SELECT local_time, id, role, name, substr(text, 1, 80) FROM transcript
+WHERE tape = 'telegram:123456789' ORDER BY id DESC LIMIT 50;
+
+-- Find failed tool calls.
+SELECT local_time, tape, id, name, substr(text, 1, 80) FROM transcript
+WHERE role = 'tool' AND is_error = 1 ORDER BY seq DESC;
+
+-- Count runs and tokens by local date.
+SELECT date(at / 1000, 'unixepoch', 'localtime') AS day, count(*) AS runs,
+  sum(json_extract(text, '$.usage.input_tokens')) AS input,
+  sum(json_extract(text, '$.usage.output_tokens')) AS output
+FROM transcript WHERE kind = 'event' AND name = 'run' GROUP BY day;
+
+-- Review MCP audit events.
+SELECT local_time, tape, text FROM transcript
+WHERE kind = 'event' AND name IN ('mcp_call', 'mcp_read');
+```
+
+### Back up transcripts
+
+While Cortana is running, use SQLite's backup command, Time Machine, or an APFS snapshot. Copying `transcripts.db` directly with `cp` can miss committed entries still in the WAL.
+
+```sh
+sqlite3 /path/to/data/transcripts.db ".backup /path/to/transcripts-backup.db"
+```
+
+### Downgrade to the JSONL store
+
+Stop Cortana before exporting so the database stays stable across the export. Save this script as `export-tapes.sh` and run `sh export-tapes.sh /path/to/data/transcripts.db /path/to/data/tapes`. The destination must be new. Once the export finishes, the older version can read that `tapes/` directory on startup.
+
+```sh
+set -eu
+
+database=$1
+destination=$2
+test -f "$database"
+tapes=$(sqlite3 -init /dev/null -batch -bail -noheader -list "$database" \
+  'PRAGMA query_only = ON; SELECT DISTINCT lower(hex(tape)) FROM entries ORDER BY 1;')
+mkdir -m 700 "$destination"
+for tape_hex in $tapes; do
+  sqlite3 -init /dev/null -batch -bail -noheader -list "$database" "
+    PRAGMA query_only = ON;
+    SELECT CASE WHEN meta IS NULL
+      THEN json_object('id', id, 'at', at, 'kind', kind, 'payload', json(payload))
+      ELSE json_object('id', id, 'at', at, 'kind', kind, 'payload', json(payload), 'meta', json(meta))
+    END FROM entries WHERE tape = CAST(X'$tape_hex' AS TEXT) ORDER BY id;
+  " > "$destination/tape-$tape_hex.jsonl"
+done
+```
+
 ## MCP configuration
 
 Use `[mcp]` or add a server under `[mcp.servers.<name>]` to enable MCP in `chat` and `telegram`. A server table creates its parent table automatically. An empty `[mcp]` enables the three MCP meta-tools with an empty server list. Omit the table and all its subtables to disable MCP.

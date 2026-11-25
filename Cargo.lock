@@ -265,6 +265,7 @@ dependencies = [
  "cortana-memory",
  "cortana-provider-openai",
  "cortana-provider-typesafe",
+ "cortana-store-sqlite",
  "cortana-topic",
  "serde",
  "serde_json",

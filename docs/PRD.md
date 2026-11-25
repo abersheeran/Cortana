@@ -22,6 +22,7 @@ Cortana 是一个个人 agent。架构沿用 [bub](https://github.com/bubbuild/b
 | `cortana-live` | 时间感知与主动行为：定时、延时、后台任务，以及何时 sleep |
 | `cortana-claude-code` | Claude Code 模块：规划并驱动本机的 Claude Code 会话，把它的权限审批和提问交给主人 |
 | `cortana-mcp` | MCP 模块：按需发现并调用主人配置的 MCP 服务器上的工具、读取它们的资源，把需要批准的调用和读取交给主人；主人可以运行服务器提供的 prompt |
+| `cortana-store-sqlite` | 原始记录（tape）的 SQLite 存储 |
 | `cortana`（可执行程序） | 应用装配：读取配置，把上述部分组装成可运行的个人 agent |
 
 不在当前范围：插件动态发现、技能、shell / 文件等通用工具（这类工作交给 Claude Code）、多模态输入、其他 channel 与 provider、按日历规则（工作日、每月某日等）重复的任务、带夏令时的时区、向主人实时转发 Claude Code 的中间进度、代答 MCP 服务器的交互输入（elicitation、sampling、roots）、MCP 服务器以 task 作答的任务委派、MCP 资源订阅、MCP 参数自动补全、旧版 SSE 与 WebSocket 传输的 MCP 服务器。
@@ -104,7 +105,7 @@ Cortana 是一个个人 agent。架构沿用 [bub](https://github.com/bubbuild/b
 
 | 层 | 在 Cortana 中的形态 |
 | --- | --- |
-| Transcripts | 所有会话和任务的原始记录（tape），是校验其他各层的事实依据 |
+| Transcripts | 所有会话和任务的原始记录（tape），保存在数据目录的 `transcripts.db`，是校验其他各层的事实依据 |
 | Memory notes | 记忆目录中的 Markdown 文件，由 agent 在对话中通过记忆工具自行读写（查看、创建、替换、插入、删除、重命名），并可按关键词搜索 |
 | Memory representations | 由笔记组织成的、带相对链接的 wiki 页面，链接本身就是查找记忆的地图；主要由 dreaming 构建和维护 |
 | Injected context | 记忆目录根部的 `MEMORY.md` 索引，每次模型调用都注入 system prompt，只取前 200 行或 25 KB |
@@ -267,6 +268,7 @@ Cortana 按 URI 读取服务器提供的只读**资源**，例如笔记和文档
 ### 应用（`cortana`）
 
 - 全部配置来自同一个 TOML 配置文件（默认 `~/.cortana/config.toml`，可用 `--config` 指定），包括数据目录、persona、时区、模型接口（地址、API key、模型名、附加参数）、话题判断模型和上下文预算、Telegram（token、白名单）、进入 sleep 的空闲时长（0 关闭自动 sleep）、Claude Code（命令路径、每轮附加的命令行参数；有这一配置段才启用）和 MCP（有 `[mcp]` 段或服务器子表即启用，空 `[mcp]` 也会注册元工具）。数据默认放在配置文件所在目录。未知配置项直接报错。
+- 原始记录保存在数据目录的 `transcripts.db`。启动 `chat`、`telegram` 或 `dream` 时，数据目录里如果还有旧版的 `tapes/`，先自动导入，成功后归档为 `tapes.imported/`（同名时加时间后缀）。导入失败时应用报错退出，旧记录保留在原处。
 - 默认 persona：Cortana 以第一性原理理解需求，找出每个请求背后的目标；请求看起来偏离目标（X-Y 问题）时直接指出，并给出更直接的做法。它从全局考虑问题，而不只看眼前的局部；做事克制，不过度设计，也不为尚未出现的需要做准备。说话像人聊天，而不是写报告：消息简短平实，先说要紧的，略去主人不需要的内容，不用标题，不复述请求，结尾也不客套。不逐步播报，不发没人要的进度更新；只在事情办完、需要主人决定或出了问题时开口。事情办完时用一两句话说清改了什么、能不能用。代码、diff、日志等实现细节，主人要了才给。配置中的 persona 替换这段默认内容。
 - MCP 配置：
   - `[mcp]` 设所有服务器的单次调用超时、空闲关闭时长（默认 10 分钟，0 表示不关闭）、结果文本的字符预算（默认 20,000），以及每个话题最多挂载的工具数 `max_mounted`（默认 16，必须大于 0，关闭挂载按服务器使用 `mount = false`）。

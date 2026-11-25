@@ -5,6 +5,7 @@ mod expand;
 mod mcp_prompts;
 mod prompt_args;
 mod terminal;
+mod transcripts;
 
 use std::{
     env,
@@ -18,7 +19,7 @@ use std::{
 use async_trait::async_trait;
 use cortana_channel_telegram::Client as TelegramClient;
 use cortana_claude_code::ClaudeCode;
-use cortana_core::{BoxError, JsonlTapeStore, Model, RunEvent};
+use cortana_core::{BoxError, Model, RunEvent};
 use cortana_live::Outbox;
 use cortana_mcp::Mcp;
 use cortana_memory::Memory;
@@ -81,7 +82,7 @@ async fn run() -> Result<(), BoxError> {
         return result;
     }
     let model: Arc<dyn Model> = Arc::new(OpenAiModel::new(config.openai)?);
-    let store = Arc::new(JsonlTapeStore::new(config.data_dir.join("tapes"))?);
+    let store = Arc::new(transcripts::open(&config.data_dir).await?);
     let memory = Memory::open(config.data_dir.join("memory"))?;
     let shutdown = async {
         if let Err(error) = signal::ctrl_c().await {

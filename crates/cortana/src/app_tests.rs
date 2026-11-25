@@ -14,6 +14,9 @@ use tokio::sync::Notify;
 
 use super::*;
 
+#[path = "transcript_tests.rs"]
+mod transcripts;
+
 struct Temp(PathBuf);
 
 impl Temp {
