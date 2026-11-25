@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fmt::Write as _,
     io,
     path::Path,
@@ -7,14 +7,19 @@ use std::{
 };
 
 use cap_std::fs::Dir;
-use cortana_core::{Agent, BoxError, Model, RunOptions, TapeStore, Usage};
+use cortana_core::{
+    Agent, BoxError, EntryKind, Message, Model, RunOptions, TapeEntry, TapeStore, Usage,
+};
 use percent_encoding::percent_decode_str;
 use pulldown_cmark::{Event, Parser, Tag};
+use serde::Deserialize;
 use serde_json::Value;
 
-use crate::{DREAM_TAPE, INDEX, INDEX_BYTES, INDEX_LINES, Memory, ROOT, State, format_utc, notes};
+use crate::{
+    DREAM_TAPE, INDEX, INDEX_BYTES, INDEX_LINES, Memory, ROOT, SHORT_TERM, State, format_utc, notes,
+};
 
-const PROMPT: &str = "You are consolidating your own long-term memory between conversations. Transcripts are ground truth. Verify notes against them and correct errors. Merge scattered or duplicate notes into reference pages. Mark facts verified with transcript references (tape#id) or mark them unverified. Promote stable, important knowledge into MEMORY.md and keep it a small index of what you know and where to find it. Move details into linked pages. Delete obsolete content, repair broken links, and add index pages where useful. Quote critical terms verbatim. Never make a page more detailed than its sources. Prefer correcting and merging over adding. Keep internal record references in the notes. Finish with a brief summary of your changes for the owner in everyday language.";
+const PROMPT: &str = "You are consolidating your own long-term memory between conversations. Transcripts are ground truth. Verify notes against them and correct errors. Short-term memory in SHORT-TERM.md is unverified: check each item against the transcripts, merge what holds into long-term notes, and drop what does not. Do not edit SHORT-TERM.md; after a successful pass, the short-term content shown in this input is cleared. The note writes listed in this input show which notes changed since the last consolidation. Merge scattered or duplicate notes into reference pages. Mark facts verified with transcript references (tape#id) or mark them unverified. Promote stable, important knowledge into MEMORY.md and keep it a small index of what you know and where to find it. Move details into linked pages. Delete obsolete content, repair broken links, and add index pages where useful. Quote critical terms verbatim. Never make a page more detailed than its sources. Prefer correcting and merging over adding. Keep internal record references in the notes. Finish with a brief summary of your changes for the owner in everyday language.";
 
 /// Coverage and output of a successful consolidation pass, or a skipped pass.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -34,7 +39,7 @@ pub struct DreamReport {
 }
 
 impl Memory {
-    /// Consolidate notes using new registered entries and checkpoint a successful run.
+    /// Verify short-term notes against new transcripts and checkpoint a successful pass.
     ///
     /// The caller decides when to dream between conversations. The checkpoint covers
     /// the entries present at the start of this pass.
@@ -44,10 +49,13 @@ impl Memory {
         store: Arc<dyn TapeStore>,
     ) -> Result<DreamReport, BoxError> {
         let _dream = self.dreams.lock().await;
-        let state = self.access(State::load).await?;
+        let (state, short_term) = self
+            .access(|dir| Ok((State::load(dir)?, notes::optional_text(dir, SHORT_TERM))))
+            .await?;
         let mut snapshot = BTreeMap::new();
         let mut report = DreamReport::default();
         let mut prompt = String::from("## New transcript entries\n");
+        let mut writes = String::new();
         for name in state.tapes {
             let entries = store.read(&name).await?;
             snapshot.insert(name.clone(), entries.last().map_or(0, |entry| entry.id));
@@ -65,6 +73,7 @@ impl Memory {
                     format_utc(first.at),
                     format_utc(last.at)
                 );
+                note_writes(&mut writes, &name, fresh);
             }
         }
         if report.entries == 0 {
@@ -73,6 +82,25 @@ impl Memory {
                 ..report
             });
         }
+        let short_term = short_term?;
+        let _ = writeln!(
+            prompt,
+            "\n## Note writes since the last consolidation\n{}",
+            if writes.is_empty() {
+                "None"
+            } else {
+                writes.trim_end_matches('\n')
+            }
+        );
+        let _ = writeln!(
+            prompt,
+            "\n## Short-term memory ({SHORT_TERM})\n{}",
+            match short_term.as_deref() {
+                None => "SHORT-TERM.md does not exist.",
+                Some("") => "SHORT-TERM.md is empty.",
+                Some(text) => text,
+            }
+        );
         prompt.push_str(&self.access(memory_summary).await?);
         tracing::debug!(
             tapes = report.tapes,
@@ -83,7 +111,7 @@ impl Memory {
             .store(store.clone())
             .system_prompt(PROMPT)
             .max_steps(200)
-            .tool(self.tool())
+            .tool(self.dream_tool())
             .tool(self.search_tool());
         for tool in self.transcript_tools(store) {
             builder = builder.tool(tool);
@@ -92,12 +120,8 @@ impl Memory {
         let tape = agent.tape(DREAM_TAPE);
         tape.handoff("dream", Value::Null).await?;
         let output = agent.run(&tape, &prompt, RunOptions::default()).await?;
-        self.access(move |dir| {
-            let mut state = State::load(dir)?;
-            state.dreamed_through.extend(snapshot);
-            state.save(dir)
-        })
-        .await?;
+        self.access(move |dir| finish(dir, snapshot, short_term.as_deref()))
+            .await?;
         Ok(DreamReport {
             steps: output.steps,
             usage: output.usage,
@@ -105,6 +129,86 @@ impl Memory {
             ..report
         })
     }
+}
+
+fn note_writes(output: &mut String, tape: &str, entries: &[TapeEntry]) {
+    let mut messages = entries
+        .iter()
+        .filter_map(|entry| match &entry.kind {
+            EntryKind::Message(message) => Some((entry.id, message)),
+            _ => None,
+        })
+        .peekable();
+    while let Some((id, message)) = messages.next() {
+        let Message::Assistant(assistant) = message else {
+            continue;
+        };
+        if !assistant
+            .tool_calls
+            .iter()
+            .any(|call| call.name == "memory")
+        {
+            continue;
+        }
+        // Results belong to this assistant batch. Later steps can reuse call IDs.
+        let mut results = HashMap::new();
+        while let Some((_, Message::Tool(result))) =
+            messages.next_if(|(_, message)| matches!(message, Message::Tool(_)))
+        {
+            if result.name == "memory" {
+                results.entry(result.call_id.as_str()).or_insert(result);
+            }
+        }
+        for call in assistant
+            .tool_calls
+            .iter()
+            .filter(|call| call.name == "memory")
+        {
+            if results
+                .remove(call.id.as_str())
+                .is_some_and(|result| !result.is_error)
+                && let Ok(command) = notes::Command::deserialize(&call.arguments)
+            {
+                for path in command
+                    .write_paths()
+                    .filter_map(|path| notes::safe_path(path).ok())
+                {
+                    let _ = writeln!(output, "- {} ← {tape}#{id}", path.display());
+                }
+            }
+        }
+    }
+}
+
+fn finish(dir: &Dir, snapshot: BTreeMap<String, u64>, short_term: Option<&str>) -> io::Result<()> {
+    let mut state = State::load(dir)?;
+    state.dreamed_through.extend(snapshot);
+    let Some(initial) = short_term.filter(|text| !text.is_empty()) else {
+        return state.save(dir);
+    };
+    let current = notes::optional_text(dir, SHORT_TERM)?.unwrap_or_default();
+    let Some(remaining) = current.strip_prefix(initial) else {
+        tracing::warn!(
+            "Preserving SHORT-TERM.md because its initial content changed during dreaming"
+        );
+        return state.save(dir);
+    };
+    let path = Path::new(SHORT_TERM);
+    if remaining.trim().is_empty() {
+        dir.remove_file(path)?;
+    } else {
+        notes::write_file(dir, path, remaining.as_bytes())?;
+    }
+    if let Err(error) = state.save(dir) {
+        // Keep the pre-cleanup notes available if the checkpoint could not be saved.
+        notes::write_file(dir, path, current.as_bytes()).map_err(|restore| {
+            io::Error::other(format!(
+                "could not checkpoint dreaming ({error}) or restore {SHORT_TERM} ({restore})"
+            ))
+        })?;
+        return Err(error);
+    }
+    Ok(())
 }
 
 fn memory_summary(dir: &Dir) -> io::Result<String> {
@@ -117,7 +221,7 @@ fn memory_summary(dir: &Dir) -> io::Result<String> {
     let mut broken = Vec::new();
     let mut index = "MEMORY.md is missing".to_owned();
     for note in &inventory {
-        if note.is_dir || !note.path.ends_with(".md") {
+        if note.is_dir || !note.path.ends_with(".md") || note.path == SHORT_TERM {
             continue;
         }
         let (parent, file) = notes::location(dir, Path::new(&note.path), false)?;

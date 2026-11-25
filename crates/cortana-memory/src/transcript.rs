@@ -27,7 +27,7 @@ impl Memory {
         let search_store = store.clone();
         let search = tool(
             "transcript_search",
-            "Search short-term memory for all words in a query. It covers recent and past conversations in every chat, earlier topics that left the context, and task runs. Results are newest first. Omit the query to see the latest activity.",
+            "Search the original transcripts for all words in a query. Transcripts cover conversations and task runs, including earlier topics that left the context. Results are newest first. Omit the query to see the latest activity.",
             json!({
                 "type": "object", "properties": {
                     "query": {"type": "string"}, "tape": {"type": "string"},
@@ -43,7 +43,7 @@ impl Memory {
         let read_memory = self.clone();
         let read = tool(
             "transcript_read",
-            "Read short-term memory entries around a search hit. Choose the starting entry ID with `from`.",
+            "Read original transcript entries around a search hit. Choose the starting entry ID with `from`.",
             json!({
                 "type": "object", "required": ["tape"], "properties": {
                     "tape": {"type": "string"}, "from": {"type": "integer", "minimum": 1, "default": 1},

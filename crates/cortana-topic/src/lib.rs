@@ -68,7 +68,7 @@ impl Hook for Topic {
             .await
         {
             let note = format!(
-                "A new topic started. The previous topic in this chat ended {minutes} minutes ago. Search short-term memory with transcript_search if the owner refers to it."
+                "A new topic started. The previous topic in this chat ended {minutes} minutes ago. Search transcripts with transcript_search if the owner refers to it."
             );
             run.tape.handoff("topic", json!(note)).await?;
         } else if (topic_bytes(state, current) + prompt.len()) / 3 > self.context_tokens {

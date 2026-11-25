@@ -466,7 +466,7 @@ async fn new_topic_in_the_app_excludes_the_previous_conversation_from_the_model_
     assert_eq!(calls.len(), 2);
     assert!(
         matches!(&calls[1].messages[..], [Message::User(note), Message::User(input)]
-        if note.contains("short-term memory") && input == "A separate question")
+        if note.contains("Search transcripts with transcript_search") && input == "A separate question")
     );
 }
 

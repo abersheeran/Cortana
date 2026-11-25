@@ -16,15 +16,36 @@ use cortana_core::{Tool, tool};
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::{Memory, ROOT};
+use crate::{Memory, ROOT, SHORT_TERM};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WriteScope {
+    ShortTerm,
+    AllNotes,
+}
 
 impl Memory {
-    /// Expose the `memory` tool for viewing and editing notes under `/memories`.
+    /// Expose `memory` for viewing notes and writing to `/memories/SHORT-TERM.md`.
     pub fn tool(&self) -> Arc<dyn Tool> {
+        self.note_tool(WriteScope::ShortTerm)
+    }
+
+    pub(super) fn dream_tool(&self) -> Arc<dyn Tool> {
+        self.note_tool(WriteScope::AllNotes)
+    }
+
+    fn note_tool(&self, scope: WriteScope) -> Arc<dyn Tool> {
         let memory = self.clone();
         tool(
             "memory",
-            "View or edit long-term memory under /memories.",
+            match scope {
+                WriteScope::ShortTerm => {
+                    "View short-term and long-term notes under /memories. Outside sleep, write only to /memories/SHORT-TERM.md."
+                }
+                WriteScope::AllNotes => {
+                    "View or edit short-term and long-term notes under /memories."
+                }
+            },
             json!({
                 "type": "object",
                 "required": ["command"],
@@ -46,7 +67,9 @@ impl Memory {
                 let memory = memory.clone();
                 async move {
                     let command: Command = serde_json::from_value(args)?;
-                    Ok(memory.access(move |dir| command.execute(dir)).await?)
+                    Ok(memory
+                        .access(move |dir| command.execute(dir, scope))
+                        .await?)
                 }
             },
         )
@@ -57,7 +80,7 @@ impl Memory {
         let memory = self.clone();
         tool(
             "memory_search",
-            "Search long-term memory notes for all whitespace-separated terms, ignoring case. Returns paths and up to three matching lines per note.",
+            "Search short-term and long-term notes for all whitespace-separated terms, ignoring case. Returns paths and up to three matching lines per note.",
             json!({
                 "type": "object", "required": ["query"], "properties": {
                     "query": {"type": "string"},
@@ -129,7 +152,7 @@ impl Search {
 
 #[derive(Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
-enum Command {
+pub(super) enum Command {
     View {
         path: String,
         view_range: Option<[i64; 2]>,
@@ -158,7 +181,32 @@ enum Command {
 }
 
 impl Command {
-    fn execute(self, root: &Dir) -> io::Result<String> {
+    pub(super) fn write_paths(&self) -> impl Iterator<Item = &str> {
+        match self {
+            Self::View { .. } => [None, None],
+            Self::Create { path, .. }
+            | Self::StrReplace { path, .. }
+            | Self::Insert { path, .. }
+            | Self::Delete { path } => [Some(path.as_str()), None],
+            Self::Rename { old_path, new_path } => {
+                [Some(old_path.as_str()), Some(new_path.as_str())]
+            }
+        }
+        .into_iter()
+        .flatten()
+    }
+
+    fn execute(self, root: &Dir, scope: WriteScope) -> io::Result<String> {
+        if scope == WriteScope::ShortTerm {
+            for path in self.write_paths() {
+                if safe_path(path)? != Path::new(SHORT_TERM) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "Outside sleep, write only to /memories/SHORT-TERM.md.",
+                    ));
+                }
+            }
+        }
         match self {
             Self::View { path, view_range } => view(root, &path, view_range),
             Self::Create { path, file_text } => {
@@ -194,6 +242,9 @@ impl Command {
             Self::Delete { path } => {
                 let (dir, file) = location(root, safe_path(&path)?, false)?;
                 if metadata(&dir, file)?.is_dir() {
+                    if scope == WriteScope::ShortTerm {
+                        return Err(io::Error::other("expected a memory file"));
+                    }
                     dir.remove_dir_all(file)?;
                 } else {
                     dir.remove_file(file)?;
@@ -317,6 +368,15 @@ pub(super) fn read_text(dir: &Dir, file: &Path) -> io::Result<String> {
     let mut text = String::new();
     open_file(dir, file)?.read_to_string(&mut text)?;
     Ok(text)
+}
+
+pub(super) fn optional_text(dir: &Dir, file: &str) -> io::Result<Option<String>> {
+    let Some(mut file) = optional_file(dir, file)? else {
+        return Ok(None);
+    };
+    let mut text = String::new();
+    file.read_to_string(&mut text)?;
+    Ok(Some(text))
 }
 
 pub(super) fn write_file(dir: &Dir, name: &Path, bytes: &[u8]) -> io::Result<()> {

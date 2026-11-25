@@ -7,6 +7,7 @@ mod transcript;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fmt::Write as _,
     io::{self, Read},
     path::Path,
     sync::Arc,
@@ -24,14 +25,18 @@ const ROOT: &str = "/memories";
 const INDEX: &str = "MEMORY.md";
 const INDEX_LINES: usize = 200;
 const INDEX_BYTES: usize = 25_000;
+const SHORT_TERM: &str = "SHORT-TERM.md";
+const SHORT_TERM_LINES: usize = 100;
+const SHORT_TERM_BYTES: usize = 10_000;
 const DREAM_TAPE: &str = "cortana:dream";
 const STATE_FILE: &str = ".state.json";
 const GUIDANCE: &str = "Memory carries useful knowledge across conversations. A memory is a prediction that something will matter later. You decide what to save, how to organize it, and when to read or update it. Quote critical terms verbatim.
 
-Long-term memory is the notes and wiki you consolidate while you sleep. MEMORY.md below is its index. View notes with `memory` and search them with `memory_search`.
-Short-term memory is the raw record of recent conversations and work in every chat, including earlier topics that left your context and task runs. Use `transcript_search` (omit the query for the latest activity) and `transcript_read`.
+Transcripts are the raw record of conversations and work in every chat, including earlier topics that left your context and task runs. They are the ground truth for memory. Use `transcript_search` (omit the query for the latest activity) and `transcript_read`.
+Short-term memory is what you write down during conversations and tasks, in /memories/SHORT-TERM.md. It stays unverified until you sleep, and outside sleep it is the only note you can edit. When it has content, its beginning appears after MEMORY.md below.
+Long-term memory is the notes and wiki you consolidate while you sleep. MEMORY.md below is its index. View notes with `memory` and search all notes with `memory_search`.
 
-Your context holds only the current topic. When the owner refers to something outside it or recent work matters, search both memories before drawing conclusions or asking the owner. Keep conversation mechanics and internal record references out of replies to the owner.";
+Your context holds only the current topic. When the owner refers to something outside it or recent work matters, search transcripts and memory before drawing conclusions or asking the owner. Keep conversation mechanics and internal record references out of replies to the owner.";
 
 /// A cheap-to-clone handle to one memory directory and its transcript registry.
 #[derive(Clone)]
@@ -51,7 +56,7 @@ impl Memory {
         })
     }
 
-    /// Register conversation tapes and inject the current memory index each step.
+    /// Register conversation tapes and inject the memory index and short-term preview each step.
     pub fn hook(&self) -> Arc<dyn Hook> {
         Arc::new(MemoryHook(self.clone()))
     }
@@ -91,10 +96,9 @@ impl Hook for MemoryHook {
         _: &RunContext,
         request: &mut LlmRequest,
     ) -> Result<Option<String>, BoxError> {
-        let index = self.0.access(index_preview).await?;
-        request.system.push_str(&format!(
-            "\n\n## Memory\n{GUIDANCE}\n\n### {INDEX}\n{index}"
-        ));
+        request
+            .system
+            .push_str(&self.0.access(memory_context).await?);
         Ok(None)
     }
 }
@@ -121,20 +125,39 @@ impl State {
     }
 }
 
-fn index_preview(dir: &Dir) -> io::Result<String> {
-    let Some(file) = notes::optional_file(dir, INDEX)? else {
-        return Ok("MEMORY.md does not exist yet.".into());
+fn memory_context(dir: &Dir) -> io::Result<String> {
+    let index = note_preview(dir, INDEX, INDEX_LINES, INDEX_BYTES)?
+        .unwrap_or_else(|| "MEMORY.md does not exist yet.".into());
+    let mut context = format!("\n\n## Memory\n{GUIDANCE}\n\n### {INDEX}\n{index}");
+    if let Some(short_term) = note_preview(dir, SHORT_TERM, SHORT_TERM_LINES, SHORT_TERM_BYTES)?
+        && !short_term.trim().is_empty()
+    {
+        let _ = write!(
+            context,
+            "\n\n### {SHORT_TERM} (unverified and may contain errors)\n{short_term}"
+        );
+    }
+    Ok(context)
+}
+
+fn note_preview(
+    dir: &Dir,
+    name: &str,
+    max_lines: usize,
+    max_bytes: usize,
+) -> io::Result<Option<String>> {
+    let Some(file) = notes::optional_file(dir, name)? else {
+        return Ok(None);
     };
     let mut bytes = Vec::new();
-    file.take((INDEX_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)?;
+    file.take((max_bytes + 1) as u64).read_to_end(&mut bytes)?;
     let end = bytes
         .iter()
         .enumerate()
         .filter(|(_, byte)| **byte == b'\n')
-        .nth(INDEX_LINES - 1)
+        .nth(max_lines - 1)
         .map_or(bytes.len(), |(i, _)| i + 1)
-        .min(INDEX_BYTES);
+        .min(max_bytes);
     let truncated = end < bytes.len();
     let visible = match std::str::from_utf8(&bytes[..end]) {
         Ok(text) => text,
@@ -145,9 +168,13 @@ fn index_preview(dir: &Dir) -> io::Result<String> {
     };
     let mut text = visible.to_owned();
     if truncated {
-        text.push_str("\n[MEMORY.md truncated to the first 200 lines or 25 KB.]");
+        let _ = write!(
+            text,
+            "\n[{name} truncated to the first {max_lines} lines or {} KB.]",
+            max_bytes / 1000
+        );
     }
-    Ok(text)
+    Ok(Some(text))
 }
 
 // Format milliseconds since the Unix epoch as YYYY-MM-DD HH:MM UTC.

@@ -1,6 +1,7 @@
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     fs,
+    io::Read,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -11,11 +12,12 @@ use std::{
 use async_trait::async_trait;
 use cortana_core::{
     Agent, AssistantMessage, BoxError, Delta, EntryKind, InMemoryTapeStore, LlmRequest,
-    LlmResponse, Message, Model, RunContext, RunOptions, Tape, Tool, ToolCall, ToolContext,
-    ToolResult, Usage,
+    LlmResponse, Message, Model, RunContext, RunEvent, RunOptions, Tape, TapeEntry, TapeStore,
+    Tool, ToolCall, ToolContext, ToolResult, Usage,
 };
-use cortana_memory::Memory;
+use cortana_memory::{DreamReport, Memory};
 use serde_json::{Value, json};
+use tokio::{sync::Notify, task::JoinHandle};
 
 struct Temp(PathBuf);
 
@@ -41,6 +43,12 @@ impl Temp {
 
     fn state(&self) -> Value {
         serde_json::from_slice(&fs::read(self.dir().join(".state.json")).unwrap()).unwrap()
+    }
+
+    fn note(&self, name: &str, text: &str) {
+        let path = self.dir().join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
     }
 }
 
@@ -79,13 +87,16 @@ async fn register(memory: &Memory, tape: Tape) {
         .unwrap();
 }
 
-async fn create(memory: &Memory, path: &str, text: &str) {
-    call(
-        &*memory.tool(),
-        json!({"command":"create","path":path,"file_text":text}),
+async fn source_tape(memory: &Memory, store: &Arc<InMemoryTapeStore>) -> Tape {
+    let tape = Tape::new("source", store.clone());
+    register(memory, tape.clone()).await;
+    tape.append(
+        EntryKind::Message(Message::User("A new transcript entry".into())),
+        Value::Null,
     )
     .await
     .unwrap();
+    tape
 }
 
 #[tokio::test]
@@ -158,49 +169,47 @@ async fn symlinks_and_hardlinks_cannot_expose_or_modify_files_outside_memory() {
     )
     .unwrap();
     fs::hard_link(outside.join("private.md"), temp.dir().join("hardlink.md")).unwrap();
-    let tool = memory.tool();
-    for path in ["linked-dir/private.md", "linked-file.md", "hardlink.md"] {
-        assert!(
-            call(&*tool, json!({"command":"view","path":path}))
-                .await
-                .is_err()
-        );
-        assert!(
-            call(
-                &*tool,
-                json!({"command":"str_replace","path":path,"old_str":"private","new_str":"changed"})
-            )
-            .await
-            .is_err()
-        );
-    }
-    assert!(
-        call(
-            &*tool,
-            json!({"command":"create","path":"linked-dir/new.md","file_text":"escape"})
-        )
-        .await
-        .is_err()
-    );
-    assert!(
-        call(
-            &*tool,
-            json!({"command":"create","path":"linked-file.md","file_text":"escape"})
-        )
-        .await
-        .is_err()
-    );
     fs::create_dir(temp.dir().join("nested")).unwrap();
     symlink(&outside, temp.dir().join("nested/link")).unwrap();
-    call(&*tool, json!({"command":"delete","path":"nested"}))
+    let mut rejected = Vec::new();
+    for path in ["linked-dir/private.md", "linked-file.md", "hardlink.md"] {
+        rejected.push(json!({"command":"view","path":path}));
+        rejected.push(
+            json!({"command":"str_replace","path":path,"old_str":"private","new_str":"changed"}),
+        );
+    }
+    for path in ["linked-dir/new.md", "linked-file.md"] {
+        rejected.push(json!({"command":"create","path":path,"file_text":"escape"}));
+    }
+    let replies = rejected
+        .into_iter()
+        .map(|args| tool_reply("restricted-path", "memory", args))
+        .chain([
+            tool_reply(
+                "delete",
+                "memory",
+                json!({"command":"delete","path":"nested"}),
+            ),
+            answer("done"),
+        ]);
+    let store = Arc::new(InMemoryTapeStore::default());
+    source_tape(&memory, &store).await;
+    memory
+        .dream(Script::new(replies), store.clone())
         .await
         .unwrap();
+    let entries = store.read("cortana:dream").await.unwrap();
+    let results: Vec<_> = tool_results(&entries).collect();
+    assert_eq!(results.len(), 9);
+    assert!(results[..8].iter().all(|result| result.is_error));
+    assert!(!results[8].is_error);
+    assert!(!temp.dir().join("nested").exists());
     assert_eq!(
         fs::read_to_string(outside.join("private.md")).unwrap(),
         "private"
     );
     assert!(!outside.join("new.md").exists());
-    create(&memory, "note.md", "private and remembered here").await;
+    temp.note("note.md", "private and remembered here");
     assert_eq!(
         call(&*memory.search_tool(), json!({"query":"private"}))
             .await
@@ -213,14 +222,12 @@ async fn symlinks_and_hardlinks_cannot_expose_or_modify_files_outside_memory() {
 async fn memory_search_requires_all_terms_and_reports_numbered_matching_lines() {
     let temp = Temp::new();
     let memory = temp.memory();
-    create(
-        &memory,
+    temp.note(
         "a.md",
         "Heading\nCafé\nunrelated\nIris\nIRIS at the café\nCafé again",
-    )
-    .await;
-    create(&memory, "nested/deep/note.md", "IRIS and CAFÉ").await;
-    create(&memory, "partial.md", "Only Iris here").await;
+    );
+    temp.note("nested/deep/note.md", "IRIS and CAFÉ");
+    temp.note("partial.md", "Only Iris here");
     for path in [".state.json", ".secret.md"] {
         fs::write(temp.dir().join(path), "Iris and café").unwrap();
     }
@@ -260,7 +267,7 @@ async fn memory_search_defaults_to_ten_files() {
     let temp = Temp::new();
     let memory = temp.memory();
     for i in 0..12 {
-        create(&memory, &format!("note-{i:02}.md"), "common term").await;
+        temp.note(&format!("note-{i:02}.md"), "common term");
     }
     let search = memory.search_tool();
     let found = call(&*search, json!({"query":"common"})).await.unwrap();
@@ -274,17 +281,12 @@ async fn memory_search_defaults_to_ten_files() {
 }
 
 #[tokio::test]
-async fn creates_views_edits_inserts_renames_and_deletes_notes_atomically() {
+async fn views_and_edits_short_term_notes_with_existing_line_rules() {
     let temp = Temp::new();
     let memory = temp.memory();
     let tool = memory.tool();
-    create(
-        &memory,
-        "/memories/topic/note.md",
-        "first\nunique\nrepeat\nrepeat",
-    )
-    .await;
-    create(&memory, "topic/deep/hidden-by-depth.md", "deep").await;
+    temp.note("SHORT-TERM.md", "first\nunique\nrepeat\nrepeat");
+    temp.note("topic/deep/hidden-by-depth.md", "deep");
     fs::write(temp.dir().join(".hidden"), "internal").unwrap();
     let tree = call(&*tool, json!({"command":"view","path":"/memories"}))
         .await
@@ -292,18 +294,18 @@ async fn creates_views_edits_inserts_renames_and_deletes_notes_atomically() {
     let lines = tree.lines().collect::<Vec<_>>();
     assert_eq!(lines.len(), 4);
     assert_eq!(lines[0], "/memories");
-    assert!(lines[1].starts_with("  topic/ (") && lines[1].ends_with(" bytes)"));
-    assert!(lines[2].starts_with("    deep/ (") && lines[2].ends_with(" bytes)"));
-    assert_eq!(lines[3], "    note.md (26 bytes)");
+    assert_eq!(lines[1], "  SHORT-TERM.md (26 bytes)");
+    assert!(lines[2].starts_with("  topic/ (") && lines[2].ends_with(" bytes)"));
+    assert!(lines[3].starts_with("    deep/ (") && lines[3].ends_with(" bytes)"));
     let view = call(
         &*tool,
-        json!({"command":"view","path":"topic/note.md","view_range":[2,3]}),
+        json!({"command":"view","path":"SHORT-TERM.md","view_range":[2,3]}),
     )
     .await
     .unwrap();
     assert_eq!(view, "2\tunique\n3\trepeat\n");
     for (needle, count) in [("missing", 0), ("repeat", 2)] {
-        let result = call(&*tool, json!({"command":"str_replace","path":"topic/note.md","old_str":needle,"new_str":"wrong"})).await;
+        let result = call(&*tool, json!({"command":"str_replace","path":"SHORT-TERM.md","old_str":needle,"new_str":"wrong"})).await;
         assert!(
             result
                 .unwrap_err()
@@ -311,90 +313,39 @@ async fn creates_views_edits_inserts_renames_and_deletes_notes_atomically() {
                 .contains(&format!("matched {count} times"))
         );
     }
-    call(&*tool, json!({"command":"str_replace","path":"topic/note.md","old_str":"unique","new_str":"replaced"})).await.unwrap();
+    call(&*tool, json!({"command":"str_replace","path":"SHORT-TERM.md","old_str":"unique","new_str":"replaced"})).await.unwrap();
     for (line, text) in [(0, "header"), (2, "middle\nline"), (7, "tail")] {
-        call(&*tool, json!({"command":"insert","path":"topic/note.md","insert_line":line,"insert_text":text})).await.unwrap();
+        call(&*tool, json!({"command":"insert","path":"SHORT-TERM.md","insert_line":line,"insert_text":text})).await.unwrap();
     }
     let edited = "header\nfirst\nmiddle\nline\nreplaced\nrepeat\nrepeat\ntail";
     assert_eq!(
-        fs::read_to_string(temp.dir().join("topic/note.md")).unwrap(),
+        fs::read_to_string(temp.dir().join("SHORT-TERM.md")).unwrap(),
         edited
     );
-    assert!(call(&*tool, json!({"command":"insert","path":"topic/note.md","insert_line":100,"insert_text":"invalid"})).await.is_err());
-    create(&memory, "topic/collision.md", "original").await;
-    let collision = call(
-        &*tool,
-        json!({"command":"rename","old_path":"topic/note.md","new_path":"topic/collision.md"}),
-    )
-    .await
-    .unwrap_err();
-    assert!(collision.to_string().contains("already exists"));
-    assert_eq!(
-        fs::read_to_string(temp.dir().join("topic/collision.md")).unwrap(),
-        "original"
-    );
-    let moved = "archive/nested/moved.md";
-    call(
-        &*tool,
-        json!({"command":"rename","old_path":"topic/note.md","new_path":moved}),
-    )
-    .await
-    .unwrap();
-    assert!(!temp.dir().join("topic/note.md").exists());
-    assert_eq!(fs::read_to_string(temp.dir().join(moved)).unwrap(), edited);
-    assert!(
-        call(
-            &*tool,
-            json!({"command":"rename","old_path":"topic/missing.md","new_path":"unused/nested/moved.md"}),
-        )
-        .await
-        .is_err()
-    );
-    assert!(!temp.dir().join("unused").exists());
-    create(&memory, moved, "overwrite").await;
-    assert_eq!(
-        fs::read_to_string(temp.dir().join(moved)).unwrap(),
-        "overwrite"
-    );
-    call(&*tool, json!({"command":"delete","path":moved}))
-        .await
-        .unwrap();
-    call(&*tool, json!({"command":"delete","path":"archive"}))
-        .await
-        .unwrap();
-    call(&*tool, json!({"command":"delete","path":"topic"}))
-        .await
-        .unwrap();
-    assert_eq!(
-        fs::read_dir(temp.dir())
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name())
-            .collect::<Vec<_>>(),
-        [".hidden"]
-    );
+    assert!(call(&*tool, json!({"command":"insert","path":"SHORT-TERM.md","insert_line":100,"insert_text":"invalid"})).await.is_err());
 }
 
 #[tokio::test]
 async fn cloned_handles_serialize_read_modify_write_operations() {
     let temp = Temp::new();
     let memory = temp.memory();
-    create(&memory, "shared.md", "left right").await;
+    temp.note("SHORT-TERM.md", "left right");
     let a = memory.tool();
     let b = memory.clone().tool();
     let (left, right) = tokio::join!(
         call(
             &*a,
-            json!({"command":"str_replace","path":"shared.md","old_str":"left","new_str":"L"})
+            json!({"command":"str_replace","path":"SHORT-TERM.md","old_str":"left","new_str":"L"})
         ),
         call(
             &*b,
-            json!({"command":"str_replace","path":"shared.md","old_str":"right","new_str":"R"})
+            json!({"command":"str_replace","path":"SHORT-TERM.md","old_str":"right","new_str":"R"})
         ),
     );
     left.unwrap();
     right.unwrap();
     assert_eq!(
-        fs::read_to_string(temp.dir().join("shared.md")).unwrap(),
+        fs::read_to_string(temp.dir().join("SHORT-TERM.md")).unwrap(),
         "L R"
     );
 }
@@ -446,12 +397,20 @@ fn answer(text: &str) -> Reply {
 }
 
 fn edit_note(path: &str, text: &str) -> Reply {
+    tool_reply(
+        "create",
+        "memory",
+        json!({"command":"create","path":path,"file_text":text}),
+    )
+}
+
+fn tool_reply(id: &str, name: &str, arguments: Value) -> Reply {
     Ok(LlmResponse {
         message: AssistantMessage {
             tool_calls: vec![ToolCall {
-                id: "create".into(),
-                name: "memory".into(),
-                arguments: json!({"command":"create","path":path,"file_text":text}),
+                id: id.into(),
+                name: name.into(),
+                arguments,
             }],
             ..Default::default()
         },
@@ -462,12 +421,189 @@ fn edit_note(path: &str, text: &str) -> Reply {
     })
 }
 
+fn tool_results(entries: &[TapeEntry]) -> impl Iterator<Item = &ToolResult> {
+    entries.iter().filter_map(|entry| match &entry.kind {
+        EntryKind::Message(Message::Tool(result)) => Some(result),
+        _ => None,
+    })
+}
+
+fn empty_request() -> LlmRequest {
+    LlmRequest {
+        system: String::new(),
+        messages: Vec::new(),
+        tools: Vec::new(),
+    }
+}
+
 #[tokio::test]
-async fn hook_registers_tape_and_injects_a_fresh_index_every_step() {
+async fn ordinary_run_writes_only_short_term_and_records_denials_on_tape() {
+    let temp = Temp::new();
+    let memory = temp.memory();
+    temp.note("MEMORY.md", "Café index");
+    temp.note("wiki/reference.md", "Café reference");
+    temp.note("wiki/SHORT-TERM.md", "Nested note");
+    let calls = [
+        (
+            "create",
+            json!({"command":"create","path":"/memories/SHORT-TERM.md","file_text":"draft Café\n"}),
+        ),
+        (
+            "replace",
+            json!({"command":"str_replace","path":"SHORT-TERM.md","old_str":"draft","new_str":"revised"}),
+        ),
+        (
+            "insert",
+            json!({"command":"insert","path":"SHORT-TERM.md","insert_line":1,"insert_text":"second line"}),
+        ),
+        (
+            "view-short",
+            json!({"command":"view","path":"SHORT-TERM.md"}),
+        ),
+        (
+            "index",
+            json!({"command":"create","path":"MEMORY.md","file_text":"bad"}),
+        ),
+        (
+            "wiki",
+            json!({"command":"str_replace","path":"/memories/wiki/reference.md","old_str":"Café","new_str":"bad"}),
+        ),
+        (
+            "nested",
+            json!({"command":"insert","path":"wiki/SHORT-TERM.md","insert_line":0,"insert_text":"bad"}),
+        ),
+        (
+            "delete-wiki",
+            json!({"command":"delete","path":"wiki/reference.md"}),
+        ),
+        (
+            "rename-in",
+            json!({"command":"rename","old_path":"wiki/reference.md","new_path":"SHORT-TERM.md"}),
+        ),
+        (
+            "rename-out",
+            json!({"command":"rename","old_path":"SHORT-TERM.md","new_path":"archive/moved.md"}),
+        ),
+        ("view-index", json!({"command":"view","path":"MEMORY.md"})),
+        (
+            "delete-short",
+            json!({"command":"delete","path":"SHORT-TERM.md"}),
+        ),
+    ];
+    let mut replies: Vec<_> = calls
+        .into_iter()
+        .map(|(id, args)| tool_reply(id, "memory", args))
+        .collect();
+    replies.insert(
+        replies.len() - 1,
+        tool_reply("search", "memory_search", json!({"query":"café"})),
+    );
+    replies.push(answer("done"));
+
+    let agent = Agent::builder(Script::new(replies))
+        .tool(memory.tool())
+        .tool(memory.search_tool())
+        .hook(memory.hook())
+        .build();
+    let tape = agent.tape("cortana:task:1");
+    let output = agent
+        .run(&tape, "organize notes", RunOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(output.text, "done");
+    let entries = tape.entries().await.unwrap();
+    let results: BTreeMap<_, _> = tool_results(&entries)
+        .map(|result| (result.call_id.as_str(), result))
+        .collect();
+    for id in [
+        "index",
+        "wiki",
+        "nested",
+        "delete-wiki",
+        "rename-in",
+        "rename-out",
+    ] {
+        let result = results[id];
+        assert!(result.is_error);
+        assert!(
+            result
+                .content
+                .contains("Outside sleep, write only to /memories/SHORT-TERM.md.")
+        );
+    }
+    for id in [
+        "create",
+        "replace",
+        "insert",
+        "view-short",
+        "view-index",
+        "search",
+        "delete-short",
+    ] {
+        assert!(!results[id].is_error, "{}", results[id].content);
+    }
+    assert_eq!(
+        results["view-short"].content,
+        "1\trevised Café\n2\tsecond line\n"
+    );
+    assert_eq!(results["view-index"].content, "1\tCafé index\n");
+    for path in [
+        "/memories/SHORT-TERM.md",
+        "/memories/MEMORY.md",
+        "/memories/wiki/reference.md",
+    ] {
+        assert!(results["search"].content.contains(path));
+    }
+    assert_eq!(
+        fs::read_to_string(temp.dir().join("MEMORY.md")).unwrap(),
+        "Café index"
+    );
+    assert_eq!(
+        fs::read_to_string(temp.dir().join("wiki/reference.md")).unwrap(),
+        "Café reference"
+    );
+    assert_eq!(
+        fs::read_to_string(temp.dir().join("wiki/SHORT-TERM.md")).unwrap(),
+        "Nested note"
+    );
+    assert!(!temp.dir().join("archive").exists());
+    assert!(!temp.dir().join("SHORT-TERM.md").exists());
+}
+
+#[tokio::test]
+async fn restricted_tool_cannot_delete_a_directory_at_the_short_term_path() {
+    let temp = Temp::new();
+    let memory = temp.memory();
+    temp.note("SHORT-TERM.md/nested.md", "A legacy note");
+    let agent = Agent::builder(Script::new([
+        tool_reply(
+            "delete",
+            "memory",
+            json!({"command":"delete","path":"SHORT-TERM.md"}),
+        ),
+        answer("done"),
+    ]))
+    .tool(memory.tool())
+    .build();
+    let tape = agent.tape("cortana:dream");
+    agent
+        .run(&tape, "try to delete", RunOptions::default())
+        .await
+        .unwrap();
+    let entries = tape.entries().await.unwrap();
+    assert!(tool_results(&entries).next().unwrap().is_error);
+    assert_eq!(
+        fs::read_to_string(temp.dir().join("SHORT-TERM.md/nested.md")).unwrap(),
+        "A legacy note"
+    );
+}
+
+#[tokio::test]
+async fn hook_registers_tape_and_refreshes_the_index_and_short_term_notes_every_step() {
     let temp = Temp::new();
     let memory = temp.memory();
     let model = Script::new([
-        edit_note("MEMORY.md", "A note with the exact term"),
+        edit_note("SHORT-TERM.md", "A note with the exact term"),
         answer("done"),
     ]);
     let agent = Agent::builder(model.clone())
@@ -475,11 +611,19 @@ async fn hook_registers_tape_and_injects_a_fresh_index_every_step() {
         .hook(memory.hook())
         .tool(memory.tool())
         .build();
+    let mut update_index = |event| {
+        if matches!(event, RunEvent::ToolEnd(result) if !result.is_error) {
+            temp.note("MEMORY.md", "Index added between steps");
+        }
+    };
     agent
         .run(
             &agent.tape("my-tape"),
             "remember this",
-            RunOptions::default(),
+            RunOptions {
+                on_event: Some(&mut update_index),
+                ..Default::default()
+            },
         )
         .await
         .unwrap();
@@ -490,19 +634,30 @@ async fn hook_registers_tape_and_injects_a_fresh_index_every_step() {
         "a prediction",
         "You decide",
         "Quote critical terms verbatim",
-        "Long-term memory",
-        "`memory`",
-        "`memory_search`",
-        "Short-term memory",
+        "Transcripts are the raw record of conversations and work in every chat",
+        "They are the ground truth for memory.",
         "`transcript_search` (omit the query for the latest activity)",
         "`transcript_read`",
+        "Short-term memory is what you write down during conversations and tasks, in /memories/SHORT-TERM.md.",
+        "It stays unverified until you sleep, and outside sleep it is the only note you can edit.",
+        "When it has content, its beginning appears after MEMORY.md below.",
+        "Long-term memory is the notes and wiki you consolidate while you sleep.",
+        "MEMORY.md below is its index.",
+        "View notes with `memory` and search all notes with `memory_search`.",
         "Your context holds only the current topic",
-        "search both memories",
+        "search transcripts and memory before drawing conclusions or asking the owner.",
+        "Keep conversation mechanics and internal record references out of replies to the owner.",
     ] {
         assert!(requests[0].system.contains(phrase), "missing {phrase}");
     }
-    assert!(requests[0].system.contains("MEMORY.md does not exist yet."));
-    assert!(requests[1].system.contains("A note with the exact term"));
+    assert!(
+        requests[0]
+            .system
+            .ends_with("### MEMORY.md\nMEMORY.md does not exist yet.")
+    );
+    assert!(requests[1].system.ends_with(
+        "### MEMORY.md\nIndex added between steps\n\n### SHORT-TERM.md (unverified and may contain errors)\nA note with the exact term"
+    ));
     assert!(matches!(requests[1].messages.last(), Some(Message::Tool(result)) if !result.is_error));
     assert_eq!(temp.state()["tapes"], json!(["my-tape"]));
 }
@@ -513,29 +668,76 @@ async fn index_truncates_at_200_lines_or_25000_bytes_on_a_character_boundary() {
     let memory = temp.memory();
     let hook = memory.hook();
     let run = run_context(Tape::new("a", Arc::new(InMemoryTapeStore::default())));
-    let mut request = LlmRequest {
-        system: String::new(),
-        messages: Vec::new(),
-        tools: Vec::new(),
-    };
+    let mut request = empty_request();
     let lines = (1..=201).map(|n| format!("line {n}\n")).collect::<String>();
-    create(&memory, "MEMORY.md", &lines).await;
+    temp.note("MEMORY.md", &lines);
     hook.before_llm_call(&run, &mut request).await.unwrap();
     assert!(request.system.contains("line 200\n"));
     assert!(!request.system.contains("line 201"));
     assert!(request.system.contains("[MEMORY.md truncated"));
     let prefix = "x".repeat(24_999);
-    create(&memory, "MEMORY.md", &format!("{prefix}🙂unseen")).await;
+    temp.note("MEMORY.md", &format!("{prefix}🙂unseen"));
     request.system.clear();
     hook.before_llm_call(&run, &mut request).await.unwrap();
     assert_eq!(
         request.system.split("### MEMORY.md\n").nth(1).unwrap(),
         format!("{prefix}\n[MEMORY.md truncated to the first 200 lines or 25 KB.]")
     );
-    create(&memory, "MEMORY.md", &"x".repeat(25_000)).await;
+    temp.note("MEMORY.md", &"x".repeat(25_000));
     request.system.clear();
     hook.before_llm_call(&run, &mut request).await.unwrap();
     assert!(!request.system.contains("truncated"));
+}
+
+#[tokio::test]
+async fn hook_omits_a_short_term_block_when_absent_or_empty() {
+    let temp = Temp::new();
+    let hook = temp.memory().hook();
+    let run = run_context(Tape::new("a", Arc::new(InMemoryTapeStore::default())));
+    for content in [None, Some(""), Some(" \n\t")] {
+        if let Some(content) = content {
+            temp.note("SHORT-TERM.md", content);
+        }
+        let mut request = empty_request();
+        hook.before_llm_call(&run, &mut request).await.unwrap();
+        assert!(
+            request
+                .system
+                .ends_with("### MEMORY.md\nMEMORY.md does not exist yet.")
+        );
+    }
+}
+
+#[tokio::test]
+async fn short_term_preview_truncates_by_lines_and_bytes_and_the_rest_is_searchable() {
+    let temp = Temp::new();
+    let memory = temp.memory();
+    let hook = memory.hook();
+    let run = run_context(Tape::new("a", Arc::new(InMemoryTapeStore::default())));
+    let mut request = empty_request();
+    let lines = (1..=100).map(|n| format!("line {n}\n")).collect::<String>();
+    temp.note(
+        "SHORT-TERM.md",
+        &format!("{lines}tail-marker beyond the line limit"),
+    );
+    hook.before_llm_call(&run, &mut request).await.unwrap();
+    let truncated = "[SHORT-TERM.md truncated to the first 100 lines or 10 KB.]";
+    assert!(request.system.contains("line 100\n"));
+    assert!(request.system.ends_with(truncated));
+    assert!(!request.system.contains("beyond the line limit"));
+    assert_eq!(
+        call(&*memory.search_tool(), json!({"query":"tail-marker"}))
+            .await
+            .unwrap(),
+        "/memories/SHORT-TERM.md\n  101\ttail-marker beyond the line limit\n"
+    );
+
+    let prefix = "x".repeat(9_999);
+    temp.note("SHORT-TERM.md", &format!("{prefix}🙂beyond the byte limit"));
+    request.system.clear();
+    hook.before_llm_call(&run, &mut request).await.unwrap();
+    assert!(request.system.ends_with(&format!("{prefix}\n{truncated}")));
+    assert!(!request.system.contains("beyond the byte limit"));
 }
 
 #[tokio::test]
@@ -699,13 +901,11 @@ async fn dream_edits_notes_and_checkpoints_only_successful_tape_coverage() {
         .await
         .unwrap();
     let second = tape.handoff("new", Value::Null).await.unwrap();
-    create(
-        &memory,
+    temp.note(
         "MEMORY.md",
         "[missing](missing.md#target)\n[valid](notes/with%20space.md)",
-    )
-    .await;
-    create(&memory, "notes/with space.md", "[valid parent](../MEMORY.md)\n[other][ref]\n\n[ref]: missing-in-notes.md \"Title\"\n\n`[code](ignored.md)`\n[web](https://example.com/no.md)").await;
+    );
+    temp.note("notes/with space.md", "[valid parent](../MEMORY.md)\n[other][ref]\n\n[ref]: missing-in-notes.md \"Title\"\n\n`[code](ignored.md)`\n[web](https://example.com/no.md)");
 
     let report = memory
         .dream(
@@ -748,6 +948,10 @@ async fn dream_edits_notes_and_checkpoints_only_successful_tape_coverage() {
     let coverage = prompt.lines().nth(1).unwrap();
     assert!(coverage.starts_with(&format!("- source#{}–{} (2 entries, ", first.id, second.id)));
     assert_eq!(coverage.matches(" UTC").count(), 2);
+    assert!(prompt.contains("## Note writes since the last consolidation\nNone\n"));
+    assert!(
+        prompt.contains("## Short-term memory (SHORT-TERM.md)\nSHORT-TERM.md does not exist.\n")
+    );
     assert!(prompt.contains("Index limits: 200 lines or 25000 bytes"));
     assert!(prompt.contains("MEMORY.md has 2 lines") && prompt.contains("with space.md ("));
     let broken = prompt.split("## Broken relative links\n").nth(1).unwrap();
@@ -763,12 +967,19 @@ async fn dream_edits_notes_and_checkpoints_only_successful_tape_coverage() {
     legacy["last_dream_at"] = json!(1_700_000_000_000_u64);
     fs::write(temp.dir().join(".state.json"), legacy.to_string()).unwrap();
     let reopened = Memory::open(temp.dir()).unwrap();
+    let short_term = temp.dir().join("SHORT-TERM.md");
+    temp.note("SHORT-TERM.md", "A pending short-term note");
     assert!(
         reopened
             .dream(unused.clone(), store.clone())
             .await
             .unwrap()
             .skipped
+    );
+    assert!(unused.requests.lock().unwrap().is_empty());
+    assert_eq!(
+        fs::read_to_string(&short_term).unwrap(),
+        "A pending short-term note"
     );
     tape.append(
         EntryKind::Message(Message::User("another detail".into())),
@@ -786,9 +997,24 @@ async fn dream_edits_notes_and_checkpoints_only_successful_tape_coverage() {
         .unwrap_err();
     assert!(error.to_string().contains("offline failure"));
     assert_eq!(temp.state(), legacy);
+    assert_eq!(
+        fs::read_to_string(&short_term).unwrap(),
+        "A pending short-term note"
+    );
     {
         let requests = failing.requests.lock().unwrap();
-        assert!(requests[0].system.contains("Transcripts are ground truth"));
+        for phrase in [
+            "Transcripts are ground truth.",
+            "Short-term memory in SHORT-TERM.md is unverified",
+            "Do not edit SHORT-TERM.md",
+            "The note writes listed in this input show which notes changed since the last consolidation.",
+            "Promote stable, important knowledge into MEMORY.md",
+            "add index pages where useful",
+            "Never make a page more detailed than its sources",
+            "Prefer correcting and merging over adding",
+        ] {
+            assert!(requests[0].system.contains(phrase), "missing {phrase}");
+        }
         assert!(
             matches!(&requests[0].messages[..], [Message::User(new)] if new.contains("source#3–3 (1 entries"))
         );
@@ -813,5 +1039,395 @@ async fn dream_edits_notes_and_checkpoints_only_successful_tape_coverage() {
     assert_eq!(retried.entries, 1);
     assert_eq!(temp.state()["dreamed_through"], json!({"source":3}));
     assert!(temp.state().get("last_dream_at").is_none());
+    assert!(!short_term.exists());
     assert!(Path::new(&temp.dir().join("partial.md")).is_file());
+}
+
+#[tokio::test]
+async fn dreaming_creates_overwrites_and_deletes_nested_notes_atomically() {
+    let temp = Temp::new();
+    let memory = temp.memory();
+    temp.note(".hidden", "internal");
+    let store = Arc::new(InMemoryTapeStore::default());
+    let source = source_tape(&memory, &store).await;
+    let original = "first\nunique\nrepeat\nrepeat";
+    memory
+        .dream(
+            Script::new([
+                edit_note("/memories/topic/note.md", original),
+                edit_note("topic/deep/hidden-by-depth.md", "deep"),
+                answer("Created"),
+            ]),
+            store.clone(),
+        )
+        .await
+        .unwrap();
+    let note = temp.dir().join("topic/note.md");
+    assert_eq!(fs::read_to_string(&note).unwrap(), original);
+    assert_eq!(
+        fs::read_to_string(temp.dir().join("topic/deep/hidden-by-depth.md")).unwrap(),
+        "deep"
+    );
+    let tool = memory.tool();
+    let tree = call(&*tool, json!({"command":"view","path":"/memories"}))
+        .await
+        .unwrap();
+    let lines = tree.lines().collect::<Vec<_>>();
+    assert_eq!(lines.len(), 4);
+    assert_eq!(lines[0], "/memories");
+    assert!(lines[1].starts_with("  topic/ (") && lines[1].ends_with(" bytes)"));
+    assert!(lines[2].starts_with("    deep/ (") && lines[2].ends_with(" bytes)"));
+    assert_eq!(lines[3], "    note.md (26 bytes)");
+    let view = call(
+        &*tool,
+        json!({"command":"view","path":"topic/note.md","view_range":[2,3]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(view, "2\tunique\n3\trepeat\n");
+
+    let mut previous_file = fs::File::open(&note).unwrap();
+    source.event("fixture", Value::Null).await.unwrap();
+    memory
+        .dream(
+            Script::new([
+                edit_note("topic/note.md", "overwrite"),
+                answer("Overwritten"),
+            ]),
+            store.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fs::read_to_string(note).unwrap(), "overwrite");
+    let mut previous = String::new();
+    previous_file.read_to_string(&mut previous).unwrap();
+    assert_eq!(previous, original);
+    drop(previous_file);
+
+    source.event("fixture", Value::Null).await.unwrap();
+    memory
+        .dream(
+            Script::new([
+                tool_reply(
+                    "delete-file",
+                    "memory",
+                    json!({"command":"delete","path":"topic/note.md"}),
+                ),
+                tool_reply(
+                    "view-deleted",
+                    "memory",
+                    json!({"command":"view","path":"topic/note.md"}),
+                ),
+                tool_reply(
+                    "delete-deep",
+                    "memory",
+                    json!({"command":"delete","path":"topic/deep"}),
+                ),
+                tool_reply(
+                    "delete-topic",
+                    "memory",
+                    json!({"command":"delete","path":"topic"}),
+                ),
+                answer("Deleted"),
+            ]),
+            store.clone(),
+        )
+        .await
+        .unwrap();
+    let entries = store.read("cortana:dream").await.unwrap();
+    let errors = tool_results(&entries)
+        .map(|result| result.is_error)
+        .collect::<Vec<_>>();
+    assert_eq!(errors, [false, false, false, false, true, false, false]);
+    let mut remaining = fs::read_dir(temp.dir())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect::<Vec<_>>();
+    remaining.sort();
+    assert_eq!(remaining, [".hidden", ".state.json"]);
+    assert_eq!(
+        fs::read_to_string(temp.dir().join(".hidden")).unwrap(),
+        "internal"
+    );
+}
+
+#[tokio::test]
+async fn dreaming_can_edit_the_index_and_rename_long_term_notes() {
+    let temp = Temp::new();
+    let memory = temp.memory();
+    temp.note("wiki/original.md", "original contents");
+    temp.note("wiki/collision.md", "keep this");
+    let replies = [
+        tool_reply(
+            "collision",
+            "memory",
+            json!({"command":"rename","old_path":"wiki/original.md","new_path":"wiki/collision.md"}),
+        ),
+        tool_reply(
+            "move",
+            "memory",
+            json!({"command":"rename","old_path":"/memories/wiki/original.md","new_path":"archive/nested/moved.md"}),
+        ),
+        tool_reply(
+            "missing",
+            "memory",
+            json!({"command":"rename","old_path":"wiki/missing.md","new_path":"unused/nested/file.md"}),
+        ),
+        edit_note("MEMORY.md", "[Moved note](archive/nested/moved.md)"),
+        answer("Consolidated"),
+    ];
+    let store = Arc::new(InMemoryTapeStore::default());
+    source_tape(&memory, &store).await;
+    memory
+        .dream(Script::new(replies), store.clone())
+        .await
+        .unwrap();
+    let tape = store.read("cortana:dream").await.unwrap();
+    let results: Vec<_> = tool_results(&tape).collect();
+    assert_eq!(results.len(), 4);
+    assert!(results[0].is_error && results[0].content.contains("already exists"));
+    assert!(!results[1].is_error);
+    assert!(results[2].is_error);
+    assert!(!results[3].is_error);
+    assert_eq!(
+        fs::read_to_string(temp.dir().join("wiki/collision.md")).unwrap(),
+        "keep this"
+    );
+    assert_eq!(
+        fs::read_to_string(temp.dir().join("archive/nested/moved.md")).unwrap(),
+        "original contents"
+    );
+    assert_eq!(
+        fs::read_to_string(temp.dir().join("MEMORY.md")).unwrap(),
+        "[Moved note](archive/nested/moved.md)"
+    );
+    assert!(!temp.dir().join("wiki/original.md").exists());
+    assert!(!temp.dir().join("unused").exists());
+}
+
+fn memory_call(id: &str, arguments: Value) -> ToolCall {
+    ToolCall {
+        id: id.into(),
+        name: "memory".into(),
+        arguments,
+    }
+}
+
+async fn record_calls(tape: &Tape, calls: impl Into<Vec<ToolCall>>) -> u64 {
+    tape.append(
+        EntryKind::Message(Message::Assistant(AssistantMessage {
+            tool_calls: calls.into(),
+            ..Default::default()
+        })),
+        Value::Null,
+    )
+    .await
+    .unwrap()
+    .id
+}
+
+async fn record_result(tape: &Tape, id: &str, name: &str, is_error: bool) {
+    tape.append(
+        EntryKind::Message(Message::Tool(ToolResult {
+            call_id: id.into(),
+            name: name.into(),
+            content: "fixture result".into(),
+            is_error,
+        })),
+        Value::Null,
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn dream_input_lists_only_new_successful_note_writes_and_includes_full_short_term_notes() {
+    let temp = Temp::new();
+    let memory = temp.memory();
+    let store = Arc::new(InMemoryTapeStore::default());
+    let source = source_tape(&memory, &store).await;
+    let task = Tape::new("cortana:task:1", store.clone());
+    let dream = Tape::new("cortana:dream", store.clone());
+    register(&memory, task.clone()).await;
+    let create = |id: &str, path: &str| {
+        memory_call(
+            id,
+            json!({"command":"create","path":path,"file_text":"fixture"}),
+        )
+    };
+
+    record_calls(&source, [create("old", "old.md")]).await;
+    record_result(&source, "old", "memory", false).await;
+    let checkpoint = record_calls(
+        &source,
+        [create("across-checkpoint", "before-checkpoint.md")],
+    )
+    .await;
+    temp.note(".state.json", &json!({
+        "tapes":["source", "cortana:task:1", "cortana:dream"], "dreamed_through":{"source":checkpoint}
+    }).to_string());
+    record_result(&source, "across-checkpoint", "memory", false).await;
+
+    let id = record_calls(&source, [
+        create("create", "/memories/created.md"),
+        memory_call("replace", json!({"command":"str_replace","path":"changed.md","old_str":"old","new_str":"new"})),
+        memory_call("insert", json!({"command":"insert","path":"inserted.md","insert_line":0,"insert_text":"line"})),
+        memory_call("delete", json!({"command":"delete","path":"deleted.md"})),
+        memory_call("rename", json!({"command":"rename","old_path":"/memories/old-name.md","new_path":"wiki/new-name.md"})),
+        memory_call("view", json!({"command":"view","path":"read-only.md"})),
+        create("denied", "denied.md"),
+        create("missing", "unfinished.md"),
+        create("wrong-tool", "unrelated-result.md"),
+        create("reused", "prior-unfinished.md"),
+    ]).await;
+    source.event("audit", Value::Null).await.unwrap();
+    for call_id in ["rename", "delete", "insert", "replace", "create", "view"] {
+        record_result(&source, call_id, "memory", false).await;
+    }
+    record_result(&source, "denied", "memory", true).await;
+    record_result(&source, "wrong-tool", "memory_search", false).await;
+    let reused = record_calls(&source, [create("reused", "later-completed.md")]).await;
+    record_result(&source, "reused", "memory", false).await;
+
+    let task_id = record_calls(&task, [create("task", "SHORT-TERM.md")]).await;
+    record_result(&task, "task", "memory", false).await;
+    record_calls(&dream, [create("dream", "dream-only.md")]).await;
+    record_result(&dream, "dream", "memory", false).await;
+    let short_term = format!(
+        "{}{}\nLast unverified note",
+        "Draft café\n".repeat(101),
+        "🙂".repeat(2800)
+    );
+    temp.note("SHORT-TERM.md", &short_term);
+
+    let model = Script::new([answer("Reviewed")]);
+    let report = memory.dream(model.clone(), store).await.unwrap();
+    assert_eq!(report.tapes, 2);
+    let requests = model.requests.lock().unwrap();
+    let [Message::User(input)] = &requests[0].messages[..] else {
+        panic!("missing dreaming input")
+    };
+    let (_, contents) = input
+        .split_once("## Note writes since the last consolidation\n")
+        .unwrap();
+    let (writes, contents) = contents
+        .split_once("\n\n## Short-term memory (SHORT-TERM.md)\n")
+        .unwrap();
+    assert_eq!(
+        writes,
+        format!(
+            "- SHORT-TERM.md ← cortana:task:1#{task_id}\n- created.md ← source#{id}\n- changed.md ← source#{id}\n- inserted.md ← source#{id}\n- deleted.md ← source#{id}\n- old-name.md ← source#{id}\n- wiki/new-name.md ← source#{id}\n- later-completed.md ← source#{reused}"
+        )
+    );
+    assert_eq!(
+        contents.split_once("\n\n## Memory tree\n").unwrap().0,
+        short_term
+    );
+}
+
+struct PausedDream {
+    started: Notify,
+    resume: Notify,
+}
+
+#[async_trait]
+impl Model for PausedDream {
+    async fn complete(
+        &self,
+        _: &LlmRequest,
+        _: &mut (dyn FnMut(Delta) + Send),
+    ) -> Result<LlmResponse, BoxError> {
+        self.started.notify_one();
+        self.resume.notified().await;
+        Ok(answer("Reviewed")?)
+    }
+}
+
+async fn pause_dream(
+    memory: &Memory,
+    store: Arc<InMemoryTapeStore>,
+) -> (Arc<PausedDream>, JoinHandle<Result<DreamReport, BoxError>>) {
+    let model = Arc::new(PausedDream {
+        started: Notify::new(),
+        resume: Notify::new(),
+    });
+    let mut worker = tokio::spawn({
+        let memory = memory.clone();
+        let model = model.clone();
+        async move { memory.dream(model, store).await }
+    });
+    tokio::select! {
+        () = model.started.notified() => (),
+        result = &mut worker => panic!("dream did not reach the model: {result:?}"),
+    }
+    (model, worker)
+}
+
+#[tokio::test]
+async fn dreaming_clears_the_snapshot_and_preserves_new_or_rewritten_content() {
+    let cases = [
+        (
+            Some("Review this\n"),
+            Some("Review this\nNew note\n"),
+            Some("New note\n"),
+        ),
+        (Some("Review this\n"), Some("Review this\n \t\n"), None),
+        (
+            Some("Review this\n"),
+            Some("Edited original\nNew note\n"),
+            Some("Edited original\nNew note\n"),
+        ),
+        (Some("Review this\n"), None, None),
+        (None, Some("New note\n"), Some("New note\n")),
+        (Some(""), Some("New note\n"), Some("New note\n")),
+    ];
+    for (initial, current, expected) in cases {
+        let temp = Temp::new();
+        let memory = temp.memory();
+        let store = Arc::new(InMemoryTapeStore::default());
+        source_tape(&memory, &store).await;
+        if let Some(initial) = initial {
+            temp.note("SHORT-TERM.md", initial);
+        }
+        let (model, dreaming) = pause_dream(&memory, store).await;
+        let path = temp.dir().join("SHORT-TERM.md");
+        match current {
+            Some(current) => temp.note("SHORT-TERM.md", current),
+            None => fs::remove_file(&path).unwrap(),
+        }
+        model.resume.notify_one();
+        assert_eq!(dreaming.await.unwrap().unwrap().entries, 1);
+        assert_eq!(temp.state()["dreamed_through"], json!({"source":1}));
+        match expected {
+            Some(expected) => assert_eq!(fs::read_to_string(&path).unwrap(), expected),
+            None => assert!(!path.exists()),
+        }
+    }
+}
+
+#[tokio::test]
+async fn interrupting_dreaming_leaves_short_term_notes_and_progress_for_retry() {
+    let temp = Temp::new();
+    let memory = temp.memory();
+    let store = Arc::new(InMemoryTapeStore::default());
+    source_tape(&memory, &store).await;
+    temp.note("SHORT-TERM.md", "Still needs review\n");
+    let checkpoint = fs::read(temp.dir().join(".state.json")).unwrap();
+    let (_model, dreaming) = pause_dream(&memory, store.clone()).await;
+    dreaming.abort();
+    assert!(dreaming.await.unwrap_err().is_cancelled());
+    assert_eq!(
+        fs::read_to_string(temp.dir().join("SHORT-TERM.md")).unwrap(),
+        "Still needs review\n"
+    );
+    assert_eq!(
+        fs::read(temp.dir().join(".state.json")).unwrap(),
+        checkpoint
+    );
+    let retried = memory
+        .dream(Script::new([answer("Reviewed")]), store)
+        .await
+        .unwrap();
+    assert_eq!(retried.entries, 1);
+    assert!(!temp.dir().join("SHORT-TERM.md").exists());
 }
