@@ -18,6 +18,7 @@ mod prompts;
 mod render;
 mod resources;
 mod server;
+mod sites;
 mod stdio;
 #[cfg(test)]
 mod testing;

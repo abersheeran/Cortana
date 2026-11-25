@@ -603,6 +603,7 @@ approval = "allow"
 trust_read_only = false
 allow = ["add_issue_comment"]
 ask = ["create_*"]
+sites = true
 resources = false
 prompts = false
 mount = true
@@ -661,6 +662,7 @@ enabled = true
         (server.resources, server.prompts, server.mount),
         (false, false, true)
     );
+    assert!(server.sites);
     assert_eq!(server.always_load, ["list_*", "get_me"]);
     assert_eq!(server.startup_timeout, Duration::from_secs(45));
     assert_eq!(server.call_timeout, Duration::from_secs(600));
@@ -686,6 +688,7 @@ fn mcp_defaults_apply_to_the_table_and_each_server() {
         },
     );
     assert_eq!(mcp.servers, [expected]);
+    assert!(!mcp.servers[0].sites);
     assert_eq!(mcp.servers[0].call_timeout, Duration::from_secs(300));
     assert_eq!(
         mcp.servers[0].idle_timeout,
@@ -969,6 +972,8 @@ fn mcp_rejects_unknown_keys_values_and_bad_limits() {
     }
     let error = mcp_error("[mcp.servers.a]\ncommand = 'x'\napproval = 'maybe'\n");
     assert!(error.contains("unknown variant `maybe`"), "{error}");
+    let error = mcp_error("[mcp.servers.a]\ncommand = 'x'\nsites = 'true'\n");
+    assert!(error.contains("expected a boolean"), "{error}");
     for (text, expected) in [
         (
             "[mcp]\nmax_mounted = 0\n",

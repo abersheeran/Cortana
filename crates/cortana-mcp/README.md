@@ -38,13 +38,16 @@ async fn build_agent(
 
 ## Owner callbacks and commands
 
-`Owner::approve` receives the `RunContext` and an `ApprovalRequest` with a server and `Target`. Ask the originating conversation and return `Allow`, `AllowAlways`, or `Deny(Option<String>)`. A resource target includes its URI, matched template, and any size estimate. `Owner::notify` sends a message to the same origin. It is called in the background and delivery failures are logged.
+`Owner::approve` receives the `RunContext` and an `ApprovalRequest` with a server and `Target`. Ask the originating conversation and return `Allow`, `AllowAlways`, `AllowSite`, or `Deny(Option<String>)`. A resource target includes its URI, matched template, and any size estimate. `Owner::notify` sends a message to the same origin. It is called in the background and delivery failures are logged.
 
 | API | Host use |
 | --- | --- |
-| `Mcp::status()` | Read a local snapshot. `Status::render` formats Chinese plain text. |
+| `ServerConfig::sites` | Opt in to site approvals and page tracking for this server's tools. Calls on the server then run one at a time, except while one waits for the owner, and a call whose page changed during that wait does not run. Defaults to `false`. |
+| `Target::site`, `Target::page` | The normalized site and, for calls scoped to the current page, the URL reported by the server. |
+| `Approval::AllowSite` | Run the call and save a site approval for this server. If the target supplies no site, run the call once. |
+| `Mcp::status()` | Read a local snapshot. `Status::sites` lists sorted site approval keys and `Status::render` formats Chinese plain text. |
 | `Mcp::mounted(tape)` | Fill `Status::mounted` with the current topic's tools for the asking conversation. |
-| `Mcp::revoke(key)` | Pass `Some(key)` for one record or `None` for all. Returns removed keys in sorted order, with a display suffix when a configured `allow` still matches. |
+| `Mcp::revoke(key)` | Pass a tool ID (`server__tool`), resource key (`server@uri`), or site key (`server/site`) in `Some(key)`, or `None` to remove all approvals. Returns removed keys in sorted order. A tool or resource key gets a display suffix when a configured `allow` still matches. |
 | `Mcp::prompts(server)` | Get `PromptInfo` for one server or all with `None`. Each entry includes its `PromptArg` values. Discovery may connect. |
 | `Mcp::render_prompt(server, name, arguments)` | Pass the original prompt name and a `BTreeMap<String, String>`. The host validates and collects arguments, then submits the rendered text as one owner message. Interactive input requests are returned as errors for the command to display. |
 | `Mcp::authorize(server)` | Start an OAuth login and obtain an `Authorization`. |

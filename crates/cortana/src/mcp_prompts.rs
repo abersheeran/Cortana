@@ -3,14 +3,13 @@
 
 use async_trait::async_trait;
 use cortana_channel_telegram::{Prompt, Reply};
-use cortana_claude_code::Approval as Decision;
 use cortana_core::{BoxError, RunContext};
 use cortana_mcp::{Approval, ApprovalRequest, Owner, ResourceTarget, Warning};
 
 use crate::{
     app::Ask,
     claude_prompts::{
-        Destination, OwnerPrompts, button, close,
+        ApprovalChoice, ApprovalOptions, Destination, OwnerPrompts, button, close,
         format::{BODY_LIMIT, Body, Format},
         telegram_approval, terminal_approval, unavailable,
     },
@@ -25,13 +24,23 @@ const TERMINAL_HINT: &str = "输入选项编号；或者输入文字，表示拒
 #[async_trait]
 impl Owner for OwnerPrompts {
     async fn approve(&self, run: &RunContext, request: &ApprovalRequest<'_>) -> Approval {
+        let options = request
+            .target
+            .site
+            .map_or(ApprovalOptions::Always, ApprovalOptions::Site);
         let decision = match self.destination(run) {
             Some(Destination::Telegram(client, chat_id)) => {
                 let body = card(Format::Html, request);
-                telegram_approval(client, chat_id, &body, TELEGRAM_HINT, true).await
+                telegram_approval(client, chat_id, &body, TELEGRAM_HINT, options).await
             }
             Some(Destination::Terminal(terminal)) => {
-                terminal_approval(terminal, card(Format::Plain, request), TERMINAL_HINT, true).await
+                terminal_approval(
+                    terminal,
+                    card(Format::Plain, request),
+                    TERMINAL_HINT,
+                    options,
+                )
+                .await
             }
             None => return Approval::Deny(Some(unavailable(run))),
         };
@@ -88,11 +97,12 @@ impl Ask for OwnerPrompts {
     }
 }
 
-fn approval(decision: Decision) -> Approval {
+fn approval(decision: ApprovalChoice<'_>) -> Approval {
     match decision {
-        Decision::Allow => Approval::Allow,
-        Decision::AllowAlways => Approval::AllowAlways,
-        Decision::Deny(reason) => Approval::Deny(reason),
+        ApprovalChoice::Allow => Approval::Allow,
+        ApprovalChoice::AllowAlways => Approval::AllowAlways,
+        ApprovalChoice::AllowSite(_) => Approval::AllowSite,
+        ApprovalChoice::Deny(reason) => Approval::Deny(reason),
     }
 }
 
@@ -112,6 +122,12 @@ fn card(format: Format, request: &ApprovalRequest<'_>) -> String {
         format!("工具：{} — {description}", target.name)
     };
     body.line(&tool, 700);
+    if let Some(site) = target.site {
+        body.line(&format!("网站：{site}"), 400);
+        if let Some(page) = target.page {
+            body.line(&format!("当前页面：{page}"), 500);
+        }
+    }
     for warning in target.warnings() {
         body.line(
             match warning {

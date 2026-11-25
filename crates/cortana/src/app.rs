@@ -196,10 +196,10 @@ impl App {
         };
         McpReply::Text(match mcp.revoke(key).await {
             Ok(removed) if removed.is_empty() => match key {
-                Some(key) => format!("没有找到 {key} 的始终允许记录。"),
-                None => "没有始终允许记录。".into(),
+                Some(key) => format!("没有找到 {key} 的授权记录。"),
+                None => "没有已保存的授权记录。".into(),
             },
-            Ok(removed) => format!("已撤销始终允许：\n- {}", removed.join("\n- ")),
+            Ok(removed) => format!("已撤销授权：\n- {}", removed.join("\n- ")),
             Err(error) => format!("撤销失败：{error}"),
         })
     }
@@ -284,10 +284,10 @@ impl App {
 
 const MCP_UNCONFIGURED: &str = "MCP 未配置。在 ~/.cortana/config.toml 里添加 [mcp] 段。";
 const MCP_USAGE: &str = "用法：
-/mcp：查看 MCP 服务器和始终允许的工具
+/mcp：查看 MCP 服务器状态和已保存的授权
 /mcp login <服务器>：登录使用 OAuth 的 HTTP 服务器，例如 /mcp login linear
-/mcp revoke <名字>：撤销一条始终允许，例如 /mcp revoke github__create_issue
-/mcp revoke --all：撤销全部始终允许
+/mcp revoke <名字>：撤销一条始终允许或已放行网站，例如 /mcp revoke github__create_issue 或 /mcp revoke edge/x.com
+/mcp revoke --all：撤销全部已保存的授权
 /mcp prompts [服务器]：列出 MCP 服务器提供的 prompt
 /mcp prompt <服务器> <名字> [参数=值 …]：运行一个 prompt，例如 /mcp prompt notes standup team=core";
 

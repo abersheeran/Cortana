@@ -71,11 +71,28 @@ async fn revoke_all_returns_sorted_keys() {
     for key in ["notes@notes://a", "github__z", "github__a"] {
         approvals.insert(key.into(), "h".into()).await.unwrap();
     }
+    approvals.insert_site("github", "x.com").await.unwrap();
+    approvals
+        .insert_site("edge", "localhost:3000")
+        .await
+        .unwrap();
 
     let removed = approvals.revoke(None).await.unwrap();
-    assert_eq!(removed, ["github__a", "github__z", "notes@notes://a"]);
+    assert_eq!(
+        removed,
+        [
+            "edge/localhost:3000",
+            "github/x.com",
+            "github__a",
+            "github__z",
+            "notes@notes://a"
+        ]
+    );
     assert!(approvals.keys().is_empty());
-    assert!(open(&dir).keys().is_empty());
+    assert!(approvals.site_keys().is_empty());
+    let reopened = open(&dir);
+    assert!(reopened.keys().is_empty());
+    assert!(reopened.site_keys().is_empty());
 }
 
 #[tokio::test]
@@ -148,6 +165,43 @@ async fn edits_reread_the_file_first() {
     first.revoke(Some("github__b")).await.unwrap();
     assert_eq!(first.keys(), ["github__a"]);
     assert_eq!(open(&dir).keys(), ["github__a"]);
+}
+
+#[tokio::test]
+async fn site_approval_edit_preserves_version_one_tools_and_is_scoped_to_the_server() {
+    let dir = TempDir::new();
+    write_file(
+        &dir,
+        r#"{"version":1,"tools":{"github__a":{"hash":"h","at":1}}}"#,
+    );
+    let first = open(&dir);
+    let second = open(&dir);
+    assert!(first.site_keys().is_empty());
+    assert_eq!(first.get("github__a").as_deref(), Some("h"));
+    second
+        .insert("github__b".into(), "h2".into())
+        .await
+        .unwrap();
+    first.insert_site("edge", "x.com").await.unwrap();
+    second.insert_site("edge", "localhost:3000").await.unwrap();
+
+    let path = dir.path("data/mcp-approvals.json");
+    let file: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert_eq!(file["version"], 1);
+    assert_eq!(
+        file["tools"]["github__a"],
+        serde_json::json!({"hash":"h","at":1})
+    );
+    assert_eq!(file["tools"]["github__b"]["hash"], "h2");
+    assert!(file["sites"]["edge/x.com"]["at"].as_u64().unwrap() > 0);
+
+    let reopened = open(&dir);
+    assert_eq!(reopened.site_keys(), ["edge/localhost:3000", "edge/x.com"]);
+    assert!(reopened.allows_site("edge", "a.x.com"));
+    assert!(reopened.allows_site("edge", "localhost:3000"));
+    assert!(!reopened.allows_site("edge", "x.com:3000"));
+    assert!(!reopened.allows_site("edge", "localhost"));
+    assert!(!reopened.allows_site("other", "x.com"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

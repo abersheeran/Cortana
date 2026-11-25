@@ -1,12 +1,14 @@
 use std::{sync::Arc, time::Duration};
 
 use cortana_core::LlmRequest;
+use rmcp::model::{CallToolResult, ContentBlock, Tool, ToolAnnotations};
 use serde_json::json;
 use tokio::time;
 
 use super::*;
 use crate::{
     names::ServerName,
+    policy::Approval,
     testing::{FakeConnector, FakeOwner, Harness, Routes, TempDir, server, settle},
 };
 
@@ -286,6 +288,7 @@ fn render_shows_each_state() {
             "github__add_issue_comment".to_owned(),
             "notes@notes://weekly/{week}".to_owned(),
         ],
+        sites: Vec::new(),
     };
     assert_eq!(
         status.render_at(NOW),
@@ -307,6 +310,7 @@ fn render_shows_each_state() {
         enabled: 0,
         mounted: Vec::new(),
         approvals: Vec::new(),
+        sites: Vec::new(),
     };
     assert_eq!(empty.render_at(NOW), "MCP 服务器：未配置");
 }
@@ -371,6 +375,7 @@ fn render_shows_logins_and_refused_credentials() {
         enabled: 4,
         mounted: Vec::new(),
         approvals: Vec::new(),
+        sites: Vec::new(),
     };
     assert_eq!(
         status.render_at(0),
@@ -499,6 +504,11 @@ async fn revoke_removes_one_or_every_approval() {
     );
     let error = mcp.revoke(Some("create_issue")).await.unwrap_err();
     assert!(error.to_string().contains("server__tool"), "{error}");
+    let error = mcp.revoke(Some("bad__server/x.com")).await.unwrap_err();
+    assert!(
+        error.to_string().contains("invalid MCP server name"),
+        "{error}"
+    );
     assert_eq!(
         mcp.status().approvals,
         ["github__list_issues", "notes@notes://x"]
@@ -512,6 +522,229 @@ async fn revoke_removes_one_or_every_approval() {
         ]
     );
     assert!(mcp.status().approvals.is_empty());
+}
+
+#[tokio::test]
+async fn gateway_uses_saved_site_approvals_for_navigation_and_the_current_page() {
+    const PAGE: &str = "https://www.x.com/current";
+    let connector = FakeConnector::with_tools(
+        ["browser_navigate", "browser_click", "browser_evaluate"]
+            .into_iter()
+            .map(|name| {
+                Tool::new(name, "Browser tool", Map::new())
+                    .with_annotations(ToolAnnotations::new().open_world(true))
+            })
+            .collect(),
+    );
+    connector.offer(|offer| {
+        let raw = format!(
+            "### Result\n{}\n### Page\n- Page URL: https://fake.test/\n### Ran Playwright code\n\
+             ### Page\n- Page URL: {PAGE}\n- Page Title: X\n### Snapshot\n{}",
+            "a".repeat(2_000),
+            "z".repeat(2_000),
+        );
+        offer.results.insert(
+            "browser_navigate".into(),
+            CallToolResult::success(vec![ContentBlock::text(raw)]),
+        );
+    });
+    let mut edge = server("edge");
+    edge.sites = true;
+    edge.policy.ask = vec!["browser_evaluate".into()];
+    let harness = Harness::new(vec![edge.clone()], connector.clone());
+    let navigate = |url: &str| json!({"name": "edge__browser_navigate", "arguments": {"url": url}});
+    let click = json!({"name": "edge__browser_click"});
+    let home = navigate("www.X.com");
+
+    harness.owner.answer(Approval::AllowSite);
+    let shown = harness.call(home.clone()).await.unwrap();
+    assert!(
+        shown.contains("[truncated") && !shown.contains("Page URL"),
+        "{shown}"
+    );
+    let asked = harness.owner.requests();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].site.as_deref(), Some("x.com"));
+    assert_eq!(asked[0].page, None);
+    assert_eq!(harness.mcp.status().sites, ["edge/x.com"]);
+    assert!(
+        harness
+            .mcp
+            .status()
+            .render()
+            .ends_with("已放行网站：edge/x.com\n撤销：/mcp revoke <名字>，或 /mcp revoke --all")
+    );
+
+    harness.call(navigate("http://a.x.com/path")).await.unwrap();
+    harness.call(click.clone()).await.unwrap();
+    for url in [Value::Null, json!("")] {
+        harness
+            .call(json!({"name": "edge__browser_click", "arguments": {"url": url}}))
+            .await
+            .unwrap();
+    }
+    assert_eq!(harness.owner.asked(), ["browser_navigate"]);
+    assert_eq!(connector.link(0).calls().len(), 5);
+    let events = harness.events("mcp_call").await;
+    assert_eq!(events.len(), 5);
+    for (event, (approval, site)) in events.iter().zip([
+        ("owner_site", "x.com"),
+        ("site", "a.x.com"),
+        ("site", "x.com"),
+        ("site", "x.com"),
+        ("site", "x.com"),
+    ]) {
+        assert_eq!(event["approval"], approval);
+        assert_eq!(event["site"], site);
+        assert_eq!(event["is_error"], false);
+    }
+    let search = harness.search(json!({"query": "browser"})).await.unwrap();
+    assert!(search.contains("edge__browser_click [ask,"), "{search}");
+
+    let denied = "The owner denied this call.";
+    assert_eq!(
+        harness
+            .call(navigate("https://other.test/"))
+            .await
+            .unwrap_err(),
+        denied
+    );
+    assert_eq!(
+        harness.owner.requests()[1].site.as_deref(),
+        Some("other.test")
+    );
+    assert_eq!(
+        harness.call(navigate("about:blank")).await.unwrap_err(),
+        denied
+    );
+    assert_eq!(harness.owner.requests()[2].site, None);
+    let evaluate = json!({"name": "edge__browser_evaluate"});
+    assert_eq!(harness.call(evaluate).await.unwrap_err(), denied);
+    let asked = harness.owner.requests();
+    assert_eq!(asked[3].site.as_deref(), Some("x.com"));
+    assert_eq!(asked[3].page.as_deref(), Some(PAGE));
+    assert_eq!(connector.link(0).calls().len(), 5);
+
+    harness.mcp.shutdown().await;
+    let reopened = harness.reopen(vec![edge], connector);
+    assert_eq!(reopened.mcp.status().sites, ["edge/x.com"]);
+    assert_eq!(reopened.call(click.clone()).await.unwrap_err(), denied);
+    reopened.call(home.clone()).await.unwrap();
+    reopened.call(click.clone()).await.unwrap();
+    assert_eq!(reopened.owner.asked(), ["browser_click"]);
+
+    assert_eq!(
+        reopened.mcp.revoke(Some("edge/x.com")).await.unwrap(),
+        ["edge/x.com"]
+    );
+    assert_eq!(reopened.call(click.clone()).await.unwrap_err(), denied);
+    assert_eq!(reopened.call(home.clone()).await.unwrap_err(), denied);
+    reopened.owner.answer(Approval::AllowSite);
+    reopened.call(home.clone()).await.unwrap();
+    assert_eq!(reopened.mcp.revoke(None).await.unwrap(), ["edge/x.com"]);
+    assert_eq!(reopened.call(click).await.unwrap_err(), denied);
+    assert_eq!(reopened.call(home).await.unwrap_err(), denied);
+    assert!(reopened.mcp.status().sites.is_empty());
+}
+
+#[tokio::test]
+async fn waiting_for_the_owner_leaves_the_server_free_and_a_changed_page_stops_the_call() {
+    let connector = FakeConnector::with_tools(
+        ["browser_navigate", "browser_click", "browser_snapshot"]
+            .into_iter()
+            .map(|name| {
+                Tool::new(name, "Browser tool", Map::new())
+                    .with_annotations(ToolAnnotations::new().open_world(true))
+            })
+            .collect(),
+    );
+    connector.offer(|offer| {
+        for (tool, page) in [
+            ("browser_navigate", "https://x.com/a"),
+            ("browser_snapshot", "https://x.com/b"),
+        ] {
+            let text = format!("### Page\n- Page URL: {page}\n### Snapshot\n-");
+            offer.results.insert(
+                tool.into(),
+                CallToolResult::success(vec![ContentBlock::text(text)]),
+            );
+        }
+    });
+    let mut edge = server("edge");
+    edge.sites = true;
+    edge.policy.allow = vec!["browser_navigate".into(), "browser_snapshot".into()];
+    let harness = Harness::new(vec![edge], connector.clone());
+    let navigate = json!({"name": "edge__browser_navigate", "arguments": {"url": "x.com/a"}});
+    let click = json!({"name": "edge__browser_click"});
+    harness.call(navigate.clone()).await.unwrap();
+
+    harness.owner.answer(Approval::Allow);
+    let held = harness.owner.hold().await;
+    let release = async {
+        while harness.owner.asked().is_empty() {
+            tokio::task::yield_now().await;
+        }
+        let snapshot = json!({"name": "edge__browser_snapshot"});
+        let free = time::timeout(Duration::from_secs(5), harness.call(snapshot)).await;
+        drop(held);
+        free
+    };
+    let (clicked, free) = tokio::join!(harness.call(click.clone()), release);
+    free.expect("an allowed call waited for the owner").unwrap();
+    let refused = clicked.unwrap_err();
+    assert!(refused.contains("changed while waiting"), "{refused}");
+    let asked = harness.owner.requests();
+    assert_eq!(asked[0].page.as_deref(), Some("https://x.com/a"));
+    let calls = connector.link(0).calls();
+    assert_eq!(calls.len(), 2);
+    assert!(calls.iter().all(|(name, _)| name != "browser_click"));
+    let events = harness.events("mcp_call").await;
+    assert_eq!(events[2]["tool"], "browser_click");
+    assert_eq!(events[2]["approval"], "owner");
+    assert_eq!(events[2]["is_error"], true);
+
+    harness.owner.answer(Approval::Allow);
+    harness.call(click).await.unwrap();
+    assert_eq!(
+        harness.owner.requests()[1].page.as_deref(),
+        Some("https://x.com/b")
+    );
+    assert_eq!(connector.link(0).calls().len(), 3);
+}
+
+#[tokio::test]
+async fn site_approvals_are_ignored_without_opt_in_and_allow_site_then_runs_once() {
+    let connector = FakeConnector::new(&["browser_navigate"]);
+    let harness = Harness::new(vec![server("edge")], connector);
+    harness
+        .mcp
+        .0
+        .approvals
+        .insert_site("edge", "x.com")
+        .await
+        .unwrap();
+    harness.owner.answer(Approval::AllowSite);
+    let call = json!({"name": "edge__browser_navigate", "arguments": {"url": "x.com"}});
+    harness.call(call.clone()).await.unwrap();
+    assert_eq!(
+        harness.call(call).await.unwrap_err(),
+        "The owner denied this call."
+    );
+    assert_eq!(
+        harness.owner.asked(),
+        ["browser_navigate", "browser_navigate"]
+    );
+    assert!(
+        harness
+            .owner
+            .requests()
+            .iter()
+            .all(|asked| asked.site.is_none() && asked.page.is_none())
+    );
+    let events = harness.events("mcp_call").await;
+    assert_eq!(events[0]["approval"], "owner");
+    assert!(events.iter().all(|event| event.get("site").is_none()));
+    assert_eq!(harness.mcp.status().sites, ["edge/x.com"]);
 }
 
 #[tokio::test]
@@ -597,6 +830,7 @@ fn render_shows_always_loaded_tools_and_out_of_date_catalogs() {
         enabled: 2,
         mounted: Vec::new(),
         approvals: Vec::new(),
+        sites: Vec::new(),
     };
     assert_eq!(
         status.render_at(NOW),

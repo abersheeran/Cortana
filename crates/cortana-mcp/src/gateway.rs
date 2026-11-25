@@ -32,7 +32,7 @@ use crate::{
     credentials::Credentials,
     glob, http,
     mount::{self, Mounts},
-    names::split_id,
+    names::{ServerName, split_id},
     policy::Owner,
     prompts::{self, PromptInfo},
     render::{self, CatalogLine, clip, one_line},
@@ -190,6 +190,9 @@ impl Inner {
                     .any(|pattern| glob::matches(pattern, &subject))
             };
             return config.resources && hit(&config.policy.allow) && !hit(&config.policy.ask);
+        }
+        if key.contains('/') {
+            return false;
         }
         let Some((server, tool)) = split_id(key) else {
             return false;
@@ -417,6 +420,7 @@ impl Mcp {
             servers,
             mounted: Vec::new(),
             approvals: self.0.approvals.keys(),
+            sites: self.0.approvals.site_keys(),
         }
     }
 
@@ -511,17 +515,28 @@ impl Mcp {
         Ok(auth::authorize(found.clone(), &self.0.credentials).await?)
     }
 
-    /// Removes one "always allow" record, or every record for `None`, and returns the
+    /// Removes one saved approval, or every record for `None`, and returns the
     /// removed keys in sorted order. An unknown key removes nothing.
     ///
-    /// A tool key must have the form `server__tool`; a resource key contains `@`. A removed
-    /// key that a configured `allow` glob still lets through ends with
-    /// `"  (配置中的 allow 规则仍会放行)"`, since revoking does not make it ask again.
+    /// Tool keys use `server__tool`, resource keys use `server@uri`, and site keys use
+    /// `server/site`. Removed tool or resource keys still allowed by a configured `allow` glob
+    /// end with `"  (配置中的 allow 规则仍会放行)"`.
     pub async fn revoke(&self, key: Option<&str>) -> Result<Vec<String>, BoxError> {
         if let Some(key) = key
             && !key.contains('@')
         {
-            parse_call(key)?;
+            if let Some((server, site)) = key.split_once('/') {
+                server
+                    .parse::<ServerName>()
+                    .map_err(|error| format!("'{key}' has an invalid MCP server name: {error}"))?;
+                if site.is_empty() || site.contains('/') {
+                    return Err(
+                        format!("'{key}' is not a site key of the form server/site.").into(),
+                    );
+                }
+            } else {
+                parse_call(key)?;
+            }
         }
         let removed = self.0.approvals.revoke(key).await?;
         Ok(removed
@@ -627,6 +642,8 @@ pub struct Status {
     pub mounted: Vec<String>,
     /// "Always allow" keys in sorted order.
     pub approvals: Vec<String>,
+    /// Allowed website keys (`server/site`) in sorted order.
+    pub sites: Vec<String>,
 }
 
 /// One server in [`Status`].
@@ -682,6 +699,7 @@ impl Status {
     /// - linear  http   未连接 · OAuth 未登录 · 工具尚未发现 · 登录：cortana mcp-login linear 或 /mcp login linear
     /// 本话题已挂载：github__create_issue、github__list_issues
     /// 始终允许：github__add_issue_comment
+    /// 已放行网站：edge/x.com
     /// 撤销：/mcp revoke <名字>，或 /mcp revoke --all
     /// ```
     pub fn render(&self) -> String {
@@ -722,11 +740,13 @@ impl Status {
             let _ = write!(out, "\n本话题已挂载：{}", self.mounted.join("、"));
         }
         if !self.approvals.is_empty() {
-            let _ = write!(
-                out,
-                "\n始终允许：{}\n撤销：/mcp revoke <名字>，或 /mcp revoke --all",
-                self.approvals.join("、")
-            );
+            let _ = write!(out, "\n始终允许：{}", self.approvals.join("、"));
+        }
+        if !self.sites.is_empty() {
+            let _ = write!(out, "\n已放行网站：{}", self.sites.join("、"));
+        }
+        if !self.approvals.is_empty() || !self.sites.is_empty() {
+            out.push_str("\n撤销：/mcp revoke <名字>，或 /mcp revoke --all");
         }
         out
     }

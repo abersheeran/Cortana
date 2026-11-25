@@ -137,6 +137,7 @@ auth = "oauth"
 | `max_tools` | `100` | Positive count of visible tools kept after filtering, in original name order. |
 | `ask`, `allow` | Empty lists | Approval globs on original tool names or on `resource:<URI>` for reads. `ask` takes precedence. |
 | `approval`, `trust_read_only` | `"ask"`, `true` | Fallback policy (also accepts `"allow"`) and whether the trusted read-only rule applies. |
+| `sites` | `false` | Offer saved site approvals for tool calls using their `url` argument or the current page reported by the server. |
 | `resources`, `prompts` | `true`, `true` | Turn off either server capability with `false`. |
 | `always_load` | Empty list | Globs on visible original tool names to register at startup. For a server without a matching cache, Cortana attempts a startup connection to discover these tools. |
 | `mount` | `false` | Enable topic mounts for tools that the server answers through `mcp_call`. |
@@ -157,12 +158,16 @@ command = "npx"
 args = ["-y", "@playwright/mcp@0.0.86", "--extension", "--browser", "msedge", "--background", "--session-name", "Cortana", "--executable-path", "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"]
 env = { PLAYWRIGHT_MCP_EXTENSION_TOKEN = "${EDGE_EXTENSION_TOKEN}" }
 description = "My running Edge and its signed-in sessions"
+sites = true
 exclude = ["browser_run_code_unsafe", "browser_file_upload"]
+ask = ["browser_evaluate", "browser_drop"]
 allow = ["browser_snapshot", "browser_take_screenshot", "browser_find", "browser_wait_for", "browser_console_messages"]
 mount = true
 ```
 
-Playwright marks every browser tool as open-world, so the default rules ask before each call. The `allow` list lets Cortana read pages freely while navigation, clicks, typing, and tab changes still ask. `exclude` removes arbitrary code and uploads of local files. `--background` keeps Edge from taking focus. Without `--executable-path`, Playwright first looks for the extension in Edge's profile folder, which macOS can block for apps other than Edge, and then reports that the extension is not installed. With the path, it hands the connection to the running Edge directly.
+Playwright marks every browser tool as open-world. With `sites = true`, choose 「允许此网站」 when asked to approve a site. Approval lets tools run on pages of that site and its subdomains at the same port. If the page changes while a prompt waits for your answer, the call does not run. The `ask` rules still prompt every time for page scripts, which can reach other sites, and drops of local files. The `allow` list permits the listed read tools on any page. The `exclude` list removes arbitrary code and uploads of local files.
+
+`--background` keeps Edge from taking focus. Without `--executable-path`, Playwright first looks for the extension in Edge's profile folder, which macOS can block for apps other than Edge, and then reports that the extension is not installed. With the path, it hands the connection to the running Edge directly.
 
 ### Environment expansion
 
@@ -211,7 +216,7 @@ These commands work in both terminal chat and Telegram.
 | --- | --- |
 | `/mcp` | Show enabled servers, discovery and login status, the topic's mounts, and saved approvals. The command works from saved and local state. |
 | `/mcp login <server>` | Start the OAuth login described below. |
-| `/mcp revoke <key>` | Remove one saved approval. Use the full tool ID (such as `github__add_issue_comment`) or the resource key shown by `/mcp` (such as `notes@notes://weekly/{week}`). Other approval rules still apply. |
+| `/mcp revoke <key>` | Remove one saved tool, resource, or site approval. Use the key shown by `/mcp`, such as `github__add_issue_comment`, `notes@notes://weekly/{week}`, or `edge/x.com`. Other approval rules still apply. |
 | `/mcp revoke --all` | Remove all saved approvals. |
 | `/mcp prompts [server]` | List server prompts and arguments, with `*` marking required arguments. Discovery may connect to servers. |
 | `/mcp prompt <server> <name> [key=value …]` | Run a server prompt as your own input. Supply the server and prompt names as listed. |

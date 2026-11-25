@@ -12,7 +12,7 @@ use cortana_core::BoxError;
 use rmcp::model::{CallToolResponse, GetPromptResponse, ReadResourceResponse, Resource};
 use serde_json::{Map, Value};
 use tokio::{
-    sync::Mutex,
+    sync::{Mutex, MutexGuard},
     time::{self, Instant},
 };
 
@@ -20,6 +20,7 @@ use crate::{
     catalog::{self, CatalogStore, ServerEntry},
     config::{HttpAuth, ServerConfig, Transport},
     connect::{self, Changes, ConnectError, Connection, Connector, Fetched, PeerInfo},
+    sites,
 };
 
 /// Longest wait between connection attempts.
@@ -70,6 +71,8 @@ struct Failure {
 struct Usage {
     in_flight: usize,
     last_used: Instant,
+    /// The last page reported by this connection, for servers with site approvals.
+    page: Option<String>,
 }
 
 impl Usage {
@@ -170,6 +173,9 @@ struct Status {
 /// One configured server and its connection.
 pub(crate) struct Server {
     pub(crate) config: ServerConfig,
+    /// With `sites`, keeps another tool call from changing the page between the decision and
+    /// the dispatch of a call.
+    site_calls: Option<Mutex<()>>,
     catalog: Arc<CatalogStore>,
     connector: Arc<dyn Connector>,
     /// Held across a connect, so concurrent first uses share one connection.
@@ -210,6 +216,7 @@ impl Server {
                 .and_then(|entry| deadline(entry, unix_millis())),
         };
         Self {
+            site_calls: config.sites.then(|| Mutex::new(())),
             config,
             catalog,
             connector,
@@ -254,6 +261,7 @@ impl Server {
                     usage: Arc::new(StdMutex::new(Usage {
                         in_flight: 0,
                         last_used: Instant::now(),
+                        page: None,
                     })),
                 };
                 let guard = ready.guard();
@@ -360,7 +368,26 @@ impl Server {
         }
     }
 
-    /// Calls one tool, connecting first if needed.
+    /// Serializes tool calls on a server with `sites`; `None` for other servers.
+    pub(crate) async fn serialize_call(&self) -> Option<MutexGuard<'_, ()>> {
+        match &self.site_calls {
+            Some(calls) => Some(calls.lock().await),
+            None => None,
+        }
+    }
+
+    /// The reported page and a guard on the connection that reported it, if still open.
+    pub(crate) async fn current_page(&self) -> Option<(Guard, String)> {
+        let state = self.state.lock().await;
+        let State::Ready(ready) = &*state else {
+            return None;
+        };
+        let page = ready.usage.lock().unwrap().page.clone()?;
+        Some((ready.guard(), page))
+    }
+
+    /// Calls one tool. A page-scoped call uses `on_page` and fails if that connection closed.
+    /// Other calls connect first if needed.
     ///
     /// The request, not the connect, gets `call_timeout`. A request that times out, whose
     /// connection breaks, or that the server refuses for its credentials closes the
@@ -370,10 +397,42 @@ impl Server {
         &self,
         name: &str,
         arguments: Map<String, Value>,
+        on_page: Option<Guard>,
     ) -> Result<CallToolResponse, BoxError> {
-        let conn = self.ensure_ready().await?;
+        let conn = if let Some(conn) = on_page {
+            let open = matches!(&*self.state.lock().await, State::Ready(ready)
+                if Arc::ptr_eq(&ready.usage, &conn.usage));
+            if !open {
+                return Err(format!(
+                    "MCP server '{}' disconnected before the call. Retry to check the current page.",
+                    self.config.name
+                )
+                .into());
+            }
+            conn
+        } else {
+            self.ensure_ready().await?
+        };
+        // A cancelled call may have run. Keep the old page only once the server answers.
+        let previous = if self.config.sites {
+            conn.usage.lock().unwrap().page.take()
+        } else {
+            None
+        };
         let request = conn.call_tool(name, arguments);
-        self.bounded(&conn, Request::Call(name), request).await
+        let response = self.bounded(&conn, Request::Call(name), request).await;
+        if self.config.sites {
+            let page = match &response {
+                Ok(CallToolResponse::Complete(result)) => sites::page_url(&result.content)
+                    .map(str::to_owned)
+                    .or(previous),
+                Ok(_) => previous,
+                Err(error) if connect::error_code(error).is_some() => previous,
+                Err(_) => None,
+            };
+            conn.usage.lock().unwrap().page = page;
+        }
+        response
     }
 
     /// Reads one resource, connecting first if needed. Bounded like [`Server::call_tool`].

@@ -6,7 +6,7 @@ use cortana_mcp::{ResourceTarget, Target};
 use serde_json::{Map, Value, json};
 
 use super::*;
-use crate::{claude_prompts::terminal_approval_reply, terminal::Terminal};
+use crate::terminal::Terminal;
 
 fn target<'a>(name: &'a str, description: &'a str, arguments: &'a Value) -> Target<'a> {
     Target {
@@ -14,6 +14,8 @@ fn target<'a>(name: &'a str, description: &'a str, arguments: &'a Value) -> Targ
         title: None,
         description,
         arguments,
+        site: None,
+        page: None,
         read_only: false,
         destructive: true,
         open_world: true,
@@ -80,6 +82,28 @@ fn cards_leave_out_what_is_missing_and_show_only_applicable_warnings() {
 }
 
 #[test]
+fn cards_show_a_site_and_clip_the_current_page_when_present() {
+    let arguments = json!({});
+    let mut click = target("browser_click", "Click the button.", &arguments);
+    click.site = Some("x.com:3000");
+    let html = card(Format::Html, &request(None, click));
+    assert!(html.contains("\n网站：x.com:3000\n"), "{html}");
+    assert!(!html.contains("当前页面"), "{html}");
+
+    let page = format!("https://www.x.com:3000/a?b=1&long={}", "x".repeat(1_000));
+    click.page = Some(&page);
+    let html = card(Format::Html, &request(None, click));
+    assert!(html.contains("网站：x.com:3000\n当前页面：https://www.x.com:3000/a?b=1&amp;long="));
+    let plain = card(Format::Plain, &request(None, click));
+    let line = plain
+        .lines()
+        .find(|line| line.starts_with("当前页面："))
+        .unwrap();
+    assert!(line.starts_with("当前页面：https://www.x.com:3000/a?b=1&long="));
+    assert!(line.len() <= 500 && line.ends_with('…'), "{line}");
+}
+
+#[test]
 fn cards_escape_server_text_and_stay_within_one_message() {
     let arguments = json!({"body": "</pre><script>alert(1)</script>"});
     let request = request(
@@ -124,6 +148,8 @@ fn resource<'a>(uri: &'a str, template: Option<&'a str>, size: Option<u64>) -> T
         title: None,
         description: "",
         arguments: &NO_ARGUMENTS,
+        site: None,
+        page: None,
         read_only: true,
         destructive: false,
         open_world: true,
@@ -194,7 +220,7 @@ fn arguments_are_cut_to_fifteen_hundred_characters() {
 
 #[test]
 fn terminal_replies_choose_by_number_or_deny_with_text() {
-    let decide = |line: &str| approval(terminal_approval_reply(line.into(), true));
+    let decide = |line: &str| approval(ApprovalOptions::Always.terminal_reply(line.into()));
     assert_eq!(decide("1"), Approval::Allow);
     assert_eq!(decide(" 2 "), Approval::AllowAlways);
     assert_eq!(decide("3"), Approval::Deny(None));
@@ -205,6 +231,73 @@ fn terminal_replies_choose_by_number_or_deny_with_text() {
     assert_eq!(decide(""), Approval::Deny(None));
     assert_eq!(decide("   "), Approval::Deny(None));
     assert_eq!(decide("4"), Approval::Deny(Some("4".into())));
+}
+
+#[test]
+fn site_choices_use_two_telegram_rows_and_number_the_terminal_choices_in_order() {
+    let site = ApprovalOptions::Site("x.com");
+    let buttons = site.buttons();
+    let rows = buttons
+        .iter()
+        .map(|row| {
+            row.iter()
+                .map(|button| (button.label.as_str(), button.data.as_str()))
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        rows,
+        [
+            vec![("允许", "allow"), ("允许此网站", "site")],
+            vec![("始终允许此工具", "always"), ("拒绝", "deny")],
+        ]
+    );
+    assert_eq!(
+        site.reply(Reply::Button("site".into())),
+        Some(ApprovalChoice::AllowSite("x.com"))
+    );
+    assert_eq!(
+        ApprovalOptions::Always.reply(Reply::Button("site".into())),
+        None
+    );
+    let buttons = ApprovalOptions::Always.buttons();
+    assert_eq!(buttons.len(), 1);
+    assert_eq!(
+        buttons[0]
+            .iter()
+            .map(|button| button.data.as_str())
+            .collect::<Vec<_>>(),
+        ["allow", "always", "deny"]
+    );
+
+    let body = site.terminal_prompt("MCP 工具请求".into(), TERMINAL_HINT);
+    assert_eq!(
+        body,
+        format!(
+            "MCP 工具请求\n1. 允许\n2. 允许此网站\n3. 始终允许此工具\n4. 拒绝\n{TERMINAL_HINT}"
+        )
+    );
+    assert_eq!(approval(site.terminal_reply("1".into())), Approval::Allow);
+    assert_eq!(
+        site.terminal_reply(" 2 ".into()).outcome(),
+        "已允许此网站：x.com"
+    );
+    assert_eq!(
+        approval(site.terminal_reply("2".into())),
+        Approval::AllowSite
+    );
+    assert_eq!(
+        approval(site.terminal_reply("3".into())),
+        Approval::AllowAlways
+    );
+    assert_eq!(
+        approval(site.terminal_reply("4".into())),
+        Approval::Deny(None)
+    );
+    assert_eq!(
+        approval(site.terminal_reply("请用另一个页面".into())),
+        Approval::Deny(Some("请用另一个页面".into()))
+    );
 }
 
 fn run(tape: &str) -> RunContext {

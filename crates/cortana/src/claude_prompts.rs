@@ -50,6 +50,11 @@ impl Approver for OwnerPrompts {
         session: &SessionInfo,
         request: &Permission,
     ) -> Approval {
+        let options = if request.can_always {
+            ApprovalOptions::Always
+        } else {
+            ApprovalOptions::Once
+        };
         let decision = match self.destination(run) {
             Some(Destination::Telegram(client, chat_id)) => {
                 let body = format::permission(Format::Html, session, request);
@@ -58,7 +63,7 @@ impl Approver for OwnerPrompts {
                     chat_id,
                     &body,
                     "回复这条消息：拒绝，并告诉 Claude Code 应该怎么做。",
-                    request.can_always,
+                    options,
                 )
                 .await
             }
@@ -68,17 +73,20 @@ impl Approver for OwnerPrompts {
                     terminal,
                     body,
                     "输入选项编号；或者输入文字，表示拒绝并告诉 Claude Code 应该怎么做。",
-                    request.can_always,
+                    options,
                 )
                 .await
             }
             None => return Approval::Deny(Some(unavailable(run))),
         };
-        decision.unwrap_or_else(|error| {
-            Approval::Deny(Some(format!(
+        match decision {
+            Ok(ApprovalChoice::Allow | ApprovalChoice::AllowSite(_)) => Approval::Allow,
+            Ok(ApprovalChoice::AllowAlways) => Approval::AllowAlways,
+            Ok(ApprovalChoice::Deny(reason)) => Approval::Deny(reason),
+            Err(error) => Approval::Deny(Some(format!(
                 "Could not ask the owner for permission ({error})."
-            )))
-        })
+            ))),
+        }
     }
 
     async fn answer(
@@ -127,25 +135,82 @@ pub(super) fn button(label: impl Into<String>, data: impl Into<String>) -> Butto
     }
 }
 
-fn permission_buttons(can_always: bool) -> Vec<Button> {
-    let mut buttons = vec![button("允许", "allow")];
-    if can_always {
-        buttons.push(button("始终允许", "always"));
-    }
-    buttons.push(button("拒绝", "deny"));
-    buttons
+/// Approval choices shared by Claude Code and MCP owner prompts.
+#[derive(Clone, Copy)]
+pub(super) enum ApprovalOptions<'a> {
+    Once,
+    Always,
+    Site(&'a str),
 }
 
-fn permission_reply(reply: Reply, can_always: bool) -> Option<Approval> {
-    match reply {
-        Reply::Button(data) => match data.as_str() {
-            "allow" => Some(Approval::Allow),
-            "always" if can_always => Some(Approval::AllowAlways),
-            "deny" => Some(Approval::Deny(None)),
-            _ => None,
-        },
-        Reply::Text(text) if text.trim().is_empty() => Some(Approval::Deny(None)),
-        Reply::Text(text) => Some(Approval::Deny(Some(text))),
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum ApprovalChoice<'a> {
+    Allow,
+    AllowAlways,
+    AllowSite(&'a str),
+    Deny(Option<String>),
+}
+
+impl<'a> ApprovalOptions<'a> {
+    pub(super) fn buttons(self) -> Vec<Vec<Button>> {
+        let allow = button("允许", "allow");
+        let deny = button("拒绝", "deny");
+        match self {
+            Self::Once => vec![vec![allow, deny]],
+            Self::Always => vec![vec![allow, button("始终允许", "always"), deny]],
+            Self::Site(_) => vec![
+                vec![allow, button("允许此网站", "site")],
+                vec![button("始终允许此工具", "always"), deny],
+            ],
+        }
+    }
+
+    pub(super) fn reply(self, reply: Reply) -> Option<ApprovalChoice<'a>> {
+        match reply {
+            Reply::Button(data) => match data.as_str() {
+                "allow" => Some(ApprovalChoice::Allow),
+                "always" if !matches!(self, Self::Once) => Some(ApprovalChoice::AllowAlways),
+                "site" => match self {
+                    Self::Site(site) => Some(ApprovalChoice::AllowSite(site)),
+                    _ => None,
+                },
+                "deny" => Some(ApprovalChoice::Deny(None)),
+                _ => None,
+            },
+            Reply::Text(text) if text.trim().is_empty() => Some(ApprovalChoice::Deny(None)),
+            Reply::Text(text) => Some(ApprovalChoice::Deny(Some(text))),
+        }
+    }
+
+    pub(super) fn terminal_prompt(self, mut body: String, hint: &str) -> String {
+        for (index, button) in self.buttons().iter().flatten().enumerate() {
+            let _ = write!(body, "\n{}. {}", index + 1, button.label);
+        }
+        body.push('\n');
+        body.push_str(hint);
+        body
+    }
+
+    /// The decision for a terminal line: a choice number, or text that denies with a reason.
+    pub(super) fn terminal_reply(self, line: String) -> ApprovalChoice<'a> {
+        let buttons = self.buttons().into_iter().flatten().collect::<Vec<_>>();
+        let reply = match choice_index(&line, buttons.len()) {
+            Some(index) => Reply::Button(buttons[index].data.clone()),
+            None => Reply::Text(line),
+        };
+        self.reply(reply).expect("valid terminal reply")
+    }
+}
+
+impl ApprovalChoice<'_> {
+    pub(super) fn outcome(&self) -> String {
+        match self {
+            Self::Allow => "已允许".to_owned(),
+            Self::AllowAlways => "已始终允许".to_owned(),
+            Self::AllowSite(site) => format!("已允许此网站：{site}"),
+            Self::Deny(None) => "已拒绝".to_owned(),
+            Self::Deny(Some(reason)) => format!("已拒绝：{reason}"),
+        }
     }
 }
 
@@ -153,59 +218,38 @@ fn permission_reply(reply: Reply, can_always: bool) -> Option<Approval> {
 ///
 /// `body` is Telegram HTML and `hint` plain text shown under it. A text reply denies with
 /// that text as the reason.
-pub(super) async fn telegram_approval(
+pub(super) async fn telegram_approval<'a>(
     client: &Client,
     chat_id: i64,
     body: &str,
     hint: &str,
-    can_always: bool,
-) -> Result<Approval, BoxError> {
+    options: ApprovalOptions<'a>,
+) -> Result<ApprovalChoice<'a>, BoxError> {
     let prompt = Prompt {
         html: format!("{body}\n\n<i>{}</i>", escape_html(hint)),
-        buttons: vec![permission_buttons(can_always)],
+        buttons: options.buttons(),
     };
     let mut asking = client.ask(chat_id, &prompt).await?;
     let approval = loop {
-        if let Some(approval) = permission_reply(asking.reply().await, can_always) {
+        if let Some(approval) = options.reply(asking.reply().await) {
             break approval;
         }
     };
-    let outcome = match &approval {
-        Approval::Allow => "已允许".to_owned(),
-        Approval::AllowAlways => "已始终允许".to_owned(),
-        Approval::Deny(None) => "已拒绝".to_owned(),
-        Approval::Deny(Some(reason)) => format!("已拒绝：{reason}"),
-    };
-    close(asking, body, &outcome).await;
+    close(asking, body, &approval.outcome()).await;
     Ok(approval)
 }
 
 /// Asks for a decision in the terminal with numbered approval choices.
 ///
 /// `body` is plain text and `hint` follows the choices.
-pub(super) async fn terminal_approval(
+pub(super) async fn terminal_approval<'a>(
     terminal: &Terminal,
-    mut body: String,
+    body: String,
     hint: &str,
-    can_always: bool,
-) -> Result<Approval, BoxError> {
-    for (index, button) in permission_buttons(can_always).iter().enumerate() {
-        let _ = write!(body, "\n{}. {}", index + 1, button.label);
-    }
-    body.push('\n');
-    body.push_str(hint);
-    let line = terminal.ask(&body).await?;
-    Ok(terminal_approval_reply(line, can_always))
-}
-
-/// The decision for a terminal line: a choice number, or text that denies with a reason.
-pub(super) fn terminal_approval_reply(line: String, can_always: bool) -> Approval {
-    let buttons = permission_buttons(can_always);
-    let reply = match choice_index(&line, buttons.len()) {
-        Some(index) => Reply::Button(buttons[index].data.clone()),
-        None => Reply::Text(line),
-    };
-    permission_reply(reply, can_always).expect("valid terminal reply")
+    options: ApprovalOptions<'a>,
+) -> Result<ApprovalChoice<'a>, BoxError> {
+    let line = terminal.ask(&options.terminal_prompt(body, hint)).await?;
+    Ok(options.terminal_reply(line))
 }
 
 fn question_buttons(question: &Question, selected: &[bool]) -> Vec<Vec<Button>> {

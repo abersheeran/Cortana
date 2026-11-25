@@ -13,7 +13,7 @@ pub struct McpConfig {
     pub servers: Vec<ServerConfig>,
     /// Catalog cache of each server's tools. Holds no secrets. Defaults to `mcp-catalog.json`.
     pub catalog_path: PathBuf,
-    /// Persisted "always allow" decisions. Defaults to `mcp-approvals.json`.
+    /// Persisted tool, resource, and site approvals. Defaults to `mcp-approvals.json`.
     pub approvals_path: PathBuf,
     /// Directory for binary resource contents. Defaults to `mcp-resources`.
     pub resources_dir: PathBuf,
@@ -57,6 +57,10 @@ pub struct ServerConfig {
     pub filter: ToolFilter,
     /// When calls need the owner's approval.
     pub policy: ServerPolicy,
+    /// Offer site approvals for tools and track the page reported by the server. Tool calls on
+    /// the server then run one at a time, except while one waits for the owner. Defaults to
+    /// false.
+    pub sites: bool,
     /// Expose resources and resource templates. Defaults to true.
     pub resources: bool,
     /// Expose prompts. Defaults to true.
@@ -84,6 +88,7 @@ impl ServerConfig {
             description: None,
             filter: ToolFilter::default(),
             policy: ServerPolicy::default(),
+            sites: false,
             resources: true,
             prompts: true,
             mount: false,

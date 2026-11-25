@@ -371,6 +371,7 @@ struct ServerSettings {
     allow: Vec<String>,
     #[serde(default)]
     ask: Vec<String>,
+    sites: Option<bool>,
     resources: Option<bool>,
     prompts: Option<bool>,
     mount: Option<bool>,
@@ -506,6 +507,7 @@ impl ServerSettings {
             allow: self.allow,
             ask: self.ask,
         };
+        server.sites = self.sites.unwrap_or(server.sites);
         server.resources = self.resources.unwrap_or(server.resources);
         server.prompts = self.prompts.unwrap_or(server.prompts);
         server.mount = self.mount.unwrap_or(server.mount);

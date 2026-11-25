@@ -173,16 +173,18 @@ fn shows_question_choices_and_joins_multiselect_labels_in_order() {
         Some("Two")
     );
     assert_eq!(
-        permission_reply(Reply::Text("do this instead".into()), true),
-        Some(Approval::Deny(Some("do this instead".into())))
+        ApprovalOptions::Always.reply(Reply::Text("do this instead".into())),
+        Some(ApprovalChoice::Deny(Some("do this instead".into())))
     );
     assert_eq!(
-        permission_reply(Reply::Button("always".into()), false),
+        ApprovalOptions::Once.reply(Reply::Button("always".into())),
         None
     );
     assert_eq!(
-        permission_buttons(false)
+        ApprovalOptions::Once
+            .buttons()
             .iter()
+            .flatten()
             .map(|button| button.label.as_str())
             .collect::<Vec<_>>(),
         ["允许", "拒绝"]

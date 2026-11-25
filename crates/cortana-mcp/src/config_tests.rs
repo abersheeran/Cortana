@@ -55,6 +55,7 @@ fn defaults_follow_the_design() {
     assert_eq!(server.filter, ToolFilter::default());
     assert_eq!(server.policy, policy);
     assert!(server.resources && server.prompts && !server.mount);
+    assert!(!server.sites);
     assert_eq!(server.startup_timeout, Duration::from_secs(30));
     assert_eq!(server.call_timeout, Duration::from_secs(300));
     assert_eq!(server.idle_timeout, Some(Duration::from_secs(600)));

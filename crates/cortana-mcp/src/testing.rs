@@ -58,7 +58,8 @@ impl Drop for TempDir {
 
 /// A connector whose servers live in memory.
 ///
-/// Calls answer `called <name>`, except for these tool names: `invalid` fails with `-32602`,
+/// Calls with a result in [`Offer::results`] use it. Others answer `called <name>`, except
+/// for these tool names: `invalid` fails with `-32602`,
 /// `slow` never answers, `elicit` asks for input, `failing` returns an `isError` result,
 /// and `big` returns 50,000 characters.
 ///
@@ -167,6 +168,8 @@ impl Connector for FakeConnector {
 /// The prompts and resources of a fake server.
 #[derive(Default)]
 pub(crate) struct Offer {
+    /// Explicit results by tool name.
+    pub results: BTreeMap<String, CallToolResult>,
     /// Listed prompts; `None` leaves the capability undeclared.
     pub prompts: Option<Vec<Prompt>>,
     /// Listed resources; `None` leaves the capability undeclared.
@@ -285,6 +288,9 @@ impl Connection for FakeConnection {
             .push((name.to_owned(), arguments));
         if self.link.lost.load(Ordering::SeqCst) {
             return Err(Box::new(ServiceError::TransportClosed));
+        }
+        if let Some(result) = self.offer.lock().unwrap().results.get(name).cloned() {
+            return Ok(result.into());
         }
         let text = match name {
             "invalid" => {
@@ -413,10 +419,19 @@ pub(crate) fn elicitation(message: &str) -> InputRequiredResult {
 pub(crate) struct FakeOwner {
     /// Answers in order; an empty script denies.
     answers: Mutex<VecDeque<Approval>>,
-    /// Original tool names of each approval request.
-    asked: Mutex<Vec<String>>,
+    asked: Mutex<Vec<Asked>>,
     /// Text of each notice.
     notes: Mutex<Vec<String>>,
+    /// While [`FakeOwner::hold`] holds it, approvals are recorded but not answered.
+    gate: tokio::sync::RwLock<()>,
+}
+
+/// What the owner saw for an approval request.
+#[derive(Clone)]
+pub(crate) struct Asked {
+    pub(crate) name: String,
+    pub(crate) site: Option<String>,
+    pub(crate) page: Option<String>,
 }
 
 impl FakeOwner {
@@ -424,11 +439,25 @@ impl FakeOwner {
         Arc::default()
     }
 
+    /// Keeps approvals waiting until the returned guard drops.
+    pub(crate) async fn hold(&self) -> tokio::sync::RwLockWriteGuard<'_, ()> {
+        self.gate.write().await
+    }
+
     pub(crate) fn answer(&self, approval: Approval) {
         self.answers.lock().unwrap().push_back(approval);
     }
 
     pub(crate) fn asked(&self) -> Vec<String> {
+        self.asked
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|request| request.name.clone())
+            .collect()
+    }
+
+    pub(crate) fn requests(&self) -> Vec<Asked> {
         self.asked.lock().unwrap().clone()
     }
 
@@ -440,10 +469,12 @@ impl FakeOwner {
 #[async_trait]
 impl Owner for FakeOwner {
     async fn approve(&self, _run: &RunContext, request: &ApprovalRequest<'_>) -> Approval {
-        self.asked
-            .lock()
-            .unwrap()
-            .push(request.target.name.to_owned());
+        self.asked.lock().unwrap().push(Asked {
+            name: request.target.name.to_owned(),
+            site: request.target.site.map(str::to_owned),
+            page: request.target.page.map(str::to_owned),
+        });
+        drop(self.gate.read().await);
         self.answers
             .lock()
             .unwrap()

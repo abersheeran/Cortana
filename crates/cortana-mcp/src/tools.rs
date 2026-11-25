@@ -24,7 +24,8 @@ use crate::{
     policy::{self, Approval, ApprovalRequest, Basis, Decision, Target},
     render::{self, clip, one_line},
     resources,
-    server::Server,
+    server::{Guard, Server},
+    sites,
 };
 
 /// Name of the search meta-tool.
@@ -318,6 +319,8 @@ impl<'a> ToolDef<'a> {
             title: self.title(),
             description: self.description(),
             arguments,
+            site: None,
+            page: None,
             read_only: self.hint("readOnlyHint") == Some(true),
             destructive: self.hint("destructiveHint").unwrap_or(true),
             open_world: self.hint("openWorldHint") == Some(true),
@@ -677,7 +680,13 @@ fn describe(inner: &Inner, config: &ServerConfig, tool: &Listed<'_>, detail: Det
 fn tags(inner: &Inner, config: &ServerConfig, tool: &Listed<'_>) -> String {
     let target = tool.def.target(tool.name, &NO_ARGUMENTS);
     let recorded = inner.approvals.get(&tool.id);
-    let decision = policy::decide(config, &target, recorded.as_deref(), &tool.def.hash());
+    let decision = policy::decide(
+        config,
+        &target,
+        recorded.as_deref(),
+        &tool.def.hash(),
+        false,
+    );
     let mut tags = Vec::new();
     if decision == Decision::Ask {
         tags.push("ask");
@@ -755,19 +764,77 @@ async fn run(
     gateway::start_reaper(inner);
     let tool = resolve(inner, server, id, via).await?;
     let config = &server.config;
+    // Decide on the page and dispatch before another call on this server can change it.
+    let mut serial = server.serialize_call().await;
+    let mut place = locate(server, &arguments).await;
     let shown = Value::Object(arguments.clone());
-    let target = ToolDef(&tool.raw).target(&tool.name, &shown);
-    let approval = match approve(inner, ctx, server, &tool, target, via).await {
+    let mut target = ToolDef(&tool.raw).target(&tool.name, &shown);
+    target.site = place.site.as_deref();
+    target.page = place.page().filter(|_| place.site.is_some());
+    let (decision, hash) = decide(inner, config, &tool, &target);
+    let asked = decision == Decision::Ask;
+    let approval = match decision {
+        Decision::Allow(basis) => Ok(allowed(basis)),
+        // The listing already hides filtered tools; this only guards a race with it.
+        Decision::Deny => Err(missing(inner, server, &tool.id, via)),
+        Decision::Ask => {
+            // The owner may take any time, so other calls on this server go on meanwhile.
+            drop(serial.take());
+            ask(inner, ctx, config, target, &tool.id, hash, "call").await
+        }
+    };
+    let site = place.site.clone();
+    let approval = match approval {
         Ok(approval) => approval,
         Err(refusal) => {
-            audit(ctx, config, &tool.name, "denied", Duration::ZERO, true).await;
+            audit(
+                ctx,
+                config,
+                &tool.name,
+                site.as_deref(),
+                "denied",
+                Duration::ZERO,
+                true,
+            )
+            .await;
             return Err(refusal.into());
         }
     };
+    if asked {
+        serial = server.serialize_call().await;
+        // The owner approved a call on the page shown, so a call on another page must not run.
+        if place.current.is_some() {
+            let now = locate(server, &arguments).await;
+            if now.page() != place.page() {
+                audit(
+                    ctx,
+                    config,
+                    &tool.name,
+                    site.as_deref(),
+                    approval,
+                    Duration::ZERO,
+                    true,
+                )
+                .await;
+                return Err(format!(
+                    "The current page of MCP server '{}' changed while waiting for the owner's \
+                     approval, so the call did not run. Check the page and call again.",
+                    config.name
+                )
+                .into());
+            }
+            place = now;
+        }
+    }
 
+    let on_page = place
+        .current
+        .filter(|_| site.is_some())
+        .map(|(conn, _)| conn);
     let started = Instant::now();
-    let response = server.call_tool(&tool.name, arguments).await;
+    let response = server.call_tool(&tool.name, arguments, on_page).await;
     let duration = started.elapsed();
+    drop(serial);
     // A tool result or a JSON-RPC error shows the server took the request. A timeout or a
     // lost connection does not, and a tool asking for input or answering with a task cannot
     // be used natively either.
@@ -777,7 +844,16 @@ async fn run(
         Err(error) => connect::error_code(error).is_some(),
     };
     let result = outcome(inner, ctx, server, &tool, response).await;
-    audit(ctx, config, &tool.name, approval, duration, result.is_err()).await;
+    audit(
+        ctx,
+        config,
+        &tool.name,
+        site.as_deref(),
+        approval,
+        duration,
+        result.is_err(),
+    )
+    .await;
     let note = if via == Via::Gateway && answered && config.mount && !inner.is_pinned(&tool.id) {
         mount::record(inner, ctx, &tool.id).await
     } else {
@@ -892,24 +968,58 @@ fn distance(a: &str, b: &str) -> usize {
     row[b.len()]
 }
 
-/// How the call may run, as recorded in the audit event, or the refusal shown to the model.
-async fn approve(
+/// Where a call on a server with `sites` acts, from its `url` argument or the current page.
+struct Place {
+    /// The current page the call relies on, with the connection that reported it. `None`
+    /// for a call with a `url` argument or while no page is known.
+    current: Option<(Guard, String)>,
+    /// The site the call acts on, if it can be told.
+    site: Option<String>,
+}
+
+impl Place {
+    fn page(&self) -> Option<&str> {
+        self.current.as_ref().map(|(_, page)| page.as_str())
+    }
+}
+
+/// Finds where the call acts. A nonempty `url` argument alone decides the site, so a call that
+/// leaves the page never borrows the current page's site.
+async fn locate(server: &Server, arguments: &Map<String, Value>) -> Place {
+    if !server.config.sites {
+        return Place {
+            current: None,
+            site: None,
+        };
+    }
+    let url = arguments
+        .get("url")
+        .filter(|url| !url.is_null() && url.as_str() != Some(""));
+    if let Some(url) = url {
+        return Place {
+            current: None,
+            site: url.as_str().and_then(sites::from_argument),
+        };
+    }
+    let current = server.current_page().await;
+    let site = current.as_ref().and_then(|(_, page)| sites::from_url(page));
+    Place { current, site }
+}
+
+/// The policy decision for a call, and the definition hash "always allow" would save.
+fn decide(
     inner: &Inner,
-    ctx: &ToolContext,
-    server: &Server,
+    config: &ServerConfig,
     tool: &Resolved,
-    target: Target<'_>,
-    via: Via,
-) -> Result<&'static str, String> {
-    let config = &server.config;
+    target: &Target<'_>,
+) -> (Decision, String) {
     let hash = ToolDef(&tool.raw).hash();
     let recorded = inner.approvals.get(&tool.id);
-    match policy::decide(config, &target, recorded.as_deref(), &hash) {
-        Decision::Allow(basis) => Ok(allowed(basis)),
-        // The listing already hides filtered tools; this only guards a race with it.
-        Decision::Deny => Err(missing(inner, server, &tool.id, via)),
-        Decision::Ask => ask(inner, ctx, config, target, &tool.id, hash, "call").await,
-    }
+    let site_approved = target
+        .site
+        .is_some_and(|site| inner.approvals.allows_site(config.name.as_ref(), site));
+    let decision = policy::decide(config, target, recorded.as_deref(), &hash, site_approved);
+    (decision, hash)
 }
 
 /// The audit `approval` value for a request that runs without asking.
@@ -917,14 +1027,15 @@ pub(crate) fn allowed(basis: Basis) -> &'static str {
     match basis {
         Basis::ConfigAllow => "config",
         Basis::Approval => "always",
+        Basis::Site => "site",
         Basis::ReadOnly => "read_only",
         Basis::ServerAllow => "server",
     }
 }
 
-/// Asks the owner about `target`, saving "always allow" as `key` with `hash`. Returns the
-/// audit `approval` value, or the refusal shown to the model, which names the request as
-/// `noun`, e.g. `call`.
+/// Asks the owner about `target`, saving a tool, resource, or site approval if chosen.
+/// Returns the audit `approval` value or the refusal shown to the model, which names the
+/// request as `noun`, e.g. `call`. Tool and resource approvals store `key` and `hash`.
 pub(crate) async fn ask(
     inner: &Inner,
     ctx: &ToolContext,
@@ -946,6 +1057,16 @@ pub(crate) async fn ask(
                 tracing::warn!(key, %error, "cannot save an MCP approval");
             }
             Ok("owner_always")
+        }
+        Approval::AllowSite => {
+            let Some(site) = target.site else {
+                return Ok("owner");
+            };
+            let server = config.name.as_ref();
+            if let Err(error) = inner.approvals.insert_site(server, site).await {
+                tracing::warn!(server, site, %error, "cannot save an MCP site approval");
+            }
+            Ok("owner_site")
         }
         Approval::Deny(reason) => Err(
             match reason.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
@@ -1157,6 +1278,7 @@ async fn audit(
     ctx: &ToolContext,
     config: &ServerConfig,
     tool: &str,
+    site: Option<&str>,
     approval: &str,
     duration: Duration,
     is_error: bool,
@@ -1166,18 +1288,22 @@ async fn audit(
     tracing::info!(
         server,
         tool,
+        site,
         approval,
         duration_ms,
         ok = !is_error,
         "MCP tool call"
     );
-    let data = json!({
+    let mut data = json!({
         "server": server,
         "tool": tool,
         "approval": approval,
         "duration_ms": duration_ms,
         "is_error": is_error,
     });
+    if let Some(site) = site {
+        data["site"] = json!(site);
+    }
     if let Err(error) = ctx.run.tape.event("mcp_call", data).await {
         tracing::warn!(server, tool, %error, "cannot record an MCP call");
     }

@@ -590,6 +590,8 @@ pub(crate) async fn read(
         title: None,
         description: "",
         arguments: &NO_ARGUMENTS,
+        site: None,
+        page: None,
         read_only: true,
         destructive: false,
         open_world: listed.is_none(),

@@ -20,6 +20,10 @@ pub struct Target<'a> {
     pub description: &'a str,
     /// Arguments of this call.
     pub arguments: &'a Value,
+    /// Normalized host and optional port, when site approval is available for this call.
+    pub site: Option<&'a str>,
+    /// The server's current page URL, when it supplied [`Target::site`].
+    pub page: Option<&'a str>,
     /// The server marked the tool `readOnlyHint: true`.
     pub read_only: bool,
     /// The tool's `destructiveHint`, which MCP treats as true when absent.
@@ -95,6 +99,8 @@ pub enum Basis {
     ConfigAllow,
     /// The owner chose "always allow" for this exact tool definition.
     Approval,
+    /// A saved site approval on this server covers the call's site.
+    Site,
     /// The tool is read-only, does not reach the open world, and the server trusts such tools.
     ReadOnly,
     /// The server's default approval is `allow`.
@@ -117,6 +123,8 @@ pub enum Approval {
     Allow,
     /// Run this call and later calls to the same tool definition.
     AllowAlways,
+    /// Run this call and later calls on this site of this server. Without a site, run once.
+    AllowSite,
     /// Refuse this call, optionally telling Cortana what to do instead.
     Deny(Option<String>),
 }
@@ -148,19 +156,29 @@ pub trait Owner: Send + Sync {
 /// 2. an `ask` glob matches: ask;
 /// 3. an `allow` glob matches: allow;
 /// 4. the recorded approval hash equals the current definition hash: allow;
-/// 5. trusted, read-only, and not open-world: allow;
-/// 6. otherwise the server's default approval.
+/// 5. site approval is enabled and a saved approval covers the call's site: allow;
+/// 6. trusted, read-only, and not open-world: allow;
+/// 7. otherwise the server's default approval.
 pub(crate) fn decide(
     server: &ServerConfig,
     target: &Target<'_>,
     recorded: Option<&str>,
     current_hash: &str,
+    site_approved: bool,
 ) -> Decision {
     if !server.filter.allows(target.name) {
         return Decision::Deny;
     }
     let closed = target.read_only && !target.open_world;
-    rules(server, target.name, closed, recorded, current_hash)
+    let site_approved = server.sites && target.site.is_some() && site_approved;
+    rules(
+        server,
+        target.name,
+        closed,
+        recorded,
+        current_hash,
+        site_approved,
+    )
 }
 
 /// Decides whether a resource read runs or asks, in the order of [`decide`]:
@@ -188,10 +206,11 @@ pub(crate) fn decide_resource(
         listed,
         recorded,
         current_hash,
+        false,
     )
 }
 
-/// Steps 2 to 6 of [`decide`] for `subject`, which the globs match. `closed` is whether it
+/// Steps 2 to 7 of [`decide`] for `subject`, which the globs match. `closed` is whether it
 /// is read-only and does not reach the open world.
 fn rules(
     server: &ServerConfig,
@@ -199,6 +218,7 @@ fn rules(
     closed: bool,
     recorded: Option<&str>,
     current_hash: &str,
+    site_approved: bool,
 ) -> Decision {
     let policy = &server.policy;
     let hit = |patterns: &[String]| {
@@ -212,6 +232,8 @@ fn rules(
         Decision::Allow(Basis::ConfigAllow)
     } else if recorded == Some(current_hash) {
         Decision::Allow(Basis::Approval)
+    } else if site_approved {
+        Decision::Allow(Basis::Site)
     } else if policy.trust_read_only && closed {
         Decision::Allow(Basis::ReadOnly)
     } else {

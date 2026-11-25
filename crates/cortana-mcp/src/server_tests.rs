@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use rmcp::model::CallToolResponse;
+use rmcp::model::{CallToolResponse, CallToolResult, ContentBlock};
 use serde_json::json;
 
 use super::*;
@@ -342,7 +342,7 @@ async fn without_an_idle_timeout_nothing_is_reaped() {
 #[tokio::test]
 async fn a_tool_call_goes_through_the_connection() {
     let Fixture { server, .. } = fixture();
-    let response = server.call_tool("search", Map::new()).await.unwrap();
+    let response = server.call_tool("search", Map::new(), None).await.unwrap();
     assert_eq!(completed(response), "called search");
 }
 
@@ -354,7 +354,7 @@ async fn a_connection_lost_mid_call_marks_the_server_failed() {
     drop(server.ensure_ready().await.unwrap());
     connector.link(0).lose();
 
-    let lost = error_text(server.call_tool("search", Map::new()).await);
+    let lost = error_text(server.call_tool("search", Map::new(), None).await);
     assert_eq!(
         lost,
         format!(
@@ -371,7 +371,7 @@ async fn a_connection_lost_mid_call_marks_the_server_failed() {
     );
     assert_eq!(status.retry_in, Some(Duration::from_secs(1)));
 
-    let waiting = error_text(server.call_tool("search", Map::new()).await);
+    let waiting = error_text(server.call_tool("search", Map::new(), None).await);
     assert_eq!(
         waiting,
         format!(
@@ -382,7 +382,7 @@ async fn a_connection_lost_mid_call_marks_the_server_failed() {
     assert_eq!(connector.connects(), 1);
 
     time::advance(Duration::from_secs(1)).await;
-    let response = server.call_tool("search", Map::new()).await.unwrap();
+    let response = server.call_tool("search", Map::new(), None).await.unwrap();
     assert_eq!(completed(response), "called search");
     assert_eq!(connector.connects(), 2);
 }
@@ -392,12 +392,90 @@ async fn a_server_error_keeps_the_connection() {
     let Fixture {
         connector, server, ..
     } = fixture();
-    let error = server.call_tool("invalid", Map::new()).await.unwrap_err();
+    let error = server
+        .call_tool("invalid", Map::new(), None)
+        .await
+        .unwrap_err();
     assert!(!connect::is_lost(&error));
     assert!(error.to_string().contains("bad arguments"), "{error}");
     assert_eq!(server.status().state, "ready");
     assert!(!connector.link(0).terminated());
     assert_eq!(connector.connects(), 1);
+}
+
+const PAGE_URL: &str = "https://x.com/page";
+
+fn page_fixture() -> Fixture {
+    let fixture = fixture_with(|config| config.sites = true);
+    fixture.connector.offer(|offer| {
+        offer.results.insert(
+            "navigate".into(),
+            CallToolResult::error(vec![ContentBlock::text(format!(
+                "### Error\nNavigation did not finish\n### Page\n- Page URL: {PAGE_URL}"
+            ))]),
+        );
+    });
+    fixture
+}
+
+#[tokio::test(start_paused = true)]
+async fn page_from_an_error_result_stays_until_the_connection_closes() {
+    let Fixture {
+        connector, server, ..
+    } = page_fixture();
+    let response = server
+        .call_tool("navigate", Map::new(), None)
+        .await
+        .unwrap();
+    assert!(
+        matches!(response, CallToolResponse::Complete(result) if result.is_error == Some(true))
+    );
+    server.call_tool("search", Map::new(), None).await.unwrap();
+    assert_eq!(server.current_page().await.unwrap().1, PAGE_URL);
+
+    time::advance(Duration::from_secs(10 * 60 + 1)).await;
+    assert!(server.reap(Instant::now()).await);
+    assert!(server.current_page().await.is_none());
+    drop(server.ensure_ready().await.unwrap());
+    assert!(server.current_page().await.is_none());
+
+    server
+        .call_tool("navigate", Map::new(), None)
+        .await
+        .unwrap();
+    let (guard, page) = server.current_page().await.unwrap();
+    assert_eq!(page, PAGE_URL);
+    server.shutdown(Duration::from_secs(1)).await;
+    assert!(server.current_page().await.is_none());
+    drop(server.ensure_ready().await.unwrap());
+    let error = server
+        .call_tool("search", Map::new(), Some(guard))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("disconnected before the call"));
+    assert!(connector.link(2).calls().is_empty());
+    assert!(server.current_page().await.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_timeout_or_lost_connection_forgets_the_page() {
+    let Fixture {
+        connector, server, ..
+    } = page_fixture();
+    for (index, name) in ["slow", "search"].into_iter().enumerate() {
+        server
+            .call_tool("navigate", Map::new(), None)
+            .await
+            .unwrap();
+        assert_eq!(server.current_page().await.unwrap().1, PAGE_URL);
+        if name == "search" {
+            connector.link(index).lose();
+        }
+        assert!(server.call_tool(name, Map::new(), None).await.is_err());
+        assert!(connector.link(index).terminated());
+        assert!(server.current_page().await.is_none());
+        time::advance(Duration::from_secs(1)).await;
+    }
 }
 
 #[tokio::test]

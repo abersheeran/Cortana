@@ -703,22 +703,21 @@ async fn dream_waits_for_an_active_conversation_and_sees_its_final_entries() {
     );
 }
 
-/// Opens MCP with `github` and `notes` stdio servers that are never started, and the given
-/// "always allow" keys already recorded.
-fn two_mcp_servers(dir: &Temp, approved: &[&str]) -> Mcp {
+/// Opens MCP with `github` and `notes` stdio servers that are never started.
+fn two_mcp_servers(dir: &Temp) -> Mcp {
+    local_mcp(
+        dir,
+        &["github", "notes"],
+        json!({"version": 1, "tools": {}}),
+    )
+}
+
+fn local_mcp(dir: &Temp, names: &[&str], approvals: Value) -> Mcp {
     fs::create_dir_all(&dir.0).unwrap();
     let approvals_path = dir.0.join("mcp-approvals.json");
-    let records = approved
-        .iter()
-        .map(|&key| (key.to_owned(), json!({"hash": "approved", "at": 0})))
-        .collect::<serde_json::Map<_, _>>();
-    fs::write(
-        &approvals_path,
-        json!({"version": 1, "tools": records}).to_string(),
-    )
-    .unwrap();
+    fs::write(&approvals_path, approvals.to_string()).unwrap();
     let server = |name: &str| {
-        cortana_mcp::ServerConfig::new(
+        let mut server = cortana_mcp::ServerConfig::new(
             name.parse().unwrap(),
             cortana_mcp::Transport::Stdio {
                 command: dir.0.join("missing-mcp-server"),
@@ -726,11 +725,13 @@ fn two_mcp_servers(dir: &Temp, approved: &[&str]) -> Mcp {
                 env: Default::default(),
                 cwd: None,
             },
-        )
+        );
+        server.sites = name == "edge";
+        server
     };
     Mcp::open(
         cortana_mcp::McpConfig {
-            servers: vec![server("github"), server("notes")],
+            servers: names.iter().map(|name| server(name)).collect(),
             catalog_path: dir.0.join("mcp-catalog.json"),
             approvals_path,
             resources_dir: dir.0.join("mcp-resources"),
@@ -793,26 +794,47 @@ async fn mcp_shows_status_and_revokes_approvals_without_running_the_model() {
     let dir = Temp::new();
     let model = Arc::new(Script::default());
     let store = Arc::new(InMemoryTapeStore::default());
-    let mcp = two_mcp_servers(&dir, &["github__create_issue", "notes__append_note"]);
+    let mcp = local_mcp(
+        &dir,
+        &["edge", "github", "notes"],
+        json!({
+            "version": 1,
+            "tools": {
+                "github__create_issue": {"hash": "approved", "at": 0},
+                "notes__append_note": {"hash": "approved", "at": 0}
+            },
+            "sites": {"edge/x.com": {"at": 0}, "edge/github.com": {"at": 0}}
+        }),
+    );
     let app = dir.mcp_app(model.clone(), store.clone(), Some(mcp));
     let conversation = Arc::new(TestConversation::default());
     let reply = async |input: &str| app.respond("cli", input, None, None).await.unwrap();
 
     assert_eq!(
         app.telegram_reply(7, "/mcp", conversation.clone()).await,
-        "MCP 服务器：2 个启用\n\
+        "MCP 服务器：3 个启用\n\
+         - edge    stdio  未连接 · 工具尚未发现\n\
          - github  stdio  未连接 · 工具尚未发现\n\
          - notes   stdio  未连接 · 工具尚未发现\n\
          始终允许：github__create_issue、notes__append_note\n\
+         已放行网站：edge/github.com、edge/x.com\n\
          撤销：/mcp revoke <名字>，或 /mcp revoke --all"
     );
     assert_eq!(
-        reply("/mcp revoke github__create_issue").await,
-        "已撤销始终允许：\n- github__create_issue"
+        reply("/mcp revoke edge/x.com").await,
+        "已撤销授权：\n- edge/x.com"
+    );
+    assert_eq!(
+        reply("/mcp revoke edge/x.com").await,
+        "没有找到 edge/x.com 的授权记录。"
     );
     assert_eq!(
         reply("/mcp revoke github__create_issue").await,
-        "没有找到 github__create_issue 的始终允许记录。"
+        "已撤销授权：\n- github__create_issue"
+    );
+    assert_eq!(
+        reply("/mcp revoke github__create_issue").await,
+        "没有找到 github__create_issue 的授权记录。"
     );
     assert!(
         reply("/mcp revoke create_issue")
@@ -821,19 +843,23 @@ async fn mcp_shows_status_and_revokes_approvals_without_running_the_model() {
     );
     assert_eq!(
         reply("/mcp").await,
-        "MCP 服务器：2 个启用\n\
+        "MCP 服务器：3 个启用\n\
+         - edge    stdio  未连接 · 工具尚未发现\n\
          - github  stdio  未连接 · 工具尚未发现\n\
          - notes   stdio  未连接 · 工具尚未发现\n\
          始终允许：notes__append_note\n\
+         已放行网站：edge/github.com\n\
          撤销：/mcp revoke <名字>，或 /mcp revoke --all"
     );
     assert_eq!(
         reply("/mcp revoke --all").await,
-        "已撤销始终允许：\n- notes__append_note"
+        "已撤销授权：\n- edge/github.com\n- notes__append_note"
     );
-    assert_eq!(reply("/mcp revoke --all").await, "没有始终允许记录。");
+    assert_eq!(reply("/mcp revoke --all").await, "没有已保存的授权记录。");
     let usage = reply("/mcp help").await;
-    assert!(usage.starts_with("用法：") && usage.contains("/mcp revoke --all"));
+    assert!(usage.starts_with("用法："));
+    assert!(usage.contains("/mcp revoke <名字>：撤销一条始终允许或已放行网站，例如 /mcp revoke github__create_issue 或 /mcp revoke edge/x.com"));
+    assert!(usage.contains("/mcp revoke --all：撤销全部已保存的授权"));
     for input in [
         "/mcp bogus",
         "/mcp revoke",
@@ -861,7 +887,7 @@ fn mcp_commands_are_recognized_by_their_first_word() {
 async fn mcp_adds_its_catalog_before_memory_and_the_clock_and_its_three_tools() {
     let dir = Temp::new();
     let model = Arc::new(Script::default());
-    let mcp = two_mcp_servers(&dir, &[]);
+    let mcp = two_mcp_servers(&dir);
     let app = dir.mcp_app(
         model.clone(),
         Arc::new(InMemoryTapeStore::default()),
@@ -1565,11 +1591,7 @@ async fn mcp_prompt_mistakes_are_answered_without_running_the_model() {
     assert!(store.read("cli").await.unwrap().is_empty());
 
     // A server that cannot connect explains why it has no such prompt.
-    let app = dir.mcp_app(
-        model.clone(),
-        store.clone(),
-        Some(two_mcp_servers(&dir, &[])),
-    );
+    let app = dir.mcp_app(model.clone(), store.clone(), Some(two_mcp_servers(&dir)));
     let missing = app
         .respond("cli", "/mcp prompt github standup", None, None)
         .await
