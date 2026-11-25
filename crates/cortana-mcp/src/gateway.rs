@@ -414,6 +414,7 @@ impl Mcp {
                 }
             })
             .collect::<Vec<_>>();
+        self.0.approvals.refresh();
         Status {
             configured: servers.len(),
             enabled: servers.len(),
@@ -422,6 +423,11 @@ impl Mcp {
             approvals: self.0.approvals.keys(),
             sites: self.0.approvals.site_keys(),
         }
+    }
+
+    /// The configured purpose of a named server, if supplied by the owner.
+    pub fn server_description(&self, name: &str) -> Option<&str> {
+        self.0.server(name)?.config.description.as_deref()
     }
 
     /// The prompts of `server`, or of every server for `None`, for `/mcp prompts` and
@@ -522,6 +528,21 @@ impl Mcp {
     /// `server/site`. Removed tool or resource keys still allowed by a configured `allow` glob
     /// end with `"  (配置中的 allow 规则仍会放行)"`.
     pub async fn revoke(&self, key: Option<&str>) -> Result<Vec<String>, BoxError> {
+        let removed = self.revoke_keys(key).await?;
+        Ok(removed
+            .into_iter()
+            .map(|key| {
+                if self.0.still_allowed(&key) {
+                    format!("{key}{STILL_ALLOWED}")
+                } else {
+                    key
+                }
+            })
+            .collect())
+    }
+
+    /// Removes saved approvals as in [`Mcp::revoke`] and returns their unformatted keys.
+    pub async fn revoke_keys(&self, key: Option<&str>) -> Result<Vec<String>, BoxError> {
         if let Some(key) = key
             && !key.contains('@')
         {
@@ -538,17 +559,7 @@ impl Mcp {
                 parse_call(key)?;
             }
         }
-        let removed = self.0.approvals.revoke(key).await?;
-        Ok(removed
-            .into_iter()
-            .map(|key| {
-                if self.0.still_allowed(&key) {
-                    format!("{key}{STILL_ALLOWED}")
-                } else {
-                    key
-                }
-            })
-            .collect())
+        self.0.approvals.revoke(key).await
     }
 
     /// Stops the idle reaper and closes every connection, giving each 2 s to exit cleanly.

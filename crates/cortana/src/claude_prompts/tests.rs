@@ -211,11 +211,11 @@ async fn routes_direct_and_task_prompts_only_to_the_matching_channel() {
     let terminal = OwnerPrompts::Terminal(Terminal::default());
     assert!(matches!(
         bot.destination(&run("telegram:-789", None)),
-        Some(Destination::Telegram(_, -789))
+        Some(Destination::Html(HtmlSurface::Telegram(_, -789)))
     ));
     assert!(matches!(
         bot.destination(&run("cortana:task:4", Some("telegram:123"))),
-        Some(Destination::Telegram(_, 123))
+        Some(Destination::Html(HtmlSurface::Telegram(_, 123)))
     ));
     assert!(matches!(
         terminal.destination(&run("cli", None)),

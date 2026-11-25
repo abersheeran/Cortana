@@ -75,26 +75,35 @@ impl Registry {
             .ok_or_else(|| format!("Unknown Claude Code session {id}").into())
     }
 
-    pub(super) async fn list(&self) -> Result<String, BoxError> {
-        #[derive(Serialize)]
-        struct Listed<'a> {
-            #[serde(flatten)]
-            session: &'a Session,
-            running: bool,
-        }
-
+    pub(super) async fn listed(&self) -> Result<Vec<(Session, bool)>, BoxError> {
         let mut sessions = self.read().await?;
         // Preserve the latest write order when two turns finish in the same millisecond.
         sessions.reverse();
         sessions.sort_by_key(|session| Reverse(session.last_used));
         let running = self.running.lock().unwrap();
-        let listed = sessions
-            .iter()
-            .take(20)
-            .map(|session| Listed {
-                session,
-                running: running.contains(&session.info.id),
+        Ok(sessions
+            .into_iter()
+            .map(|session| {
+                let running = running.contains(&session.info.id);
+                (session, running)
             })
+            .collect())
+    }
+
+    pub(super) async fn list(&self) -> Result<String, BoxError> {
+        #[derive(Serialize)]
+        struct Listed {
+            #[serde(flatten)]
+            session: Session,
+            running: bool,
+        }
+
+        let listed = self
+            .listed()
+            .await?
+            .into_iter()
+            .take(20)
+            .map(|(session, running)| Listed { session, running })
             .collect::<Vec<_>>();
         Ok(serde_json::to_string(&listed)?)
     }

@@ -1,0 +1,91 @@
+export function tapeLabel(name: string): string {
+  if (name === 'desktop') return '桌面';
+  if (name === 'cli') return '终端';
+  if (name.startsWith('telegram:')) return 'Telegram 会话';
+  if (name === 'cortana:dream') return '记忆整理';
+  const task = /^cortana:task:(\d+)$/.exec(name);
+  return task ? `任务 #${task[1]}` : name;
+}
+
+export function originLabel(origin: string): string {
+  if (origin === 'telegram' || origin.startsWith('telegram:')) return 'Telegram';
+  if (origin === 'terminal') return '终端';
+  return tapeLabel(origin);
+}
+
+const day = new Intl.DateTimeFormat('zh-CN', { timeZone: 'UTC', year: 'numeric', month: 'long', day: 'numeric' });
+const time = new Intl.DateTimeFormat('zh-CN', { timeZone: 'UTC', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+
+export function localTime(at: number, offset: string) {
+  const match = /^([+-])(\d\d):(\d\d)$/.exec(offset);
+  const minutes = match ? (Number(match[2]) * 60 + Number(match[3])) * (match[1] === '-' ? -1 : 1) : 0;
+  const date = new Date(at + minutes * 60_000);
+  return { day: day.format(date), time: time.format(date) };
+}
+
+export function dateTime(at: number | null, offset: string) {
+  if (at == null) return '—';
+  const value = localTime(at, offset);
+  return value.day + ' ' + value.time;
+}
+
+export function relativeTime(at: number, now = Date.now()) {
+  const minutes = Math.round((at - now) / 60_000);
+  if (Math.abs(minutes) < 1) return '刚刚';
+  const range = Math.abs(minutes);
+  const formatter = new Intl.RelativeTimeFormat('zh-CN', { numeric: 'always' });
+  if (range < 60) return formatter.format(minutes, 'minute');
+  if (range < 1440) return formatter.format(Math.round(minutes / 60), 'hour');
+  return formatter.format(Math.round(minutes / 1440), 'day');
+}
+
+export function repeatInterval(minutes: number) {
+  if (minutes === 1440) return '每天';
+  return minutes % 60 === 0 ? `每 ${minutes / 60} 小时` : `每 ${minutes} 分钟`;
+}
+
+export function mcpPromptCommand(server: string, name: string, args: ReadonlyArray<readonly [string, string]>) {
+  const assignments = args.map(([key, value]) => {
+    const escaped = value.replaceAll('\\', '\\\\').replaceAll('"', '\\"').replace(/\r\n?|\n/g, '\\n');
+    return `${key}="${escaped}"`;
+  });
+  return ['/mcp prompt', server, name, ...assignments].join(' ');
+}
+
+export function shellQuote(value: string): string {
+  return "'" + value.replaceAll("'", "'\\''") + "'";
+}
+
+export function errorText(error: unknown): string {
+  return (error instanceof Error ? error.message : String(error))
+    .replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '');
+}
+
+export interface NoteLocation {
+  path: string;
+  fragment?: string;
+}
+
+export function noteLink(current: string, href: string): NoteLocation | null {
+  if (!href || /^[\w+.-]+:|^[\/\\]/.test(href)) return null;
+  const [address, hash] = href.split(/#(.*)/s, 2);
+  try {
+    const path = decodeURIComponent(address.split('?')[0]);
+    const fragment = hash ? decodeURIComponent(hash) : undefined;
+    if (!path) return { path: current, fragment };
+    if (path.startsWith('/') || /[\\\0]/.test(path)) return null;
+    const parts = current.split('/').slice(0, -1);
+    for (const part of path.split('/')) {
+      if (part === '..') {
+        if (!parts.length) return null;
+        parts.pop();
+      } else if (part && part !== '.') {
+        if (part.startsWith('.')) return null;
+        parts.push(part);
+      }
+    }
+    return parts.length ? { path: parts.join('/'), fragment } : null;
+  } catch {
+    return null;
+  }
+}

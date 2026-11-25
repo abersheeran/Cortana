@@ -269,7 +269,7 @@ impl Server {
                 self.catalog.put(self.config.name.as_ref(), entry);
                 *state = State::Ready(ready);
                 drop(state);
-                if let Err(error) = self.catalog.flush().await {
+                if let Err(error) = self.catalog.flush(self.config.name.as_ref()).await {
                     tracing::warn!(
                         server = %self.config.name,
                         %error,
@@ -354,7 +354,7 @@ impl Server {
                 );
                 self.show_listed(&entry, generation);
                 self.catalog.put(server.as_ref(), entry);
-                if let Err(error) = self.catalog.flush().await {
+                if let Err(error) = self.catalog.flush(server.as_ref()).await {
                     tracing::warn!(server = %server, %error, "cannot write the MCP catalog");
                 }
             }

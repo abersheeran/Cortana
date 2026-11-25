@@ -11,7 +11,7 @@ use crate::{
     claude_prompts::{
         ApprovalChoice, ApprovalOptions, Destination, OwnerPrompts, button, close,
         format::{BODY_LIMIT, Body, Format},
-        telegram_approval, terminal_approval, unavailable,
+        html_approval, terminal_approval, unavailable,
     },
     terminal,
 };
@@ -29,9 +29,9 @@ impl Owner for OwnerPrompts {
             .site
             .map_or(ApprovalOptions::Always, ApprovalOptions::Site);
         let decision = match self.destination(run) {
-            Some(Destination::Telegram(client, chat_id)) => {
+            Some(Destination::Html(surface)) => {
                 let body = card(Format::Html, request);
-                telegram_approval(client, chat_id, &body, TELEGRAM_HINT, options).await
+                html_approval(surface, &body, TELEGRAM_HINT, options).await
             }
             Some(Destination::Terminal(terminal)) => {
                 terminal_approval(
@@ -55,7 +55,7 @@ impl Owner for OwnerPrompts {
     /// Sends `text` to the origin conversation. The MCP crate logs a failure.
     async fn notify(&self, run: &RunContext, text: &str) -> Result<(), BoxError> {
         match self.destination(run) {
-            Some(Destination::Telegram(client, chat_id)) => Ok(client.send(chat_id, text).await?),
+            Some(Destination::Html(surface)) => surface.notice(text).await,
             Some(Destination::Terminal(_)) => terminal::print_message(text),
             None => Err(unavailable(run).into()),
         }
@@ -66,13 +66,15 @@ impl Owner for OwnerPrompts {
 impl Ask for OwnerPrompts {
     async fn ask(&self, tape: &str, question: &str) -> Result<Option<String>, BoxError> {
         match self.reach(tape) {
-            Some(Destination::Telegram(client, chat_id)) => {
+            Some(Destination::Html(surface)) => {
                 let body = Format::Html.excerpt(question, BODY_LIMIT);
                 let prompt = Prompt {
-                    html: format!("{body}\n\n<i>回复这条消息填写，或点「取消」。</i>"),
+                    html: body.clone(),
                     buttons: vec![vec![button("取消", "cancel")]],
                 };
-                let mut asking = client.ask(chat_id, &prompt).await?;
+                let mut asking = surface
+                    .ask(&prompt, "回复这条消息填写，或点「取消」。")
+                    .await?;
                 let answer = loop {
                     match asking.reply().await {
                         Reply::Text(text) => break Some(text),

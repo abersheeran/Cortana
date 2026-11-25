@@ -3,7 +3,7 @@ name = "cortana"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "Run Cortana as a terminal assistant or Telegram bot"
+description = "Run Cortana in the terminal, on Telegram, or in the desktop app"
 readme = "README.md"
 
 [dependencies]
@@ -23,7 +23,7 @@ cortana-topic.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 shlex = "2"
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 toml = { version = "1.2", default-features = false, features = ["parse", "serde"] }
 tracing.workspace = true
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

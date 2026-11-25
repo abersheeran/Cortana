@@ -1,12 +1,13 @@
 use std::{
     collections::{BTreeMap, VecDeque},
-    fs,
+    fs::{self, OpenOptions, TryLockError},
     io::Read,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
+    time::Duration,
 };
 
 use async_trait::async_trait;
@@ -1144,7 +1145,10 @@ async fn dreaming_creates_overwrites_and_deletes_nested_notes_atomically() {
         .map(|entry| entry.unwrap().file_name())
         .collect::<Vec<_>>();
     remaining.sort();
-    assert_eq!(remaining, [".hidden", ".state.json"]);
+    assert_eq!(
+        remaining,
+        [".access.lock", ".dream.lock", ".hidden", ".state.json"]
+    );
     assert_eq!(
         fs::read_to_string(temp.dir().join(".hidden")).unwrap(),
         "internal"
@@ -1430,4 +1434,124 @@ async fn interrupting_dreaming_leaves_short_term_notes_and_progress_for_retry() 
         .unwrap();
     assert_eq!(retried.entries, 1);
     assert!(!temp.dir().join("SHORT-TERM.md").exists());
+}
+
+#[tokio::test]
+async fn note_access_and_state_updates_wait_for_the_shared_file_lock() {
+    let temp = Temp::new();
+    let first = temp.memory();
+    let second = temp.memory();
+    let lock = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(temp.dir().join(".access.lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    let store = Arc::new(InMemoryTapeStore::default());
+    let first_tape = Tape::new("first", store.clone());
+    let second_tape = Tape::new("second", store);
+    let register_both = async {
+        tokio::join!(register(&first, first_tape), register(&second, second_tape));
+    };
+    tokio::pin!(register_both);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(60), &mut register_both)
+            .await
+            .is_err()
+    );
+    assert!(!temp.dir().join(".state.json").exists());
+    let tool = first.tool();
+    let write = call(
+        &*tool,
+        json!({
+            "command":"create", "path":"/memories/SHORT-TERM.md", "file_text":"Shared note",
+        }),
+    );
+    tokio::pin!(write);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(60), &mut write)
+            .await
+            .is_err()
+    );
+    assert!(!temp.dir().join("SHORT-TERM.md").exists());
+    drop(lock);
+    register_both.await;
+    write.await.unwrap();
+    assert_eq!(temp.state()["tapes"], json!(["first", "second"]));
+    assert_eq!(
+        fs::read_to_string(temp.dir().join("SHORT-TERM.md")).unwrap(),
+        "Shared note"
+    );
+}
+
+#[tokio::test]
+async fn dreaming_holds_the_pass_lock_and_another_waiter_can_be_cancelled() {
+    let temp = Temp::new();
+    let first = temp.memory();
+    let second = temp.memory();
+    let store = Arc::new(InMemoryTapeStore::default());
+    source_tape(&first, &store).await;
+    let (paused, pass) = pause_dream(&first, store.clone()).await;
+    let lock = OpenOptions::new()
+        .write(true)
+        .open(temp.dir().join(".dream.lock"))
+        .unwrap();
+    assert!(matches!(lock.try_lock(), Err(TryLockError::WouldBlock)));
+    let unexpected = Script::new([]);
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(60),
+            second.dream(unexpected.clone(), store.clone()),
+        )
+        .await
+        .is_err()
+    );
+    // Ordinary note access still works while a pass holds the dreaming lock.
+    let tree = call(
+        &*second.tool(),
+        json!({"command":"view","path":"/memories"}),
+    )
+    .await
+    .unwrap();
+    assert!(!tree.contains(".access.lock"));
+    assert!(!tree.contains(".dream.lock"));
+    paused.resume.notify_one();
+    assert_eq!(pass.await.unwrap().unwrap().text, "Reviewed");
+    lock.try_lock().unwrap();
+    drop(lock);
+    assert!(second.dream(unexpected, store).await.unwrap().skipped);
+}
+
+#[tokio::test]
+async fn memory_tools_and_dream_input_hide_both_lock_files() {
+    let temp = Temp::new();
+    let memory = temp.memory();
+    let store = Arc::new(InMemoryTapeStore::default());
+    source_tape(&memory, &store).await;
+    for name in [".access.lock", ".dream.lock"] {
+        temp.note(name, "lock-file-marker");
+        assert!(
+            call(&*memory.tool(), json!({"command":"view", "path":name}))
+                .await
+                .is_err()
+        );
+    }
+    assert_eq!(
+        call(&*memory.search_tool(), json!({"query":"lock-file-marker"}))
+            .await
+            .unwrap(),
+        "No matching memory notes."
+    );
+    memory
+        .dream(Script::new([answer("Finished")]), store.clone())
+        .await
+        .unwrap();
+    let entries = store.read("cortana:dream").await.unwrap();
+    let EntryKind::Message(Message::User(input)) = &entries[1].kind else {
+        panic!("missing dream input");
+    };
+    for name in [".state.json", ".access.lock", ".dream.lock"] {
+        assert!(!input.contains(name));
+    }
 }

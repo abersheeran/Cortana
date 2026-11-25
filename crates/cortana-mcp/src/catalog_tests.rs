@@ -54,7 +54,7 @@ async fn round_trips_through_the_file() {
     let path = dir.path("mcp-catalog.json");
     let store = CatalogStore::open(path.clone()).unwrap();
     store.put("github", entry("abc"));
-    store.flush().await.unwrap();
+    store.flush("github").await.unwrap();
 
     let file: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     assert_eq!(file["version"], 1);
@@ -64,6 +64,22 @@ async fn round_trips_through_the_file() {
     let reopened = CatalogStore::open(path).unwrap();
     assert_eq!(reopened.get("github"), Some(entry("abc")));
     assert_eq!(reopened.snapshot(), store.snapshot());
+}
+
+#[tokio::test]
+async fn catalog_flushes_from_independent_handles_preserve_both_entries() {
+    let dir = TempDir::new();
+    let path = dir.path("mcp-catalog.json");
+    let first = CatalogStore::open(path.clone()).unwrap();
+    let second = CatalogStore::open(path.clone()).unwrap();
+    first.put("github", entry("abc"));
+    second.put("notes", entry("xyz"));
+    let (a, b) = tokio::join!(first.flush("github"), second.flush("notes"));
+    a.unwrap();
+    b.unwrap();
+    let reopened = CatalogStore::open(path).unwrap();
+    assert_eq!(reopened.get("github"), Some(entry("abc")));
+    assert_eq!(reopened.get("notes"), Some(entry("xyz")));
 }
 
 #[test]
@@ -93,7 +109,7 @@ async fn corrupt_file_is_discarded_and_rewritten() {
     assert_eq!(store.snapshot(), Catalog::default());
 
     store.put("github", entry("abc"));
-    store.flush().await.unwrap();
+    store.flush("github").await.unwrap();
     assert_eq!(
         CatalogStore::open(path).unwrap().get("github"),
         Some(entry("abc"))

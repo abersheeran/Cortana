@@ -1,7 +1,6 @@
 use std::{
     collections::BTreeMap,
-    fs::{self, File, OpenOptions},
-    io,
+    fs, io,
     path::{Path, PathBuf},
     sync::{Arc, RwLock},
     time::{SystemTime, UNIX_EPOCH},
@@ -67,6 +66,15 @@ impl Approvals {
             path,
             inner: Arc::new(RwLock::new(document)),
         })
+    }
+
+    /// Observe other processes' decisions before showing or relying on saved approvals.
+    pub(crate) fn refresh(&self) {
+        let mut current = self.inner.write().unwrap();
+        *current = read(&self.path).unwrap_or_else(|error| {
+            tracing::warn!(%error, "cannot read shared MCP approvals");
+            Document::default()
+        });
     }
 
     /// The approved definition hash for `key`.
@@ -156,7 +164,7 @@ impl Approvals {
         let path = self.path.clone();
         let inner = self.inner.clone();
         Ok(task::spawn_blocking(move || {
-            let _lock = lock(&path)?;
+            let _lock = files::lock(&path)?;
             let mut document = read(&path)?;
             let (result, changed) = edit(&mut document);
             if changed {
@@ -167,17 +175,6 @@ impl Approvals {
         })
         .await??)
     }
-}
-
-/// Holds an exclusive lock on the side file `path.lock` until the returned file drops.
-fn lock(path: &Path) -> io::Result<File> {
-    let file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(files::side_path(path, ".lock"))?;
-    file.lock()?;
-    Ok(file)
 }
 
 fn read(path: &Path) -> io::Result<Document> {

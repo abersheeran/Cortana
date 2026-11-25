@@ -99,6 +99,7 @@ impl CatalogStore {
     }
 
     /// A copy of the whole catalog.
+    #[cfg(test)]
     pub(crate) fn snapshot(&self) -> Catalog {
         self.inner.read().unwrap().clone()
     }
@@ -113,15 +114,28 @@ impl CatalogStore {
             .is_none_or(|entry| entry.config_hash != config_hash)
     }
 
-    /// Writes the current catalog through a temporary file and a rename.
-    pub(crate) async fn flush(&self) -> io::Result<()> {
+    /// Publishes this server's entry without replacing other processes' entries.
+    pub(crate) async fn flush(&self, server: &str) -> io::Result<()> {
         // The guard moves into the blocking task, so a cancelled flush still holds it until
         // its write finishes.
         let guard = self.writing.clone().lock_owned().await;
-        let catalog = self.snapshot();
+        let Some(entry) = self.get(server) else {
+            return Ok(());
+        };
+        let server = server.to_owned();
         let path = self.path.clone();
         task::spawn_blocking(move || {
             let _guard = guard;
+            let _lock = files::lock(&path)?;
+            let mut catalog = read(&path)?;
+            if catalog
+                .servers
+                .get(&server)
+                .is_some_and(|saved| saved.fetched_at > entry.fetched_at)
+            {
+                return Ok(());
+            }
+            catalog.servers.insert(server, entry);
             files::replace(&path, &serde_json::to_vec(&catalog)?)
         })
         .await

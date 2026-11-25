@@ -1,0 +1,188 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { createRoot } from 'react-dom/client';
+import { api } from './api';
+import { Badge, ErrorLine, Icon, PresenceMark, type IconName, type Notify } from './components';
+import { errorText } from './format';
+import { ChatScreen } from './screens/chat';
+import { McpScreen } from './screens/mcp';
+import { MemoryScreen } from './screens/memory';
+import { RecordsScreen } from './screens/records';
+import { SettingsScreen } from './screens/settings';
+import { ClaudeScreen, TasksScreen } from './screens/work';
+import { useDesktop } from './use-desktop';
+import './styles.css';
+
+const views = [
+  { key: 'chat', label: '对话', icon: 'chat' },
+  { key: 'tasks', label: '任务', icon: 'tasks' },
+  { key: 'claude', label: 'Claude Code', icon: 'code' },
+  { key: 'memory', label: '记忆', icon: 'memory' },
+  { key: 'records', label: '记录', icon: 'records' },
+  { key: 'mcp', label: 'MCP', icon: 'mcp' },
+  { key: 'settings', label: '设置', icon: 'settings' },
+] as const satisfies readonly { key: string; label: string; icon: IconName }[];
+
+type View = typeof views[number]['key'];
+const presenceLabels = {
+  idle: '在线 · 空闲', busy: '思考中', prompt: '等你确认', sleeping: '睡眠中', offline: '未连接',
+};
+
+function App() {
+  const desktop = useDesktop();
+  const { backend, prefs, chat, send, target } = desktop;
+  const [view, setView] = useState<View>('chat');
+  const [toast, setToast] = useState<{ text: string; error: boolean } | null>(null);
+  const toastTimer = useRef(0);
+  const [restarting, setRestarting] = useState(false);
+  const [stopping, setStopping] = useState(false);
+  const [sleep, setSleep] = useState({ pending: false, summary: null as string | null, error: '' });
+  const pending = Object.values(chat.prompts).filter((prompt) => prompt.open).length;
+  const ready = backend?.phase === 'ready';
+  const timezone = backend?.status?.timezone ?? '+00:00';
+  const busy = chat.activity.busy || chat.activeTurn !== null;
+  const presence = !ready ? 'offline' : pending ? 'prompt' : chat.activity.sleeping ? 'sleeping'
+    : busy || chat.activity.tasks_running ? 'busy' : 'idle';
+
+  const notify: Notify = useCallback((text, error = false) => {
+    window.clearTimeout(toastTimer.current);
+    setToast({ text, error });
+    toastTimer.current = window.setTimeout(() => setToast(null), error ? 5000 : 2800);
+  }, []);
+
+  const stop = useCallback(async () => {
+    if (!busy || !ready || stopping) return;
+    setStopping(true);
+    try {
+      await api.request('stop');
+    } catch (error) {
+      notify(errorText(error), true);
+    } finally {
+      setStopping(false);
+    }
+  }, [busy, ready, stopping, notify]);
+
+  const restart = async () => {
+    if (restarting) return;
+    setRestarting(true);
+    try {
+      await api.restart();
+    } catch (error) {
+      notify(errorText(error), true);
+    } finally {
+      setRestarting(false);
+    }
+  };
+
+  const runSleep = async () => {
+    if (sleep.pending || chat.activity.sleeping) return;
+    setSleep({ pending: true, summary: null, error: '' });
+    try {
+      const result = await api.request('sleep');
+      setSleep({ pending: false, summary: result.summary, error: '' });
+    } catch (error) {
+      setSleep({ pending: false, summary: null, error: errorText(error) });
+    }
+  };
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = prefs?.theme || 'system';
+  }, [prefs?.theme]);
+  useEffect(() => {
+    if (target) setView('chat');
+  }, [target]);
+  useEffect(() => {
+    const key = (event: KeyboardEvent) => {
+      if (!event.metaKey || event.shiftKey || event.altKey || event.ctrlKey || event.isComposing || event.repeat) return;
+      if (document.querySelector('dialog[open]')) return;
+      const index = /^[1-7]$/.test(event.key) ? Number(event.key) - 1 : -1;
+      if (index >= 0) {
+        event.preventDefault();
+        setView(views[index].key);
+      } else if (event.key === '.') {
+        event.preventDefault();
+        void stop();
+      }
+    };
+    window.addEventListener('keydown', key);
+    return () => window.removeEventListener('keydown', key);
+  }, [stop]);
+
+  const route = (next: View) => { setView(next); };
+  const command = (text: string) => {
+    route('chat');
+    void send(text);
+  };
+  const openConfig = () => void api.openConfig().catch((error) => notify(errorText(error), true));
+  const collapsed = prefs?.sidebarCollapsed ?? false;
+  const phase = backend?.phase ?? 'starting';
+
+  return <div className={`app-shell ${collapsed ? 'sidebar-collapsed' : ''}`}>
+    <aside className="sidebar">
+      <div className="sidebar-titlebar" />
+      <div className="identity">
+        <PresenceMark state={presence} />
+        <div className="identity-copy"><strong>Cortana</strong>
+          <div className="presence-status" role="status" data-presence={presence}><span />{presenceLabels[presence]}</div>
+        </div>
+      </div>
+      <nav className="navigation" aria-label="主导航">
+        {views.map(({ key, icon, label }, index) => {
+          const count = key === 'chat' ? pending : key === 'tasks' ? chat.activity.tasks_running : 0;
+          return <button className={`nav-item ${key === 'settings' ? 'settings-nav' : ''}`} key={key}
+            aria-current={view === key ? 'page' : undefined} aria-label={label} title={`${label} · ⌘${index + 1}`}
+            onClick={() => route(key)}>
+            <Icon name={icon} /><span className="nav-label">{label}</span>{count > 0 && <span className="nav-badge">{count}</span>}
+          </button>;
+        })}
+      </nav>
+      <div className="sidebar-footer">
+        <button className="button quiet icon-button" aria-label={collapsed ? '展开侧边栏' : '收起侧边栏'}
+          title={collapsed ? '展开侧边栏' : '收起侧边栏'} disabled={!prefs}
+          onClick={() => void desktop.updatePrefs({ sidebarCollapsed: !collapsed }).catch((error) => notify(errorText(error), true))}>
+          <Icon name="sidebar" /></button>
+      </div>
+    </aside>
+    <main className="workspace">
+      <header className="window-header">
+        <h1>{views.find(({ key }) => key === view)?.label}</h1>
+        {view === 'chat' && ready && <div className="header-actions">
+          {chat.activity.queued > 0 && <Badge>{chat.activity.queued} 条排队中</Badge>}
+          {busy && <button className="button stop-button" disabled={stopping} title="停止 · ⌘."
+            onClick={() => void stop()}><Icon name="stop" /> {stopping ? '正在停止…' : '停止'}</button>}
+        </div>}
+      </header>
+      {view === 'settings' && backend && prefs
+        ? <SettingsScreen backend={backend} prefs={prefs} save={desktop.updatePrefs} restart={() => void restart()}
+          restarting={restarting} notify={notify} />
+        : !ready
+          ? <div className="connection-screen">
+            <PresenceMark state={phase === 'starting' ? 'busy' : 'offline'} />
+            <h2>{desktop.startupError || phase === 'fatal' ? 'Cortana 启动失败' : phase === 'exited' ? '后端已断开' : '正在连接 Cortana'}</h2>
+            <ErrorLine>{desktop.startupError || backend?.error}</ErrorLine>
+            {(phase === 'fatal' || phase === 'exited') && <>
+              {backend?.configPath && <p className="path meta">{backend.configPath}</p>}
+              <div className="actions">
+                <button className="button" onClick={openConfig}>打开配置文件</button>
+                <button className="button primary" disabled={restarting} onClick={() => void restart()}>
+                  <Icon name="refresh" /> {restarting ? '正在重连…' : phase === 'fatal' ? '重试' : '重新连接'}
+                </button>
+              </div>
+            </>}
+          </div>
+          : view === 'chat'
+            ? <ChatScreen {...desktop} timezone={timezone} />
+            : view === 'tasks'
+              ? <TasksScreen timezone={timezone} notify={notify} />
+              : view === 'claude'
+                ? <ClaudeScreen notify={notify} />
+                : view === 'memory'
+                  ? <MemoryScreen sleeping={chat.activity.sleeping} sleep={{ ...sleep, run: () => void runSleep() }} notify={notify} />
+                  : view === 'records'
+                    ? <RecordsScreen timezone={timezone} />
+                    : view === 'mcp' && <McpScreen command={command} notify={notify} />}
+      {toast && <div className={`toast ${toast.error ? 'error' : ''}`} role={toast.error ? 'alert' : 'status'}>{toast.text}</div>}
+    </main>
+  </div>;
+}
+
+createRoot(document.getElementById('root')!).render(<App />);

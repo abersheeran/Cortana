@@ -1,3 +1,10 @@
 /target
 .env
 
+/desktop/node_modules/
+/desktop/dist/
+/desktop/release/
+/desktop/test-results/
+/desktop/playwright-report/
+/desktop/.vite/
+/desktop/.vite-temp/

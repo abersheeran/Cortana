@@ -104,6 +104,10 @@ impl Activity {
         result
     }
 
+    pub(super) fn sleeping(&self) -> bool {
+        !matches!(self.state.lock().unwrap().sleep, Sleep::Awake)
+    }
+
     fn request_sleep(&self) -> ManualRequest<'_> {
         let mut state = self.state.lock().unwrap();
         state.manual_requests += 1;

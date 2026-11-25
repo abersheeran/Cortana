@@ -3,6 +3,7 @@ use std::{
     io::{self, Write},
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 /// Creates the directory that will hold `path`.
@@ -31,33 +32,31 @@ pub(crate) fn create_private_parent(path: &Path) -> io::Result<()> {
 /// Replaces `path` with `bytes` through a synced temporary file and a rename, so readers see
 /// either the old or the new contents. Removes the temporary file on failure.
 pub(crate) fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    write_through(path, bytes, |temp| File::create(temp))
+    write_through(path, bytes, OpenOptions::new().write(true).create_new(true))
 }
 
 /// [`replace`] for secrets: the file is readable and writable only by the owner (mode 0600)
 /// from the moment it is created.
 pub(crate) fn replace_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    write_through(path, bytes, |temp| {
-        let file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(temp)?;
-        // `mode` applies only to a new file, so narrow a leftover temporary file too.
-        file.set_permissions(Permissions::from_mode(0o600))?;
-        Ok(file)
-    })
+    write_through(
+        path,
+        bytes,
+        OpenOptions::new().write(true).create_new(true).mode(0o600),
+    )
 }
 
-fn write_through(
-    path: &Path,
-    bytes: &[u8],
-    create: impl Fn(&Path) -> io::Result<File>,
-) -> io::Result<()> {
-    let temp = side_path(path, ".tmp");
+fn write_through(path: &Path, bytes: &[u8], options: &OpenOptions) -> io::Result<()> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let (temp, mut file) = loop {
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let temp = side_path(path, &format!(".tmp-{}-{id}", std::process::id()));
+        match options.open(&temp) {
+            Ok(file) => break (temp, file),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    };
     let write = || {
-        let mut file = create(&temp)?;
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
@@ -68,6 +67,17 @@ fn write_through(
         let _ = fs::remove_file(&temp);
     }
     result
+}
+
+/// Holds an exclusive lock on the side file `path.lock` until the returned file drops.
+pub(crate) fn lock(path: &Path) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(side_path(path, ".lock"))?;
+    file.lock()?;
+    Ok(file)
 }
 
 /// `path` with `suffix` appended to its file name.

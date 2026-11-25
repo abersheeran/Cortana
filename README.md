@@ -1,6 +1,6 @@
 # Cortana
 
-Cortana is a personal agent for one owner. Talk to it from a terminal or through Telegram. It follows topic changes, summarizes long topics automatically, and recalls earlier conversations and work. It can schedule tasks in conversation and consolidate its Markdown notes when idle.
+Cortana is a personal agent for one owner. Talk to it from a terminal, through Telegram, or in the desktop app. It follows topic changes, summarizes long topics automatically, and recalls earlier conversations and work. It can schedule tasks in conversation and consolidate its Markdown notes when idle.
 
 | Crate | Role |
 | --- | --- |
@@ -15,7 +15,7 @@ Cortana is a personal agent for one owner. Talk to it from a terminal or through
 | [cortana-shell](crates/cortana-shell/README.md) | Local shell commands with model-assisted or owner approval, bounded output, and process group cleanup |
 | [cortana-mcp](crates/cortana-mcp/README.md) | Tools, resources, and prompts from owner-configured MCP servers, with owner approvals |
 | [cortana-skills](crates/cortana-skills/README.md) | Owner-installed Agent Skills with review and digest-verified file reads |
-| [cortana](crates/cortana/README.md) | Terminal and Telegram application |
+| [cortana](crates/cortana/README.md) | Terminal, Telegram, and desktop backend |
 
 ## Quick start
 
@@ -59,6 +59,8 @@ allowed_users = [123456789]
 cargo run -p cortana -- telegram
 ```
 
-To connect personal services over MCP, follow the [MCP configuration](crates/cortana/README.md#mcp-configuration). Use `/mcp` in either channel to see their status. The [MCP commands](crates/cortana/README.md#mcp-commands) cover login, saved approvals, and server prompts.
+The [Electron desktop app](desktop/README.md) starts `cortana desktop` and can run alongside the Telegram bot.
 
-Use `/dream` in either channel to consolidate memory on demand. Data lives in `~/.cortana` by default. See the [app configuration](crates/cortana/README.md) and [product definition](docs/PRD.md).
+To connect personal services over MCP, follow the [MCP configuration](crates/cortana/README.md#mcp-configuration). Use `/mcp` in any channel to see their status. The [MCP commands](crates/cortana/README.md#mcp-commands) cover login, saved approvals, and server prompts.
+
+Use `/dream` in any channel to consolidate memory on demand. Data lives in `~/.cortana` by default. See the [app configuration](crates/cortana/README.md) and [product definition](docs/PRD.md).

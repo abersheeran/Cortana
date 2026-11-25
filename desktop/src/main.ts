@@ -1,0 +1,311 @@
+import { app, BrowserWindow, clipboard, globalShortcut, ipcMain, nativeTheme, Notification, screen, shell } from 'electron';
+import type { Rectangle } from 'electron';
+import { mkdirSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { Backend } from './main/backend.js';
+import { MemoryNotes } from './main/memory.js';
+import { PreferenceStore } from './main/preferences.js';
+import { backendEnvironment, DiagnosticLog, telegramPids } from './main/system.js';
+import { externalUrl, type DesktopUpdate, type RevealItem } from './shared/desktop.js';
+import type { Result } from './shared/protocol.js';
+
+const testMode = process.env.CORTANA_DESKTOP_E2E === '1';
+const userData = process.env.CORTANA_DESKTOP_USER_DATA;
+const binOverride = process.env.CORTANA_BIN;
+const configOverride = process.env.CORTANA_CONFIG ? resolve(process.env.CORTANA_CONFIG) : undefined;
+const dist = dirname(fileURLToPath(import.meta.url));
+const entry = join(dist, 'renderer/index.html');
+const entryUrl = pathToFileURL(entry).href;
+const hotkey = 'Control+Option+Space';
+const minWidth = 760;
+const minHeight = 540;
+
+let window: BrowserWindow | null = null;
+let backend: Backend;
+let preferences: PreferenceStore;
+let log: DiagnosticLog;
+let environment: Promise<NodeJS.ProcessEnv>;
+let restarting: Promise<void> | null = null;
+let pendingNavigation: string | null = null;
+let quitting = false;
+let quitReady = false;
+let saveTimer: ReturnType<typeof setTimeout> | undefined;
+const notifications = new Set<Notification>();
+
+app.setName('Cortana');
+if (testMode && (!userData || !configOverride || (!app.isPackaged && !binOverride))) {
+  throw new Error('Electron E2E requires temporary userData and config paths. Unpackaged tests also require CORTANA_BIN.');
+}
+if (testMode) {
+  const location = resolve(userData!);
+  mkdirSync(location, { recursive: true });
+  app.setPath('userData', location);
+  app.setAppLogsPath(join(location, 'logs'));
+}
+
+if (!app.requestSingleInstanceLock()) {
+  app.quit();
+} else {
+  app.on('second-instance', showWindow);
+  app.on('activate', () => {
+    if (testMode || quitting || !backend) return;
+    if (!window) createWindow();
+    showWindow();
+  });
+  app.on('window-all-closed', () => {
+    if (process.platform !== 'darwin' || testMode) app.quit();
+  });
+  app.on('before-quit', (event) => {
+    if (quitReady || !backend) return;
+    event.preventDefault();
+    if (quitting) return;
+    quitting = true;
+    rememberBounds();
+    globalShortcut.unregisterAll();
+    for (const notification of notifications) notification.close();
+    void Promise.allSettled([backend.stop(), environment]).then(() => {
+      quitReady = true;
+      app.quit();
+    });
+  });
+  process.once('SIGTERM', () => app.quit());
+  process.once('SIGINT', () => app.quit());
+  void app.whenReady().then(initialize);
+}
+
+function initialize() {
+  if (testMode && process.platform === 'darwin') app.setActivationPolicy('accessory');
+  mkdirSync(app.getPath('userData'), { recursive: true, mode: 0o700 });
+  preferences = new PreferenceStore(join(app.getPath('userData'), 'preferences.json'));
+  nativeTheme.themeSource = preferences.values.theme;
+  log = new DiagnosticLog(join(app.getPath('logs'), 'backend.log'));
+  backend = new Backend(configOverride || join(homedir(), '.cortana/config.toml'), log, publish);
+  environment = backendEnvironment(!testMode);
+  configureIpc();
+  createWindow();
+  configureShortcut();
+  void startBackend();
+}
+
+async function startBackend() {
+  const env = await environment;
+  if (quitting) return;
+  if (!configOverride && env.HOME) backend.state.configPath = join(env.HOME, '.cortana/config.toml');
+  const bin = binOverride
+    ? (binOverride.includes('/') ? resolve(binOverride) : binOverride)
+    : app.isPackaged
+      ? join(process.resourcesPath, 'bin/cortana')
+      : resolve(dist, '../../target/desktop/release/cortana');
+  const cwd = testMode && configOverride ? dirname(configOverride) : app.getPath('home');
+  backend.start(bin, configOverride, cwd, env);
+}
+
+function showWindow() {
+  if (!window || quitting || testMode) return;
+  if (window.isMinimized()) window.restore();
+  window.show();
+  window.focus();
+}
+
+function visibleBounds(bounds?: Rectangle) {
+  if (!bounds) return undefined;
+  return screen.getAllDisplays().some(({ workArea: area }) => {
+    const width = Math.min(bounds.x + bounds.width, area.x + area.width) - Math.max(bounds.x, area.x);
+    const height = Math.min(bounds.y + bounds.height, area.y + area.height) - Math.max(bounds.y, area.y);
+    return width >= 240 && height >= 160;
+  }) ? bounds : undefined;
+}
+
+function createWindow() {
+  window = new BrowserWindow({
+    width: 1120,
+    height: 760,
+    ...visibleBounds(preferences.bounds),
+    minWidth,
+    minHeight,
+    show: false,
+    paintWhenInitiallyHidden: true,
+    focusable: !testMode,
+    titleBarStyle: 'hiddenInset',
+    vibrancy: 'sidebar',
+    visualEffectState: 'followWindow',
+    backgroundColor: nativeTheme.shouldUseDarkColors ? '#202524' : '#f5f7f5',
+    webPreferences: {
+      preload: join(dist, 'preload.cjs'),
+      contextIsolation: true,
+      sandbox: true,
+      nodeIntegration: false,
+      webviewTag: false,
+      spellcheck: false,
+      focusOnNavigation: !testMode,
+      backgroundThrottling: !testMode,
+    },
+  });
+  const content = window.webContents;
+  content.session.setPermissionRequestHandler((_wc, _permission, callback) => callback(false));
+  content.setWindowOpenHandler(({ url }) => {
+    void openExternal(url).catch(() => {});
+    return { action: 'deny' };
+  });
+  content.on('will-navigate', (event) => event.preventDefault());
+  content.on('will-frame-navigate', (event) => event.preventDefault());
+  content.on('will-redirect', (event) => event.preventDefault());
+  window.on('close', (event) => {
+    if (!quitting && !testMode && process.platform === 'darwin') {
+      event.preventDefault();
+      rememberBounds();
+      window?.hide();
+    }
+  });
+  window.on('closed', () => { window = null; });
+  window.on('resize', queueBounds);
+  window.on('move', queueBounds);
+  if (!testMode) window.once('ready-to-show', showWindow);
+  void window.loadFile(entry);
+}
+
+function queueBounds() {
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(rememberBounds, 200);
+}
+
+function rememberBounds() {
+  clearTimeout(saveTimer);
+  if (window && !window.isDestroyed() && !window.isFullScreen()) {
+    try { preferences.remember(window.getNormalBounds()); } catch { /* no writable settings directory */ }
+  }
+}
+
+function configureShortcut() {
+  if (testMode) return;
+  globalShortcut.unregister(hotkey);
+  if (!preferences.values.globalShortcut) return;
+  try {
+    globalShortcut.register(hotkey, () => {
+      if (window?.isVisible() && window.isFocused()) window.hide();
+      else showWindow();
+    });
+  } catch {
+    // A system shortcut can already use this combination.
+  }
+}
+
+function send(update: DesktopUpdate) {
+  if (window && !window.isDestroyed() && !window.webContents.isDestroyed()) {
+    window.webContents.send('desktop:update', update);
+  }
+}
+
+function publish(update: DesktopUpdate) {
+  send(update);
+  if (update.type !== 'event' || testMode || !preferences.values.notifications || window?.isFocused() ||
+      quitting || !Notification.isSupported()) return;
+  const { event, sequence } = update;
+  let item: { body: string; key: string } | undefined;
+  if (event.event === 'prompt') item = { body: '有一项请求需要你确认', key: 'prompt:' + event.prompt_id };
+  if (event.event === 'message' && event.kind === 'task') {
+    item = { body: '收到后台任务结果', key: 'event:' + sequence };
+  }
+  if (event.event === 'turn_finished' && event.text && !event.cancelled) {
+    item = { body: '收到 Cortana 的回复', key: 'turn:' + event.turn };
+  }
+  if (!item) return;
+  const key = item.key;
+  const notification = new Notification({ title: 'Cortana', body: item.body });
+  notifications.add(notification);
+  notification.on('click', () => {
+    pendingNavigation = key;
+    if (!window) createWindow();
+    showWindow();
+    send({ type: 'navigate', key });
+    notifications.delete(notification);
+  });
+  notification.once('close', () => notifications.delete(notification));
+  notification.once('failed', () => notifications.delete(notification));
+  notification.show();
+}
+
+async function openExternal(value: unknown) {
+  const url = typeof value === 'string' ? externalUrl(value) : null;
+  if (!url) throw new Error('只支持 HTTP、HTTPS 和邮件链接');
+  if (!testMode) await shell.openExternal(url);
+}
+
+async function notes() {
+  const data = backend.state.status?.data_dir;
+  if (!data) throw new Error('后端尚未提供数据目录');
+  return MemoryNotes.open(data);
+}
+
+async function reveal(value: RevealItem) {
+  let path: string | undefined;
+  switch (value?.kind) {
+    case 'config': path = backend.state.configPath; break;
+    case 'data': path = backend.state.status?.data_dir; break;
+    case 'memory': {
+      const memory = await notes();
+      path = value.path ? await memory?.resolve(value.path) : memory?.root;
+      break;
+    }
+    case 'session': {
+      const result = await backend.request('claude_sessions') as Result<'claude_sessions'>;
+      path = result.sessions.find((session) => session.id === value.id)?.cwd;
+      break;
+    }
+  }
+  if (!path || !isAbsolute(path)) throw new Error('无法定位此文件或目录');
+  if (!testMode) shell.showItemInFolder(path);
+}
+
+function configureIpc() {
+  function handle<Args extends unknown[]>(channel: string, fn: (...args: Args) => unknown) {
+    ipcMain.handle('desktop:' + channel, (event, ...args) => {
+      const frame = event.senderFrame;
+      if (event.sender !== window?.webContents || !frame || frame.parent || frame.url !== entryUrl) {
+        throw new Error('无效的桌面请求来源');
+      }
+      return fn(...args as Args);
+    });
+  }
+
+  handle('snapshot', () => {
+    const navigation = pendingNavigation;
+    pendingNavigation = null;
+    return { backend: backend.state, preferences: preferences.values, navigation };
+  });
+  handle('request', (method: unknown, params: unknown) => backend.request(method, params));
+  handle('restart', () => {
+    if (!restarting && !quitting) {
+      restarting = backend.stop().then(startBackend).finally(() => { restarting = null; });
+    }
+    return restarting;
+  });
+  handle('logs', () => log.tail());
+  handle('telegram-pids', () => testMode ? [] : telegramPids());
+  handle('preferences', (patch: unknown) => {
+    const oldShortcut = preferences.values.globalShortcut;
+    const updated = preferences.update(patch);
+    nativeTheme.themeSource = updated.theme;
+    if (updated.globalShortcut !== oldShortcut) configureShortcut();
+    return updated;
+  });
+  handle('memory-list', async (query: string) => (await notes())?.list(query) ?? []);
+  handle('memory-read', async (path: string) => {
+    const memory = await notes();
+    if (!memory) throw new Error('没有找到记忆目录');
+    return memory.read(path);
+  });
+  handle('reveal', reveal);
+  handle('open-config', async () => {
+    if (testMode) return;
+    const error = await shell.openPath(backend.state.configPath);
+    if (error) throw new Error('无法打开配置文件，请检查此路径是否存在。');
+  });
+  handle('open-external', openExternal);
+  handle('copy', (text: string) => {
+    if (typeof text !== 'string') throw new Error('复制内容必须为文本');
+    clipboard.writeText(text);
+  });
+}

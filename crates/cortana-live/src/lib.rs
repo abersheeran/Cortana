@@ -16,7 +16,7 @@ use tasks::Tasks;
 
 pub use activity::Turn;
 pub use clock::UtcOffset;
-pub use tasks::origin;
+pub use tasks::{TaskSnapshot, origin};
 
 /// Settings supplied by the application.
 pub struct LiveConfig {
@@ -93,18 +93,39 @@ impl Live {
         self.0.activity.sleep(&*self.0.sleeper).await
     }
 
+    /// Whether this process is sleeping and how many task occurrences it is running.
+    pub fn activity(&self) -> (bool, usize) {
+        (self.0.activity.sleeping(), self.0.tasks.running_count())
+    }
+
     /// Run the process's task scheduler and idle sleep loop until dropped.
     ///
     /// Run one scheduler per handle and its clones. Dropping it cancels its
     /// workers. On startup, it resumes interrupted occurrences and delivers
     /// replies still waiting to be sent.
     pub async fn run(self, agent: Arc<Agent>, outbox: Arc<dyn Outbox>) {
-        tokio::join!(
-            self.run_tasks(agent, outbox),
-            self.0
-                .activity
-                .sleep_when_idle(self.0.idle, &*self.0.sleeper),
-        );
+        self.run_until(agent, outbox, std::future::pending()).await;
+    }
+
+    /// Run the scheduler until `shutdown` resolves, then cancel and join its task workers.
+    pub async fn run_until(
+        self,
+        agent: Arc<Agent>,
+        outbox: Arc<dyn Outbox>,
+        shutdown: impl Future<Output = ()>,
+    ) {
+        let mut workers = tokio::task::JoinSet::new();
+        tokio::select! {
+            biased;
+            () = shutdown => (),
+            () = async {
+                tokio::join!(
+                    self.run_tasks(agent, outbox, &mut workers),
+                    self.0.activity.sleep_when_idle(self.0.idle, &*self.0.sleeper),
+                );
+            } => (),
+        }
+        workers.shutdown().await;
     }
 }
 

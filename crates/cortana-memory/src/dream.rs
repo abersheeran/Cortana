@@ -16,7 +16,8 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::{
-    DREAM_TAPE, INDEX, INDEX_BYTES, INDEX_LINES, Memory, ROOT, SHORT_TERM, State, format_utc, notes,
+    DREAM_LOCK, DREAM_TAPE, INDEX, INDEX_BYTES, INDEX_LINES, Memory, ROOT, SHORT_TERM, State,
+    format_utc, notes,
 };
 
 const PROMPT: &str = "You are consolidating your own long-term memory between conversations. Transcripts are ground truth. Verify notes against them and correct errors. Short-term memory in SHORT-TERM.md is unverified: check each item against the transcripts, merge what holds into long-term notes, and drop what does not. Do not edit SHORT-TERM.md; after a successful pass, the short-term content shown in this input is cleared. The note writes listed in this input show which notes changed since the last consolidation. Merge scattered or duplicate notes into reference pages. Mark facts verified with transcript references (tape#id) or mark them unverified. Promote stable, important knowledge into MEMORY.md and keep it a small index of what you know and where to find it. Move details into linked pages. Delete obsolete content, repair broken links, and add index pages where useful. Quote critical terms verbatim. Never make a page more detailed than its sources. Prefer correcting and merging over adding. Keep internal record references in the notes. Finish with a brief summary of your changes for the owner in everyday language.";
@@ -48,7 +49,8 @@ impl Memory {
         model: Arc<dyn Model>,
         store: Arc<dyn TapeStore>,
     ) -> Result<DreamReport, BoxError> {
-        let _dream = self.dreams.lock().await;
+        // Always acquire the pass lock before accessing notes or checkpoints.
+        let _dream = self.lock(DREAM_LOCK).await?;
         let (state, short_term) = self
             .access(|dir| Ok((State::load(dir)?, notes::optional_text(dir, SHORT_TERM))))
             .await?;

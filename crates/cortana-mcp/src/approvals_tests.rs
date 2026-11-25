@@ -168,6 +168,25 @@ async fn edits_reread_the_file_first() {
 }
 
 #[tokio::test]
+async fn refreshing_observes_other_processes_saving_and_revoking_approvals() {
+    let dir = TempDir::new();
+    let first = open(&dir);
+    let second = open(&dir);
+    first
+        .insert("local__example".into(), "hash".into())
+        .await
+        .unwrap();
+    first.insert_site("local", "example.test").await.unwrap();
+    second.refresh();
+    assert_eq!(second.get("local__example").as_deref(), Some("hash"));
+    assert!(second.allows_site("local", "example.test"));
+    first.revoke(None).await.unwrap();
+    second.refresh();
+    assert!(second.get("local__example").is_none());
+    assert!(!second.allows_site("local", "example.test"));
+}
+
+#[tokio::test]
 async fn site_approval_edit_preserves_version_one_tools_and_is_scoped_to_the_server() {
     let dir = TempDir::new();
     write_file(

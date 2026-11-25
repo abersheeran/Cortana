@@ -1,6 +1,7 @@
 //! SQLite storage and JSONL import for Cortana's append-only tapes.
 
 mod import;
+mod queries;
 mod schema;
 
 use std::{
@@ -12,12 +13,13 @@ use std::{
 
 use async_trait::async_trait;
 use cortana_core::{BoxError, EntryKind, TapeEntry, TapeStore};
-use rusqlite::{Connection, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, Row, Transaction, TransactionBehavior, params};
 use serde::Deserialize;
 use serde_json::{Value, value::RawValue};
 use tokio::runtime::Handle;
 
 pub use import::ImportReport;
+pub use queries::{TapeSummary, TranscriptEntry, TranscriptHit, TranscriptPage};
 
 /// A SQLite store for named, append-only tapes on a local filesystem.
 ///
@@ -144,15 +146,19 @@ fn read_entries(connection: &Connection, tape: &str) -> Result<Vec<TapeEntry>, B
     let mut rows = statement.query([tape])?;
     let mut entries = Vec::new();
     while let Some(row) = rows.next()? {
-        let kind = serde_json::to_string(row.get_ref(2)?.as_str()?)?;
-        let meta = row.get_ref(3)?.as_str_or_null()?;
-        let payload = row.get_ref(4)?.as_str()?;
-        entries.push(TapeEntry {
-            id: row.get::<_, i64>(0)?.try_into()?,
-            at: row.get::<_, i64>(1)?.try_into()?,
-            kind: serde_json::from_str(&format!(r#"{{"kind":{kind},"payload":{payload}}}"#))?,
-            meta: serde_json::from_str(meta.unwrap_or("null"))?,
-        });
+        entries.push(decode_entry(row)?);
     }
     Ok(entries)
+}
+
+fn decode_entry(row: &Row<'_>) -> Result<TapeEntry, BoxError> {
+    let kind = serde_json::to_string(row.get_ref(2)?.as_str()?)?;
+    let meta = row.get_ref(3)?.as_str_or_null()?;
+    let payload = row.get_ref(4)?.as_str()?;
+    Ok(TapeEntry {
+        id: row.get::<_, i64>(0)?.try_into()?,
+        at: row.get::<_, i64>(1)?.try_into()?,
+        kind: serde_json::from_str(&format!(r#"{{"kind":{kind},"payload":{payload}}}"#))?,
+        meta: serde_json::from_str(meta.unwrap_or("null"))?,
+    })
 }

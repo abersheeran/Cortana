@@ -62,7 +62,13 @@ pub(super) struct Tasks {
     path: PathBuf,
     edits: Arc<AsyncMutex<()>>,
     changed: Arc<Notify>,
-    running: Mutex<HashMap<u64, AbortHandle>>,
+    running: Mutex<HashMap<u64, RunningTask>>,
+}
+
+struct RunningTask {
+    origin: String,
+    abort: AbortHandle,
+    active: bool,
 }
 
 impl Tasks {
@@ -85,6 +91,15 @@ impl Tasks {
     async fn read(&self) -> Result<TaskFile, BoxError> {
         let path = self.path.clone();
         Ok(task::spawn_blocking(move || TaskFile::read(&path)).await??)
+    }
+
+    pub(super) fn running_count(&self) -> usize {
+        self.running
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|task| task.active)
+            .count()
     }
 
     async fn edit<T: Send + 'static>(
@@ -175,6 +190,29 @@ enum Start {
     Now,
     At(i64),
     Delay(NonZeroU64),
+}
+
+/// A scheduled task and its status relative to the process reading it.
+#[derive(Debug, Serialize)]
+pub struct TaskSnapshot {
+    /// Task ID in the shared schedule.
+    pub id: u64,
+    /// Conversation that created the task and receives its result.
+    pub origin: String,
+    /// Instruction to run.
+    pub prompt: String,
+    /// How the task was scheduled: `now`, `at`, or `delay`.
+    pub start: &'static str,
+    /// Interval for a repeating task, in minutes.
+    pub every_minutes: Option<NonZeroU64>,
+    /// Time created, in Unix milliseconds.
+    pub created: i64,
+    /// Next scheduled time, in Unix milliseconds.
+    pub next: i64,
+    /// Whether this process is running the task.
+    pub running: bool,
+    /// Whether the supplied outbox accepts the task's origin.
+    pub cancellable: bool,
 }
 
 impl Task {
@@ -362,27 +400,10 @@ pub(super) fn tools(live: &Live) -> Vec<Arc<dyn Tool>> {
                 async move {
                     let id = serde_json::from_value::<Cancel>(args)?.id.get();
                     let abort = ctx.run.tape.name() != task_tape(id);
-                    let runtime = live.clone();
-                    live.0
-                        .tasks
-                        .edit(move |path, file| {
-                            let mut cancelled = file.remove(id);
-                            if cancelled {
-                                file.write(path)?;
-                            }
-                            if abort {
-                                let run = runtime.0.tasks.running.lock().unwrap().get(&id).cloned();
-                                if let Some(run) = run {
-                                    run.abort();
-                                    cancelled = true;
-                                }
-                            }
-                            if !cancelled {
-                                return Err(format!("Task #{id} was not found").into());
-                            }
-                            Ok(format!("Cancelled task #{id}."))
-                        })
-                        .await
+                    if !live.cancel(id, abort, None).await? {
+                        return Err(format!("Task #{id} was not found").into());
+                    }
+                    Ok(format!("Cancelled task #{id}."))
                 }
             },
         ),
@@ -437,8 +458,76 @@ impl Occurrence {
 }
 
 impl Live {
-    pub(super) async fn run_tasks(&self, agent: Arc<Agent>, outbox: Arc<dyn Outbox>) {
-        let mut workers = JoinSet::new();
+    /// List tasks for all origins, ordered by next run and then ID.
+    pub async fn tasks(&self, outbox: &dyn Outbox) -> Result<Vec<TaskSnapshot>, BoxError> {
+        let file = self.0.tasks.read().await?;
+        let running = self.0.tasks.running.lock().unwrap();
+        let mut tasks = file
+            .tasks
+            .into_iter()
+            .map(|task| TaskSnapshot {
+                id: task.id,
+                cancellable: outbox.accepts(&task.origin),
+                origin: task.origin,
+                prompt: task.prompt,
+                start: match task.start {
+                    Start::Now => "now",
+                    Start::At(_) => "at",
+                    Start::Delay(_) => "delay",
+                },
+                every_minutes: task.every_minutes,
+                created: task.created,
+                next: task.next,
+                running: running.get(&task.id).is_some_and(|task| task.active),
+            })
+            .collect::<Vec<_>>();
+        tasks.sort_by_key(|task| (task.next, task.id));
+        Ok(tasks)
+    }
+
+    /// Cancel a task accepted by the outbox, stopping any local run of it.
+    ///
+    /// Returns false if the task is missing and an error if its origin is not accepted.
+    pub async fn cancel_task(&self, id: u64, outbox: Arc<dyn Outbox>) -> Result<bool, BoxError> {
+        self.cancel(id, true, Some(outbox)).await
+    }
+
+    async fn cancel(
+        &self,
+        id: u64,
+        abort: bool,
+        outbox: Option<Arc<dyn Outbox>>,
+    ) -> Result<bool, BoxError> {
+        let live = self.clone();
+        self.0.tasks.edit(move |path, file| {
+            let running = live.0.tasks.running.lock().unwrap();
+            let run = running.get(&id);
+            let origin = file.tasks.iter().find(|task| task.id == id)
+                .map(|task| task.origin.as_str())
+                .or(run.map(|task| task.origin.as_str()));
+            if let (Some(outbox), Some(origin)) = (&outbox, origin)
+                && !outbox.accepts(origin)
+            {
+                return Err(format!("Task #{id} belongs to another conversation. Ask Cortana there to cancel it.").into());
+            }
+            let mut cancelled = file.remove(id);
+            if cancelled {
+                file.write(path)?;
+            }
+            if abort && let Some(run) = run {
+                run.abort.abort();
+                cancelled = true;
+            }
+            Ok(cancelled)
+        }).await
+    }
+
+    pub(super) async fn run_tasks(
+        &self,
+        agent: Arc<Agent>,
+        outbox: Arc<dyn Outbox>,
+        workers: &mut JoinSet<()>,
+    ) {
         let mut startup = true;
         loop {
             let mut wait = RECHECK;
@@ -466,13 +555,24 @@ impl Live {
                             id,
                         };
                         let (agent, outbox) = (agent.clone(), outbox.clone());
-                        entry.insert(workers.spawn(async move {
+                        let origin = task.origin.clone();
+                        let abort = workers.spawn(async move {
                             let flight = flight;
                             if let Err(error) = flight.live.run_task(task, &agent, &outbox).await {
+                                if let Some(task) =
+                                    flight.live.0.tasks.running.lock().unwrap().get_mut(&id)
+                                {
+                                    task.active = false;
+                                }
                                 tracing::error!(id, %error, "Could not process scheduled task");
                                 time::sleep(RECHECK).await;
                             }
-                        }));
+                        });
+                        entry.insert(RunningTask {
+                            origin,
+                            abort,
+                            active: false,
+                        });
                     }
                     startup = false;
                 }
@@ -546,6 +646,9 @@ impl Live {
             return Ok(());
         };
 
+        if let Some(run) = self.0.tasks.running.lock().unwrap().get_mut(&id) {
+            run.active = true;
+        }
         let text = match occurrence {
             Occurrence::Undelivered(text) => text,
             occurrence => {
@@ -575,7 +678,7 @@ impl Live {
                 ..Default::default()
             });
             origin
-                .append(EntryKind::Message(message), Value::Null)
+                .append(EntryKind::Message(message), json!({"source":"task"}))
                 .await?;
             if let Err(error) = outbox.send(&task.origin, &content).await {
                 tracing::warn!(id, %error, "Scheduled task delivery failed");

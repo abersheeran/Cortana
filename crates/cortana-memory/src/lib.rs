@@ -8,16 +8,21 @@ mod transcript;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Write as _,
+    fs::{File, TryLockError},
     io::{self, Read},
     path::Path,
     sync::Arc,
+    time::Duration,
 };
 
 use async_trait::async_trait;
-use cap_std::{ambient_authority, fs::Dir};
+use cap_fs_ext::{FollowSymlinks, MetadataExt, OpenOptionsFollowExt, OpenOptionsSyncExt};
+use cap_std::{
+    ambient_authority,
+    fs::{Dir, OpenOptions},
+};
 use cortana_core::{BoxError, Hook, LlmRequest, RunContext};
 use serde::{Deserialize, Serialize};
-use tokio::sync::Mutex;
 
 pub use dream::DreamReport;
 
@@ -30,6 +35,8 @@ const SHORT_TERM_LINES: usize = 100;
 const SHORT_TERM_BYTES: usize = 10_000;
 const DREAM_TAPE: &str = "cortana:dream";
 const STATE_FILE: &str = ".state.json";
+const ACCESS_LOCK: &str = ".access.lock";
+const DREAM_LOCK: &str = ".dream.lock";
 const GUIDANCE: &str = "Memory carries useful knowledge across conversations. A memory is a prediction that something will matter later. You decide what to save, how to organize it, and when to read or update it. Quote critical terms verbatim.
 
 Transcripts are the raw record of conversations and work in every chat, including earlier topics that left your context and task runs. They are the ground truth for memory. Use `transcript_search` (omit the query for the latest activity) and `transcript_read`.
@@ -41,8 +48,7 @@ Your context holds only the current topic. When the owner refers to something ou
 /// A cheap-to-clone handle to one memory directory and its transcript registry.
 #[derive(Clone)]
 pub struct Memory {
-    dir: Arc<Mutex<Dir>>,
-    dreams: Arc<Mutex<()>>,
+    dir: Arc<Dir>,
 }
 
 impl Memory {
@@ -50,10 +56,7 @@ impl Memory {
     pub fn open(dir: impl AsRef<Path>) -> io::Result<Self> {
         std::fs::create_dir_all(dir.as_ref())?;
         let dir = Dir::open_ambient_dir(dir, ambient_authority())?;
-        Ok(Self {
-            dir: Arc::new(Mutex::new(dir)),
-            dreams: Arc::default(),
-        })
+        Ok(Self { dir: Arc::new(dir) })
     }
 
     /// Register conversation tapes and inject the memory index and short-term preview each step.
@@ -65,9 +68,41 @@ impl Memory {
         &self,
         operation: impl FnOnce(&Dir) -> io::Result<T> + Send + 'static,
     ) -> io::Result<T> {
-        let dir = self.dir.clone().lock_owned().await;
+        let lock = self.lock(ACCESS_LOCK).await?;
+        let dir = self.dir.clone();
         // Keep the lock through completion even if the caller cancels the future.
-        tokio::task::spawn_blocking(move || operation(&dir)).await?
+        tokio::task::spawn_blocking(move || {
+            let _lock = lock;
+            operation(&dir)
+        })
+        .await?
+    }
+
+    async fn lock(&self, name: &str) -> io::Result<File> {
+        let file = self.dir.open_with(
+            name,
+            OpenOptions::new()
+                .write(true)
+                .create(true)
+                .follow(FollowSymlinks::No)
+                .nonblock(true),
+        )?;
+        let info = file.metadata()?;
+        if !info.is_file() || info.nlink() != 1 {
+            return Err(io::Error::other(
+                "memory lock must be a regular file without hard links",
+            ));
+        }
+        let file = file.into_std();
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(file),
+                Err(TryLockError::WouldBlock) => {
+                    tokio::time::sleep(Duration::from_millis(25)).await
+                }
+                Err(TryLockError::Error(error)) => return Err(error),
+            }
+        }
     }
 }
 

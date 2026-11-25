@@ -45,6 +45,26 @@ pub struct SessionInfo {
     pub cwd: PathBuf,
 }
 
+/// A saved Claude Code session and its latest activity.
+#[derive(Debug, serde::Serialize)]
+pub struct SessionSnapshot {
+    /// Session identifier, title, and working directory.
+    #[serde(flatten)]
+    pub info: SessionInfo,
+    /// Time last used, in Unix milliseconds.
+    pub last_used: u64,
+    /// Number of recorded turns.
+    pub turns: u64,
+    /// Latest context size if usage was reported.
+    pub context_tokens: Option<u64>,
+    /// Short preview of the last request.
+    pub last_request: Option<String>,
+    /// Short preview of the last reply.
+    pub last_reply: Option<String>,
+    /// Whether this process is currently driving the session.
+    pub running: bool,
+}
+
 /// A Claude Code tool call awaiting permission.
 #[derive(Clone, Debug)]
 pub struct Permission {
@@ -140,6 +160,26 @@ impl ClaudeCode {
             sessions: Registry::open(config.sessions_path)?,
             approver,
         })))
+    }
+
+    /// List saved sessions in most recently used order.
+    pub async fn sessions(&self) -> Result<Vec<SessionSnapshot>, BoxError> {
+        Ok(self
+            .0
+            .sessions
+            .listed()
+            .await?
+            .into_iter()
+            .map(|(session, running)| SessionSnapshot {
+                info: session.info,
+                last_used: session.last_used,
+                turns: session.turns,
+                context_tokens: (session.context_tokens > 0).then_some(session.context_tokens),
+                last_request: Some(session.last_prompt).filter(|text| !text.is_empty()),
+                last_reply: Some(session.last_result).filter(|text| !text.is_empty()),
+                running,
+            })
+            .collect())
     }
 
     /// Return the tools that list and drive Claude Code sessions.

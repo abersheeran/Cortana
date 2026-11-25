@@ -1,0 +1,175 @@
+import { useEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from 'react';
+import { externalUrl } from '../shared/desktop.js';
+import { api } from './api';
+import { errorText } from './format';
+import { renderMarkdown, sanitizePrompt } from './sanitize';
+
+const iconPaths = {
+  chat: <path d="M20 11.5a7.6 7.6 0 0 1-8 7.4 9 9 0 0 1-2.7-.4L5 20l1.1-3.7A7 7 0 0 1 4 11.5a7.6 7.6 0 0 1 8-7.4 7.6 7.6 0 0 1 8 7.4Z"/>,
+  tasks: <><circle cx="12" cy="12" r="8"/><path d="M12 7.5v5h3.5"/></>,
+  code: <><path d="M7.5 7 3 12l4.5 5M16.5 7l4.5 5-4.5 5M14 5.5l-4 13"/></>,
+  memory: <><path d="M12 6.5c-2.7-1.8-5.7-2-8.3-.8v12c2.7-1.2 5.6-1 8.3.8 2.7-1.8 5.6-2 8.3-.8v-12c-2.6-1.2-5.6-1-8.3.8Zm0 0v12"/></>,
+  records: <><rect x="5" y="4.5" width="14" height="15" rx="2"/><path d="M9 9h6m-6 3.5h6M9 16h4"/></>,
+  mcp: <><path d="m9 8 3-3a3.5 3.5 0 0 1 5 5l-3 3m1 3-3 3a3.5 3.5 0 0 1-5-5l3-3m-1.5 4.5 7-7"/></>,
+  settings: <><path d="M4 7h16M4 17h16"/><circle cx="9" cy="7" r="2.2"/><circle cx="15" cy="17" r="2.2"/></>,
+  sidebar: <><rect x="3.5" y="5" width="17" height="14" rx="2"/><path d="M9 5v14"/></>,
+  send: <path d="M12 19V5m-5 5 5-5 5 5"/>,
+  stop: <rect x="7" y="7" width="10" height="10" rx="2"/>,
+  slash: <path d="m8 19 8-14"/>,
+  copy: <><rect x="8.5" y="8.5" width="11" height="11" rx="2"/><path d="M15.5 5.5c0-.8-.5-1.5-1.5-1.5H6a2 2 0 0 0-2 2v8c0 1 .7 1.5 1.5 1.5"/></>,
+  folder: <path d="M3.5 8v9.5a2 2 0 0 0 2 2h13a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2H12l-2-2H5.5a2 2 0 0 0-2 2Z"/>,
+  file: <path d="M7 3.5h6l4 4v11A2 2 0 0 1 15 20.5H7a2 2 0 0 1-2-2v-13a2 2 0 0 1 2-2Zm6 0v4h4M8.5 12h5m-5 3.5h5"/>,
+  search: <><circle cx="10.5" cy="10.5" r="5.5"/><path d="m15 15 4.5 4.5"/></>,
+  refresh: <><path d="M19.5 12a7.5 7.5 0 1 1-2-5.1L19.5 9m0-4v4h-4"/></>,
+  arrow: <path d="M6 12h12m-5-5 5 5-5 5"/>,
+  shield: <path d="M12 3.8 19 7v5c0 4.1-2.8 6.7-7 8.4-4.2-1.7-7-4.3-7-8.4V7l7-3.2Zm-2.7 8.4 1.7 1.7 3.7-3.8"/>,
+  check: <path d="m6 12 4 4 8-8"/>,
+  down: <path d="m6 9 6 6 6-6"/>,
+} as const;
+
+export type IconName = keyof typeof iconPaths;
+
+export function Icon({ name }: { name: IconName }) {
+  return <svg className="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+    strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">{iconPaths[name]}</svg>;
+}
+
+export function PresenceMark({ state = 'idle', small = false }: { state?: string; small?: boolean }) {
+  return <span className={`presence-mark ${small ? 'small' : ''}`} data-state={state} aria-hidden="true"><i /></span>;
+}
+
+export function Badge({ children, tone = '' }: { children: ReactNode; tone?: 'accent' | 'warning' | 'danger' | '' }) {
+  return <span className={`badge ${tone}`}>{children}</span>;
+}
+
+export function Empty({ children }: { children: ReactNode }) {
+  return <p className="empty-state">{children}</p>;
+}
+
+export function ErrorLine({ children }: { children: ReactNode }) {
+  return children ? <p className="error-line" role="alert">{children}</p> : null;
+}
+
+export function Fields({ rows }: { rows: readonly (readonly [string, ReactNode])[] }) {
+  return <dl className="fields">{rows.map(([label, value]) =>
+    <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>;
+}
+
+export type Notify = (message: string, error?: boolean) => void;
+
+export function CopyButton({ text, label = '复制', iconOnly = false }: { text: string; label?: string; iconOnly?: boolean }) {
+  const [copied, setCopied] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const timer = useRef<number>(0);
+  useEffect(() => () => window.clearTimeout(timer.current), []);
+  const copy = async () => {
+    window.clearTimeout(timer.current);
+    try {
+      await api.copy(text);
+      setFailed(false);
+      setCopied(true);
+    } catch {
+      setFailed(true);
+    }
+    timer.current = window.setTimeout(() => { setCopied(false); setFailed(false); }, 1700);
+  };
+  const status = failed ? '复制失败' : copied ? '已复制' : label;
+  return <button className={`button quiet ${iconOnly ? 'icon-button' : ''}`} title={status} aria-label={status}
+    onClick={() => void copy()}><Icon name={copied ? 'check' : 'copy'} />{!iconOnly && status}</button>;
+}
+
+function openLink(event: MouseEvent<HTMLDivElement>, onRelative?: (url: string) => void) {
+  const link = (event.target as Element).closest('a[href]');
+  if (!link) return false;
+  event.preventDefault();
+  const href = link.getAttribute('href')!;
+  const external = externalUrl(href);
+  if (external) void api.openExternal(external).catch(() => {});
+  else onRelative?.(href);
+  return true;
+}
+
+export function PromptHtml({ html }: { html: string }) {
+  const safe = useMemo(() => sanitizePrompt(html), [html]);
+  return <div className="prompt-html prose" onClick={openLinkClick} onAuxClick={openLinkClick}
+    dangerouslySetInnerHTML={{ __html: safe }} />;
+}
+
+function openLinkClick(event: MouseEvent<HTMLDivElement>) {
+  openLink(event);
+}
+
+export function Markdown({ text, onRelative, fragment }: {
+  text: string; onRelative?: (href: string) => void; fragment?: string;
+}) {
+  const safe = useMemo(() => renderMarkdown(text, !!onRelative), [text, onRelative]);
+  const node = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!fragment) return;
+    [...(node.current?.querySelectorAll<HTMLElement>('[data-heading]') ?? [])]
+      .find((heading) => heading.dataset.heading === fragment)?.scrollIntoView({ block: 'start' });
+  }, [fragment, safe]);
+  const click = (event: MouseEvent<HTMLDivElement>) => {
+    if (!openLink(event, onRelative)) {
+      const button = (event.target as Element).closest<HTMLButtonElement>('[data-copy-code]');
+      if (!button || event.button !== 0) return;
+      const value = button.parentElement?.querySelector('code')?.textContent ?? '';
+      void api.copy(value).then(() => { button.textContent = '已复制'; })
+        .catch(() => { button.textContent = '复制失败'; });
+    }
+  };
+  return <div className="prose markdown" ref={node} onClick={click} onAuxClick={click}
+    dangerouslySetInnerHTML={{ __html: safe }} />;
+}
+
+export function Confirm({ title, children, action, onCancel, onConfirm }: {
+  title: string; children: ReactNode; action: string; onCancel: () => void; onConfirm: () => void;
+}) {
+  const ref = useRef<HTMLDialogElement>(null);
+  useEffect(() => { ref.current?.showModal(); }, []);
+  return <dialog className="confirm" ref={ref} aria-labelledby="confirmation-title" onCancel={(event) => {
+    event.preventDefault();
+    onCancel();
+  }}>
+    <h2 id="confirmation-title">{title}</h2>
+    <p>{children}</p>
+    <div className="actions end">
+      <button className="button" autoFocus onClick={onCancel}>返回</button>
+      <button className="button danger" onClick={onConfirm}>{action}</button>
+    </div>
+  </dialog>;
+}
+
+export function useResource<T>(load: () => Promise<T>, interval?: number, auto = true) {
+  const [data, setData] = useState<T | null>(null);
+  const [error, setError] = useState('');
+  const [loading, setLoading] = useState(auto);
+  const sequence = useRef(0);
+
+  const refresh = useMemo(() => async () => {
+    const request = ++sequence.current;
+    setLoading(true);
+    try {
+      const value = await load();
+      if (sequence.current === request) {
+        setData(value);
+        setError('');
+      }
+    } catch (error) {
+      if (sequence.current === request) setError(errorText(error));
+    } finally {
+      if (sequence.current === request) setLoading(false);
+    }
+  }, [load]);
+
+  useEffect(() => {
+    setData(null);
+    setError('');
+    setLoading(auto);
+    if (auto) void refresh();
+    const id = auto && interval ? window.setInterval(() => void refresh(), interval) : 0;
+    return () => { sequence.current++; window.clearInterval(id); };
+  }, [refresh, interval, auto]);
+
+  return { data, error, loading, refresh };
+}

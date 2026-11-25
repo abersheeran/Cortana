@@ -3,22 +3,28 @@ pub(super) mod format;
 use std::fmt::Write;
 
 use async_trait::async_trait;
-use cortana_channel_telegram::{Asking, Button, Client, Prompt, Reply, escape_html};
+use cortana_channel_telegram::{Button, Client, Prompt, Reply};
 use cortana_claude_code::{Approval, Approver, Permission, Question, SessionInfo};
 use cortana_core::{BoxError, RunContext};
 use cortana_live::origin;
 
 use self::format::Format;
-use crate::{CLI_TAPE, terminal::Terminal};
+use crate::{
+    CLI_TAPE,
+    desktop::{DESKTOP_TAPE, Desktop},
+    prompt_surface::{HtmlAsking, HtmlSurface},
+    terminal::Terminal,
+};
 
 #[derive(Clone)]
 pub(super) enum OwnerPrompts {
     Telegram(Client),
+    Desktop(Desktop),
     Terminal(Terminal),
 }
 
 pub(super) enum Destination<'a> {
-    Telegram(&'a Client, i64),
+    Html(HtmlSurface<'a>),
     Terminal(&'a Terminal),
 }
 
@@ -35,7 +41,13 @@ impl OwnerPrompts {
     /// Where to reach the owner of the conversation on `tape`.
     pub(super) fn reach(&self, tape: &str) -> Option<Destination<'_>> {
         match self {
-            Self::Telegram(client) => Some(Destination::Telegram(client, telegram_chat_id(tape)?)),
+            Self::Telegram(client) => Some(Destination::Html(HtmlSurface::Telegram(
+                client,
+                telegram_chat_id(tape)?,
+            ))),
+            Self::Desktop(desktop) if tape == DESKTOP_TAPE => {
+                Some(Destination::Html(HtmlSurface::Desktop(desktop)))
+            }
             Self::Terminal(terminal) if tape == CLI_TAPE => Some(Destination::Terminal(terminal)),
             _ => None,
         }
@@ -56,11 +68,10 @@ impl Approver for OwnerPrompts {
             ApprovalOptions::Once
         };
         let decision = match self.destination(run) {
-            Some(Destination::Telegram(client, chat_id)) => {
+            Some(Destination::Html(surface)) => {
                 let body = format::permission(Format::Html, session, request);
-                telegram_approval(
-                    client,
-                    chat_id,
+                html_approval(
+                    surface,
                     &body,
                     "回复这条消息：拒绝，并告诉 Claude Code 应该怎么做。",
                     options,
@@ -96,9 +107,7 @@ impl Approver for OwnerPrompts {
         question: &Question,
     ) -> Option<String> {
         let answer = match self.destination(run) {
-            Some(Destination::Telegram(client, chat_id)) => {
-                telegram_question(client, chat_id, session, question).await
-            }
+            Some(Destination::Html(surface)) => html_question(surface, session, question).await,
             Some(Destination::Terminal(terminal)) => {
                 let mut body = format::question(Format::Plain, session, question);
                 let _ = write!(body, "\n{}. 跳过", question.options.len() + 1);
@@ -214,22 +223,21 @@ impl ApprovalChoice<'_> {
     }
 }
 
-/// Asks for a decision on Telegram with the approval buttons until the owner answers.
+/// Asks for a decision on an HTML surface until the owner answers.
 ///
 /// `body` is Telegram HTML and `hint` plain text shown under it. A text reply denies with
 /// that text as the reason.
-pub(super) async fn telegram_approval<'a>(
-    client: &Client,
-    chat_id: i64,
+pub(super) async fn html_approval<'a>(
+    surface: HtmlSurface<'_>,
     body: &str,
     hint: &str,
     options: ApprovalOptions<'a>,
 ) -> Result<ApprovalChoice<'a>, BoxError> {
     let prompt = Prompt {
-        html: format!("{body}\n\n<i>{}</i>", escape_html(hint)),
+        html: body.into(),
         buttons: options.buttons(),
     };
-    let mut asking = client.ask(chat_id, &prompt).await?;
+    let mut asking = surface.ask(&prompt, hint).await?;
     let approval = loop {
         if let Some(approval) = options.reply(asking.reply().await) {
             break approval;
@@ -279,9 +287,8 @@ fn question_buttons(question: &Question, selected: &[bool]) -> Vec<Vec<Button>> 
     rows
 }
 
-async fn telegram_question(
-    client: &Client,
-    chat_id: i64,
+async fn html_question(
+    surface: HtmlSurface<'_>,
     session: &SessionInfo,
     question: &Question,
 ) -> Result<Option<String>, BoxError> {
@@ -293,10 +300,10 @@ async fn telegram_question(
     };
     let mut selected = vec![false; question.options.len()];
     let mut prompt = Prompt {
-        html: format!("{body}\n\n<i>{hint}</i>"),
+        html: body.clone(),
         buttons: question_buttons(question, &selected),
     };
-    let mut asking = client.ask(chat_id, &prompt).await?;
+    let mut asking = surface.ask(&prompt, hint).await?;
     let answer = loop {
         match asking.reply().await {
             Reply::Text(text) => break Some(text),
@@ -318,7 +325,7 @@ async fn telegram_question(
                 }
                 selected[index] = !selected[index];
                 prompt.buttons = question_buttons(question, &selected);
-                asking.edit(&prompt).await?;
+                asking.edit(&prompt, hint).await?;
             }
         }
     };
@@ -330,7 +337,7 @@ async fn telegram_question(
 }
 
 /// Replaces the prompt with `original` and the bold `outcome`, removing its buttons.
-pub(super) async fn close(asking: Asking, original: &str, outcome: &str) {
+pub(super) async fn close(asking: HtmlAsking, original: &str, outcome: &str) {
     let final_html = format!(
         "{original}\n\n<b>{}</b>",
         Format::Html.excerpt(outcome, 450)

@@ -6,7 +6,7 @@ use rmcp::model::{Prompt, PromptMessage, Role};
 use crate::{catalog::ServerEntry, render};
 
 /// One prompt a server offers, as cached when the server last connected.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct PromptInfo {
     /// Server that offers it.
     pub server: String,
@@ -21,7 +21,7 @@ pub struct PromptInfo {
 }
 
 /// One argument of a [`PromptInfo`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct PromptArg {
     /// Argument name, as sent to the server.
     pub name: String,

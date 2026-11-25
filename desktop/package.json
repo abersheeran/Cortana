@@ -1,0 +1,70 @@
+{
+  "name": "cortana-desktop",
+  "version": "0.1.0",
+  "private": true,
+  "productName": "Cortana",
+  "description": "Cortana 的 macOS 桌面应用",
+  "author": "Cortana contributors",
+  "type": "module",
+  "main": "dist/main.js",
+  "scripts": {
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.main.json --noEmit",
+    "test": "vitest run",
+    "build": "tsc -p tsconfig.main.json && vite build",
+    "e2e": "npm run build && playwright test desktop.spec.ts",
+    "test:real": "tsc -p tsconfig.main.json && node --test e2e/real-backend.node.mjs",
+    "e2e:real": "npm run build && playwright test real-backend.spec.ts --grep-invert @package",
+    "e2e:package": "playwright test real-backend.spec.ts --grep @package",
+    "start": "node scripts/launch.mjs",
+    "package": "node scripts/package.mjs"
+  },
+  "build": {
+    "appId": "dev.abersheeran.cortana",
+    "productName": "Cortana",
+    "electronDist": "node_modules/electron/dist",
+    "directories": {
+      "output": "release",
+      "buildResources": "build"
+    },
+    "files": [
+      "dist/**/*",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "${env.CORTANA_PACKAGE_BIN}",
+        "to": "bin/cortana"
+      }
+    ],
+    "mac": {
+      "target": [
+        "dir"
+      ],
+      "identity": "-",
+      "hardenedRuntime": false,
+      "notarize": false,
+      "signIgnore": ["/Contents/Resources/bin/cortana$"],
+      "category": "public.app-category.productivity",
+      "icon": "build/icon.icns"
+    }
+  },
+  "dependencies": {
+    "dompurify": "3.5.0",
+    "marked": "18.3.0",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.65.1",
+    "@types/node": "24.19.4",
+    "@types/react": "19.3.3",
+    "@types/react-dom": "19.3.0",
+    "@vitejs/plugin-react": "6.3.0",
+    "electron": "45.5.0",
+    "electron-builder": "26.18.0",
+    "jsdom": "31.0.1",
+    "typescript": "6.0.3",
+    "vite": "8.3.8",
+    "vitest": "5.1.2"
+  }
+}

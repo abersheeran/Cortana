@@ -8,7 +8,7 @@ use cortana_shell::{Approval, ApprovalRequest, Approver, Escalation};
 use crate::claude_prompts::{
     ApprovalChoice, ApprovalOptions, Destination, OwnerPrompts,
     format::{Body, Format},
-    telegram_approval, terminal_approval, unavailable,
+    html_approval, terminal_approval, unavailable,
 };
 
 const TELEGRAM_HINT: &str = "回复这条消息：拒绝，并告诉 Cortana 应该怎么做。";
@@ -21,7 +21,7 @@ impl Approver for OwnerPrompts {
             return Approval::Deny(Some(unavailable(run)));
         };
         let format = match destination {
-            Destination::Telegram(..) => Format::Html,
+            Destination::Html(_) => Format::Html,
             Destination::Terminal(_) => Format::Plain,
         };
         let body = match card(format, run, request) {
@@ -30,8 +30,8 @@ impl Approver for OwnerPrompts {
         };
         let options = ApprovalOptions::Once;
         let decision = match destination {
-            Destination::Telegram(client, chat_id) => {
-                telegram_approval(client, chat_id, &body, TELEGRAM_HINT, options).await
+            Destination::Html(surface) => {
+                html_approval(surface, &body, TELEGRAM_HINT, options).await
             }
             Destination::Terminal(terminal) => {
                 terminal_approval(terminal, body, TERMINAL_HINT, options).await

@@ -602,6 +602,7 @@ pub(crate) async fn read(
             truncated: size.is_some_and(|size| will_truncate(mime, size, inner.max_result_chars)),
         }),
     };
+    inner.approvals.refresh();
     let recorded = inner.approvals.get(&key);
     let decision =
         policy::decide_resource(config, uri, listed.is_some(), recorded.as_deref(), &hash);

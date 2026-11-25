@@ -1,9 +1,11 @@
 mod app;
 mod claude_prompts;
 mod config;
+mod desktop;
 mod expand;
 mod mcp_prompts;
 mod prompt_args;
+mod prompt_surface;
 mod shell_prompts;
 mod skill_commands;
 mod terminal;
@@ -56,6 +58,21 @@ async fn run() -> Result<(), BoxError> {
         println!("{text}");
         return Ok(());
     }
+    let mut desktop_output = (command == Command::Desktop).then(desktop::Stdout::open);
+    let result = run_command(command, config_path, desktop_output.as_mut()).await;
+    if let (Some(output), Err(error)) = (desktop_output.as_mut(), &result)
+        && !output.ready
+    {
+        output.fatal(&error.to_string()).await;
+    }
+    result
+}
+
+async fn run_command(
+    command: Command,
+    config_path: Option<PathBuf>,
+    desktop_output: Option<&mut desktop::Stdout>,
+) -> Result<(), BoxError> {
     let config_path = match config_path {
         Some(path) => path,
         None => {
@@ -85,9 +102,30 @@ async fn run() -> Result<(), BoxError> {
         mcp.shutdown().await;
         return result;
     }
-    let model: Arc<dyn Model> = Arc::new(OpenAiModel::new(config.openai)?);
-    let store = Arc::new(transcripts::open(&config.data_dir).await?);
-    let memory = Memory::open(config.data_dir.join("memory"))?;
+    let _desktop_lock = (command == Command::Desktop)
+        .then(|| desktop::lock(&config.data_dir))
+        .transpose()?;
+    let mut desktop_input = (command == Command::Desktop)
+        .then(desktop::Stdin::open)
+        .transpose()?;
+    let desktop_status = desktop_input
+        .as_ref()
+        .map(|_| desktop::status(&config_path, &config))
+        .transpose()?;
+    let resources = async {
+        let model: Arc<dyn Model> = Arc::new(OpenAiModel::new(config.openai)?);
+        let store = Arc::new(transcripts::open(&config.data_dir).await?);
+        let memory = Memory::open(config.data_dir.join("memory"))?;
+        Ok((model, store, memory))
+    };
+    let (model, store, memory) = if let Some(input) = &mut desktop_input {
+        let Some(resources) = input.during_startup(resources).await? else {
+            return Ok(());
+        };
+        resources
+    } else {
+        resources.await?
+    };
     let shutdown = async {
         if let Err(error) = signal::ctrl_c().await {
             tracing::error!(%error, "Failed to listen for Ctrl-C");
@@ -101,14 +139,21 @@ async fn run() -> Result<(), BoxError> {
     }
 
     let judge = build_judge(config.judge, &model)?;
-    let owner = match command {
-        Command::Chat => OwnerPrompts::Terminal(Terminal::default()),
-        Command::Telegram => OwnerPrompts::Telegram(TelegramClient::new(
-            config
-                .telegram
-                .as_ref()
-                .expect("Telegram config was loaded"),
-        )?),
+    let (owner, frames) = match command {
+        Command::Chat => (OwnerPrompts::Terminal(Terminal::default()), None),
+        Command::Telegram => (
+            OwnerPrompts::Telegram(TelegramClient::new(
+                config
+                    .telegram
+                    .as_ref()
+                    .expect("Telegram config was loaded"),
+            )?),
+            None,
+        ),
+        Command::Desktop => {
+            let (desktop, frames) = desktop::Desktop::channel();
+            (OwnerPrompts::Desktop(desktop), Some(frames))
+        }
         Command::Dream | Command::Help(_) | Command::McpLogin(_) => unreachable!(),
     };
     let claude_code = config
@@ -124,10 +169,6 @@ async fn run() -> Result<(), BoxError> {
         .mcp
         .map(|settings| Mcp::open(settings, Arc::new(owner.clone())))
         .transpose()?;
-    // `always_load` tools are registered once, from the catalog, when the app is built.
-    if let Some(mcp) = &mcp {
-        mcp.preload().await;
-    }
     let skills = Skills::open(
         SkillsConfig {
             dir: config.data_dir.join("skills"),
@@ -139,26 +180,78 @@ async fn run() -> Result<(), BoxError> {
     let home = env::var_os("HOME")
         .filter(|home| !home.is_empty())
         .map(PathBuf::from);
-    let app = Arc::new(App::new(
-        model,
-        judge,
-        store,
-        memory,
-        AppSettings {
-            context_tokens: config.context_tokens,
-            persona: config.persona,
-            live: config.live,
-            claude_code,
-            shell,
-            mcp: mcp.clone(),
-            skills,
-            home,
-            ask: Some(Arc::new(owner.clone())),
-        },
-    )?);
+    let result = async {
+        let assemble = async {
+            // `always_load` tools are registered once from the catalog during assembly.
+            if let Some(mcp) = &mcp {
+                mcp.preload().await;
+            }
+            Ok(Arc::new(App::new(
+                model,
+                judge,
+                store.clone(),
+                memory,
+                AppSettings {
+                    context_tokens: config.context_tokens,
+                    persona: config.persona,
+                    live: config.live,
+                    claude_code: claude_code.clone(),
+                    shell,
+                    mcp: mcp.clone(),
+                    skills,
+                    home,
+                    ask: Some(Arc::new(owner.clone())),
+                },
+            )?))
+        };
+        if let Some(mut input) = desktop_input {
+            let Some(app) = input.during_startup(assemble).await? else {
+                return Ok(());
+            };
+            let OwnerPrompts::Desktop(desktop) = owner else {
+                unreachable!()
+            };
+            let (input, stop) = input.into_parts();
+            let output = desktop_output.expect("desktop has stdout");
+            output.ready = true;
+            let server = desktop::Server {
+                desktop,
+                app,
+                store,
+                status: desktop_status.expect("desktop has status"),
+                claude_code,
+                mcp: mcp.clone(),
+                mcp_configured: config.mcp_configured,
+            };
+            Arc::new(server)
+                .serve(
+                    input,
+                    &mut output.writer,
+                    frames.expect("desktop has frames"),
+                    stop,
+                )
+                .await
+        } else {
+            run_chat_or_telegram(assemble.await?, owner, shutdown).await
+        }
+    }
+    .await;
+    // Tasks have stopped, so nothing reconnects while the servers close.
+    if let Some(mcp) = &mcp {
+        mcp.shutdown().await;
+    }
+    result
+}
+
+async fn run_chat_or_telegram(
+    app: Arc<App>,
+    owner: OwnerPrompts,
+    shutdown: impl Future<Output = ()>,
+) -> Result<(), BoxError> {
     let outbox: Arc<dyn Outbox> = match &owner {
         OwnerPrompts::Terminal(_) => Arc::new(ChatOutbox),
         OwnerPrompts::Telegram(client) => Arc::new(TelegramOutbox(client.clone())),
+        OwnerPrompts::Desktop(_) => unreachable!(),
     };
     let scheduler = tokio::spawn(app.live.clone().run(app.agent.clone(), outbox));
     let shutdown = async {
@@ -173,13 +266,10 @@ async fn run() -> Result<(), BoxError> {
         OwnerPrompts::Telegram(client) => {
             cortana_channel_telegram::run(client, app, shutdown).await
         }
+        OwnerPrompts::Desktop(_) => unreachable!(),
     };
     scheduler.abort();
     let _ = scheduler.await;
-    // Tasks have stopped, so nothing reconnects while the servers close.
-    if let Some(mcp) = &mcp {
-        mcp.shutdown().await;
-    }
     result
 }
 

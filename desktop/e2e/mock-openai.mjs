@@ -1,0 +1,129 @@
+import { once } from 'node:events';
+import { createServer } from 'node:http';
+
+export const modelName = 'cortana-e2e-model';
+export const turns = {
+  plain: '记住银杏这个词',
+  keyword: '银杏',
+  firstDelta: '记下了：',
+  lastDelta: '银杏。',
+  reasoning: '先记下这个关键词。',
+  allow: '运行命令（允许）',
+  deny: '运行命令（文字拒绝）',
+  command: 'echo cortana-e2e',
+  commandOutput: 'cortana-e2e',
+  denial: '先不要运行。',
+  slow: '慢速回复',
+  slowDelta: '正在慢慢回复。',
+  queued: '排队测试',
+  queuedReply: '排队消息已处理。',
+};
+
+function chunk(response, delta, finishReason = null) {
+  const choices = [{ index: 0, delta, finish_reason: finishReason }];
+  response.write(`data: ${JSON.stringify({ choices })}\n\n`);
+}
+
+function finish(response, reason = 'stop') {
+  chunk(response, {}, reason);
+  response.end('data: [DONE]\n\n');
+}
+
+function reply(response, content) {
+  chunk(response, { content });
+  finish(response);
+}
+
+async function complete(request, response, plain, requests) {
+  if (request.method !== 'POST' || request.url !== '/v1/chat/completions') {
+    response.writeHead(404).end();
+    return;
+  }
+  request.setEncoding('utf8');
+  let body = '';
+  for await (const part of request) body += part;
+  const { messages, stream } = JSON.parse(body);
+  if (stream !== true || !Array.isArray(messages)) throw new Error('Expected streaming chat completions');
+  response.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' });
+
+  const system = messages[0]?.role === 'system' ? messages[0].content : '';
+  if (system.startsWith("Decide whether the owner's new message")) {
+    requests.push('topic');
+    return reply(response, 'continue');
+  }
+  if (system.startsWith('Summarize the current topic')) {
+    requests.push('compact');
+    return reply(response, 'The owner is exercising the Cortana desktop conversation.');
+  }
+  if (system.startsWith('You are consolidating your own long-term memory')) {
+    requests.push('dream');
+    return reply(response, 'Fixture memory consolidation finished.');
+  }
+  if (system.startsWith('You review one shell command')) {
+    requests.push('shell-judge');
+    return reply(response, 'ask');
+  }
+
+  requests.push('conversation');
+  const owner = messages.findLastIndex(({ role }) => role === 'user');
+  const input = messages[owner]?.content ?? '';
+  if (input.includes('运行命令')) {
+    const deny = input === turns.deny;
+    const id = deny ? 'call-deny' : 'call-allow';
+    const result = messages.slice(owner + 1).find(({ role, tool_call_id }) => role === 'tool' && tool_call_id === id);
+    if (result) {
+      const stdout = /^exit code: 0\nstdout:\n([^\n]+)/m.exec(result.content)?.[1];
+      const denied = /Shell approval was denied\.[\s\S]*?Reason: ([\s\S]+)/.exec(result.content)?.[1];
+      return reply(response, stdout ? `命令输出：${stdout}` : denied ? `命令未执行：${denied}` : 'Shell 工具返回错误。');
+    }
+    const command = deny ? 'echo cortana-e2e-denied' : turns.command;
+    chunk(response, { tool_calls: [{
+      index: 0, id, type: 'function', function: { name: 'shell', arguments: JSON.stringify({ command }) },
+    }] });
+    return finish(response, 'tool_calls');
+  }
+  if (input === turns.slow) {
+    chunk(response, { content: turns.slowDelta });
+    const timer = setTimeout(() => reply(response, '慢速回复完成。'), 30_000);
+    response.once('close', () => clearTimeout(timer));
+    return;
+  }
+  if (input === turns.queued) return reply(response, turns.queuedReply);
+  if (input === turns.plain) {
+    chunk(response, { reasoning_content: turns.reasoning });
+    chunk(response, { content: turns.firstDelta });
+    await plain;
+    if (!response.destroyed) reply(response, turns.lastDelta);
+    return;
+  }
+  reply(response, 'Cortana 已收到消息。');
+}
+
+export async function startMockOpenAi() {
+  const plain = Promise.withResolvers();
+  /** @type {string[]} */
+  const requests = [];
+  const server = createServer((request, response) => {
+    void complete(request, response, plain.promise, requests).catch(() => {
+      requests.push('invalid');
+      if (!response.headersSent) response.writeHead(400);
+      response.end();
+    });
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const address = server.address();
+  if (!address || typeof address === 'string') throw new Error('Mock model has no loopback port');
+  return {
+    baseUrl: `http://127.0.0.1:${address.port}/v1`,
+    requests,
+    releasePlain: () => plain.resolve(undefined),
+    async close() {
+      const closed = once(server, 'close');
+      server.close();
+      server.closeAllConnections();
+      plain.resolve(undefined);
+      await closed;
+    },
+  };
+}

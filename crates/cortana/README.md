@@ -1,8 +1,10 @@
 # cortana
 
-Run `cargo run -p cortana -- --help` for command usage. `chat` reads one turn per line and streams replies to stdout. `telegram` starts the bot. `dream` runs one memory consolidation pass and prints its coverage and summary. `mcp-login <server>` logs in to an HTTP MCP server that sets `auth = "oauth"`.
+Run `cargo run -p cortana -- --help` for command usage. `chat` reads one turn per line and streams replies to stdout. `telegram` starts the bot. `desktop` serves the [Electron app](../../desktop/README.md) over stdio. `dream` runs one memory consolidation pass and prints its coverage and summary. `mcp-login <server>` logs in to an HTTP MCP server that sets `auth = "oauth"`.
 
 Cortana recognizes when the topic changes and summarizes long topics automatically. It can search its notes and transcripts to recall earlier conversations and task results.
+
+The app starts `cortana [--config PATH] desktop` and uses its own conversation. It shares memory, transcripts, tasks, Claude Code sessions, and MCP state with the terminal and Telegram. You can use the same config and data directory as a running Telegram bot because the desktop backend never polls Telegram. Each data directory allows one desktop backend at a time.
 
 ## Configuration
 
@@ -80,23 +82,23 @@ Cortana supports HTTP and SOCKS5 proxies through the standard `HTTPS_PROXY`, `HT
 
 Set `RUST_LOG` to change the log filter from its default of `info`.
 
-In `chat` and `telegram`, you can send Cortana more messages while it works. It reads them before its next step and can send an update before the final reply. Messages that arrive during the final step are handled after that reply. `/dream`, `/start`, and `/mcp` wait in the queue along with the messages behind them.
+You can send Cortana more messages while it works. It reads them before its next step and can send an update before the final reply. Messages that arrive during the final step are handled after that reply. `/dream`, `/start`, `/mcp`, and `/skill` wait in the queue along with the messages behind them. In the desktop app, stopping a turn leaves queued messages in place.
 
-In `chat` and `telegram`, ask Cortana in conversation to schedule work for a local time, after a delay, or right away in the background. Tasks persist in `tasks.json` and send their replies back to the conversation that created them. After a restart, interrupted tasks pick up where they stopped, and finished replies awaiting delivery are sent. Tasks can repeat at fixed minute intervals. Each process runs the tasks it can deliver.
+Ask Cortana in conversation to schedule work for a local time, after a delay, or right away in the background. Tasks persist in `tasks.json` and send their replies back to the conversation that created them. After a restart, interrupted tasks pick up where they stopped, and finished replies awaiting delivery are sent. Tasks can repeat at fixed minute intervals. Each process runs the tasks it can deliver.
 
 With `[claude_code]` enabled, Cortana can delegate local work in an absolute directory to the installed Claude Code CLI. It uses your Claude Code login, settings, and allow rules. Cortana always drives Claude Code from a background task, so it keeps answering messages while the work runs and reports back when it is done. You can set `command` to a path to the executable. Relative paths with a directory component resolve from Cortana's working directory.
 
 Cortana can resume recent sessions after a restart. The data directory holds the session list in `claude-code-sessions.json`. Claude Code keeps the conversation history in its own storage. You can also resume a listed session ID directly in Claude Code from its working directory.
 
-Permissions and questions arrive in the originating chat, including when Cortana runs the work in the background. In Telegram, use the prompt's buttons or reply directly to it with text. A text reply to a permission prompt denies it and tells Claude Code what to do instead. In the terminal, the next line answers the displayed prompt. For multiple choices, enter their numbers separated by commas.
+Permissions and questions arrive in the originating conversation, including when Cortana runs the work in the background. In Telegram and the desktop app, use the prompt's buttons or answer it with text. A text reply to a permission prompt denies it and tells Claude Code what to do instead. In the terminal, the next line answers the displayed prompt. For multiple choices, enter their numbers separated by commas.
 
-Live consolidates memory once you have been idle for the configured time and no task is running. Only conversations restart the idle timer. New messages and due tasks interrupt automatic sleep. `/dream` waits for active work and consolidates memory on demand while new work waits. Run the one-shot `dream` command between app sessions that share a data directory. Ctrl-C stops the running command.
+Live consolidates memory once you have been idle for the configured time and no task is running. Only conversations restart the idle timer. New messages and due tasks interrupt automatic sleep. `/dream` waits for active work in the current process and consolidates memory on demand while new work in that process waits. Note access is serialized across processes, and each data directory supports one consolidation pass at a time. Ctrl-C stops the running command.
 
 ## Shell commands
 
 Add `[shell]` to let Cortana run quick checks and small actions on your Mac from a conversation or task. Coding, multistep edits, and longer work go to Claude Code in a background task. The shell starts with `/bin/zsh -f -c`, which skips your shell startup files. It runs with empty stdin and without a terminal connected to its standard streams. `cwd` defaults to your home directory and can be any existing absolute directory. The command has 60 seconds by default, with a range of 1 to 600 seconds. Cortana stops the process group on timeout and cleans up background processes in the group when the command finishes. Use `launchd` or `brew services` for persistent services.
 
-When a command needs your approval, Cortana asks in the originating Telegram chat or terminal, including for commands that come from a task. Each card shows the full command, its directory and timeout, and whether it came from a background task. Allow or deny with the buttons or numbered terminal choices. A text reply denies and gives Cortana your instructions. Cortana waits for your answer and denies immediately if the full command cannot be shown or the originating conversation cannot receive the prompt.
+When a command needs your approval, Cortana asks in the originating conversation, including for commands that come from a task. Each card shows the full command, its directory and timeout, and whether it came from a background task. Allow or deny with the buttons or numbered terminal choices. A text reply denies and gives Cortana your instructions. Cortana waits for your answer and denies immediately if the full command cannot be shown or the originating conversation cannot receive the prompt.
 
 Commands in `allow` run without a prompt. Both sides are trimmed of leading and trailing whitespace and must then match exactly. Wildcards in `allow` are literal. Relative paths in a command depend on `cwd`. Use absolute paths for commands and files whose location matters to the approval.
 
@@ -137,7 +139,7 @@ Read the install report before sending `/skill enable`. Cortana checks installed
 
 The data directory holds the raw records of conversations, tasks, and dreaming in `transcripts.db`. SQLite can keep `transcripts.db-wal` and `transcripts.db-shm` beside it while the database is open. Use a local filesystem for the data directory.
 
-When `chat`, `telegram`, or `dream` starts and finds a legacy `tapes/` directory, Cortana imports it before running. After a successful import, Cortana renames the directory to `tapes.imported/`, adding a timestamp suffix when that name is taken. If import fails, Cortana reports the reason and exits with the old files in place. Stop older Cortana processes before upgrading. The JSONL and SQLite versions cannot share a data directory while running.
+When `chat`, `telegram`, `desktop`, or `dream` starts and finds a legacy `tapes/` directory, Cortana imports it before running. After a successful import, Cortana renames the directory to `tapes.imported/`, adding a timestamp suffix when that name is taken. If import fails, Cortana reports the reason and exits with the old files in place. Stop older Cortana processes before upgrading. The JSONL and SQLite versions cannot share a data directory while running.
 
 Open the database with `sqlite3 -readonly /path/to/data/transcripts.db` and query the `transcript` view. After Cortana exits, SQLite removes those two files, and `sqlite3 -readonly` may then fail to open the database. In that case, open it with `sqlite3 /path/to/data/transcripts.db` and run `PRAGMA query_only = ON;` before querying.
 
@@ -199,7 +201,7 @@ done
 
 ## MCP configuration
 
-Use `[mcp]` or add a server under `[mcp.servers.<name>]` to enable MCP in `chat` and `telegram`. A server table creates its parent table automatically. An empty `[mcp]` enables the three MCP meta-tools with an empty server list. Omit the table and all its subtables to disable MCP.
+Use `[mcp]` or add a server under `[mcp.servers.<name>]` to enable MCP in the terminal, Telegram, and desktop app. A server table creates its parent table automatically. An empty `[mcp]` enables the three MCP meta-tools with an empty server list. Omit the table and all its subtables to disable MCP.
 
 ```toml
 [mcp]
@@ -327,7 +329,7 @@ MCP server 'home': headers.Authorization: conflicts with auth = "oauth", which s
 
 ## MCP commands
 
-These commands work in both terminal chat and Telegram.
+These commands work in all three conversation channels.
 
 | Command | What it does |
 | --- | --- |
@@ -340,7 +342,7 @@ These commands work in both terminal chat and Telegram.
 
 Without MCP configuration, all forms of `/mcp` display setup instructions. With an empty configuration, `/mcp` displays `MCP 服务器：未配置`. Malformed commands display usage when MCP is enabled.
 
-For prompt arguments, use `key=value` or double-quote values with spaces in `key="two words"`. Inside the quotes, `\"`, `\\`, and `\n` insert a quote, backslash, or newline. Other backslash sequences stay literal. End a quoted value with whitespace or the end of the command. `key=` supplies an empty value. Unknown keys, duplicate keys, and words without an assignment report the accepted arguments. Cortana asks for each required argument you leave out. Reply to the question in Telegram or tap 取消. In the terminal, enter one line, with an empty or whitespace-only line to cancel.
+For prompt arguments, use `key=value` or double-quote values with spaces in `key="two words"`. Inside the quotes, `\"`, `\\`, and `\n` insert a quote, backslash, or newline. Other backslash sequences stay literal. End a quoted value with whitespace or the end of the command. `key=` supplies an empty value. Unknown keys, duplicate keys, and words without an assignment report the accepted arguments. Cortana asks for each required argument you leave out. In Telegram or the desktop app, reply to the prompt or use 取消. In the terminal, enter one line, with an empty or whitespace-only line to cancel.
 
 ### OAuth login
 

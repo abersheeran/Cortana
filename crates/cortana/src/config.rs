@@ -22,6 +22,7 @@ use serde_json::{Map, Value};
 const USAGE: &str = "Usage
   cortana [--config PATH] chat
   cortana [--config PATH] telegram
+  cortana [--config PATH] desktop
   cortana [--config PATH] dream
   cortana [--config PATH] mcp-login SERVER
   cortana [--config PATH] --help
@@ -46,6 +47,7 @@ pub(super) enum Command {
     Help(&'static str),
     Chat,
     Telegram,
+    Desktop,
     Dream,
     /// Log in to the named OAuth MCP server.
     McpLogin(String),
@@ -64,10 +66,14 @@ impl Command {
         let command = match args {
             [] if config_path.is_none() => Self::Help(USAGE),
             ["--help" | "-h"]
-            | ["chat" | "telegram" | "dream" | "mcp-login", "--help" | "-h"]
+            | [
+                "chat" | "telegram" | "desktop" | "dream" | "mcp-login",
+                "--help" | "-h",
+            ]
             | ["mcp-login", _, "--help" | "-h"] => Self::Help(USAGE),
             ["chat"] => Self::Chat,
             ["telegram"] => Self::Telegram,
+            ["desktop"] => Self::Desktop,
             ["dream"] => Self::Dream,
             ["mcp-login", server] if !server.trim().is_empty() && !server.starts_with('-') => {
                 Self::McpLogin((*server).to_owned())
@@ -89,6 +95,7 @@ pub(super) struct Config {
     pub persona: String,
     pub live: LiveConfig,
     pub mcp: Option<McpConfig>,
+    pub mcp_configured: usize,
 }
 
 pub(super) enum JudgeConfig {
@@ -234,6 +241,7 @@ impl Config {
             .shell
             .map(|settings| settings.resolve(&openai, lookup))
             .transpose()?;
+        let mcp_configured = file.mcp.as_ref().map_or(0, |mcp| mcp.servers.len());
         let mcp = file
             .mcp
             .map(|settings| settings.resolve(&data_dir, lookup))
@@ -249,6 +257,7 @@ impl Config {
             persona: file.system_prompt.unwrap_or_else(|| DEFAULT_PERSONA.into()),
             live,
             mcp,
+            mcp_configured,
         })
     }
 }

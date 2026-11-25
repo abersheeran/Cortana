@@ -1,0 +1,77 @@
+import { StringDecoder } from 'node:string_decoder';
+
+export class Lines {
+  #decoder = new StringDecoder('utf8');
+  #remainder = '';
+
+  constructor(private readonly onLine: (line: string) => void) {}
+
+  push(chunk: Buffer<ArrayBufferLike>) {
+    this.#consume(this.#decoder.write(chunk));
+  }
+
+  finish() {
+    this.#consume(this.#decoder.end());
+    if (this.#remainder) this.onLine(this.#remainder.replace(/\r$/, ''));
+    this.#remainder = '';
+  }
+
+  #consume(text: string) {
+    const lines = (this.#remainder + text).split('\n');
+    this.#remainder = lines.pop() ?? '';
+    for (const line of lines) this.onLine(line.replace(/\r$/, ''));
+  }
+}
+
+type WriteLine = (line: string, onError: (error: Error | null | undefined) => void) => void;
+
+export class Rpc {
+  #nextId = 1;
+  #pending = new Map<number, { resolve: (value: unknown) => void; reject: (error: Error) => void }>();
+
+  constructor(private readonly write: WriteLine, private readonly onEvent: (value: Record<string, unknown>) => void) {}
+
+  request(method: string, params?: unknown): Promise<unknown> {
+    const id = this.#nextId++;
+    return new Promise((resolve, reject) => {
+      const failed = (error: Error | null | undefined) => {
+        if (error && this.#pending.delete(id)) reject(error);
+      };
+      this.#pending.set(id, { resolve, reject });
+      try {
+        this.write(JSON.stringify({ id, method, params }) + '\n', failed);
+      } catch (error) {
+        failed(error as Error);
+      }
+    });
+  }
+
+  receive(line: string): boolean {
+    let data: unknown;
+    try {
+      data = JSON.parse(line);
+    } catch {
+      return false;
+    }
+    if (!data || typeof data !== 'object' || Array.isArray(data)) return false;
+    const value = data as Record<string, unknown>;
+    if (typeof value.event === 'string' && !Object.hasOwn(value, 'id')) {
+      this.onEvent(value);
+      return true;
+    }
+    if (typeof value.id !== 'number' || !Number.isSafeInteger(value.id) || value.id < 1) return false;
+    const pending = this.#pending.get(value.id);
+    if (!pending) return true;
+    this.#pending.delete(value.id);
+    if (typeof value.error === 'string') pending.reject(new Error(value.error));
+    else if (Object.hasOwn(value, 'result')) pending.resolve(value.result);
+    else pending.reject(new Error('后端返回了无效的响应'));
+    return true;
+  }
+
+  disconnect(reason: string) {
+    const error = new Error(reason);
+    for (const pending of this.#pending.values()) pending.reject(error);
+    this.#pending.clear();
+  }
+}

@@ -487,6 +487,7 @@ async fn search(inner: &Arc<Inner>, args: Value) -> Result<String, BoxError> {
     };
     hits.truncate(cap);
 
+    inner.approvals.refresh();
     let mut out = Vec::new();
     for (index, server) in scope.iter().enumerate() {
         let shown = hits
@@ -1014,6 +1015,7 @@ fn decide(
     target: &Target<'_>,
 ) -> (Decision, String) {
     let hash = ToolDef(&tool.raw).hash();
+    inner.approvals.refresh();
     let recorded = inner.approvals.get(&tool.id);
     let site_approved = target
         .site

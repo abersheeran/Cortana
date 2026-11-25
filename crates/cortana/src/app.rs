@@ -587,7 +587,7 @@ impl Drop for RegisteredConversation<'_> {
     }
 }
 
-const INTERJECTION_FRAME: &str = "[Sent while you were working. Answer with reply now if it should reach the owner before your final reply. Start independent new work as a background task. Carry on unless this changes or stops your work.]\n";
+pub(super) const INTERJECTION_FRAME: &str = "[Sent while you were working. Answer with reply now if it should reach the owner before your final reply. Start independent new work as a background task. Carry on unless this changes or stops your work.]\n";
 
 #[async_trait]
 impl Hook for Conversations {

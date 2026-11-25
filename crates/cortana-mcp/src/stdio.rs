@@ -132,7 +132,10 @@ impl StdioProcess {
             let _ = service.close_with_timeout(grace).await;
         }
         if let Some(pgid) = self.group.take() {
+            // Keep the kill-on-drop fallback while graceful termination is in progress.
+            let group = Group(Mutex::new(Some(pgid)));
             terminate_group(pgid).await;
+            group.take();
         }
     }
 }
