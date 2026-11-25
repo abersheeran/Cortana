@@ -147,6 +147,23 @@ Globs match the entire name, case-sensitively. `*` matches zero or more characte
 
 For a Claude `mcpServers` entry, copy the matching transport fields into a server table and write JSON objects such as `env` and `headers` as TOML inline tables. Use Cortana's field names and units, such as `always_load` and `call_timeout_seconds`.
 
+### Your running Edge
+
+Cortana can drive the Edge you already use, with your profile and signed-in sessions, through the [Playwright Extension](https://chromewebstore.google.com/detail/playwright-extension/mmlmfjhmonkocbjadbfplnigmagldckm). Edge needs no launch flags or restart. Install the extension, click its toolbar icon, and copy the `PLAYWRIGHT_MCP_EXTENSION_TOKEN` value it shows so that connections skip its approval page. Cortana works only in the tabs of its `Cortana` tab group, including tabs you drag into the group.
+
+```toml
+[mcp.servers.edge]
+command = "npx"
+args = ["-y", "@playwright/mcp@0.0.86", "--extension", "--browser", "msedge", "--background", "--session-name", "Cortana"]
+env = { PLAYWRIGHT_MCP_EXTENSION_TOKEN = "${EDGE_EXTENSION_TOKEN}" }
+description = "My running Edge and its signed-in sessions"
+exclude = ["browser_run_code_unsafe", "browser_file_upload"]
+allow = ["browser_snapshot", "browser_take_screenshot", "browser_find", "browser_wait_for", "browser_console_messages"]
+mount = true
+```
+
+Playwright marks every browser tool as open-world, so the default rules ask before each call. The `allow` list lets Cortana read pages freely while navigation, clicks, typing, and tab changes still ask. `exclude` removes arbitrary code and uploads of local files. `--background` keeps Edge from taking focus.
+
 ### Environment expansion
 
 On enabled servers, Cortana expands `command`, each `args` item, `env` values, `cwd`, `url`, `headers` values, and `redirect_uri` from its own process environment. Table keys and fields such as `client_id` stay literal.

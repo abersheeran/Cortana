@@ -196,7 +196,9 @@ Cortana 把编码和需要动手操作本机的工作交给 Claude Code，自己
 
 Cortana 通过主人配置的 MCP 服务器使用外部工具和资源。对话和任务都可以调用工具、读取资源。服务器提供的 prompt 只由主人运行。
 
-文件系统、Git 和浏览器类 MCP 由 Claude Code 使用。日历、笔记、智能家居和任务管理等个人服务接入 Cortana。主人常用的工具约 50 个，单个服务器可能提供更多。
+文件系统和 Git 类 MCP 由 Claude Code 使用。日历、笔记、智能家居和任务管理等个人服务接入 Cortana。主人常用的工具约 50 个，单个服务器可能提供更多。
+
+主人现有的 Edge 浏览器也由 Cortana 控制：通过浏览器扩展接入主人正在使用的 Edge，沿用真实的 profile 和登录状态，不另起干净的浏览器，也不需要主人改变 Edge 的启动方式或重启它。Cortana 只操作它自己标签组里的标签和主人拖进这个组的标签。
 
 **服务器只来自主人配置**：服务器全部写在主人的配置文件里（见「应用」）。不读取 `~/.claude.json`、`.mcp.json`，也不从插件发现服务器。服务器可以是本机 stdio 进程，也可以是远程 Streamable HTTP 服务器。需要认证的 HTTP 服务器可以使用配置里的请求头（例如 bearer token）或 OAuth。OAuth 由主人登录，Cortana 保存并自动刷新 token（见下文「登录」）。不支持旧版 SSE 和 WebSocket。
 
