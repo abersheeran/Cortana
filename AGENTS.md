@@ -11,7 +11,7 @@ Read [docs/PRD.md](docs/PRD.md) before planning or changing behavior. Update it 
 - `crates/cortana-channel-telegram` is an agent-agnostic Bot API transport with no dependency on core.
 - `crates/cortana` reads environment and configuration, sets up logging, and assembles the application. Extensions take explicit settings from their callers.
 - Rebuild model context from the tape each step. Record tool failures as results. Callers serialize runs on the same tape.
-- Use Rust 2024 with Rust 1.89 or newer. Prefer small types and direct control flow. Document every public item and keep tests offline.
+- Use Rust 2024 with Rust 1.100 or newer. Prefer small types and direct control flow. Document every public item and keep tests offline.
 
 ```sh
 cargo build --workspace

@@ -17,7 +17,7 @@ Cortana is a personal agent for one owner. Talk to it from a terminal or through
 
 ## Quick start
 
-Use Rust 1.89 or newer. Create `~/.cortana/config.toml` with a model supported by your endpoint and its bearer key if required.
+Use Rust 1.100 or newer. Create `~/.cortana/config.toml` with a model supported by your endpoint and its bearer key if required.
 
 ```toml
 [model]

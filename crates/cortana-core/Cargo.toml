@@ -2,7 +2,7 @@
 name = "cortana-core"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.100"
 description = "The model, tool, hook, and tape loop for Cortana"
 readme = "README.md"
 
