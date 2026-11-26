@@ -129,6 +129,7 @@ async fn single_step_answers_with_the_supplied_system_prompt() {
             system: "Be concise".into(),
             messages: vec![Message::User("Greet me".into())],
             tools: vec![],
+            disable_tool_calls: false,
         }]
     );
     let entries = tape.entries().await.unwrap();
@@ -628,30 +629,133 @@ async fn hook_failure_aborts_and_run_end_observes_the_original_error() {
 }
 
 #[tokio::test]
-async fn reaching_the_step_limit_records_the_last_step_and_error() {
-    let invoked = call("one", "work", json!({}));
-    let model = ScriptedModel::new([reply("", vec![invoked.clone()])]);
+async fn a_tool_call_on_the_final_step_is_recorded_but_not_executed() {
+    let first_call = call("first", "work", json!({}));
+    let last_call = call("last", "work", json!({}));
+    let model = ScriptedModel::new([
+        reply("", vec![first_call.clone()]),
+        reply("Still working", vec![last_call.clone()]),
+    ]);
+    let executions = Arc::new(AtomicUsize::new(0));
+    let tool_executions = executions.clone();
+    let hook_log = Arc::new(Mutex::new(Vec::new()));
     let agent = Agent::builder(model.clone())
-        .max_steps(1)
-        .tool(tool("work", "Do work", json!({}), |_, _| async {
-            Ok("worked".into())
+        .max_steps(2)
+        .tool(tool("work", "Do work", json!({}), move |_, _| {
+            tool_executions.fetch_add(1, Ordering::Relaxed);
+            async { Ok("worked".into()) }
+        }))
+        .hook(Arc::new(ToolHook {
+            phase: Phase::Observe,
+            log: hook_log.clone(),
         }))
         .build();
     let tape = agent.tape("limit");
+    let mut events = Vec::new();
     let error = agent
-        .run(&tape, "Loop", RunOptions::default())
+        .run(
+            &tape,
+            "Loop",
+            RunOptions {
+                on_event: Some(&mut |event| events.push(event)),
+                ..Default::default()
+            },
+        )
         .await
         .unwrap_err();
-    assert!(matches!(error, Error::MaxSteps { limit: 1 }));
-    assert_eq!(model.requests.lock().unwrap().len(), 1);
+    assert!(matches!(error, Error::MaxSteps { limit: 2 }));
+    assert_eq!(executions.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        *hook_log.lock().unwrap(),
+        ["Observe before first", "Observe after first"]
+    );
+    let first_result = result(&first_call, "worked", false);
+    assert_eq!(
+        events,
+        [
+            RunEvent::ToolStart(first_call),
+            RunEvent::ToolEnd(first_result.clone())
+        ]
+    );
     let entries = tape.entries().await.unwrap();
+    assert_eq!(entries.len(), 5);
     assert_eq!(
         entries[2].kind,
-        EntryKind::Message(Message::Tool(result(&invoked, "worked", false)))
+        EntryKind::Message(Message::Tool(first_result))
     );
+    assert!(matches!(
+        &entries[3].kind,
+        EntryKind::Message(Message::Assistant(message))
+            if message.content == "Still working" && message.tool_calls == [last_call]
+    ));
     assert_eq!(audit_data(&entries)["status"], "error");
-    assert_eq!(audit_data(&entries)["steps"], 1);
+    assert_eq!(audit_data(&entries)["steps"], 2);
     assert_eq!(audit_data(&entries)["error"], error.to_string());
+    let requests = model.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(
+        requests[1]
+            .system
+            .starts_with("This is the last step allowed")
+    );
+}
+
+#[tokio::test]
+async fn the_final_step_keeps_tool_definitions_and_returns_a_text_wrap_up() {
+    let model = ScriptedModel::new([
+        reply("", vec![call("first", "work", json!({}))]),
+        reply("Findings so far", vec![]),
+    ]);
+    let source = StepSource::new(vec![vec![named("extra", "from source")]]);
+    let agent = Agent::builder(model.clone())
+        .system_prompt("Be concise")
+        .max_steps(2)
+        .tool(named("work", "static"))
+        .tool_source(source.clone())
+        .build();
+    let tape = agent.tape("wrap-up");
+    let output = agent
+        .run(&tape, "Do work", RunOptions::default())
+        .await
+        .unwrap();
+
+    assert_eq!(output.text, "Findings so far");
+    assert_eq!(output.steps, 2);
+    assert_eq!(source.calls.load(Ordering::SeqCst), 2);
+    let entries = tape.entries().await.unwrap();
+    assert_eq!(audit_data(&entries)["status"], "ok");
+    assert_eq!(audit_data(&entries)["steps"], 2);
+
+    let requests = model.requests.lock().unwrap();
+    let [first, last] = requests.as_slice() else {
+        panic!("expected two model requests");
+    };
+    assert!(!first.disable_tool_calls);
+    assert_eq!(first.system, "Be concise");
+    assert_eq!(
+        tool_names(first),
+        [("work", "static"), ("extra", "from source")]
+    );
+    assert!(last.disable_tool_calls);
+    assert_eq!(last.tools, first.tools);
+    assert_eq!(
+        last.system,
+        "Be concise\n\nThis is the last step allowed for this request, so tool calls are disabled. Do not call tools. Reply now from what you have already done: give your findings and conclusions so far, and say what remains unfinished so the user can ask you to continue."
+    );
+}
+
+#[tokio::test]
+async fn a_zero_step_limit_never_calls_the_model() {
+    let model = ScriptedModel::new([]);
+    let agent = Agent::builder(model.clone()).max_steps(0).build();
+    let tape = agent.tape("no-steps");
+    let error = agent
+        .run(&tape, "Hello", RunOptions::default())
+        .await
+        .unwrap_err();
+
+    assert!(matches!(error, Error::MaxSteps { limit: 0 }));
+    assert!(model.requests.lock().unwrap().is_empty());
 }
 
 #[derive(Default)]

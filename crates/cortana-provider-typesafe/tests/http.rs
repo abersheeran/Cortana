@@ -143,6 +143,7 @@ fn request() -> LlmRequest {
         system: String::new(),
         messages: vec![Message::User("New question".into())],
         tools: vec![],
+        disable_tool_calls: false,
     }
 }
 
@@ -240,6 +241,7 @@ async fn joins_messages_in_order_and_omits_blank_instructions() {
             }),
         ],
         tools: vec![],
+        disable_tool_calls: false,
     };
     let response = model.complete(&request, &mut |_| {}).await.unwrap();
     assert_eq!(response.message.content, "follow-up");

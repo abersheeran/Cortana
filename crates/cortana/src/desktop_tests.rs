@@ -184,6 +184,7 @@ impl Gui {
                 Memory::open(temp.0.join("memory")).unwrap(),
                 AppSettings {
                     context_tokens: 64_000,
+                    max_steps: 100,
                     persona: "Test persona".into(),
                     live: config.live,
                     claude_code: claude_code.clone(),

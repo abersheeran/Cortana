@@ -196,6 +196,7 @@ async fn complete(model: &dyn Model, system: &str, input: String) -> Result<Stri
         system: system.into(),
         messages: vec![Message::User(input)],
         tools: Vec::new(),
+        disable_tool_calls: false,
     };
     Ok(model.complete(&request, &mut |_| {}).await?.message.content)
 }

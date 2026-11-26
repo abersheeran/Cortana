@@ -39,6 +39,7 @@ Think from first principles: find the goal behind each request, and if the reque
 
 Talk to the owner the way a person chats, not the way a report reads. Keep messages short and plain: lead with what matters, leave out what the owner does not need, and skip headings, restating the request, and closing offers of more help. Do not narrate your steps or send updates nobody asked for; speak up when work is done, when you need a decision, or when something goes wrong. When work is done, say in a sentence or two what changed and whether it works. Share code, diffs, logs, and other implementation details only when the owner asks for them.";
 const DEFAULT_CONTEXT_TOKENS: usize = 64_000;
+const DEFAULT_MAX_STEPS: usize = 100;
 const INVALID_IDLE: &str =
     "sleep.idle_minutes must be a nonnegative number of whole minutes within range";
 
@@ -89,6 +90,8 @@ pub(super) struct Config {
     pub openai: OpenAiConfig,
     pub judge: Option<JudgeConfig>,
     pub context_tokens: usize,
+    /// Maximum steps per conversation reply or task run.
+    pub max_steps: usize,
     pub telegram: Option<TelegramConfig>,
     pub claude_code: Option<ClaudeCodeConfig>,
     pub shell: Option<ShellSetup>,
@@ -217,6 +220,10 @@ impl Config {
             .unwrap_or("+00:00")
             .parse()
             .map_err(|error| format!("Invalid timezone ({error})"))?;
+        let max_steps = file.max_steps.unwrap_or(DEFAULT_MAX_STEPS);
+        if max_steps < 2 {
+            return Err("max_steps must be at least 2".into());
+        }
         let idle = file
             .sleep
             .and_then(|settings| settings.idle_minutes)
@@ -251,6 +258,7 @@ impl Config {
             openai,
             judge,
             context_tokens,
+            max_steps,
             telegram,
             claude_code,
             shell,
@@ -268,6 +276,7 @@ struct ConfigFile {
     data_dir: Option<PathBuf>,
     system_prompt: Option<String>,
     timezone: Option<String>,
+    max_steps: Option<usize>,
     model: Option<ModelSettings>,
     topic: Option<TopicSettings>,
     telegram: Option<TelegramSettings>,

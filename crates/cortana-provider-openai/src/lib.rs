@@ -22,6 +22,7 @@ pub struct OpenAiConfig {
     /// Model name sent to the endpoint.
     pub model: String,
     /// Additional top-level request fields, such as `temperature`.
+    /// The adapter sets `tool_choice` to `none` when the request lists tools and disables calls.
     pub extra: Map<String, Value>,
     /// Replay saved assistant reasoning as `reasoning_content`.
     pub echo_reasoning: bool,
@@ -166,6 +167,9 @@ impl OpenAiModel {
                     "name": tool.name, "description": tool.description, "parameters": tool.parameters
                 }})
             }).collect()));
+            if request.disable_tool_calls {
+                body.insert("tool_choice".into(), json!("none"));
+            }
         }
         body
     }

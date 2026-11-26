@@ -21,6 +21,7 @@ async fn system(harness: &Harness) -> String {
         system: BASE.to_owned(),
         messages: Vec::new(),
         tools: Vec::new(),
+        disable_tool_calls: false,
     };
     let hook = harness.mcp.hook();
     let skipped = hook

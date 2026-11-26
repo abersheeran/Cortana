@@ -137,6 +137,7 @@ fn request() -> LlmRequest {
         system: String::new(),
         messages: vec![Message::User("hello".into())],
         tools: vec![],
+        disable_tool_calls: false,
     }
 }
 
@@ -283,6 +284,7 @@ async fn maps_chat_history_tools_extra_and_optional_reasoning_echo() {
             description: "Find it".into(),
             parameters: json!({"type":"object"}),
         }],
+        disable_tool_calls: false,
     };
     for echo_reasoning in [false, true] {
         let mut config = mock.config();
@@ -314,6 +316,51 @@ async fn maps_chat_history_tools_extra_and_optional_reasoning_echo() {
     assert_eq!(log[2].headers["authorization"], "Bearer test-key");
     expected["messages"][3]["reasoning_content"] = json!("plan");
     assert_eq!(log[2].body, expected);
+}
+
+#[tokio::test]
+async fn disabling_tool_calls_keeps_definitions_and_overrides_tool_choice() {
+    let mock = Mock::start(vec![]).await;
+    let model = OpenAiModel::new(mock.config()).unwrap();
+    let mut config = mock.config();
+    config.extra.insert("tool_choice".into(), json!("required"));
+    let with_extra = OpenAiModel::new(config).unwrap();
+    let with_tools = LlmRequest {
+        tools: vec![ToolSpec {
+            name: "lookup".into(),
+            description: "Find it".into(),
+            parameters: json!({"type": "object"}),
+        }],
+        ..request()
+    };
+    let disabled = LlmRequest {
+        disable_tool_calls: true,
+        ..with_tools.clone()
+    };
+    let without_tools = LlmRequest {
+        disable_tool_calls: true,
+        ..request()
+    };
+    for (model, request) in [
+        (&model, &with_tools),
+        (&model, &disabled),
+        (&with_extra, &with_tools),
+        (&with_extra, &disabled),
+        (&model, &without_tools),
+    ] {
+        model.complete(request, &mut |_| {}).await.unwrap();
+    }
+
+    let log = mock.requests.lock().unwrap();
+    assert_eq!(log.len(), 5);
+    assert!(log[0].body.get("tool_choice").is_none());
+    assert_eq!(log[0].body["tools"][0]["function"]["name"], "lookup");
+    assert_eq!(log[1].body["tool_choice"], "none");
+    assert_eq!(log[1].body["tools"], log[0].body["tools"]);
+    assert_eq!(log[2].body["tool_choice"], "required");
+    assert_eq!(log[3].body["tool_choice"], "none");
+    assert!(log[4].body.get("tool_choice").is_none());
+    assert!(log[4].body.get("tools").is_none());
 }
 
 #[test]

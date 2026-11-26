@@ -706,6 +706,7 @@ async fn the_catalog_marks_servers_with_resources() {
         system: String::new(),
         messages: Vec::new(),
         tools: Vec::new(),
+        disable_tool_calls: false,
     };
     harness
         .mcp

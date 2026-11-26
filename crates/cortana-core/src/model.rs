@@ -29,8 +29,14 @@ pub struct LlmRequest {
     pub system: String,
     /// Conversation context selected from the tape.
     pub messages: Vec<Message>,
-    /// Tools available to the model.
+    /// Tool definitions sent with this request.
     pub tools: Vec<ToolSpec>,
+    /// When true, the model must respond in text without calling tools.
+    ///
+    /// Keep `tools` populated so providers that require definitions when
+    /// replaying tool calls can accept the conversation history. Normal steps
+    /// set this to false.
+    pub disable_tool_calls: bool,
 }
 
 /// The complete response to a model call.

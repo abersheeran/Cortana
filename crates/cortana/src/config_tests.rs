@@ -27,6 +27,7 @@ fn minimal_config_uses_defaults() {
     let defaults = OpenAiConfig::default();
     assert_eq!(config.data_dir, Path::new(CONFIG_DIR));
     assert_eq!(config.persona, DEFAULT_PERSONA);
+    assert_eq!(config.max_steps, 100);
     assert_eq!(config.live.idle, Duration::from_secs(30 * 60));
     assert_eq!(config.live.offset.to_string(), "+00:00");
     assert_eq!(
@@ -53,6 +54,7 @@ fn full_config_maps_all_fields() {
         r#"
 data_dir = "agent-data"
 timezone = "+08:00"
+max_steps = 300
 system_prompt = """
 Custom persona.
 Second line.
@@ -87,6 +89,7 @@ idle_minutes = 6
     .unwrap();
     assert_eq!(config.data_dir, Path::new(CONFIG_DIR).join("agent-data"));
     assert_eq!(config.persona, "Custom persona.\nSecond line.\n");
+    assert_eq!(config.max_steps, 300);
     assert_eq!(config.openai.model, "custom-model");
     assert_eq!(config.openai.base_url, "http://localhost:8000/v1/");
     assert_eq!(config.openai.api_key.as_deref(), Some("test-key"));
@@ -416,6 +419,23 @@ fn sleep_idle_supports_zero_and_rejects_values_outside_range() {
 fn dream_table_is_an_unknown_key() {
     let error = parse_error(&format!("{MINIMAL}[dream]\ninterval_hours = 24"), false);
     assert!(error.contains("unknown field `dream`"), "{error}");
+}
+
+#[test]
+fn max_steps_requires_at_least_two_steps() {
+    let config = parse(&format!("max_steps = 2\n{MINIMAL}"), false).unwrap();
+    assert_eq!(config.max_steps, 2);
+    for limit in [0, 1] {
+        assert_eq!(
+            parse_error(&format!("max_steps = {limit}\n{MINIMAL}"), false),
+            "max_steps must be at least 2"
+        );
+    }
+    let error = parse_error(&format!("max_steps = -1\n{MINIMAL}"), false);
+    assert!(
+        error.contains("TOML error") && error.contains("max_steps"),
+        "{error}"
+    );
 }
 
 #[test]

@@ -100,6 +100,7 @@ pub(super) async fn decide(
             json!({"cwd": cwd, "command": command}).to_string(),
         )],
         tools: Vec::new(),
+        disable_tool_calls: false,
     };
     let outcome = match timeout(JUDGE_TIMEOUT, model.complete(&request, &mut |_| {})).await {
         Ok(Ok(response)) => {

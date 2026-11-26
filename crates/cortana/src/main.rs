@@ -193,6 +193,7 @@ async fn run_command(
                 memory,
                 AppSettings {
                     context_tokens: config.context_tokens,
+                    max_steps: config.max_steps,
                     persona: config.persona,
                     live: config.live,
                     claude_code: claude_code.clone(),

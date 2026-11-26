@@ -195,6 +195,7 @@ async fn review_batch(model: &dyn Model, input: String) -> Result<Vec<Finding>, 
         system: PROMPT.into(),
         messages: vec![Message::User(input)],
         tools: Vec::new(),
+        disable_tool_calls: false,
     };
     for _ in 0..2 {
         let response = model

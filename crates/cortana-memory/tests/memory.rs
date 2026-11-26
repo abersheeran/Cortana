@@ -434,6 +434,7 @@ fn empty_request() -> LlmRequest {
         system: String::new(),
         messages: Vec::new(),
         tools: Vec::new(),
+        disable_tool_calls: false,
     }
 }
 
@@ -1042,6 +1043,47 @@ async fn dream_edits_notes_and_checkpoints_only_successful_tape_coverage() {
     assert!(temp.state().get("last_dream_at").is_none());
     assert!(!short_term.exists());
     assert!(Path::new(&temp.dir().join("partial.md")).is_file());
+}
+
+#[tokio::test]
+async fn a_dream_that_reaches_its_step_limit_keeps_short_term_notes_and_progress() {
+    let temp = Temp::new();
+    let memory = temp.memory();
+    let store = Arc::new(InMemoryTapeStore::default());
+    let tape = source_tape(&memory, &store).await;
+    memory
+        .dream(Script::new([answer("Reviewed")]), store.clone())
+        .await
+        .unwrap();
+    let checkpoint = temp.state();
+    tape.append(
+        EntryKind::Message(Message::User("New detail to review".into())),
+        Value::Null,
+    )
+    .await
+    .unwrap();
+    let short_term = "Still needs review\n";
+    temp.note("SHORT-TERM.md", short_term);
+
+    let replies = std::iter::once(edit_note("partial.md", "Work so far"))
+        .chain((2..200).map(|step| tool_reply(&format!("call-{step}"), "missing", json!({}))))
+        .chain([answer("Still reviewing")]);
+    let model = Script::new(replies);
+    let error = memory.dream(model.clone(), store).await.unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "memory consolidation reached the 200-step limit before finishing"
+    );
+    assert_eq!(model.requests.lock().unwrap().len(), 200);
+    assert_eq!(temp.state(), checkpoint);
+    assert_eq!(
+        fs::read_to_string(temp.dir().join("SHORT-TERM.md")).unwrap(),
+        short_term
+    );
+    assert_eq!(
+        fs::read_to_string(temp.dir().join("partial.md")).unwrap(),
+        "Work so far"
+    );
 }
 
 #[tokio::test]

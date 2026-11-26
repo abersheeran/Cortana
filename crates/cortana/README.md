@@ -20,6 +20,11 @@ data_dir = "."
 # Optional fixed UTC offset in ±HH:MM format. Defaults to +00:00.
 timezone = "+08:00"
 
+# Optional limit on model calls per reply or task run. The last call keeps the
+# tools listed but disables tool calls, so Cortana wraps up with what it has
+# found. At least 2. Defaults to 100.
+max_steps = 100
+
 # Optional inline replacement for the default persona.
 system_prompt = """
 You are Cortana, a personal assistant to your owner.
@@ -83,6 +88,8 @@ Cortana supports HTTP and SOCKS5 proxies through the standard `HTTPS_PROXY`, `HT
 Set `RUST_LOG` to change the log filter from its default of `info`.
 
 You can send Cortana more messages while it works. It reads them before its next step and can send an update before the final reply. Messages that arrive during the final step are handled after that reply. `/dream`, `/start`, `/mcp`, and `/skill` wait in the queue along with the messages behind them. In the desktop app, stopping a turn leaves queued messages in place.
+
+When a reply or task run reaches its step limit, Cortana stops calling tools and summarizes its progress, conclusions, and remaining work so you can ask it to continue. Dreaming has its own 200-step limit.
 
 Ask Cortana in conversation to schedule work for a local time, after a delay, or right away in the background. Tasks persist in `tasks.json` and send their replies back to the conversation that created them. After a restart, interrupted tasks pick up where they stopped, and finished replies awaiting delivery are sent. Tasks can repeat at fixed minute intervals. Each process runs the tasks it can deliver.
 

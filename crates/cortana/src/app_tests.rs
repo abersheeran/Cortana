@@ -46,6 +46,7 @@ impl Temp {
             Memory::open(&self.0).unwrap(),
             AppSettings {
                 context_tokens: 64_000,
+                max_steps: 100,
                 persona: "Persona".into(),
                 live: self.live_config(),
                 claude_code: None,
@@ -239,6 +240,56 @@ async fn telegram_treats_new_as_text_and_supports_manual_dreaming() {
         "No new conversations to consolidate."
     );
     assert_eq!(judge.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn respond_returns_and_records_the_wrap_up_at_the_configured_step_limit() {
+    let dir = Temp::new();
+    let model = Arc::new(Script {
+        reply: Some(Ok("Findings so far")),
+        tool_calls: vec![call("task_list", json!({}))],
+        ..Default::default()
+    });
+    let store = Arc::new(InMemoryTapeStore::default());
+    let app = App::new(
+        model.clone(),
+        model.clone(),
+        store.clone(),
+        Memory::open(&dir.0).unwrap(),
+        AppSettings {
+            context_tokens: 64_000,
+            max_steps: 2,
+            persona: "Persona".into(),
+            live: dir.live_config(),
+            claude_code: None,
+            shell: None,
+            mcp: None,
+            skills: dir.skills(model.clone()),
+            home: Some(dir.0.clone()),
+            ask: None,
+        },
+    )
+    .unwrap();
+    let reply = app.respond("cli", "Check tasks", None, None).await.unwrap();
+    assert_eq!(reply, "Findings so far");
+
+    let entries = store.read("cli").await.unwrap();
+    let last_message = entries.iter().rev().find_map(|entry| match &entry.kind {
+        EntryKind::Message(message) => Some(message),
+        _ => None,
+    });
+    assert!(matches!(
+        last_message,
+        Some(Message::Assistant(message)) if message.content == reply && message.tool_calls.is_empty()
+    ));
+    let requests = model.requests.lock().unwrap();
+    let [first, last] = requests.as_slice() else {
+        panic!("expected two model requests");
+    };
+    assert!(!first.disable_tool_calls);
+    assert!(last.disable_tool_calls);
+    assert!(matches!(last.messages.last(), Some(Message::Tool(result))
+        if result.name == "task_list" && !result.is_error));
 }
 
 #[tokio::test]
@@ -591,6 +642,7 @@ async fn conversations_hand_claude_code_to_background_tasks() {
         Memory::open(&dir.0).unwrap(),
         AppSettings {
             context_tokens: 64_000,
+            max_steps: 100,
             persona: "Persona".into(),
             live: dir.live_config(),
             claude_code: Some(claude_code),
@@ -682,6 +734,7 @@ async fn exposes_claude_code_tools_when_enabled() {
         Memory::open(&dir.0).unwrap(),
         AppSettings {
             context_tokens: 64_000,
+            max_steps: 100,
             persona: "Persona".into(),
             live: dir.live_config(),
             claude_code: Some(claude_code),
@@ -792,6 +845,7 @@ impl Temp {
             Memory::open(&self.0).unwrap(),
             AppSettings {
                 context_tokens: 64_000,
+                max_steps: 100,
                 persona: "Persona".into(),
                 live: self.live_config(),
                 claude_code: None,
@@ -837,6 +891,7 @@ async fn only_apps_with_shell_settings_offer_the_shell_tool() {
             Memory::open(&dir.0).unwrap(),
             AppSettings {
                 context_tokens: 64_000,
+                max_steps: 100,
                 persona: "Persona".into(),
                 live: dir.live_config(),
                 claude_code: None,
@@ -899,6 +954,7 @@ async fn auto_shell_uses_the_main_model_when_no_separate_judge_is_configured() {
         Memory::open(&dir.0).unwrap(),
         AppSettings {
             context_tokens: 64_000,
+            max_steps: 100,
             persona: "Persona".into(),
             live: dir.live_config(),
             claude_code: None,

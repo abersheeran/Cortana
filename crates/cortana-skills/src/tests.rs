@@ -745,6 +745,7 @@ async fn catalog_picks_up_other_instances_and_preserves_the_empty_request() {
             system: "Persona".into(),
             messages: vec![Message::User("Read skills".into())],
             tools: Vec::new(),
+            disable_tool_calls: false,
         }
     );
     let list = skills.list().await.unwrap();

@@ -18,6 +18,8 @@ use crate::{
     tape::unix_millis,
 };
 
+const FINAL_STEP_PROMPT: &str = "This is the last step allowed for this request, so tool calls are disabled. Do not call tools. Reply now from what you have already done: give your findings and conclusions so far, and say what remains unfinished so the user can ask you to continue.";
+
 /// Incremental output delivered to the caller during a run.
 #[derive(Clone, Debug, PartialEq)]
 pub enum RunEvent {
@@ -123,7 +125,12 @@ impl AgentBuilder {
         self
     }
 
-    /// Limit the number of steps in a run. A limit of zero permits no steps.
+    /// Limit the number of steps in a run.
+    ///
+    /// The last permitted step keeps the tool definitions, disables tool calls,
+    /// and asks the model to wrap up in text. A successful run whose
+    /// [`RunOutput::steps`] equals the limit wrapped up on that step.
+    /// With a limit of one, the only step is the wrap-up. A limit of zero permits no steps.
     pub fn max_steps(mut self, max_steps: usize) -> Self {
         self.agent.max_steps = max_steps;
         self
@@ -137,6 +144,9 @@ impl AgentBuilder {
 
 impl Agent {
     /// Start a builder with an in-memory store, [LastAnchor] context, and a 100-step limit.
+    ///
+    /// At the limit, the final step keeps the tool definitions, disables tool calls,
+    /// and asks the model to wrap up in text. See [AgentBuilder::max_steps].
     pub fn builder(model: Arc<dyn Model>) -> AgentBuilder {
         AgentBuilder {
             agent: Self {
@@ -231,8 +241,16 @@ impl Agent {
             }
             let entries = run.tape.entries().await.map_err(Error::Store)?;
             let added = self.source_tools(run).await?;
+            let final_step = step == self.max_steps;
+            let mut system = self.system_prompt.clone();
+            if final_step {
+                if !system.is_empty() {
+                    system.push_str("\n\n");
+                }
+                system.push_str(FINAL_STEP_PROMPT);
+            }
             let request = LlmRequest {
-                system: self.system_prompt.clone(),
+                system,
                 messages: self.context.messages(&entries),
                 tools: self
                     .tools
@@ -240,11 +258,15 @@ impl Agent {
                     .chain(&added)
                     .map(|entry| entry.spec.clone())
                     .collect(),
+                disable_tool_calls: final_step,
             };
             let message = self.complete(run, request, usage, options).await?;
             record(run, EntryKind::Message(Message::Assistant(message.clone()))).await?;
             if message.tool_calls.is_empty() {
                 return Ok(message.content);
+            }
+            if final_step {
+                break;
             }
             self.run_tools(run, &added, message.tool_calls, options)
                 .await?;

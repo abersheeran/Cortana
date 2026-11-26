@@ -38,6 +38,8 @@ pub(super) struct App {
 
 pub(super) struct AppSettings {
     pub context_tokens: usize,
+    /// Maximum steps per conversation reply or task run.
+    pub max_steps: usize,
     pub persona: String,
     pub live: LiveConfig,
     pub claude_code: Option<ClaudeCode>,
@@ -95,6 +97,7 @@ impl App {
         let mut builder = Agent::builder(model)
             .store(store.clone())
             .system_prompt(settings.persona)
+            .max_steps(settings.max_steps)
             .tool(memory.tool())
             .tool(memory.search_tool())
             .tool(conversations.reply_tool());
