@@ -20,10 +20,10 @@ data_dir = "."
 # Optional fixed UTC offset in ±HH:MM format. Defaults to +00:00.
 timezone = "+08:00"
 
-# Optional limit on model calls per reply or task run. The last call keeps the
-# tools listed but disables tool calls, so Cortana wraps up with what it has
-# found. At least 2. Defaults to 100.
-max_steps = 100
+# Optional hard limit on model calls per reply or task run. Omit or set to 0
+# for unlimited steps. Positive values must be at least 2; the last call keeps
+# the tools listed but disables tool calls so Cortana wraps up in text.
+max_steps = 0
 
 # Optional inline replacement for the default persona.
 system_prompt = """
@@ -91,7 +91,11 @@ Set `RUST_LOG` to change the log filter from its default of `info`.
 
 You can send Cortana more messages while it works. It reads them before its next step and can send an update before the final reply. Messages that arrive during the final step are handled after that reply. `/dream`, `/start`, `/mcp`, and `/skill` wait in the queue along with the messages behind them. In the desktop app, stopping a turn leaves queued messages in place.
 
-When a reply or task run reaches its step limit, Cortana stops calling tools and summarizes its progress, conclusions, and remaining work so you can ask it to continue. Dreaming has its own 200-step limit.
+Conversation replies, scheduled and background tasks, and dreaming can run for as many steps as the work takes. When their context exceeds the budget and enough new material has accumulated, Cortana summarizes the work in progress and continues from that checkpoint. Full records remain available.
+
+When tool steps repeat without progress, Cortana first tries to change approach. If it stays stuck, it disables tools and reports progress and what it needs to continue. If the model ignores the restriction twice, Cortana sends a fallback reply. In dreaming, persistent loops fail the pass and preserve short-term notes and the consolidation checkpoint.
+
+Set `max_steps` to an integer of at least 2 to give conversation replies and tasks a hard cap. The final permitted step asks for a text wrap-up. If the model still requests tools, the run ends with a step-limit error.
 
 Ask Cortana in conversation to schedule work for a local time, after a delay, or right away in the background. Tasks persist in `tasks.json` and send their replies back to the conversation that created them. Restarting a process or re-enabling a channel resumes interrupted tasks and retries saved results awaiting delivery. Failed delivery keeps a result pending and resending adds no second transcript entry. Tasks can repeat at fixed minute intervals. Each process runs the tasks it can deliver.
 

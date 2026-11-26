@@ -629,6 +629,127 @@ async fn hook_failure_aborts_and_run_end_observes_the_original_error() {
 }
 
 #[tokio::test]
+async fn default_runs_keep_working_past_one_hundred_steps() {
+    let model = ScriptedModel::new(
+        (1..=125)
+            .map(|step| {
+                reply(
+                    "",
+                    vec![call(&step.to_string(), "work", json!({"step": step}))],
+                )
+            })
+            .chain([reply("Finished", vec![])]),
+    );
+    let agent = Agent::builder(model.clone())
+        .tool(named("work", "Example tool"))
+        .build();
+    let tape = agent.tape("long-run");
+    let output = agent
+        .run(&tape, "Finish every step", RunOptions::default())
+        .await
+        .unwrap();
+
+    assert_eq!((output.text.as_str(), output.steps), ("Finished", 126));
+    assert!(
+        model
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|request| !request.disable_tool_calls)
+    );
+    let entries = tape.entries().await.unwrap();
+    assert_eq!(audit_data(&entries)["steps"], 126);
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|entry| matches!(&entry.kind,
+                EntryKind::Message(Message::Tool(result)) if !result.is_error
+            ))
+            .count(),
+        125
+    );
+}
+
+#[tokio::test]
+async fn disabling_tools_in_a_hook_records_denials_without_calling_before_tool_hooks() {
+    struct DisableFirstStep;
+
+    #[async_trait]
+    impl Hook for DisableFirstStep {
+        async fn before_llm_call(
+            &self,
+            run: &RunContext,
+            request: &mut LlmRequest,
+        ) -> Result<Option<String>, BoxError> {
+            request.disable_tool_calls = run.step == 1;
+            Ok(None)
+        }
+    }
+
+    let calls = [
+        call("first", "work", json!({})),
+        call("second", "other", json!({})),
+    ];
+    let model = ScriptedModel::new([reply("", calls.to_vec()), reply("Finished", vec![])]);
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let agent = Agent::builder(model.clone())
+        .tool(tool("work", "Do work", json!({}), |_, _| async {
+            panic!("disabled tool ran");
+        }))
+        .hook(Arc::new(DisableFirstStep))
+        .hook(Arc::new(ToolHook {
+            phase: Phase::Observe,
+            log: log.clone(),
+        }))
+        .build();
+    let tape = agent.tape("disabled");
+    let mut events = Vec::new();
+    let output = agent
+        .run(
+            &tape,
+            "Prompt",
+            RunOptions {
+                on_event: Some(&mut |event| events.push(event)),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    assert_eq!((output.text.as_str(), output.steps), ("Finished", 2));
+    assert_eq!(
+        *log.lock().unwrap(),
+        ["Observe after first", "Observe after second"]
+    );
+    let [first_result, second_result] = calls.each_ref().map(|call| {
+        result(
+            call,
+            "tool calls are disabled for this step; reply directly in text",
+            true,
+        )
+    });
+    assert_eq!(
+        events,
+        [
+            RunEvent::ToolStart(calls[0].clone()),
+            RunEvent::ToolStart(calls[1].clone()),
+            RunEvent::ToolEnd(first_result.clone()),
+            RunEvent::ToolEnd(second_result.clone()),
+        ]
+    );
+    let entries = tape.entries().await.unwrap();
+    let requests = model.requests.lock().unwrap();
+    assert!(requests[0].disable_tool_calls);
+    assert!(!requests[1].disable_tool_calls);
+    for (index, result) in [first_result, second_result].into_iter().enumerate() {
+        let message = Message::Tool(result);
+        assert_eq!(entries[2 + index].kind, EntryKind::Message(message.clone()));
+        assert_eq!(requests[1].messages[2 + index], message);
+    }
+}
+
+#[tokio::test]
 async fn a_tool_call_on_the_final_step_is_recorded_but_not_executed() {
     let first_call = call("first", "work", json!({}));
     let last_call = call("last", "work", json!({}));

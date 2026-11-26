@@ -46,7 +46,7 @@ impl Temp {
             Memory::open(&self.0).unwrap(),
             AppSettings {
                 context_tokens: 64_000,
-                max_steps: 100,
+                max_steps: None,
                 persona: "Persona".into(),
                 live: self.live_config(),
                 claude_code: None,
@@ -258,7 +258,7 @@ async fn respond_returns_and_records_the_wrap_up_at_the_configured_step_limit() 
         Memory::open(&dir.0).unwrap(),
         AppSettings {
             context_tokens: 64_000,
-            max_steps: 2,
+            max_steps: Some(2),
             persona: "Persona".into(),
             live: dir.live_config(),
             claude_code: None,
@@ -642,7 +642,7 @@ async fn conversations_hand_claude_code_to_background_tasks() {
         Memory::open(&dir.0).unwrap(),
         AppSettings {
             context_tokens: 64_000,
-            max_steps: 100,
+            max_steps: None,
             persona: "Persona".into(),
             live: dir.live_config(),
             claude_code: Some(claude_code),
@@ -734,7 +734,7 @@ async fn exposes_claude_code_tools_when_enabled() {
         Memory::open(&dir.0).unwrap(),
         AppSettings {
             context_tokens: 64_000,
-            max_steps: 100,
+            max_steps: None,
             persona: "Persona".into(),
             live: dir.live_config(),
             claude_code: Some(claude_code),
@@ -845,7 +845,7 @@ impl Temp {
             Memory::open(&self.0).unwrap(),
             AppSettings {
                 context_tokens: 64_000,
-                max_steps: 100,
+                max_steps: None,
                 persona: "Persona".into(),
                 live: self.live_config(),
                 claude_code: None,
@@ -891,7 +891,7 @@ async fn only_apps_with_shell_settings_offer_the_shell_tool() {
             Memory::open(&dir.0).unwrap(),
             AppSettings {
                 context_tokens: 64_000,
-                max_steps: 100,
+                max_steps: None,
                 persona: "Persona".into(),
                 live: dir.live_config(),
                 claude_code: None,
@@ -954,7 +954,7 @@ async fn auto_shell_uses_the_main_model_when_no_separate_judge_is_configured() {
         Memory::open(&dir.0).unwrap(),
         AppSettings {
             context_tokens: 64_000,
-            max_steps: 100,
+            max_steps: None,
             persona: "Persona".into(),
             live: dir.live_config(),
             claude_code: None,

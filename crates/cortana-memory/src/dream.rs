@@ -8,7 +8,7 @@ use std::{
 
 use cap_std::fs::Dir;
 use cortana_core::{
-    Agent, BoxError, EntryKind, Message, Model, RunOptions, TapeEntry, TapeStore, Usage,
+    Agent, BoxError, EntryKind, Hook, Message, Model, RunOptions, TapeEntry, TapeStore, Usage,
 };
 use percent_encoding::percent_decode_str;
 use pulldown_cmark::{Event, Parser, Tag};
@@ -20,7 +20,6 @@ use crate::{
     format_utc, notes,
 };
 
-const MAX_STEPS: usize = 200;
 const PROMPT: &str = "You are consolidating your own long-term memory between conversations. Transcripts are ground truth. Verify notes against them and correct errors. Short-term memory in SHORT-TERM.md is unverified: check each item against the transcripts, merge what holds into long-term notes, and drop what does not. Do not edit SHORT-TERM.md; after a successful pass, the short-term content shown in this input is cleared. The note writes listed in this input show which notes changed since the last consolidation. Merge scattered or duplicate notes into reference pages. Mark facts verified with transcript references (tape#id) or mark them unverified. Promote stable, important knowledge into MEMORY.md and keep it a small index of what you know and where to find it. Move details into linked pages. Delete obsolete content, repair broken links, and add index pages where useful. Quote critical terms verbatim. Never make a page more detailed than its sources. Prefer correcting and merging over adding. Keep internal record references in the notes. Finish with a brief summary of your changes for the owner in everyday language.";
 
 /// Coverage and output of a successful consolidation pass, or a skipped pass.
@@ -45,11 +44,24 @@ impl Memory {
     ///
     /// The caller decides when to dream between conversations. The checkpoint covers
     /// the entries present at the start of this pass.
-    /// A pass that reaches the step limit fails and preserves short-term notes and the checkpoint.
+    /// On failure or cancellation, the pass preserves short-term notes and the checkpoint.
     pub async fn dream(
         &self,
         model: Arc<dyn Model>,
         store: Arc<dyn TapeStore>,
+    ) -> Result<DreamReport, BoxError> {
+        self.dream_with_hooks(model, store, Vec::new()).await
+    }
+
+    /// Run [`Memory::dream`] with additional agent hooks in registration order.
+    ///
+    /// The agent has no step cap. A hook can fail the run before consolidation
+    /// advances its checkpoint or cleans up the short-term notes.
+    pub async fn dream_with_hooks(
+        &self,
+        model: Arc<dyn Model>,
+        store: Arc<dyn TapeStore>,
+        hooks: Vec<Arc<dyn Hook>>,
     ) -> Result<DreamReport, BoxError> {
         // Always acquire the pass lock before accessing notes or checkpoints.
         let _dream = self.lock(DREAM_LOCK).await?;
@@ -114,22 +126,18 @@ impl Memory {
         let mut builder = Agent::builder(model)
             .store(store.clone())
             .system_prompt(PROMPT)
-            .max_steps(MAX_STEPS)
             .tool(self.dream_tool())
             .tool(self.search_tool());
         for tool in self.transcript_tools(store) {
             builder = builder.tool(tool);
         }
+        for hook in hooks {
+            builder = builder.hook(hook);
+        }
         let agent = builder.build();
         let tape = agent.tape(DREAM_TAPE);
         tape.handoff("dream", Value::Null).await?;
         let output = agent.run(&tape, &prompt, RunOptions::default()).await?;
-        if output.steps >= MAX_STEPS {
-            return Err(format!(
-                "memory consolidation reached the {MAX_STEPS}-step limit before finishing"
-            )
-            .into());
-        }
         self.access(move |dir| finish(dir, snapshot, short_term.as_deref()))
             .await?;
         Ok(DreamReport {

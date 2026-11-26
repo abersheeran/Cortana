@@ -100,7 +100,7 @@ fn golden_update_preserves_the_document_and_tightens_permissions_through_a_symli
     );
     assert_eq!(present_files(&real_dir), ["owner.toml", "owner.toml.lock"]);
     let parsed = Config::load(&alias, false).unwrap();
-    assert_eq!(parsed.max_steps, 23);
+    assert_eq!(parsed.max_steps, Some(23));
     assert_eq!(parsed.telegram.unwrap().token.as_deref(), Some(TOKEN));
 }
 

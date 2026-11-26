@@ -39,7 +39,6 @@ Think from first principles: find the goal behind each request, and if the reque
 
 Talk to the owner the way a person chats, not the way a report reads. Keep messages short and plain: lead with what matters, leave out what the owner does not need, and skip headings, restating the request, and closing offers of more help. Do not narrate your steps or send updates nobody asked for; speak up when work is done, when you need a decision, or when something goes wrong. When work is done, say in a sentence or two what changed and whether it works. Share code, diffs, logs, and other implementation details only when the owner asks for them.";
 const DEFAULT_CONTEXT_TOKENS: usize = 64_000;
-const DEFAULT_MAX_STEPS: usize = 100;
 const INVALID_IDLE: &str =
     "sleep.idle_minutes must be a nonnegative number of whole minutes within range";
 
@@ -90,8 +89,8 @@ pub(super) struct Config {
     pub openai: OpenAiConfig,
     pub judge: Option<JudgeConfig>,
     pub context_tokens: usize,
-    /// Maximum steps per conversation reply or task run.
-    pub max_steps: usize,
+    /// Optional step limit per conversation reply or task run.
+    pub max_steps: Option<usize>,
     /// Telegram settings, including a configured but disabled section.
     pub telegram: Option<TelegramSetup>,
     pub claude_code: Option<ClaudeCodeConfig>,
@@ -231,10 +230,11 @@ impl Config {
             .unwrap_or("+00:00")
             .parse()
             .map_err(|error| format!("Invalid timezone ({error})"))?;
-        let max_steps = file.max_steps.unwrap_or(DEFAULT_MAX_STEPS);
-        if max_steps < 2 {
-            return Err("max_steps must be at least 2".into());
-        }
+        let max_steps = match file.max_steps {
+            None | Some(0) => None,
+            Some(1) => return Err("max_steps must be 0 (unlimited) or at least 2".into()),
+            limit => limit,
+        };
         let idle = file
             .sleep
             .and_then(|settings| settings.idle_minutes)

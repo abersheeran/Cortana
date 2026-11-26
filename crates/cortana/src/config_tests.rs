@@ -27,7 +27,7 @@ fn minimal_config_uses_defaults() {
     let defaults = OpenAiConfig::default();
     assert_eq!(config.data_dir, Path::new(CONFIG_DIR));
     assert_eq!(config.persona, DEFAULT_PERSONA);
-    assert_eq!(config.max_steps, 100);
+    assert_eq!(config.max_steps, None);
     assert_eq!(config.live.idle, Duration::from_secs(30 * 60));
     assert_eq!(config.live.offset.to_string(), "+00:00");
     assert_eq!(
@@ -89,7 +89,7 @@ idle_minutes = 6
     .unwrap();
     assert_eq!(config.data_dir, Path::new(CONFIG_DIR).join("agent-data"));
     assert_eq!(config.persona, "Custom persona.\nSecond line.\n");
-    assert_eq!(config.max_steps, 300);
+    assert_eq!(config.max_steps, Some(300));
     assert_eq!(config.openai.model, "custom-model");
     assert_eq!(config.openai.base_url, "http://localhost:8000/v1/");
     assert_eq!(config.openai.api_key.as_deref(), Some("test-key"));
@@ -425,15 +425,15 @@ fn dream_table_is_an_unknown_key() {
 }
 
 #[test]
-fn max_steps_requires_at_least_two_steps() {
-    let config = parse(&format!("max_steps = 2\n{MINIMAL}"), false).unwrap();
-    assert_eq!(config.max_steps, 2);
-    for limit in [0, 1] {
-        assert_eq!(
-            parse_error(&format!("max_steps = {limit}\n{MINIMAL}"), false),
-            "max_steps must be at least 2"
-        );
+fn max_steps_accepts_unlimited_or_a_limit_of_at_least_two() {
+    for (limit, expected) in [(0, None), (2, Some(2)), (125, Some(125))] {
+        let config = parse(&format!("max_steps = {limit}\n{MINIMAL}"), false).unwrap();
+        assert_eq!(config.max_steps, expected);
     }
+    assert_eq!(
+        parse_error(&format!("max_steps = 1\n{MINIMAL}"), false),
+        "max_steps must be 0 (unlimited) or at least 2"
+    );
     let error = parse_error(&format!("max_steps = -1\n{MINIMAL}"), false);
     assert!(
         error.contains("TOML error") && error.contains("max_steps"),

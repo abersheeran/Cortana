@@ -12,7 +12,7 @@ use std::{
 
 use async_trait::async_trait;
 use cortana_core::{
-    Agent, AssistantMessage, BoxError, Delta, EntryKind, InMemoryTapeStore, LlmRequest,
+    Agent, AssistantMessage, BoxError, Delta, EntryKind, Hook, InMemoryTapeStore, LlmRequest,
     LlmResponse, Message, Model, RunContext, RunEvent, RunOptions, Tape, TapeEntry, TapeStore,
     Tool, ToolCall, ToolContext, ToolResult, Usage,
 };
@@ -1045,8 +1045,27 @@ async fn dream_edits_notes_and_checkpoints_only_successful_tape_coverage() {
     assert!(Path::new(&temp.dir().join("partial.md")).is_file());
 }
 
+struct DreamHook {
+    stop_at: Option<usize>,
+}
+
+#[async_trait]
+impl Hook for DreamHook {
+    async fn before_llm_call(
+        &self,
+        run: &RunContext,
+        request: &mut LlmRequest,
+    ) -> Result<Option<String>, BoxError> {
+        if self.stop_at == Some(run.step) {
+            return Err("dream stalled".into());
+        }
+        request.system.push_str("\nDream hook is active.");
+        Ok(None)
+    }
+}
+
 #[tokio::test]
-async fn a_dream_that_reaches_its_step_limit_keeps_short_term_notes_and_progress() {
+async fn a_dream_stopped_by_a_hook_keeps_short_term_notes_and_progress() {
     let temp = Temp::new();
     let memory = temp.memory();
     let store = Arc::new(InMemoryTapeStore::default());
@@ -1065,16 +1084,23 @@ async fn a_dream_that_reaches_its_step_limit_keeps_short_term_notes_and_progress
     let short_term = "Still needs review\n";
     temp.note("SHORT-TERM.md", short_term);
 
-    let replies = std::iter::once(edit_note("partial.md", "Work so far"))
-        .chain((2..200).map(|step| tool_reply(&format!("call-{step}"), "missing", json!({}))))
-        .chain([answer("Still reviewing")]);
-    let model = Script::new(replies);
-    let error = memory.dream(model.clone(), store).await.unwrap_err();
+    let model = Script::new([
+        edit_note("partial.md", "Work so far"),
+        tool_reply("call-2", "missing", json!({})),
+    ]);
+    let error = memory
+        .dream_with_hooks(
+            model.clone(),
+            store,
+            vec![Arc::new(DreamHook { stop_at: Some(3) })],
+        )
+        .await
+        .unwrap_err();
     assert_eq!(
         error.to_string(),
-        "memory consolidation reached the 200-step limit before finishing"
+        "hook before_llm_call failed (dream stalled)"
     );
-    assert_eq!(model.requests.lock().unwrap().len(), 200);
+    assert_eq!(model.requests.lock().unwrap().len(), 2);
     assert_eq!(temp.state(), checkpoint);
     assert_eq!(
         fs::read_to_string(temp.dir().join("SHORT-TERM.md")).unwrap(),
@@ -1084,6 +1110,38 @@ async fn a_dream_that_reaches_its_step_limit_keeps_short_term_notes_and_progress
         fs::read_to_string(temp.dir().join("partial.md")).unwrap(),
         "Work so far"
     );
+}
+
+#[tokio::test]
+async fn dreaming_with_hooks_finishes_after_more_than_two_hundred_steps() {
+    let temp = Temp::new();
+    let memory = temp.memory();
+    let store = Arc::new(InMemoryTapeStore::default());
+    let _ = source_tape(&memory, &store).await;
+    temp.note("SHORT-TERM.md", "Notes for the pass\n");
+
+    let model = Script::new(
+        (1..=201)
+            .map(|step| tool_reply(&format!("read-{step}"), "memory", json!({"command":"list"})))
+            .chain([answer("Reviewed all the notes")]),
+    );
+    let report = memory
+        .dream_with_hooks(
+            model.clone(),
+            store,
+            vec![Arc::new(DreamHook { stop_at: None })],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (report.steps, report.text.as_str()),
+        (202, "Reviewed all the notes")
+    );
+    assert!(model.requests.lock().unwrap().iter().all(|request| {
+        request.system.ends_with("Dream hook is active.") && !request.disable_tool_calls
+    }));
+    assert_eq!(temp.state()["dreamed_through"], json!({"source":1}));
+    assert!(!temp.dir().join("SHORT-TERM.md").exists());
 }
 
 #[tokio::test]

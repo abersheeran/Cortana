@@ -5,6 +5,7 @@ mod config;
 mod config_write;
 mod desktop;
 mod expand;
+mod loop_guard;
 mod mcp_prompts;
 mod prompt_args;
 mod prompt_surface;
@@ -141,7 +142,7 @@ async fn run_command(
     };
     if command == Command::Dream {
         return tokio::select! {
-            result = consolidate(&memory, model, store) => result.map(|report| println!("{report}")),
+            result = consolidate(&memory, model, store, config.context_tokens) => result.map(|report| println!("{report}")),
             _ = shutdown => Ok(()),
         };
     }

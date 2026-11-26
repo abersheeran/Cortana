@@ -16,11 +16,12 @@ use cortana_mcp::{Authorization, Mcp, PromptInfo};
 use cortana_memory::{DreamReport, Memory};
 use cortana_shell::Shell;
 use cortana_skills::Skills;
-use cortana_topic::Topic;
+use cortana_topic::{Compactor, Topic};
 use serde_json::{Value, json};
 use tokio::{task::AbortHandle, time};
 
 use crate::{
+    loop_guard::LoopGuard,
     mcp_prompts::{clip, one_line},
     prompt_args, skill_commands,
 };
@@ -38,8 +39,8 @@ pub(super) struct App {
 
 pub(super) struct AppSettings {
     pub context_tokens: usize,
-    /// Maximum steps per conversation reply or task run.
-    pub max_steps: usize,
+    /// Optional step limit per conversation reply or task run.
+    pub max_steps: Option<usize>,
     pub persona: String,
     pub live: LiveConfig,
     pub claude_code: Option<ClaudeCode>,
@@ -82,6 +83,7 @@ impl App {
                 memory: memory.clone(),
                 model: model.clone(),
                 store: store.clone(),
+                context_tokens: settings.context_tokens,
             }),
         )?;
         let topic = Topic {
@@ -94,13 +96,15 @@ impl App {
             active: Mutex::default(),
             logins: logins.clone(),
         });
-        let mut builder = Agent::builder(model)
+        let mut builder = Agent::builder(model.clone())
             .store(store.clone())
             .system_prompt(settings.persona)
-            .max_steps(settings.max_steps)
             .tool(memory.tool())
             .tool(memory.search_tool())
             .tool(conversations.reply_tool());
+        if let Some(limit) = settings.max_steps {
+            builder = builder.max_steps(limit);
+        }
         if let Some(mcp) = &settings.mcp {
             // The catalog changes only with config and its cache, so it goes ahead of the
             // memory index and the clock to stay in the cached prompt prefix.
@@ -112,6 +116,8 @@ impl App {
             .hook(Arc::new(ConversationTopic(topic)))
             .hook(memory.hook())
             .hook(live.hook())
+            .hook(Compactor::new(model, settings.context_tokens).hook())
+            .hook(LoopGuard::wrap_up().hook())
             .hook(conversations.clone());
         if settings.claude_code.is_some() {
             builder = builder.hook(Arc::new(BackgroundClaudeCode));
@@ -650,12 +656,19 @@ struct MemorySleeper {
     memory: Memory,
     model: Arc<dyn Model>,
     store: Arc<dyn TapeStore>,
+    context_tokens: usize,
 }
 
 #[async_trait]
 impl Sleeper for MemorySleeper {
     async fn sleep(&self) -> Result<String, BoxError> {
-        consolidate(&self.memory, self.model.clone(), self.store.clone()).await
+        consolidate(
+            &self.memory,
+            self.model.clone(),
+            self.store.clone(),
+            self.context_tokens,
+        )
+        .await
     }
 }
 
@@ -684,8 +697,18 @@ pub(super) async fn consolidate(
     memory: &Memory,
     model: Arc<dyn Model>,
     store: Arc<dyn TapeStore>,
+    context_tokens: usize,
 ) -> Result<String, BoxError> {
-    let report = memory.dream(model, store).await?;
+    let report = memory
+        .dream_with_hooks(
+            model.clone(),
+            store,
+            vec![
+                Compactor::new(model, context_tokens).hook(),
+                LoopGuard::fail().hook(),
+            ],
+        )
+        .await?;
     Ok(summarize(&report))
 }
 

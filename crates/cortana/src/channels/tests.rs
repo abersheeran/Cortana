@@ -220,7 +220,7 @@ fn cli_app(dir: &Path) -> Arc<App> {
             Memory::open(dir.join("memory")).unwrap(),
             AppSettings {
                 context_tokens: 64_000,
-                max_steps: 100,
+                max_steps: None,
                 persona: String::new(),
                 live: LiveConfig {
                     tasks_path: dir.join("tasks.json"),

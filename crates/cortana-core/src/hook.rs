@@ -69,6 +69,7 @@ pub trait Hook: Send + Sync {
     /// Edit tool arguments or decide the result before execution.
     ///
     /// The call ID and name are fixed by the recorded assistant message.
+    /// Calls rejected by [`LlmRequest::disable_tool_calls`] skip this hook.
     async fn before_tool_call(
         &self,
         _run: &RunContext,

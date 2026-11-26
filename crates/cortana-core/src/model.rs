@@ -35,7 +35,9 @@ pub struct LlmRequest {
     ///
     /// Keep `tools` populated so providers that require definitions when
     /// replaying tool calls can accept the conversation history. Normal steps
-    /// set this to false.
+    /// set this to false. If a hook enables it before the final permitted step,
+    /// the agent records unexpected calls as tool errors without executing them
+    /// or running before-tool hooks.
     pub disable_tool_calls: bool,
 }
 

@@ -27,7 +27,7 @@ pub enum RunEvent {
     Text(String),
     /// A fragment of model reasoning.
     Reasoning(String),
-    /// A tool call after before-hooks have run.
+    /// A tool call before execution or rejection.
     ToolStart(ToolCall),
     /// A tool result after it has been recorded and observed by after-hooks.
     ToolEnd(ToolResult),
@@ -72,7 +72,7 @@ pub struct Agent {
     hooks: Vec<Arc<dyn Hook>>,
     store: Arc<dyn TapeStore>,
     context: Arc<dyn Context>,
-    max_steps: usize,
+    max_steps: Option<usize>,
 }
 
 struct RegisteredTool {
@@ -125,14 +125,14 @@ impl AgentBuilder {
         self
     }
 
-    /// Limit the number of steps in a run.
+    /// Set a hard limit on the number of steps in a run.
     ///
     /// The last permitted step keeps the tool definitions, disables tool calls,
     /// and asks the model to wrap up in text. A successful run whose
     /// [`RunOutput::steps`] equals the limit wrapped up on that step.
     /// With a limit of one, the only step is the wrap-up. A limit of zero permits no steps.
     pub fn max_steps(mut self, max_steps: usize) -> Self {
-        self.agent.max_steps = max_steps;
+        self.agent.max_steps = Some(max_steps);
         self
     }
 
@@ -143,10 +143,9 @@ impl AgentBuilder {
 }
 
 impl Agent {
-    /// Start a builder with an in-memory store, [LastAnchor] context, and a 100-step limit.
+    /// Start a builder with an in-memory store, [LastAnchor] context, and unlimited steps.
     ///
-    /// At the limit, the final step keeps the tool definitions, disables tool calls,
-    /// and asks the model to wrap up in text. See [AgentBuilder::max_steps].
+    /// Use [AgentBuilder::max_steps] to set a hard limit.
     pub fn builder(model: Arc<dyn Model>) -> AgentBuilder {
         AgentBuilder {
             agent: Self {
@@ -157,7 +156,7 @@ impl Agent {
                 hooks: Vec::new(),
                 store: Arc::new(InMemoryTapeStore::default()),
                 context: Arc::new(LastAnchor),
-                max_steps: 100,
+                max_steps: None,
             },
         }
     }
@@ -232,7 +231,10 @@ impl Agent {
         usage: &mut Usage,
         options: &mut RunOptions<'_>,
     ) -> Result<String, Error> {
-        for step in 1..=self.max_steps {
+        if self.max_steps == Some(0) {
+            return Err(Error::MaxSteps { limit: 0 });
+        }
+        for step in 1usize.. {
             run.step = step;
             for hook in &self.hooks {
                 hook.on_step_start(run)
@@ -241,7 +243,7 @@ impl Agent {
             }
             let entries = run.tape.entries().await.map_err(Error::Store)?;
             let added = self.source_tools(run).await?;
-            let final_step = step == self.max_steps;
+            let final_step = self.max_steps == Some(step);
             let mut system = self.system_prompt.clone();
             if final_step {
                 if !system.is_empty() {
@@ -260,20 +262,18 @@ impl Agent {
                     .collect(),
                 disable_tool_calls: final_step,
             };
-            let message = self.complete(run, request, usage, options).await?;
+            let (message, disable_tool_calls) = self.complete(run, request, usage, options).await?;
             record(run, EntryKind::Message(Message::Assistant(message.clone()))).await?;
             if message.tool_calls.is_empty() {
                 return Ok(message.content);
             }
             if final_step {
-                break;
+                return Err(Error::MaxSteps { limit: step });
             }
-            self.run_tools(run, &added, message.tool_calls, options)
+            self.run_tools(run, &added, message.tool_calls, disable_tool_calls, options)
                 .await?;
         }
-        Err(Error::MaxSteps {
-            limit: self.max_steps,
-        })
+        unreachable!("step iteration is unbounded")
     }
 
     /// The source tools of this step, in source order, without names already taken.
@@ -298,7 +298,7 @@ impl Agent {
         mut request: LlmRequest,
         usage: &mut Usage,
         options: &mut RunOptions<'_>,
-    ) -> Result<AssistantMessage, Error> {
+    ) -> Result<(AssistantMessage, bool), Error> {
         let mut finish = None;
         for hook in &self.hooks {
             finish = hook
@@ -335,7 +335,7 @@ impl Agent {
                 .await
                 .map_err(hook_error("after_llm_call"))?;
         }
-        Ok(response.message)
+        Ok((response.message, request.disable_tool_calls))
     }
 
     async fn run_tools(
@@ -343,10 +343,20 @@ impl Agent {
         run: &RunContext,
         added: &[RegisteredTool],
         calls: Vec<ToolCall>,
+        disable_tool_calls: bool,
         options: &mut RunOptions<'_>,
     ) -> Result<(), Error> {
         let mut pending = Vec::with_capacity(calls.len());
         for mut call in calls {
+            if disable_tool_calls {
+                pending.push((
+                    call,
+                    ToolDecision::Deny(
+                        "tool calls are disabled for this step; reply directly in text".into(),
+                    ),
+                ));
+                continue;
+            }
             let (id, name) = (call.id.clone(), call.name.clone());
             let mut decision = ToolDecision::Proceed;
             for hook in &self.hooks {
