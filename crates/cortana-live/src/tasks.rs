@@ -26,18 +26,40 @@ use crate::{
 };
 
 const RECHECK: Duration = Duration::from_secs(60);
-const ORIGIN: &str = "cortana.live.origin";
+/// Run state key for the delivery conversation.
+pub const ORIGIN: &str = "cortana.live.origin";
+/// Run state key containing a scheduled task's ID.
+pub const TASK_ID: &str = "cortana.live.task";
+/// Run state key for the conversation's destination tape.
+pub const THREAD: &str = "cortana.live.thread";
 const TIME_RANGE: &str = "Task schedule is out of range";
 const TASK_ANCHOR: &str = "task";
 const TASK_REPLY: &str = "task_reply";
 const TASK_DELIVERED: &str = "task_delivered";
 const TASK_DELIVERY_FAILED: &str = "task_delivery_failed";
 
-/// The conversation this run serves. Task runs use the original conversation;
-/// other runs use their own tape name.
+/// The conversation this run serves, defaulting to the run's tape name.
 pub fn origin(run: &RunContext) -> &str {
     run.state
         .get(ORIGIN)
+        .and_then(Value::as_str)
+        .unwrap_or_else(|| run.tape.name())
+}
+
+/// Whether this is a scheduled task run.
+pub fn is_task(run: &RunContext) -> bool {
+    run.state.contains_key(TASK_ID)
+}
+
+/// The scheduled task ID, when present.
+pub fn task_id(run: &RunContext) -> Option<u64> {
+    run.state.get(TASK_ID).and_then(Value::as_u64)
+}
+
+/// The topic tape this run serves, defaulting to the run's tape name.
+pub fn thread(run: &RunContext) -> &str {
+    run.state
+        .get(THREAD)
         .and_then(Value::as_str)
         .unwrap_or_else(|| run.tape.name())
 }
@@ -52,12 +74,22 @@ fn origin_uses_the_task_conversation_or_falls_back_to_the_tape() {
         step: 0,
     };
     assert_eq!(origin(&run), "cli");
+    assert_eq!(thread(&run), "cli");
+    assert!(!is_task(&run));
+    assert_eq!(task_id(&run), None);
     run.tape = cortana_core::Tape::new(
         "cortana:task:12",
         Arc::new(cortana_core::InMemoryTapeStore::default()),
     );
-    run.state = Arc::new(Map::from_iter([(ORIGIN.into(), json!("telegram:-42"))]));
+    run.state = Arc::new(Map::from_iter([
+        (ORIGIN.into(), json!("telegram:-42")),
+        (THREAD.into(), json!("telegram:-42~t2")),
+        (TASK_ID.into(), json!(12)),
+    ]));
     assert_eq!(origin(&run), "telegram:-42");
+    assert_eq!(thread(&run), "telegram:-42~t2");
+    assert!(is_task(&run));
+    assert_eq!(task_id(&run), Some(12));
 }
 
 pub(super) struct Tasks {
@@ -235,6 +267,8 @@ fn side_path(path: &Path, suffix: &str) -> PathBuf {
 struct Task {
     id: u64,
     origin: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    thread: Option<String>,
     prompt: String,
     created: i64,
     start: Start,
@@ -257,6 +291,8 @@ pub struct TaskSnapshot {
     pub id: u64,
     /// Conversation that created the task and receives its result.
     pub origin: String,
+    /// Destination topic tape. Legacy tasks default to the origin tape.
+    pub thread: Option<String>,
     /// Instruction to run.
     pub prompt: String,
     /// How the task was scheduled: `now`, `at`, or `delay`.
@@ -339,7 +375,13 @@ fn present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
 }
 
 impl Create {
-    fn build(self, id: u64, origin: String, now: i64, offset: UtcOffset) -> Result<Task, BoxError> {
+    fn build(
+        self,
+        id: u64,
+        run: &RunContext,
+        now: i64,
+        offset: UtcOffset,
+    ) -> Result<Task, BoxError> {
         if self.prompt.trim().is_empty() {
             return Err("prompt must be a nonempty, self-contained instruction".into());
         }
@@ -367,7 +409,8 @@ impl Create {
         }
         Ok(Task {
             id,
-            origin,
+            origin: origin(run).to_owned(),
+            thread: Some(thread(run).to_owned()),
             prompt: self.prompt,
             created: now,
             start,
@@ -416,12 +459,11 @@ pub(super) fn tools(live: &Live) -> Vec<Arc<dyn Tool>> {
                 let live = create.clone();
                 async move {
                     let request: Create = serde_json::from_value(args)?;
-                    let origin = origin(&ctx.run).to_owned();
                     let offset = live.0.clock.0;
                     live.0
                         .tasks
                         .edit(move |path, file| {
-                            let task = request.build(file.next_id, origin, now(), offset)?;
+                            let task = request.build(file.next_id, &ctx.run, now(), offset)?;
                             file.next_id = task.id.checked_add(1).ok_or("Task ids exhausted")?;
                             let result = json!({"id":task.id, "next_run":offset.local(task.next)});
                             file.tasks.push(task);
@@ -637,6 +679,7 @@ impl Live {
                 id: task.id,
                 cancellable: outbox.accepts(&task.origin),
                 origin: task.origin,
+                thread: task.thread,
                 prompt: task.prompt,
                 start: match task.start {
                     Start::Now => "now",
@@ -876,7 +919,14 @@ impl Live {
                     self.advance(id, minutes, scheduled).await?;
                 }
                 let options = RunOptions {
-                    state: Arc::new(Map::from_iter([(ORIGIN.to_owned(), json!(task.origin))])),
+                    state: Arc::new(Map::from_iter([
+                        (ORIGIN.to_owned(), json!(task.origin)),
+                        (TASK_ID.to_owned(), json!(task.id)),
+                        (
+                            THREAD.to_owned(),
+                            json!(task.thread.as_deref().unwrap_or(&task.origin)),
+                        ),
+                    ])),
                     ..Default::default()
                 };
                 let text = tokio::select! {
@@ -917,17 +967,18 @@ impl Live {
         let id = task.id;
         let tape = agent.tape(task_tape(id));
         if let Some(content) = reply.text {
+            let target = task.thread.as_deref().unwrap_or(&task.origin);
             let _turn = tokio::select! {
                 biased;
                 _ = stopping.wait_for(|stop| *stop) => return Ok(false),
-                turn = self.0.activity.turn(&task.origin, false) => turn,
+                turn = self.0.activity.turn(target, false) => turn,
             };
             if !outbox.accepts(&task.origin) {
                 return Ok(false);
             }
-            let origin = agent.tape(task.origin.as_str());
+            let destination = agent.tape(target);
             let meta = json!({"source": "task", "task_id": id, "task_reply_id": reply.id});
-            if !origin.entries().await?.iter().any(|entry| {
+            if !destination.entries().await?.iter().any(|entry| {
                 entry.meta == meta ||
                     (entry.at >= reply.at && entry.meta["source"] == "task" && entry.meta["task_id"].is_null()
                         && matches!(&entry.kind, EntryKind::Message(Message::Assistant(message)) if message.content == content))
@@ -936,12 +987,12 @@ impl Live {
                     content: content.clone(),
                     ..Default::default()
                 });
-                origin.append(EntryKind::Message(message), meta).await?;
+                destination.append(EntryKind::Message(message), meta).await?;
             }
             let result = tokio::select! {
                 biased;
                 _ = stopping.wait_for(|stop| *stop) => return Ok(false),
-                result = outbox.send(&task.origin, &content) => result,
+                result = outbox.send(&task.origin, target, &content) => result,
             };
             if result.is_err() {
                 if task.every_minutes.is_none() {

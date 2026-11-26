@@ -1,10 +1,9 @@
-import { useState, type FormEvent } from 'react';
-import type { McpPrompt, McpServer } from '../../shared/protocol.js';
+import { useCallback, useState, type FormEvent } from 'react';
+import type { McpPrompt, McpServer, TopicStatus } from '../../shared/protocol.js';
 import { api } from '../api';
 import { Badge, Confirm, Empty, ErrorLine, Fields, Icon, useResource, type Notify } from '../components';
-import { errorText, mcpPromptCommand, relativeTime } from '../format';
+import { errorText, mcpPromptCommand, relativeTime, topicLabel } from '../format';
 
-const loadStatus = () => api.request('mcp_status');
 const serverStates: Record<string, string> = {
   idle: '空闲', ready: '已连接', connected: '已连接', connecting: '连接中',
   starting: '启动中', failed: '连接失败', backoff: '等待重试', disabled: '已停用', unknown: '待发现',
@@ -61,7 +60,12 @@ function PromptForm({ prompt, command }: { prompt: McpPrompt; command: (text: st
   </details>;
 }
 
-export function McpScreen({ command, notify }: { command: (text: string) => void; notify: Notify }) {
+export function McpScreen({ command, notify, topics, activeTopic }: {
+  command: (text: string) => void; notify: Notify; topics: TopicStatus[]; activeTopic: number | null;
+}) {
+  const [selection, setSelection] = useState<number | null | undefined>(undefined);
+  const topic = selection === undefined ? activeTopic : topics.some(({ id }) => id === selection) ? selection : null;
+  const loadStatus = useCallback(() => topic == null ? api.request('mcp_status') : api.request('mcp_status', { topic }), [topic]);
   const status = useResource(loadStatus);
   const [prompts, setPrompts] = useState<McpPrompt[] | null>(null);
   const [discovery, setDiscovery] = useState({ active: false, error: '' });
@@ -97,7 +101,15 @@ export function McpScreen({ command, notify }: { command: (text: string) => void
 
   return <div className="pane-scroll"><div className="pane">
     <div className="list-toolbar"><span>{mcp ? `${mcp.enabled_servers} 台已启用 / ${mcp.configured} 台已配置` : 'MCP 服务器'}</span>
-      <button className="button" disabled={status.loading} onClick={() => void status.refresh()}><Icon name="refresh" /> 刷新</button>
+      <div className="actions">
+        {topics.length > 1 && <select className="topic-select" aria-label="MCP 话题" value={topic ?? ''}
+          onChange={(event) => setSelection(event.target.value ? Number(event.target.value) : null)}>
+          <option value="">最近话题</option>
+          {topic !== null && !topics.some(({ id }) => id === topic) && <option value={topic}>当前话题</option>}
+          {topics.map(({ id, title }) => <option key={id} value={id}>{topicLabel(id, title)}</option>)}
+        </select>}
+        <button className="button" disabled={status.loading} onClick={() => void status.refresh()}><Icon name="refresh" /> 刷新</button>
+      </div>
     </div>
     <ErrorLine>{status.error}</ErrorLine>
     {status.loading && !status.data && <Empty>载入 MCP 状态…</Empty>}

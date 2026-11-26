@@ -5,30 +5,36 @@ use std::{
 };
 
 use async_trait::async_trait;
-use cortana_channel_telegram::{Chat, Handler, Incoming};
 use cortana_claude_code::ClaudeCode;
 use cortana_core::{
-    Agent, BoxError, EntryKind, Hook, Message, Model, RunContext, RunEvent, RunOptions, TapeStore,
-    Tool, ToolCall, ToolDecision, tool,
+    Agent, BoxError, EntryKind, Hook, LlmRequest, Message, Model, RunContext, TapeStore, Tool,
+    ToolCall, ToolDecision, ToolResult, tool,
 };
-use cortana_live::{Live, LiveConfig, Sleeper, origin};
+#[cfg(test)]
+use cortana_core::{RunEvent, RunOptions};
+use cortana_live::{Live, LiveConfig, Sleeper, is_task, origin, task_id, thread};
 use cortana_mcp::{Authorization, Mcp, PromptInfo};
 use cortana_memory::{DreamReport, Memory};
 use cortana_shell::Shell;
 use cortana_skills::Skills;
-use cortana_topic::{Compactor, Topic};
+use cortana_topic::{Compactor, JudgeKind, Topics, TopicsConfig, run_topic};
 use serde_json::{Value, json};
 use tokio::{task::AbortHandle, time};
 
 use crate::{
+    hub::{Hub, TURN_STATE_KEY},
     loop_guard::LoopGuard,
     mcp_prompts::{clip, one_line},
-    prompt_args, skill_commands,
+    prompt_args,
+    prompt_surface::PromptContext,
+    skill_commands,
 };
 
 pub(super) struct App {
     pub(super) agent: Arc<Agent>,
     pub(super) live: Live,
+    pub(super) topics: Topics,
+    pub(super) hub: Hub,
     conversations: Arc<Conversations>,
     mcp: Option<Mcp>,
     skills: Skills,
@@ -39,6 +45,7 @@ pub(super) struct App {
 
 pub(super) struct AppSettings {
     pub context_tokens: usize,
+    pub judge_kind: JudgeKind,
     /// Optional step limit per conversation reply or task run.
     pub max_steps: Option<usize>,
     pub persona: String,
@@ -55,8 +62,8 @@ pub(super) struct AppSettings {
 /// Owner input and delivery for a conversation during a response.
 #[async_trait]
 pub(super) trait Conversation: Send + Sync {
-    /// Take the first queued message if it matches the predicate.
-    fn next_if(&self, accept: &dyn Fn(&str) -> bool) -> Option<String>;
+    /// Take the next same-topic message received during this run.
+    fn interjection(&self, accept: &dyn Fn(&str) -> bool) -> Option<Interjection>;
 
     /// Send a message to the owner during the response.
     async fn send(&self, text: &str) -> Result<(), BoxError>;
@@ -66,7 +73,12 @@ pub(super) trait Conversation: Send + Sync {
 #[async_trait]
 pub(super) trait Ask: Send + Sync {
     /// The owner's reply in the conversation on `tape`, verbatim, or `None` when they cancel.
-    async fn ask(&self, tape: &str, question: &str) -> Result<Option<String>, BoxError>;
+    async fn ask(
+        &self,
+        conversation: &str,
+        question: &str,
+        context: &PromptContext,
+    ) -> Result<Option<String>, BoxError>;
 }
 
 impl App {
@@ -86,11 +98,21 @@ impl App {
                 context_tokens: settings.context_tokens,
             }),
         )?;
-        let topic = Topic {
-            judge,
-            summarizer: model.clone(),
-            context_tokens: settings.context_tokens,
+        let title_model = match settings.judge_kind {
+            JudgeKind::OpenAi => judge.clone(),
+            JudgeKind::TypeSafe => model.clone(),
         };
+        let topics = Topics::new(
+            store.clone(),
+            TopicsConfig::new(
+                judge,
+                settings.judge_kind,
+                title_model,
+                model.clone(),
+                settings.context_tokens,
+            ),
+        );
+        let hub = Hub::default();
         let logins = Arc::new(Logins::default());
         let conversations = Arc::new(Conversations {
             active: Mutex::default(),
@@ -113,9 +135,12 @@ impl App {
         builder = builder
             .hook(settings.skills.hook())
             .tool_source(settings.skills.tool_source())
-            .hook(Arc::new(ConversationTopic(topic)))
             .hook(memory.hook())
             .hook(live.hook())
+            .hook(Arc::new(TopicHooks {
+                topics: topics.clone(),
+                hub: hub.clone(),
+            }))
             .hook(Compactor::new(model, settings.context_tokens).hook())
             .hook(LoopGuard::wrap_up().hook())
             .hook(conversations.clone());
@@ -135,6 +160,8 @@ impl App {
         Ok(Self {
             agent: Arc::new(builder.build()),
             live,
+            topics,
+            hub,
             conversations,
             mcp: settings.mcp,
             skills: settings.skills,
@@ -144,51 +171,90 @@ impl App {
         })
     }
 
-    /// Run an owner turn with optional access to queued input and early delivery.
-    pub(super) async fn respond(
+    /// Keep OAuth callbacks and owner commands out of automatic routing.
+    pub(super) fn is_command(&self, conversation: &str, text: &str) -> bool {
+        command(text).is_some() || self.logins.is_callback(conversation, text)
+    }
+
+    pub(super) fn is_login_callback(&self, conversation: &str, text: &str) -> bool {
+        self.logins.is_callback(conversation, text)
+    }
+
+    /// Execute a recognized owner command, possibly rendering a prompt for a model run.
+    pub(super) async fn owner_command(
+        &self,
+        conversation: &str,
+        tape: &str,
+        input: &str,
+        delivery: Option<&dyn Conversation>,
+        context: &PromptContext,
+    ) -> Result<CommandReply, BoxError> {
+        if let Some(reply) = self.logins.finish(conversation, input).await {
+            return Ok(CommandReply::Text(reply));
+        }
+        Ok(match command(input) {
+            Some(ChatCommand::Dream) => CommandReply::Text(self.live.sleep().await?),
+            Some(ChatCommand::Skill) => CommandReply::Text(
+                skill_commands::respond(
+                    &self.skills,
+                    self.home.as_deref(),
+                    tape,
+                    skip_words(input, 1),
+                    delivery,
+                )
+                .await,
+            ),
+            Some(ChatCommand::Mcp) => self.mcp_command(conversation, tape, input, context).await,
+            Some(ChatCommand::Start) => {
+                CommandReply::Text("Hi, I'm Cortana. Send me a message to get started.".into())
+            }
+            None => return Err("Unrecognized owner command".into()),
+        })
+    }
+
+    pub(super) fn register<'a>(
+        &'a self,
+        tape: &'a str,
+        conversation: Arc<dyn Conversation>,
+    ) -> RegisteredConversation<'a> {
+        self.conversations.register(tape, conversation)
+    }
+
+    #[cfg(test)]
+    async fn respond(
         &self,
         tape: &str,
         input: &str,
         conversation: Option<Arc<dyn Conversation>>,
         on_event: Option<&mut (dyn FnMut(RunEvent) + Send)>,
     ) -> Result<String, BoxError> {
-        // The address from an OAuth login carries an authorization code, so it never
-        // reaches the model.
-        if let Some(reply) = self.logins.finish(tape, input).await {
-            return Ok(reply);
-        }
-        let prompt;
-        let input = match command(input) {
-            Some(ChatCommand::Dream) => return self.live.sleep().await,
-            Some(ChatCommand::Skill) => {
-                return Ok(skill_commands::respond(
-                    &self.skills,
-                    self.home.as_deref(),
+        let rendered;
+        let input = if self.is_command(tape, input) {
+            match self
+                .owner_command(
                     tape,
-                    skip_words(input, 1),
+                    tape,
+                    input,
                     conversation.as_deref(),
+                    &PromptContext::default(),
                 )
-                .await);
-            }
-            // MCP commands never reach the model and do not count as activity, except that a
-            // prompt from `/mcp prompt` runs as the owner's input.
-            Some(ChatCommand::Mcp) => match self.mcp_command(tape, input).await {
-                McpReply::Text(text) => return Ok(text),
-                McpReply::Run(text) => {
-                    prompt = text;
-                    &prompt
+                .await?
+            {
+                CommandReply::Text(text) => return Ok(text),
+                CommandReply::Run(text) => {
+                    rendered = text;
+                    &rendered
                 }
-            },
-            _ => input,
+            }
+        } else {
+            input
         };
         let _turn = self.live.turn(tape).await;
-        let _conversation =
-            conversation.map(|conversation| self.conversations.register(tape, conversation));
-        let tape = self.agent.tape(tape);
+        let _conversation = conversation.map(|conversation| self.register(tape, conversation));
         let result = self
             .agent
             .run(
-                &tape,
+                &self.agent.tape(tape),
                 input,
                 RunOptions {
                     on_event,
@@ -202,31 +268,44 @@ impl App {
     /// Answers `/mcp`, `/mcp login <server>`, `/mcp revoke <key>`, `/mcp revoke --all`, and
     /// `/mcp prompts [server]`, and renders `/mcp prompt <server> <name> [key=value …]` for a
     /// run; anything else gets usage.
-    async fn mcp_command(&self, tape: &str, input: &str) -> McpReply {
+    async fn mcp_command(
+        &self,
+        conversation: &str,
+        tape: &str,
+        input: &str,
+        context: &PromptContext,
+    ) -> CommandReply {
         let Some(mcp) = &self.mcp else {
-            return McpReply::Text(MCP_UNCONFIGURED.into());
+            return CommandReply::Text(MCP_UNCONFIGURED.into());
         };
         let key = match input.split_whitespace().skip(1).collect::<Vec<_>>()[..] {
             [] => {
                 let mut status = mcp.status();
                 status.mounted = mcp.mounted(&self.agent.tape(tape)).await;
-                return McpReply::Text(status.render());
+                return CommandReply::Text(status.render());
             }
-            ["login", server] => return McpReply::Text(self.logins.start(mcp, tape, server).await),
+            ["login", server] => {
+                return CommandReply::Text(self.logins.start(mcp, conversation, server).await);
+            }
             ["revoke", "--all"] => None,
             ["revoke", key] => Some(key),
-            ["prompts"] => return McpReply::Text(list_prompts(mcp, None).await),
-            ["prompts", server] => return McpReply::Text(list_prompts(mcp, Some(server)).await),
+            ["prompts"] => return CommandReply::Text(list_prompts(mcp, None).await),
+            ["prompts", server] => {
+                return CommandReply::Text(list_prompts(mcp, Some(server)).await);
+            }
             ["prompt", server, name, ..] => {
                 let words = skip_words(input, 4);
-                return match self.prompt(mcp, tape, server, name, words).await {
-                    Ok(text) => McpReply::Run(text),
-                    Err(text) => McpReply::Text(text),
+                return match self
+                    .prompt(mcp, conversation, server, name, words, context)
+                    .await
+                {
+                    Ok(text) => CommandReply::Run(text),
+                    Err(text) => CommandReply::Text(text),
                 };
             }
-            _ => return McpReply::Text(MCP_USAGE.into()),
+            _ => return CommandReply::Text(MCP_USAGE.into()),
         };
-        McpReply::Text(match mcp.revoke(key).await {
+        CommandReply::Text(match mcp.revoke(key).await {
             Ok(removed) if removed.is_empty() => match key {
                 Some(key) => format!("没有找到 {key} 的授权记录。"),
                 None => "没有已保存的授权记录。".into(),
@@ -241,10 +320,11 @@ impl App {
     async fn prompt(
         &self,
         mcp: &Mcp,
-        tape: &str,
+        conversation: &str,
         server: &str,
         name: &str,
         words: &str,
+        context: &PromptContext,
     ) -> Result<String, String> {
         let words = prompt_args::parse(words)?;
         let prompts = mcp
@@ -271,7 +351,7 @@ impl App {
             {
                 question.push_str(&format!("：{}", clip(&description, 500)));
             }
-            match ask.ask(tape, &question).await {
+            match ask.ask(conversation, &question, context).await {
                 Ok(Some(value)) => arguments.insert(arg.name.clone(), value),
                 Ok(None) => return Err("已取消运行 prompt。".into()),
                 Err(error) => return Err(format!("无法询问参数 {}：{error}", arg.name)),
@@ -280,37 +360,6 @@ impl App {
         mcp.render_prompt(server, name, arguments)
             .await
             .map_err(|error| format!("无法运行 prompt：{error}"))
-    }
-
-    async fn telegram_reply(
-        &self,
-        chat_id: i64,
-        input: &str,
-        conversation: Arc<dyn Conversation>,
-    ) -> String {
-        let command = command(input);
-        if command == Some(ChatCommand::Start) {
-            return "Hi, I'm Cortana. Send me a message to get started.".into();
-        }
-        match self
-            .respond(
-                &format!("telegram:{chat_id}"),
-                input,
-                Some(conversation),
-                None,
-            )
-            .await
-        {
-            Ok(mut text) if command == Some(ChatCommand::Dream) => {
-                if let Some((end, _)) = text.char_indices().nth(600) {
-                    text.truncate(end);
-                    text.push('…');
-                }
-                text
-            }
-            Ok(text) => text,
-            Err(error) => format!("Error: {error}"),
-        }
     }
 }
 
@@ -323,8 +372,8 @@ const MCP_USAGE: &str = "用法：
 /mcp prompts [服务器]：列出 MCP 服务器提供的 prompt
 /mcp prompt <服务器> <名字> [参数=值 …]：运行一个 prompt，例如 /mcp prompt notes standup team=core";
 
-/// What an `/mcp` command answers.
-enum McpReply {
+/// The output of an owner command.
+pub(super) enum CommandReply {
     /// A reply to send as is.
     Text(String),
     /// A rendered prompt to run as the owner's input.
@@ -586,7 +635,7 @@ impl Conversations {
     }
 }
 
-struct RegisteredConversation<'a> {
+pub(super) struct RegisteredConversation<'a> {
     conversations: &'a Conversations,
     tape: &'a str,
 }
@@ -599,20 +648,43 @@ impl Drop for RegisteredConversation<'_> {
 
 pub(super) const INTERJECTION_FRAME: &str = "[Sent while you were working. Answer with reply now if it should reach the owner before your final reply. Start independent new work as a background task. Carry on unless this changes or stops your work.]\n";
 
+pub(super) struct Interjection {
+    pub id: Option<String>,
+    pub text: String,
+}
+
 #[async_trait]
 impl Hook for Conversations {
+    async fn on_run_start(&self, run: &RunContext, _: &str) -> Result<(), BoxError> {
+        if let Some(id) = run.state.get(TURN_STATE_KEY).and_then(Value::as_str) {
+            run.tape
+                .event(
+                    "topic_input",
+                    json!({"message_id": id, "run_id": run.run_id}),
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
     async fn on_step_start(&self, run: &RunContext) -> Result<(), BoxError> {
         let Some(conversation) = self.get(run.tape.name()) else {
             return Ok(());
         };
-        let tape = run.tape.name();
-        while let Some(text) = conversation
-            .next_if(&|text| command(text).is_none() && !self.logins.is_callback(tape, text))
-        {
+        while let Some(message) = conversation.interjection(&|text| {
+            command(text).is_none() && !self.logins.is_callback(origin(run), text)
+        }) {
+            let mut meta = json!({"run_id": run.run_id});
+            if let Some(id) = message.id {
+                meta["message_id"] = json!(id);
+            }
             run.tape
                 .append(
-                    EntryKind::Message(Message::User(format!("{INTERJECTION_FRAME}{text}"))),
-                    json!({"run_id": run.run_id}),
+                    EntryKind::Message(Message::User(format!(
+                        "{INTERJECTION_FRAME}{}",
+                        message.text
+                    ))),
+                    meta,
                 )
                 .await?;
         }
@@ -620,19 +692,98 @@ impl Hook for Conversations {
     }
 }
 
-struct ConversationTopic(Topic);
+struct TopicHooks {
+    topics: Topics,
+    hub: Hub,
+}
 
 #[async_trait]
-impl Hook for ConversationTopic {
-    async fn on_run_start(&self, run: &RunContext, prompt: &str) -> Result<(), BoxError> {
-        if origin(run) == run.tape.name() {
-            self.0.on_run_start(run, prompt).await?;
+impl Hook for TopicHooks {
+    async fn on_run_start(&self, run: &RunContext, input: &str) -> Result<(), BoxError> {
+        if !is_task(run) {
+            self.topics.compact_with_input(run, input).await?;
+        }
+        Ok(())
+    }
+
+    async fn before_llm_call(
+        &self,
+        run: &RunContext,
+        request: &mut LlmRequest,
+    ) -> Result<Option<String>, BoxError> {
+        if !is_task(run)
+            && let Some(topic) = run_topic(run)
+        {
+            let statuses = self.hub.statuses(origin(run));
+            if let Some(prompt) = self
+                .topics
+                .other_topics_prompt(origin(run), topic.id, &statuses)
+                .await?
+            {
+                request.system.push_str(&prompt);
+            }
+        }
+        Ok(None)
+    }
+
+    async fn after_tool_call(
+        &self,
+        run: &RunContext,
+        call: &ToolCall,
+        result: &ToolResult,
+    ) -> Result<(), BoxError> {
+        if call.name != "task_create" || result.is_error {
+            return Ok(());
+        }
+        let Some(id) = serde_json::from_str::<Value>(&result.content)
+            .ok()
+            .and_then(|value| value["id"].as_u64())
+            .or_else(|| {
+                let (_, after) = result.content.split_once('#')?;
+                after[..after
+                    .find(|ch: char| !ch.is_ascii_digit())
+                    .unwrap_or(after.len())]
+                    .parse::<u64>()
+                    .ok()
+            })
+        else {
+            return Ok(());
+        };
+        if let Err(error) = self.record_task(run, id).await {
+            tracing::warn!(%error, "Could not record task trigger");
         }
         Ok(())
     }
 }
 
-/// Keeps Claude Code turns in background tasks so they never block a conversation.
+impl TopicHooks {
+    async fn record_task(&self, run: &RunContext, id: u64) -> Result<(), BoxError> {
+        let conversation = origin(run);
+        let (topic, trigger) = match run_topic(run) {
+            Some(topic) => (topic.id, topic.reply_to),
+            None if is_task(run) => {
+                let Some(topic) = self.topics.find_by_tape(conversation, thread(run)).await? else {
+                    return Ok(());
+                };
+                let trigger = match task_id(run) {
+                    Some(parent) => {
+                        self.topics
+                            .lookup_task_trigger(conversation, parent, topic.id)
+                            .await?
+                    }
+                    None => None,
+                };
+                (topic.id, trigger)
+            }
+            None => return Ok(()),
+        };
+        self.topics
+            .record_task(conversation, topic, id, trigger)
+            .await
+    }
+}
+
+/// Keeps Claude Code in background tasks instead of blocking a conversation turn.
 struct BackgroundClaudeCode;
 
 const FOREGROUND_CLAUDE_CODE: &str = "Claude Code only runs in scheduled tasks because a turn can take many minutes and would keep the owner waiting. Create a background task with task_create. Give it a self-contained prompt with the owner's requirements as stated, the context they rely on, the directory or session to continue, and how to check the result. Leave the design to Claude Code. Then tell the owner the work has started.";
@@ -644,8 +795,7 @@ impl Hook for BackgroundClaudeCode {
         run: &RunContext,
         call: &mut ToolCall,
     ) -> Result<ToolDecision, BoxError> {
-        // Task runs report the conversation they came from; a conversation is its own origin.
-        if call.name == "claude_code" && origin(run) == run.tape.name() {
+        if call.name == "claude_code" && !is_task(run) {
             return Ok(ToolDecision::Deny(FOREGROUND_CLAUDE_CODE.into()));
         }
         Ok(ToolDecision::Proceed)
@@ -669,27 +819,6 @@ impl Sleeper for MemorySleeper {
             self.context_tokens,
         )
         .await
-    }
-}
-
-#[async_trait]
-impl Handler for App {
-    async fn handle(&self, message: Incoming, chat: Chat) -> Option<String> {
-        Some(
-            self.telegram_reply(chat.id(), &message.text, Arc::new(chat))
-                .await,
-        )
-    }
-}
-
-#[async_trait]
-impl Conversation for Chat {
-    fn next_if(&self, accept: &dyn Fn(&str) -> bool) -> Option<String> {
-        Chat::next_if(self, |message| accept(&message.text)).map(|message| message.text)
-    }
-
-    async fn send(&self, text: &str) -> Result<(), BoxError> {
-        Chat::send(self, text).await
     }
 }
 

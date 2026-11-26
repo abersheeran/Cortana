@@ -42,6 +42,7 @@ const GUIDANCE: &str = "Memory carries useful knowledge across conversations. A 
 Transcripts are the raw record of conversations and work in every chat, including earlier topics that left your context and task runs. They are the ground truth for memory. Use `transcript_search` (omit the query for the latest activity) and `transcript_read`.
 Short-term memory is what you write down during conversations and tasks, in /memories/SHORT-TERM.md. It stays unverified until you sleep, and outside sleep it is the only note you can edit. When it has content, its beginning appears after MEMORY.md below.
 Long-term memory is the notes and wiki you consolidate while you sleep. MEMORY.md below is its index. View notes with `memory` and search all notes with `memory_search`.
+Use `insert` or `str_replace` to update an existing note, including SHORT-TERM.md and MEMORY.md. Reserve `create` for new files so concurrent topics can keep their additions.
 
 Your context holds only the current topic. When the owner refers to something outside it or recent work matters, search transcripts and memory before drawing conclusions or asking the owner. Keep conversation mechanics and internal record references out of replies to the owner.";
 
@@ -111,7 +112,7 @@ struct MemoryHook(Memory);
 #[async_trait]
 impl Hook for MemoryHook {
     async fn on_run_start(&self, run: &RunContext, _: &str) -> Result<(), BoxError> {
-        if run.tape.name() != DREAM_TAPE {
+        if run.tape.name() != DREAM_TAPE && !run.tape.name().ends_with("~topics") {
             let tape = run.tape.name().to_owned();
             self.0
                 .access(move |dir| {

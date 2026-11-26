@@ -9,7 +9,7 @@ const owner = { id: ownerId, is_bot: false, first_name: 'Fixture Owner' };
 const bot = { id: 123456, is_bot: true, first_name: 'Cortana Fixture', username: botUsername };
 const chat = { id: ownerId, type: 'private' };
 const methods = new Set(['getMe', 'getUpdates', 'sendMessage', 'editMessageText',
-  'editMessageReplyMarkup', 'answerCallbackQuery', 'sendChatAction']);
+  'editMessageReplyMarkup', 'answerCallbackQuery', 'sendChatAction', 'setMessageReaction']);
 
 function json(response, status, body) {
   response.writeHead(status, { 'content-type': 'application/json' });

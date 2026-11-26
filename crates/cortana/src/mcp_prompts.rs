@@ -13,6 +13,7 @@ use crate::{
         format::{BODY_LIMIT, Body, Format},
         html_approval, terminal_approval, unavailable,
     },
+    prompt_surface::PromptContext,
     terminal,
 };
 
@@ -28,15 +29,16 @@ impl Owner for Owners {
             .target
             .site
             .map_or(ApprovalOptions::Always, ApprovalOptions::Site);
+        let context = self.prompt_context(run).await;
         let decision = match self.destination(run) {
             Some(Destination::Html(surface)) => {
-                let body = card(Format::Html, request);
-                html_approval(surface, &body, TELEGRAM_HINT, options).await
+                let body = card(Format::Html, &context, request);
+                html_approval(surface, &body, TELEGRAM_HINT, options, &context).await
             }
             Some(Destination::Terminal(terminal)) => {
                 terminal_approval(
                     terminal,
-                    card(Format::Plain, request),
+                    card(Format::Plain, &context, request),
                     TERMINAL_HINT,
                     options,
                 )
@@ -55,7 +57,9 @@ impl Owner for Owners {
     /// Sends `text` to the origin conversation. The MCP crate logs a failure.
     async fn notify(&self, run: &RunContext, text: &str) -> Result<(), BoxError> {
         match self.destination(run) {
-            Some(Destination::Html(surface)) => surface.notice(text).await,
+            Some(Destination::Html(surface)) => {
+                surface.notice(text, &self.prompt_context(run).await).await
+            }
             Some(Destination::Terminal(_)) => terminal::print_message(text),
             None => Err(unavailable(run).into()),
         }
@@ -64,16 +68,25 @@ impl Owner for Owners {
 
 #[async_trait]
 impl Ask for Owners {
-    async fn ask(&self, tape: &str, question: &str) -> Result<Option<String>, BoxError> {
+    async fn ask(
+        &self,
+        tape: &str,
+        question: &str,
+        context: &PromptContext,
+    ) -> Result<Option<String>, BoxError> {
         match self.reach(tape) {
             Some(Destination::Html(surface)) => {
-                let body = Format::Html.excerpt(question, BODY_LIMIT);
+                let mut text = question.to_owned();
+                if let Some(title) = &context.topic_title {
+                    text.push_str(&format!("\n话题：{title}"));
+                }
+                let body = Format::Html.excerpt(&text, BODY_LIMIT);
                 let prompt = Prompt {
                     html: body.clone(),
                     buttons: vec![vec![button("取消", "cancel")]],
                 };
                 let mut asking = surface
-                    .ask(&prompt, "回复这条消息填写，或点「取消」。")
+                    .ask(&prompt, "回复这条消息填写，或点「取消」。", context)
                     .await?;
                 let answer = loop {
                     match asking.reply().await? {
@@ -114,11 +127,12 @@ fn approval(decision: ApprovalChoice<'_>) -> Approval {
 
 /// The approval card for a tool call or resource read. Every server-supplied string is
 /// escaped for HTML.
-fn card(format: Format, request: &ApprovalRequest<'_>) -> String {
+fn card(format: Format, context: &PromptContext, request: &ApprovalRequest<'_>) -> String {
     if let Some(resource) = &request.target.resource {
-        return resource_card(format, request, resource);
+        return resource_card(format, context, request, resource);
     }
     let mut body = Body::start(format, "MCP 工具请求");
+    body.topic(context);
     body.line(&server_line(request), 400);
     let target = &request.target;
     let description = one_line(target.description);
@@ -155,10 +169,12 @@ fn card(format: Format, request: &ApprovalRequest<'_>) -> String {
 /// declared size with a warning when the text will likely be truncated.
 fn resource_card(
     format: Format,
+    context: &PromptContext,
     request: &ApprovalRequest<'_>,
     resource: &ResourceTarget<'_>,
 ) -> String {
     let mut body = Body::start(format, "MCP 资源读取请求");
+    body.topic(context);
     body.line(&server_line(request), 400);
     body.line(&format!("资源：{}", resource.uri), 1_200);
     if let Some(template) = resource.template {

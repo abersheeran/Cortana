@@ -1,10 +1,10 @@
 # cortana
 
-Run `cargo run -p cortana -- --help` for command usage. `chat` reads one turn per line and streams replies to stdout. `telegram` runs the Telegram bot standalone. `desktop` serves the Electron app over stdio and hosts enabled channels. `dream` runs one memory consolidation pass and prints its coverage and summary. `mcp-login <server>` logs in to an HTTP MCP server that sets `auth = "oauth"`.
+Run `cargo run -p cortana -- --help` for command usage. `chat` reads messages from stdin and streams replies to stdout. `telegram` runs the Telegram bot standalone. `desktop` serves the Electron app over stdio and hosts enabled channels. `dream` runs one memory consolidation pass and prints its coverage and summary. `mcp-login <server>` logs in to an HTTP MCP server that sets `auth = "oauth"`.
 
-Cortana recognizes when the topic changes and summarizes long topics automatically. It can search its notes and transcripts to recall earlier conversations and task results.
+Cortana routes each message to an existing or new topic, generates short topic titles, and summarizes long topics. It can search its notes and transcripts to recall earlier conversations and task results. The model's `transcript_search` tool accepts a `conversation` filter to search all topics in one conversation.
 
-The app starts `cortana [--config PATH] desktop` and uses its own conversation. It shares memory, transcripts, tasks, Claude Code sessions, and MCP state with the terminal and Telegram. Each data directory allows one desktop backend and one host for each enabled channel. [Desktop protocol](../../desktop/PROTOCOL.md)
+The app starts `cortana [--config PATH] desktop` and uses Protocol v3 for its own conversation. It shares memory, transcripts, tasks, Claude Code sessions, and MCP state with the terminal and Telegram. Each data directory allows one desktop backend and one host for each enabled channel. [Desktop protocol](../../desktop/PROTOCOL.md)
 
 ## Configuration
 
@@ -58,8 +58,8 @@ api_key = "..."                         # Optional bearer key for the judge.
 context_tokens = 64000                  # Optional positive budget. Defaults to 64000.
 
 [telegram]                              # Required for the telegram command.
-token = "123456:ABC-def_ghi"            # Required when Telegram is enabled.
-allowed_users = [123456789]             # Optional. Empty or omitted denies everyone.
+token = "<bot-token>"                  # Replace with the bot token when Telegram is enabled.
+allowed_users = []                      # Add the owner's numeric Telegram user ID. An empty list denies everyone.
 # enabled = false                       # Optional. Defaults to true when this section exists.
 # api_base = "http://127.0.0.1:8081"     # Optional HTTP(S) Bot API root.
 
@@ -89,7 +89,11 @@ Cortana supports HTTP and SOCKS5 proxies through the standard `HTTPS_PROXY`, `HT
 
 Set `RUST_LOG` to change the log filter from its default of `info`.
 
-You can send Cortana more messages while it works. It reads them before its next step and can send an update before the final reply. Messages that arrive during the final step are handled after that reply. `/dream`, `/start`, `/mcp`, and `/skill` wait in the queue along with the messages behind them. In the desktop app, stopping a turn leaves queued messages in place.
+## Conversations and tasks
+
+Desktop and Telegram can run three topics at a time per conversation. The terminal uses the same routing with one foreground turn at a time. Messages routed to a running topic can be read before its next step, and Cortana can send updates before its final reply. Messages that arrive too late for the last step run after the reply. `/dream`, `/start`, `/mcp`, and `/skill` wait in their topic's queue along with the messages behind them.
+
+Use `/new` for the next message, `/new <text>` to send immediately to a new topic, `/topics` to see active topics, and `/stop` to stop work. The desktop app opens a mixed timeline with topic labels. Filter by topic or pick a destination in the composer. The topic bar can stop running and queued work for a single topic. The mixed timeline's Stop button stops all topics in that conversation. Use the menu on a routed message to move it to another topic or start a new one.
 
 Conversation replies, scheduled and background tasks, and dreaming can run for as many steps as the work takes. When their context exceeds the budget and enough new material has accumulated, Cortana summarizes the work in progress and continues from that checkpoint. Full records remain available.
 
@@ -97,13 +101,15 @@ When tool steps repeat without progress, Cortana first tries to change approach.
 
 Set `max_steps` to an integer of at least 2 to give conversation replies and tasks a hard cap. The final permitted step asks for a text wrap-up. If the model still requests tools, the run ends with a step-limit error.
 
-Ask Cortana in conversation to schedule work for a local time, after a delay, or right away in the background. Tasks persist in `tasks.json` and send their replies back to the conversation that created them. Restarting a process or re-enabling a channel resumes interrupted tasks and retries saved results awaiting delivery. Failed delivery keeps a result pending and resending adds no second transcript entry. Tasks can repeat at fixed minute intervals. Each process runs the tasks it can deliver.
+Ask Cortana in conversation to schedule work for a local time, after a delay, or right away in the background. Tasks persist in `tasks.json` with their source conversation and topic. Results are recorded in that topic and delivered through its channel. Subtasks inherit the same destination. Legacy tasks without a topic still deliver to their source conversation. Restarting a process or re-enabling a channel resumes interrupted tasks and retries saved results awaiting delivery. Failed delivery keeps a result pending and resending adds no second transcript entry. Tasks can repeat at fixed minute intervals. Each process runs the tasks it can deliver. Claude Code runs through tasks, including when requested from a foreground conversation.
 
 ## Telegram
 
 With `[telegram]` present, Telegram is enabled by default. Set `enabled = false` to disable it or omit the whole section. `api_base` defaults to `https://api.telegram.org`. Both `token` and `api_base` support the environment expansion described below.
 
 `cortana desktop` starts an enabled bot automatically. `cortana telegram` can run it on its own with the same config. Both use the `telegram.lock` lease in the data directory, alongside `desktop.lock`, to give one host responsibility for polling, Telegram tasks and approvals. The CLI exits with status 1 if the section is missing or disabled, a local host already has the lease, or an older Telegram process is detected. The desktop shows the local holder and automatically starts after it exits.
+
+Reply to a message to continue its topic, or reply with `/move` to choose a different topic for the original input. Reply with `/stop` to stop the quoted topic. Without a quote, `/stop` stops the only running topic or offers a choice when several are running. Cortana acknowledges inputs with 👀 and clears it when the work ends. It uses the typing indicator during visible text output and quotes replies when messages interleave. Task replies quote their trigger when available. Uncertain replies, task results, approvals, and notices show the topic title when it is known.
 
 An active webhook or rejected token stops the bot. The CLI exits with status 1 and explains what to check. When another poller repeatedly causes a Bot API 409, the desktop releases its lease and waits for a config change or a retry from the Channels page. The standalone command logs the conflict and keeps retrying.
 
@@ -162,6 +168,8 @@ Read the install report before sending `/skill enable`. Cortana checks installed
 
 The data directory holds the raw records of conversations, tasks, and dreaming in `transcripts.db`. SQLite can keep `transcripts.db-wal` and `transcripts.db-shm` beside it while the database is open. Use a local filesystem for the data directory.
 
+The first topic uses the existing conversation key. Further topics use `{conv}~t{n}`, and `{conv}~topics` holds the topic ledger. Cortana discovers legacy Topic 1 when first reading the conversation. The ledger periodically checkpoints its state and retains message and task associations for 30 days.
+
 When `chat`, `telegram`, `desktop`, or `dream` starts and finds a legacy `tapes/` directory, Cortana imports it before running. After a successful import, Cortana renames the directory to `tapes.imported/`, adding a timestamp suffix when that name is taken. If import fails, Cortana reports the reason and exits with the old files in place. Stop older Cortana processes before upgrading. The JSONL and SQLite versions cannot share a data directory while running.
 
 Open the database with `sqlite3 -readonly /path/to/data/transcripts.db` and query the `transcript` view. After Cortana exits, SQLite removes those two files, and `sqlite3 -readonly` may then fail to open the database. In that case, open it with `sqlite3 /path/to/data/transcripts.db` and run `PRAGMA query_only = ON;` before querying.
@@ -171,9 +179,9 @@ Open the database with `sqlite3 -readonly /path/to/data/transcripts.db` and quer
 SELECT local_time, tape, id, role, substr(text, 1, 80) FROM transcript
 WHERE text LIKE '%sqlite%' ORDER BY seq DESC LIMIT 20;
 
--- Read the latest 50 entries in a conversation.
-SELECT local_time, id, role, name, substr(text, 1, 80) FROM transcript
-WHERE tape = 'telegram:123456789' ORDER BY id DESC LIMIT 50;
+-- Read the latest 50 entries across desktop topics.
+SELECT local_time, tape, id, role, name, substr(text, 1, 80) FROM transcript
+WHERE tape = 'desktop' OR tape GLOB 'desktop~t[0-9]*' ORDER BY seq DESC LIMIT 50;
 
 -- Find failed tool calls.
 SELECT local_time, tape, id, name, substr(text, 1, 80) FROM transcript
@@ -225,6 +233,8 @@ done
 ## MCP configuration
 
 Use `[mcp]` or add a server under `[mcp.servers.<name>]` to enable MCP in the terminal, Telegram, and desktop app. A server table creates its parent table automatically. An empty `[mcp]` enables the three MCP meta-tools with an empty server list. Omit the table and all its subtables to disable MCP.
+
+Tool mounts are scoped to a topic. Server connections and remote state may be shared by concurrent calls across topics. The desktop MCP view can show mounts for a selected active topic.
 
 ```toml
 [mcp]

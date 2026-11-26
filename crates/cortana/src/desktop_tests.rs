@@ -1,11 +1,15 @@
+use crate::prompt_surface::PromptContext;
+use cortana_live::Outbox;
+use std::collections::VecDeque;
 use std::{
     future::pending,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
+use async_trait::async_trait;
 use cortana_claude_code::{Approver as ClaudeApprover, Choice, Question, SessionInfo};
 use cortana_core::{
-    AssistantMessage, Delta, EntryKind, LlmRequest, LlmResponse, Message, Model, RunContext,
+    AssistantMessage, Delta, EntryKind, LlmRequest, LlmResponse, Message, Model, RunContext, Tape,
     ToolCall, ToolContext,
 };
 use cortana_memory::Memory;
@@ -29,6 +33,7 @@ enum Step {
     Calls(Vec<ToolCall>),
     Reply(&'static str),
     Wait(Arc<Notify>, Vec<ToolCall>),
+    Stream(Arc<Notify>, &'static str),
 }
 
 #[derive(Default)]
@@ -67,6 +72,11 @@ impl Model for Script {
                 on_delta(Delta::Text(text.into()));
                 message.content = text.into();
             }
+            Step::Stream(release, text) => {
+                on_delta(Delta::Text(text.into()));
+                release.notified().await;
+                message.content = text.into();
+            }
             Step::Wait(release, calls) => {
                 on_delta(Delta::Reasoning("checking".into()));
                 release.notified().await;
@@ -86,12 +96,17 @@ struct ContinueTopic;
 impl Model for ContinueTopic {
     async fn complete(
         &self,
-        _: &LlmRequest,
+        request: &LlmRequest,
         _: &mut (dyn FnMut(Delta) + Send),
     ) -> Result<LlmResponse, BoxError> {
         Ok(LlmResponse {
             message: AssistantMessage {
-                content: "continue".into(),
+                content: if request.system.starts_with("Give this topic a title") {
+                    "测试话题"
+                } else {
+                    "continue"
+                }
+                .into(),
                 ..Default::default()
             },
             ..Default::default()
@@ -109,13 +124,13 @@ struct Gui {
 }
 
 impl Gui {
-    async fn start(temp: &Temp, model: Arc<Script>, shell: bool) -> (Self, Value) {
+    async fn start(temp: &Temp, model: Arc<dyn Model>, shell: bool) -> (Self, Value) {
         Self::start_with(temp, model, shell, no_processes, pending()).await
     }
 
     async fn start_with(
         temp: &Temp,
-        model: Arc<Script>,
+        model: Arc<dyn Model>,
         shell: bool,
         processes: fn() -> io::Result<String>,
         shutdown: impl Future<Output = ()> + Send + 'static,
@@ -174,6 +189,7 @@ impl Gui {
                 Memory::open(temp.0.join("memory")).unwrap(),
                 AppSettings {
                     context_tokens: 64_000,
+                    judge_kind: cortana_topic::JudgeKind::OpenAi,
                     max_steps: None,
                     persona: "Test persona".into(),
                     live: config.live,
@@ -187,6 +203,7 @@ impl Gui {
             )
             .unwrap(),
         );
+        owner.bind_topics(&app);
         let channels = Channels::new(
             app.clone(),
             owner.clone(),
@@ -267,7 +284,8 @@ impl Gui {
     }
 
     async fn response(&mut self, id: u64) -> Value {
-        self.find(|frame| frame["id"] == id).await
+        self.find(|frame| frame.get("event").is_none() && frame["id"] == id)
+            .await
     }
 
     async fn request(&mut self, method: &str, params: Option<Value>) -> Value {
@@ -317,7 +335,7 @@ fn shell_call(command: &str) -> Step {
 async fn ready_status_and_request_validation() {
     let temp = Temp::new();
     let (mut gui, mut ready) = Gui::start(&temp, Script::new([]), false).await;
-    assert_eq!(ready["protocol"], 2);
+    assert_eq!(ready["protocol"], 3);
     assert_eq!(ready["channels"][0]["name"], "desktop");
     assert_eq!(ready["channels"][1]["state"], "disabled");
     assert_eq!(ready["model"], "scripted");
@@ -334,10 +352,10 @@ async fn ready_status_and_request_validation() {
     assert_eq!(
         gui.result("state", None).await,
         json!({
-            "busy": false, "queued": 0, "turn": null, "sleeping": false, "tasks_running": 0,
+            "busy": false, "queued": 0, "turns": [], "sleeping": false, "tasks_running": 0,
         })
     );
-    assert_eq!(gui.result("stop", None).await, json!({"stopped": false}));
+    assert_eq!(gui.result("stop", None).await, json!({"stopped": []}));
     assert_eq!(
         gui.result("claude_sessions", None).await,
         json!({"enabled": false, "sessions": []})
@@ -416,9 +434,9 @@ async fn streams_turns_and_only_interjects_before_a_command_barrier() {
     gui.send("two", "progress?").await;
     gui.send("command", "/mcp").await;
     gui.send("three", "after the command").await;
-    assert_eq!(gui.result("state", None).await["queued"], 3);
+    assert_eq!(gui.result("state", None).await["queued"], 2);
     let queued = gui
-        .find(|frame| frame["event"] == "activity" && frame["queued"] == 3)
+        .find(|frame| frame["event"] == "activity" && frame["queued"] == 2)
         .await;
     assert_eq!(queued["busy"], true);
     assert!(queued.get("turn").is_none());
@@ -444,7 +462,7 @@ async fn streams_turns_and_only_interjects_before_a_command_barrier() {
     assert_eq!(
         gui.event("turn_finished").await,
         json!({
-            "event":"turn_finished", "turn":"one", "text":"Final reply", "error":null, "cancelled":false,
+            "event":"turn_finished", "turn":"one", "topic":1, "text":"Final reply", "error":null, "cancelled":false,
         })
     );
     assert_eq!(gui.event("turn_started").await["turn"], "command");
@@ -463,7 +481,7 @@ async fn streams_turns_and_only_interjects_before_a_command_barrier() {
 
     let history = gui.result("history", None).await;
     let items = history["items"].as_array().unwrap();
-    assert_eq!(items.len(), 6);
+    assert_eq!(items.len(), 7);
     assert_eq!(items[0]["role"], "owner");
     assert_eq!(items[1]["source"], "reply");
     assert_eq!(items[1]["text"], progress);
@@ -474,8 +492,9 @@ async fn streams_turns_and_only_interjects_before_a_command_barrier() {
             {"name":"reply", "is_error":false}, {"name":"missing_offline_tool", "is_error":true},
         ])
     );
-    assert_eq!(items[5]["text"], "After command");
-    assert!(items[5].get("tools").is_none());
+    assert!(items[4]["text"].as_str().unwrap().contains("MCP 未配置"));
+    assert_eq!(items[6]["text"], "After command");
+    assert!(items[6].get("tools").is_none());
     let older = gui
         .result("history", Some(json!({"before":items[3]["id"], "limit":1})))
         .await;
@@ -499,6 +518,9 @@ async fn shell_approvals_and_stop_close_prompts_without_dropping_queued_turns() 
 
     gui.send("allow", "Run a local check").await;
     let prompt = gui.event("prompt").await;
+    assert_eq!(prompt["topic"], 1);
+    assert_eq!(prompt["source"], json!({"turn":"allow"}));
+    assert!(prompt["topic_title"].is_string());
     assert!(
         prompt["html"]
             .as_str()
@@ -559,9 +581,17 @@ async fn shell_approvals_and_stop_close_prompts_without_dropping_queued_turns() 
 
     gui.send("cancel", "Start another shell turn").await;
     let prompt = gui.event("prompt").await;
-    gui.send("queued", "A queued turn").await;
-    assert_eq!(gui.result("state", None).await["turn"], "cancel");
-    assert_eq!(gui.result("stop", None).await, json!({"stopped": true}));
+    gui.result(
+        "send",
+        Some(json!({"message_id":"queued", "text":"A concurrent turn", "topic":"new"})),
+    )
+    .await;
+    let state = gui.result("state", None).await;
+    assert_eq!(state["turns"][0]["turn"], "cancel");
+    assert_eq!(
+        gui.result("stop", Some(json!({"turn":"cancel"}))).await,
+        json!({"stopped": ["cancel"]})
+    );
     assert_eq!(
         gui.event("prompt_closed").await,
         json!({
@@ -569,9 +599,10 @@ async fn shell_approvals_and_stop_close_prompts_without_dropping_queued_turns() 
         })
     );
     assert_eq!(
-        gui.event("turn_finished").await,
+        gui.find(|frame| frame["event"] == "turn_finished" && frame["turn"] == "cancel")
+            .await,
         json!({
-            "event":"turn_finished", "turn":"cancel", "text":null, "error":null, "cancelled":true,
+            "event":"turn_finished", "turn":"cancel", "topic":1, "text":null, "error":null, "cancelled":true,
         })
     );
     assert_eq!(gui.event("turn_finished").await["text"], "Queued");
@@ -668,7 +699,7 @@ async fn cancelled_background_task_abandons_its_prompt() {
     let script = Script::new([shell_call("touch cancelled-task")]);
     let (mut gui, _) = Gui::start(&temp, script, true).await;
     let prompt = gui.event("prompt").await;
-    assert_eq!(gui.result("stop", None).await, json!({"stopped": false}));
+    assert_eq!(gui.result("stop", None).await, json!({"stopped": []}));
     assert_eq!(
         gui.result("task_cancel", Some(json!({"id":1}))).await,
         json!({"cancelled":true})
@@ -753,7 +784,11 @@ async fn multi_select_and_free_text_use_the_same_desktop_prompt_surface() {
     );
     assert_eq!(question.await.unwrap().as_deref(), Some("Second"));
 
-    let answer = tokio::spawn(async move { owner.ask(DESKTOP_TAPE, "Team <required>?").await });
+    let answer = tokio::spawn(async move {
+        owner
+            .ask(DESKTOP_TAPE, "Team <required>?", &PromptContext::default())
+            .await
+    });
     let prompt = gui.event("prompt").await;
     assert!(
         prompt["html"]
@@ -1027,7 +1062,7 @@ async fn channel_updates_verify_credentials_and_change_the_allowlist_in_place() 
     .unwrap();
     let model = Script::new([Step::Reply("Allowed reply")]);
     let (mut gui, ready) = Gui::start(&temp, model.clone(), false).await;
-    assert_eq!(ready["protocol"], 2);
+    assert_eq!(ready["protocol"], 3);
     let before = gui.result("channels", None).await;
     assert_eq!(telegram(&before)["state"], "disabled");
     assert_eq!(telegram(&before)["settings"]["token_set"], false);
@@ -1220,6 +1255,7 @@ async fn external_lease_holder_releases_to_desktop_without_running_the_same_task
             Memory::open(temp.0.join("memory")).unwrap(),
             AppSettings {
                 context_tokens: 64_000,
+                judge_kind: cortana_topic::JudgeKind::OpenAi,
                 max_steps: config.max_steps,
                 persona: "Offline CLI".into(),
                 live: config.live,
@@ -1336,7 +1372,9 @@ async fn external_lease_holder_releases_to_desktop_without_running_the_same_task
     assert_eq!(model.requests.lock().unwrap().len(), 1);
     assert!(gui_model.requests.lock().unwrap().is_empty());
     assert_eq!(
-        api.matching("sendMessage", |call| call.body["text"] == "[Task #1] Once"),
+        api.matching("sendMessage", |call| call.body["text"]
+            .as_str()
+            .is_some_and(|text| text.ends_with("[Task #1] Once"))),
         2
     );
     assert_eq!(attempts.load(Ordering::SeqCst), 2);
@@ -1566,4 +1604,443 @@ async fn webhook_failure_waits_for_a_config_change_and_never_removes_the_webhook
     })
     .await;
     gui.close().await;
+}
+
+#[tokio::test]
+async fn desktop_runs_three_topics_and_merges_the_waiting_topics_messages_in_order() {
+    let temp = Temp::new();
+    let a = Arc::new(Notify::new());
+    let b = Arc::new(Notify::new());
+    let c = Arc::new(Notify::new());
+    let model = Script::new([
+        Step::Stream(a, "stream A"),
+        Step::Stream(b.clone(), "stream B"),
+        Step::Stream(c, "stream C"),
+        Step::Reply("combined answer"),
+    ]);
+    let (mut gui, _) = Gui::start(&temp, model.clone(), false).await;
+    for (topic, id) in ["a", "b", "c"].into_iter().enumerate() {
+        gui.result(
+            "send",
+            Some(json!({"message_id":id, "text":format!("subject {id}"), "topic":"new"})),
+        )
+        .await;
+        let routed = gui
+            .find(|frame| frame["event"] == "routed" && frame["message_id"] == id)
+            .await;
+        assert_eq!(routed["topic"], topic + 1);
+        assert_eq!(routed["how"], "explicit");
+        let delta = gui
+            .find(|frame| frame["event"] == "text" && frame["turn"] == id)
+            .await;
+        assert!(delta["delta"].as_str().unwrap().starts_with("stream "));
+    }
+    for (id, text, topic) in [
+        ("d", "fourth prompt", json!("new")),
+        ("d2", "follow-up", json!(4)),
+    ] {
+        gui.result(
+            "send",
+            Some(json!({"message_id":id, "text":text, "topic":topic})),
+        )
+        .await;
+    }
+    let topic = gui
+        .find(|frame| frame["event"] == "topic" && frame["id"] == 4 && frame["queued"] == 2)
+        .await;
+    assert_eq!(topic["state"], "queued");
+    assert_eq!(
+        gui.result("state", None).await["turns"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    assert_eq!(gui.result("topics", None).await["topics"][0]["id"], 4);
+    gui.result(
+        "send",
+        Some(json!({"message_id":"e","text":"cancel before start","topic":"new"})),
+    )
+    .await;
+    assert_eq!(
+        gui.result("stop", Some(json!({"turn":"e"}))).await,
+        json!({"stopped":["e"]})
+    );
+    let skipped = gui
+        .find(|frame| frame["event"] == "turn_finished" && frame["turn"] == "e")
+        .await;
+    assert_eq!(skipped["cancelled"], true);
+    assert!(
+        gui.server
+            .app
+            .agent
+            .tape("desktop~t5")
+            .entries()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    b.notify_one();
+    let interjected = gui
+        .find(|frame| frame["event"] == "interjected" && frame["message_id"] == "d2")
+        .await;
+    assert_eq!(interjected["turn"], "d");
+    gui.find(|frame| frame["event"] == "turn_finished" && frame["turn"] == "d")
+        .await;
+    {
+        let requests = model.requests.lock().unwrap();
+        assert!(
+            matches!(&requests[3].messages[..], [Message::User(a), Message::User(b)]
+            if a == "fourth prompt" && b.ends_with("follow-up"))
+        );
+    }
+
+    assert_eq!(
+        gui.result("stop", Some(json!({"topic":1}))).await,
+        json!({"stopped":["a"]})
+    );
+    assert_eq!(
+        gui.result("stop", Some(json!({}))).await,
+        json!({"stopped":["c"]})
+    );
+    assert_eq!(gui.result("state", None).await["turns"], json!([]));
+    gui.close().await;
+}
+
+#[tokio::test]
+async fn desktop_retopic_cancels_the_source_and_resends_the_original_text() {
+    let temp = Temp::new();
+    let hold = Arc::new(Notify::new());
+    let model = Script::new([
+        Step::Stream(hold, "wrong topic"),
+        Step::Reply("answer after move"),
+    ]);
+    let (mut gui, _) = Gui::start(&temp, model.clone(), false).await;
+    let original = "  keep the whitespace\n";
+    gui.send("move-me", original).await;
+    gui.event("text").await;
+    assert!(
+        gui.request("retopic", Some(json!({"message_id":"move-me","topic":99})))
+            .await["error"]
+            .as_str()
+            .unwrap()
+            .contains("Unknown topic")
+    );
+    assert_eq!(
+        gui.result("retopic", Some(json!({"message_id":"move-me","topic":1})))
+            .await["topic"],
+        1
+    );
+    assert_eq!(
+        gui.result("state", None).await["turns"][0]["turn"],
+        "move-me"
+    );
+    assert_eq!(
+        gui.result(
+            "retopic",
+            Some(json!({"message_id":"move-me","topic":"new"}))
+        )
+        .await["topic"],
+        2
+    );
+    let cancelled = gui
+        .find(|frame| frame["event"] == "turn_finished" && frame["topic"] == 1)
+        .await;
+    assert_eq!(cancelled["cancelled"], true);
+    let routed = gui
+        .find(|frame| frame["event"] == "routed" && frame["how"] == "moved")
+        .await;
+    assert_eq!(routed["message_id"], "move-me");
+    assert_eq!(routed["topic"], 2);
+    assert_eq!(
+        gui.find(|frame| frame["event"] == "turn_finished" && frame["topic"] == 2)
+            .await["text"],
+        "answer after move"
+    );
+    let source = gui
+        .server
+        .app
+        .agent
+        .tape(DESKTOP_TAPE)
+        .entries()
+        .await
+        .unwrap();
+    assert!(source.iter().any(|entry| matches!(&entry.kind,
+        EntryKind::Message(Message::User(text)) if text == crate::hub::MOVE_IGNORE_FRAME)));
+    let history = gui.result("history", Some(json!({"topic":1}))).await;
+    assert_eq!(history["items"].as_array().unwrap().len(), 1);
+    assert_eq!(history["items"][0]["text"], original);
+    let target = gui.result("history", Some(json!({"topic":2}))).await;
+    assert_eq!(target["items"][0]["text"], original);
+    gui.close().await;
+}
+
+#[tokio::test]
+async fn desktop_history_pages_use_global_ids_and_keep_tool_results_on_their_tape() {
+    use cortana_core::ToolResult;
+
+    let temp = Temp::new();
+    let (mut gui, _) = Gui::start(&temp, Script::new([]), false).await;
+    let app = &gui.server.app;
+    for (id, label) in [("a", "alpha"), ("b", "beta")] {
+        app.topics
+            .route(DESKTOP_TAPE, id, label, RouteHint::New)
+            .await
+            .unwrap();
+    }
+    let a = app.agent.tape(DESKTOP_TAPE);
+    let b = app.agent.tape("desktop~t2");
+    for (tape, tool) in [(&a, "alpha"), (&b, "beta")] {
+        tape.append(
+            EntryKind::Message(Message::User(format!("Owner {tool}"))),
+            Value::Null,
+        )
+        .await
+        .unwrap();
+        tape.append(
+            EntryKind::Message(Message::Assistant(AssistantMessage {
+                tool_calls: vec![ToolCall {
+                    id: "same-call".into(),
+                    name: tool.into(),
+                    arguments: json!({}),
+                }],
+                ..Default::default()
+            })),
+            Value::Null,
+        )
+        .await
+        .unwrap();
+    }
+    for (tape, tool, is_error) in [(&b, "beta", true), (&a, "alpha", false)] {
+        tape.append(
+            EntryKind::Message(Message::Tool(ToolResult {
+                call_id: "same-call".into(),
+                name: tool.into(),
+                content: "result".into(),
+                is_error,
+            })),
+            Value::Null,
+        )
+        .await
+        .unwrap();
+        tape.append(
+            EntryKind::Message(Message::Assistant(AssistantMessage {
+                content: format!("Reply {tool}"),
+                ..Default::default()
+            })),
+            Value::Null,
+        )
+        .await
+        .unwrap();
+    }
+    let recent = gui.result("history", Some(json!({"limit":2}))).await;
+    let items = recent["items"].as_array().unwrap();
+    assert_eq!(items[0]["topic"], 2);
+    assert_eq!(items[0]["tools"], json!([{"name":"beta","is_error":true}]));
+    assert_eq!(items[1]["topic"], 1);
+    assert_eq!(
+        items[1]["tools"],
+        json!([{"name":"alpha","is_error":false}])
+    );
+    assert!(items[0]["id"].as_u64().unwrap() < items[1]["id"].as_u64().unwrap());
+    assert_eq!(recent["more"], true);
+    let prior = gui
+        .result("history", Some(json!({"before":items[0]["id"],"limit":2})))
+        .await;
+    assert_eq!(prior["items"][0]["text"], "Owner alpha");
+    assert_eq!(prior["items"][1]["text"], "Owner beta");
+    assert_eq!(prior["more"], false);
+    gui.close().await;
+}
+
+struct TopicTaskModel(Arc<Notify>);
+
+#[async_trait]
+impl Model for TopicTaskModel {
+    async fn complete(
+        &self,
+        request: &LlmRequest,
+        on_delta: &mut (dyn FnMut(Delta) + Send),
+    ) -> Result<LlmResponse, BoxError> {
+        let input = request
+            .messages
+            .iter()
+            .find_map(|message| match message {
+                Message::User(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .unwrap();
+        let tool_done = request
+            .messages
+            .iter()
+            .any(|message| matches!(message, Message::Tool(_)));
+        let mut message = AssistantMessage::default();
+        match input {
+            "Hold topic one" => {
+                on_delta(Delta::Reasoning("holding".into()));
+                self.0.notified().await;
+                message.content = "Topic one complete".into();
+            }
+            "Schedule a check" if !tool_done => {
+                message.tool_calls = vec![call("task_create", json!({"prompt":"Offline check"}))];
+            }
+            "Schedule a check" => message.content = "Scheduled".into(),
+            text if text.starts_with("[Scheduled task #") && !tool_done => {
+                message.tool_calls = vec![call("shell", json!({"command":"printf 'offline'"}))];
+            }
+            text if text.starts_with("[Scheduled task #") => message.content = "Checked".into(),
+            _ => panic!("unexpected input {input}"),
+        }
+        Ok(LlmResponse {
+            message,
+            ..Default::default()
+        })
+    }
+}
+
+#[tokio::test]
+async fn desktop_task_from_topic_two_keeps_its_topic_prompt_and_delivery() {
+    let temp = Temp::new();
+    let release = Arc::new(Notify::new());
+    let (mut gui, _) = Gui::start(&temp, Arc::new(TopicTaskModel(release.clone())), true).await;
+    gui.send("hold", "Hold topic one").await;
+    gui.event("reasoning").await;
+    gui.result(
+        "send",
+        Some(json!({"message_id":"schedule", "text":"Schedule a check", "topic":"new"})),
+    )
+    .await;
+    let prompt = gui.event("prompt").await;
+    assert_eq!(prompt["topic"], 2);
+    assert_eq!(prompt["source"], json!({"task":1}));
+    assert!(prompt["html"].as_str().unwrap().contains("来源：后台任务"));
+    assert!(prompt["html"].as_str().unwrap().contains("话题："));
+    let tasks = gui.result("tasks", None).await;
+    assert_eq!(tasks["tasks"][0]["topic"], 2);
+    assert_eq!(tasks["tasks"][0]["thread"], "desktop~t2");
+    assert!(tasks["tasks"][0]["topic_title"].is_string());
+    gui.result(
+        "answer",
+        Some(json!({"prompt_id":prompt["prompt_id"],"button":"allow"})),
+    )
+    .await;
+    let message = gui.event("message").await;
+    assert_eq!(message["topic"], 2);
+    assert_eq!(message["task"], 1);
+    assert_eq!(message["text"], "[Task #1] Checked");
+    assert_eq!(
+        gui.result("state", None).await["turns"],
+        json!([{"turn":"hold","topic":1}])
+    );
+    let history = gui.result("history", Some(json!({"topic":2}))).await;
+    assert_eq!(
+        history["items"].as_array().unwrap().last().unwrap()["source"],
+        "task"
+    );
+    release.notify_one();
+    gui.find(|frame| frame["event"] == "turn_finished" && frame["turn"] == "hold")
+        .await;
+    gui.close().await;
+}
+
+#[tokio::test]
+async fn desktop_mcp_status_reads_mounts_from_the_requested_topic() {
+    let temp = Temp::new();
+    fs::write(
+        temp.0.join("config.toml"),
+        r#"
+[model]
+name = "scripted"
+[sleep]
+idle_minutes = 0
+[mcp.servers.local]
+command = "unused-test-command"
+mount = true
+"#,
+    )
+    .unwrap();
+    let shape = json!(["stdio", "unused-test-command", []]).to_string();
+    let hash = shape.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    });
+    fs::write(temp.0.join("mcp-catalog.json"), json!({"version":1,"servers":{"local":{
+        "config_hash":format!("{hash:016x}"), "fetched_at":now(), "has_resources":false,
+        "tools":[{"name":"lookup", "description":"Read locally", "inputSchema":{"type":"object"}}],
+    }}}).to_string()).unwrap();
+    let (mut gui, _) = Gui::start(&temp, Script::new([]), false).await;
+    for (id, input) in [("one", "First"), ("two", "Second")] {
+        gui.server
+            .app
+            .topics
+            .route(DESKTOP_TAPE, id, input, RouteHint::New)
+            .await
+            .unwrap();
+    }
+    gui.server
+        .app
+        .agent
+        .tape("desktop~t2")
+        .event("mcp_mount", json!({"tool":"local__lookup"}))
+        .await
+        .unwrap();
+    let first = gui.result("mcp_status", Some(json!({"topic":1}))).await;
+    let second = gui.result("mcp_status", Some(json!({"topic":2}))).await;
+    assert_eq!(first["mounted"], json!([]));
+    assert_eq!(second["mounted"], json!(["local__lookup"]));
+    assert_eq!(
+        gui.result("mcp_status", None).await["mounted"],
+        second["mounted"]
+    );
+    assert_eq!(
+        gui.request("mcp_status", Some(json!({"topic":3}))).await["error"],
+        "Unknown topic 3"
+    );
+    gui.close().await;
+}
+
+#[tokio::test]
+async fn telegram_shutdown_cancels_topic_workers_after_the_ten_second_grace() {
+    let api = BotApi::start(|call| {
+        Some(if call.method == "getUpdates" && call.body["offset"] == 0 {
+            BotReply::ok(json!([tg_update(1, USER, "held Telegram turn")]))
+        } else {
+            BotReply::normal(call)
+        })
+    })
+    .await;
+    let temp = Temp::new();
+    fs::write(temp.0.join("config.toml"), telegram_config(&api)).unwrap();
+    let model = Script::new([Step::Wait(Arc::new(Notify::new()), Vec::new())]);
+    let (shutdown, stopping) = oneshot::channel();
+    let (mut gui, _) = Gui::start_with(&temp, model.clone(), false, no_processes, async {
+        let _ = stopping.await;
+    })
+    .await;
+    let origin = format!("telegram:{USER}");
+    time::timeout(Duration::from_secs(5), async {
+        while model.requests.lock().unwrap().is_empty() {
+            time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let start = time::Instant::now();
+    shutdown.send(()).unwrap();
+    gui.channel("stopping").await;
+    time::timeout(Duration::from_secs(12), &mut gui.running)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(start.elapsed() >= Duration::from_secs(10));
+    assert_eq!(
+        gui.server.app.hub.activity(&gui.server.app, &origin)["turns"],
+        json!([])
+    );
+    assert_eq!(
+        api.matching("setMessageReaction", |call| call.body["reaction"]
+            == json!([])),
+        1
+    );
+    assert_eq!(api.matching("sendMessage", |_| true), 0);
 }

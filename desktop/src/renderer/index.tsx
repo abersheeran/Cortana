@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
+import type { StopTarget } from '../shared/protocol.js';
 import { api } from './api';
 import { channelNeedsAttention } from './channels';
 import { Badge, ErrorLine, Icon, PresenceMark, useClock, type IconName, type Notify } from './components';
@@ -32,7 +33,8 @@ const presenceLabels = {
 
 function App() {
   const desktop = useDesktop();
-  const { backend, prefs, chat, send, target, channels, channelError, refreshChannels, loginItemAvailable } = desktop;
+  const { backend, prefs, chat, send, stop, target, topics, activeTopic,
+    channels, channelError, refreshChannels, loginItemAvailable } = desktop;
   const [view, setView] = useState<View>('chat');
   const [toast, setToast] = useState<{ text: string; error: boolean } | null>(null);
   const toastTimer = useRef(0);
@@ -45,7 +47,11 @@ function App() {
   const now = useClock(retryAt !== null);
   const ready = backend?.phase === 'ready';
   const timezone = backend?.status?.timezone ?? '+00:00';
-  const busy = chat.activity.busy || chat.activeTurn !== null;
+  const busy = chat.activity.busy;
+  const canStop = busy || chat.activity.queued > 0;
+  const selectedStatus = activeTopic === null ? undefined : chat.topics.get(activeTopic);
+  const stopTopic = selectedStatus?.state === 'queued' || chat.activity.turns.some(({ topic }) => topic === activeTopic)
+    ? activeTopic : null;
   const presence = !ready ? 'offline' : pending ? 'prompt' : chat.activity.sleeping ? 'sleeping'
     : busy || chat.activity.tasks_running ? 'busy' : 'idle';
 
@@ -55,17 +61,19 @@ function App() {
     toastTimer.current = window.setTimeout(() => setToast(null), error ? 5000 : 2800);
   }, []);
 
-  const stop = useCallback(async () => {
-    if (!busy || !ready || stopping) return;
-    setStopping(true);
+  const requestStop = useCallback(async (target?: StopTarget) => {
+    if (!ready) return;
     try {
-      await api.request('stop');
+      await stop(target);
     } catch (error) {
       notify(errorText(error), true);
-    } finally {
-      setStopping(false);
     }
-  }, [busy, ready, stopping, notify]);
+  }, [ready, stop, notify]);
+  const stopFromHeader = useCallback(() => {
+    if (!canStop || stopping) return;
+    setStopping(true);
+    void requestStop(stopTopic === null ? undefined : { topic: stopTopic }).finally(() => setStopping(false));
+  }, [canStop, stopping, stopTopic, requestStop]);
 
   const restart = async () => {
     if (restarting) return;
@@ -106,17 +114,17 @@ function App() {
         setView(views[index].key);
       } else if (event.key === '.') {
         event.preventDefault();
-        void stop();
+        stopFromHeader();
       }
     };
     window.addEventListener('keydown', key);
     return () => window.removeEventListener('keydown', key);
-  }, [stop]);
+  }, [stopFromHeader]);
 
   const route = (next: View) => { setView(next); };
   const command = (text: string) => {
     route('chat');
-    void send(text);
+    void send(text, activeTopic ?? 'auto');
   };
   const openConfig = () => void api.openConfig().catch((error) => notify(errorText(error), true));
   const collapsed = prefs?.sidebarCollapsed ?? false;
@@ -153,8 +161,9 @@ function App() {
         <h1>{views.find(({ key }) => key === view)?.label}</h1>
         {view === 'chat' && ready && <div className="header-actions">
           {chat.activity.queued > 0 && <Badge>{chat.activity.queued} 条排队中</Badge>}
-          {busy && <button className="button stop-button" disabled={stopping} title="停止 · ⌘."
-            onClick={() => void stop()}><Icon name="stop" /> {stopping ? '正在停止…' : '停止'}</button>}
+          {canStop && <button className="button stop-button" disabled={stopping} aria-label="停止"
+            title={stopTopic === null ? '停止全部话题 · ⌘.' : '停止当前话题 · ⌘.'}
+            onClick={stopFromHeader}><Icon name="stop" /> {stopping ? '正在停止…' : '停止'}</button>}
         </div>}
       </header>
       {phase === 'stopping'
@@ -182,7 +191,7 @@ function App() {
             </>}
           </div>
           : view === 'chat'
-            ? <ChatScreen {...desktop} timezone={timezone} />
+            ? <ChatScreen {...desktop} timezone={timezone} stop={requestStop} />
             : view === 'tasks'
               ? <TasksScreen timezone={timezone} notify={notify} />
               : view === 'claude'
@@ -192,7 +201,7 @@ function App() {
                   : view === 'records'
                     ? <RecordsScreen timezone={timezone} />
                     : view === 'mcp'
-                      ? <McpScreen command={command} notify={notify} />
+                      ? <McpScreen command={command} notify={notify} topics={topics} activeTopic={activeTopic} />
                       : <ChannelsScreen channels={channels} error={channelError} proxyConfigured={backend.proxyConfigured}
                         timezone={timezone} refresh={refreshChannels} />}
       {toast && <div className={`toast ${toast.error ? 'error' : ''}`} role={toast.error ? 'alert' : 'status'}>{toast.text}</div>}

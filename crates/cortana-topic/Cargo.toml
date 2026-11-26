@@ -9,8 +9,10 @@ readme = "README.md"
 [dependencies]
 async-trait.workspace = true
 cortana-core.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
 tracing.workspace = true
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt"] }
+tokio = { workspace = true, features = ["macros", "test-util"] }

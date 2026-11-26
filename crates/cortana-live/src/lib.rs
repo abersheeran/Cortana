@@ -16,7 +16,7 @@ use tasks::Tasks;
 
 pub use activity::Turn;
 pub use clock::UtcOffset;
-pub use tasks::{TaskSnapshot, origin};
+pub use tasks::{ORIGIN, TASK_ID, THREAD, TaskSnapshot, is_task, origin, task_id, thread};
 
 /// Settings supplied by the application.
 pub struct LiveConfig {
@@ -31,11 +31,11 @@ pub struct LiveConfig {
 /// The application's destination for task replies.
 #[async_trait]
 pub trait Outbox: Send + Sync {
-    /// Whether this process can deliver to the given origin tape.
-    fn accepts(&self, tape: &str) -> bool;
+    /// Whether this process can deliver to the given conversation.
+    fn accepts(&self, origin: &str) -> bool;
 
-    /// Deliver a recorded task reply to the owner.
-    async fn send(&self, tape: &str, text: &str) -> Result<(), BoxError>;
+    /// Deliver a recorded task reply to the owner in its conversation and topic.
+    async fn send(&self, origin: &str, thread: &str, text: &str) -> Result<(), BoxError>;
 }
 
 /// Work supplied by the application for idle and manual sleep.

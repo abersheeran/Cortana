@@ -34,7 +34,7 @@ it('runs a long request alongside other requests and stops the owned process gro
     const pid = backend.state.pid!;
     worker = Number(await readFile(join(root, 'fake-worker.pid'), 'utf8'));
     expect(present(pid) && present(worker)).toBe(true);
-    await expect(backend.request('status')).resolves.toMatchObject({ data_dir: root, protocol: 2 });
+    await expect(backend.request('status')).resolves.toMatchObject({ data_dir: root, protocol: 3, channels: [{ name: 'desktop' }, { name: 'telegram' }] });
     await expect(backend.request('channels')).resolves.toMatchObject({
       revision: 'sha256:fixture-1', channels: [{ name: 'desktop' }, { name: 'telegram' }],
     });
@@ -42,9 +42,11 @@ it('runs a long request alongside other requests and stops the owned process gro
     await expect(backend.request('unknown_method')).rejects.toThrow('不支持的后端方法');
     await backend.request('send', { message_id: 'm-test', text: '需要确认' });
     await expect.poll(() => updates.some((item) => item.type === 'event' && item.event.event === 'prompt')).toBe(true);
-    await expect(backend.request('prompts')).resolves.toMatchObject({ prompts: [{ prompt_id: 'p-1' }] });
+    await expect(backend.request('prompts')).resolves.toMatchObject({
+      prompts: [{ event: 'prompt', prompt_id: 'p-1', topic: 1, topic_title: '日常记录', source: { turn: 'm-test' } }],
+    });
     const sleep = backend.request('sleep');
-    await expect(backend.request('state')).resolves.toMatchObject({ turn: 'm-test' });
+    await expect(backend.request('state')).resolves.toMatchObject({ turns: [{ turn: 'm-test', topic: 1 }] });
     await backend.request('answer', { prompt_id: 'p-1', button: 'allow' });
     await expect(sleep).resolves.toMatchObject({ summary: expect.stringContaining('已整理记忆') });
     await backend.stop();
@@ -56,6 +58,43 @@ it('runs a long request alongside other requests and stops the owned process gro
     if (worker && present(worker)) {
       try { process.kill(worker, 'SIGKILL'); } catch { /* already exiting */ }
     }
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it('forwards protocol v3 topic IDs, scoped history and control requests', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'cortana-backend-test-'));
+  const config = join(root, 'config.toml');
+  const events: Extract<DesktopUpdate, { type: 'event' }>['event'][] = [];
+  const backend = new Backend(config, new DiagnosticLog(join(root, 'backend.log')), (update) => {
+    if (update.type === 'event') events.push(update.event);
+  });
+  try {
+    await writeFile(config, '# isolated test config\n');
+    backend.start(fake, config, root, {
+      HOME: root, PATH: dirname(process.execPath) + ':/usr/bin:/bin', CORTANA_FAKE_DATA: root,
+    });
+    await expect.poll(() => backend.state.phase).toBe('ready');
+    await backend.request('send', { message_id: 'first', text: '并行 甲', topic: 1 });
+    await backend.request('send', { message_id: 'second', text: '并行 乙', topic: 'new' });
+    expect(events).toContainEqual(expect.objectContaining({ event: 'topic', id: 1, state: 'running', turn: 'first' }));
+    await expect(backend.request('state')).resolves.toMatchObject({
+      busy: true, turns: [{ turn: 'first', topic: 1 }, { turn: 'second', topic: 3 }],
+    });
+    await expect(backend.request('stop', { topic: 1 })).resolves.toEqual({ stopped: ['first'] });
+    await expect(backend.request('retopic', { message_id: 'second', topic: 2 })).resolves.toEqual({ topic: 2, title: '备份检查' });
+    expect(events).toContainEqual({ event: 'routed', how: 'moved', message_id: 'second', topic: 2, title: '备份检查' });
+    await expect(backend.request('topics', { include_dormant: false })).resolves.toMatchObject({
+      topics: expect.arrayContaining([expect.objectContaining({ id: 2, state: 'running', turn: 'second' })]),
+    });
+    await expect(backend.request('history', { topic: 2, limit: 1 })).resolves.toMatchObject({
+      items: [{ topic: 2, text: '并行 乙' }], more: true,
+    });
+    await expect(backend.request('mcp_status', { topic: 2 })).resolves.toMatchObject({ mounted: ['notes__backup_status'] });
+    await expect(backend.request('stop')).resolves.toEqual({ stopped: ['second'] });
+    await expect(backend.request('stop')).resolves.toEqual({ stopped: [] });
+  } finally {
+    await backend.stop();
     await rm(root, { recursive: true, force: true });
   }
 });

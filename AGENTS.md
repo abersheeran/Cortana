@@ -4,16 +4,16 @@ Read [docs/PRD.md](docs/PRD.md) before planning or changing behavior. Update it 
 
 - `crates/cortana-core` owns the model, tool, hook, and tape loop. Keep networking and configuration out of the kernel.
 - `crates/cortana-provider-openai` and `crates/cortana-provider-typesafe` provide model adapters, and `crates/cortana-memory` provides memory tools, hooks, and dreaming through the kernel's public API.
-- `crates/cortana-topic` decides whether each message continues the current topic or starts a new one, and compacts long topics, through a hook on the kernel's public API.
-- `crates/cortana-live` runs timed, delayed, and background tasks and decides when Cortana sleeps. It depends only on core; the app supplies delivery and the sleep job.
+- `crates/cortana-topic` manages persistent topic routing, titles, and context compaction through the kernel's public API.
+- `crates/cortana-live` runs timed, delayed, and background tasks, keeps their origin and topic, and decides when Cortana sleeps. It depends only on core. The app supplies delivery and the sleep job.
 - `crates/cortana-claude-code` drives local Claude Code sessions through tools and asks the owner, through an approver the app supplies, to approve tool use and answer questions. It depends only on core.
 - `crates/cortana-shell` runs local shell commands through a tool. The app supplies the approval policy and the owner approver. Auto mode runs routine read-only commands directly and consults an app-supplied model for the rest before deciding whether to ask the owner. It ends each command's process group when the command finishes or times out. It reads no config or environment variables and depends only on core.
 - `crates/cortana-mcp` puts the owner's MCP servers behind the on-demand meta-tools `mcp_search`, `mcp_call`, and `mcp_read`, a catalog hook, and a tool source for per-topic mounts, logs in to OAuth servers for `cortana mcp-login` and `/mcp login`, and renders server prompts for the owner's `/mcp prompt`. It reads no config or environment variables and depends only on core; the app supplies resolved settings and an `Owner` for approvals and notices.
 - `crates/cortana-skills` stages and reviews owner installations and provides a catalog hook and a tool source for digest-verified reads. It takes explicit paths and a reviewer model from the app and depends only on core.
-- `crates/cortana-channel-telegram` is an agent-agnostic Bot API transport with no dependency on core. It reports polling health and accepts a live allowlist from the host.
-- `crates/cortana-store-sqlite` stores tapes in SQLite through core's `TapeStore` and imports legacy JSONL tapes. It depends only on core.
-- `crates/cortana` reads configuration, assembles the application, and supervises channels. Desktop and standalone Telegram share the same per-channel lease and origin routing. Extensions take explicit settings from their callers.
-- `desktop/` is the Electron app. It talks to `cortana desktop` over stdio to serve the desktop conversation and manage hosted channels.
+- `crates/cortana-channel-telegram` is an agent-agnostic Bot API transport with no dependency on core. It reports polling health, accepts a live allowlist, and exposes quotes, reactions, typing, and prompts to its host.
+- `crates/cortana-store-sqlite` stores tapes in SQLite through core's `TapeStore`, imports legacy JSONL tapes, and reads entries across topic tapes in global sequence order. It depends only on core.
+- `crates/cortana` reads configuration, assembles the application, and supervises channels. It runs topics concurrently per conversation and delivers tasks and approvals to their origin and topic. Desktop and standalone Telegram share the same channel lease. Extensions take explicit settings from their callers.
+- `desktop/` is the Electron app. It uses Desktop Protocol v3 over stdio for concurrent topics, topic-scoped history and controls, and hosted channel management.
 - Rebuild model context from the tape each step. Record tool failures as results. Callers serialize runs on the same tape.
 - Use Rust 2024 with Rust 1.100 or newer. Prefer small types and direct control flow. Document every public item and keep tests offline.
 

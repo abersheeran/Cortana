@@ -3,6 +3,7 @@
 mod lease;
 mod processes;
 mod supervisor;
+mod telegram_handler;
 
 use std::{
     future::Future,
@@ -21,11 +22,13 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
 use crate::{
-    CLI_TAPE, app::App, claude_prompts::Owners, desktop::DESKTOP_TAPE, prompt_surface::HtmlSurface,
-    terminal,
+    CLI_TAPE, app::App, claude_prompts::Owners, desktop::DESKTOP_TAPE, hub::task_reply_id,
+    prompt_surface::HtmlSurface, prompt_surface::topic_label, terminal,
 };
 
 pub(super) use supervisor::Channels;
+use telegram_handler::TelegramHandler;
+pub(super) use telegram_handler::topic_list;
 
 /// Who owns a channel lease, including older pollers discovered by process listing.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -51,7 +54,12 @@ pub(super) trait Channel: Send + Sync {
     /// Owner prompt surface for this conversation, when it belongs to this channel.
     fn html_surface(&self, tape: &str) -> Option<HtmlSurface<'static>>;
     /// Deliver Markdown to an origin this channel serves.
-    async fn deliver(&self, tape: &str, text: &str) -> Result<(), BoxError>;
+    async fn deliver(
+        &self,
+        tape: &str,
+        text: &str,
+        reply_to: Option<i64>,
+    ) -> Result<Vec<i64>, BoxError>;
     /// Poll until stopped or until the transport returns an error.
     async fn run(
         &self,
@@ -83,9 +91,18 @@ impl Channel for Telegram {
         Some(HtmlSurface::Telegram(self.client.clone(), chat_id(tape)?))
     }
 
-    async fn deliver(&self, tape: &str, text: &str) -> Result<(), BoxError> {
+    async fn deliver(
+        &self,
+        tape: &str,
+        text: &str,
+        reply_to: Option<i64>,
+    ) -> Result<Vec<i64>, BoxError> {
         self.client
-            .send(chat_id(tape).ok_or("Invalid Telegram conversation")?, text)
+            .send(
+                chat_id(tape).ok_or("Invalid Telegram conversation")?,
+                text,
+                reply_to,
+            )
             .await
     }
 
@@ -104,7 +121,7 @@ impl Channel for Telegram {
         run_identified(
             self.client.clone(),
             self.identity.clone(),
-            app,
+            Arc::new(TelegramHandler::new(app)),
             policy,
             observe,
             async {
@@ -143,17 +160,56 @@ impl Outbox for RouterOutbox {
         }
     }
 
-    async fn send(&self, tape: &str, text: &str) -> Result<(), BoxError> {
-        match tape {
-            DESKTOP_TAPE if let Some(desktop) = &self.0.desktop => desktop.send(tape, text).await,
-            CLI_TAPE if self.0.terminal.is_some() => terminal::print_message(text),
+    async fn send(&self, origin: &str, thread: &str, text: &str) -> Result<(), BoxError> {
+        let services = self.0.topic_services();
+        let topic = match services {
+            Some((topics, _)) => topics.find_by_tape(origin, thread).await?,
+            None => None,
+        };
+        let id = topic.as_ref().map(|topic| topic.id);
+        let task_id = task_reply_id(text);
+        match origin {
+            DESKTOP_TAPE if let Some(desktop) = &self.0.desktop => {
+                desktop.task_message(text, id, task_id)
+            }
+            CLI_TAPE if self.0.terminal.is_some() => {
+                let tagged = topic
+                    .as_ref()
+                    .map(|topic| topic_label(&topic.title, " ", text));
+                terminal::print_message(tagged.as_deref().unwrap_or(text))
+            }
             _ => {
                 let channel = self
                     .0
                     .telegram()
-                    .filter(|channel| channel.owns(tape))
+                    .filter(|channel| channel.owns(origin))
                     .ok_or("The origin channel is unavailable")?;
-                channel.deliver(tape, text).await
+                let tagged = topic
+                    .as_ref()
+                    .map(|topic| topic_label(&topic.title, "\n", text));
+                let text = tagged.as_deref().unwrap_or(text);
+                if let Some((topics, hub)) = services {
+                    let trigger = match id {
+                        Some(id) => {
+                            topics
+                                .lookup_task_trigger(origin, task_id.unwrap_or(0), id)
+                                .await?
+                        }
+                        None => None,
+                    };
+                    let sent = hub
+                        .conversation(origin)
+                        .send_task_result(id, channel.deliver(origin, text, trigger))
+                        .await?;
+                    if let Some(id) = id
+                        && let Err(error) = topics.record_reply(origin, id, &sent, trigger).await
+                    {
+                        tracing::warn!(%error, "Could not record Telegram task reply IDs");
+                    }
+                } else {
+                    channel.deliver(origin, text, None).await?;
+                }
+                Ok(())
             }
         }
     }
@@ -168,6 +224,8 @@ fn now() -> u64 {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod topic_tests;
 
 #[cfg(test)]
 pub(super) async fn fake_telegram() -> (Arc<dyn Channel>, crate::test_support::BotApi) {

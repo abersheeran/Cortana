@@ -1,10 +1,17 @@
 export function tapeLabel(name: string): string {
+  const topic = /^(.+)~t(\d+)$/.exec(name);
+  if (topic) return `${tapeLabel(topic[1])} · ${topicLabel(Number(topic[2]))}`;
+  if (name.endsWith('~topics')) return `${tapeLabel(name.slice(0, -7))} · 话题索引`;
   if (name === 'desktop') return '桌面';
   if (name === 'cli') return '终端';
   if (name.startsWith('telegram:')) return 'Telegram 会话';
   if (name === 'cortana:dream') return '记忆整理';
   const task = /^cortana:task:(\d+)$/.exec(name);
   return task ? `任务 #${task[1]}` : name;
+}
+
+export function topicLabel(topic: number, title?: string | null) {
+  return title?.trim() || `话题 ${topic}`;
 }
 
 export function originLabel(origin: string): string {

@@ -9,7 +9,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque, hash_map::Entry},
     fmt,
     future::Future,
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -19,6 +19,8 @@ use tokio::{task::JoinSet, time};
 use api::{ApiError, Bot, CallbackQuery, Message, User};
 
 pub use prompts::{Asking, Button, Client, Prompt, Reply, escape_html};
+
+type Error = Box<dyn std::error::Error + Send + Sync>;
 
 /// The official Telegram Bot API root.
 pub const DEFAULT_API_BASE: &str = "https://api.telegram.org";
@@ -75,42 +77,53 @@ pub struct Incoming {
     pub username: Option<String>,
     /// Text with bot mentions removed and bot commands normalized.
     pub text: String,
+    /// Message quoted by the sender, if Telegram supplied it.
+    pub reply_to: Option<Quoted>,
+}
+
+/// Information about a message the sender quoted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Quoted {
+    /// Telegram message ID in this chat.
+    pub message_id: i64,
+    /// Whether the quoted message was sent by a bot.
+    pub from_bot: bool,
+    /// Quoted text or media caption, when provided by Telegram.
+    pub text: Option<String>,
 }
 
 /// A cheap-to-clone handle to the chat a handler is serving.
 #[derive(Clone)]
-pub struct Chat(Arc<ChatState>);
-
-struct ChatState {
+pub struct Chat {
     id: i64,
-    bot: Bot,
-    queue: Mutex<VecDeque<Work>>,
+    client: Client,
 }
 
 impl Chat {
     /// Return the Telegram chat ID.
     pub fn id(&self) -> i64 {
-        self.0.id
+        self.id
     }
 
     /// Send Markdown to this chat as Telegram HTML, splitting long messages at
-    /// Telegram's limit. The message is sent without replying to a specific message.
-    pub async fn send(&self, text: &str) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        Ok(send_text(&self.0.bot, self.id(), None, text).await?)
+    /// Telegram's limit and returning each sent message ID in order.
+    pub async fn send(&self, text: &str, reply_to: Option<i64>) -> Result<Vec<i64>, Error> {
+        Ok(send_text(self.client.bot(), self.id, reply_to, text).await?)
     }
 
-    /// During a handler call, take the first queued message if it is text and
-    /// `accept` matches it. Otherwise leave the queue unchanged.
-    /// The predicate runs with the queue locked.
-    pub fn next_if(&self, accept: impl FnOnce(&Incoming) -> bool) -> Option<Incoming> {
-        let mut queue = self.0.queue.lock().unwrap();
-        if !matches!(&queue.front()?.action, Action::Handle(message) if accept(message)) {
-            return None;
-        }
-        let Action::Handle(message) = queue.pop_front().unwrap().action else {
-            unreachable!("the accepted queue head is a text message");
-        };
-        Some(message)
+    /// Set or clear the bot's reaction on one message in this chat.
+    pub async fn react(&self, message_id: i64, emoji: Option<&str>) -> Result<(), Error> {
+        self.client.react(self.id, message_id, emoji).await
+    }
+
+    /// Send a typing action to this chat.
+    pub async fn typing(&self) -> Result<(), Error> {
+        self.client.typing(self.id).await
+    }
+
+    /// Open an inline prompt in this chat, optionally quoting its trigger.
+    pub async fn ask(&self, prompt: &Prompt, reply_to: Option<i64>) -> Result<Asking, Error> {
+        self.client.ask_with_reply(self.id, prompt, reply_to).await
     }
 }
 
@@ -118,7 +131,7 @@ impl Chat {
 #[async_trait]
 pub trait Handler: Send + Sync {
     /// Handle an incoming message and optionally return Markdown to send back.
-    /// Use `chat` to take queued text or send extra messages during this call.
+    /// Use `chat` for reactions, typing, prompts, or extra messages.
     async fn handle(&self, message: Incoming, chat: Chat) -> Option<String>;
 }
 
@@ -257,7 +270,11 @@ pub async fn run_identified<F: Future<Output = ()>>(
     let mut conflicts = Conflicts::default();
     let mut workers = JoinSet::new();
     let mut callbacks = JoinSet::new();
-    let mut chats = HashMap::<i64, Chat>::new();
+    let mut chats = HashMap::<i64, VecDeque<Work>>::new();
+    let chat = |id| Chat {
+        id,
+        client: client.clone(),
+    };
     let mut poll = Box::pin(bot.poll(offset, Duration::ZERO));
     let result = loop {
         tokio::select! {
@@ -272,10 +289,9 @@ pub async fn run_identified<F: Future<Output = ()>>(
                 let Ok(id) = joined else {
                     break Err(PollError::Worker);
                 };
-                let chat = &chats[&id];
-                let next = chat.0.queue.lock().unwrap().pop_front();
+                let next = chats.get_mut(&id).expect("worker chat").pop_front();
                 if let Some(job) = next {
-                    workers.spawn(process(chat.clone(), handler.clone(), job));
+                    workers.spawn(process(chat(id), handler.clone(), job));
                 } else {
                     chats.remove(&id);
                 }
@@ -307,17 +323,10 @@ pub async fn run_identified<F: Future<Output = ()>>(
                                 }
                             }) {
                                 match chats.entry(job.chat_id) {
-                                    Entry::Occupied(chat) => {
-                                        chat.get().0.queue.lock().unwrap().push_back(job);
-                                    }
+                                    Entry::Occupied(mut entry) => entry.get_mut().push_back(job),
                                     Entry::Vacant(entry) => {
-                                        let chat = Chat(Arc::new(ChatState {
-                                            id: job.chat_id,
-                                            bot: bot.clone(),
-                                            queue: Mutex::default(),
-                                        }));
-                                        entry.insert(chat.clone());
-                                        workers.spawn(process(chat, handler.clone(), job));
+                                        entry.insert(VecDeque::new());
+                                        workers.spawn(process(chat(job.chat_id), handler.clone(), job));
                                     }
                                 }
                             }
@@ -468,6 +477,7 @@ fn classify(message: Message, bot_id: i64, bot_name: &str, allowed: bool) -> Opt
     let User {
         id: user_id,
         username,
+        ..
     } = message.from?;
     let chat_id = message.chat.id;
     let is_private = message.chat.kind == "private";
@@ -487,7 +497,8 @@ fn classify(message: Message, bot_id: i64, bot_name: &str, allowed: bool) -> Opt
         let (text, addressed) = normalize(input, bot_name);
         let replied_to_bot = message
             .reply_to_message
-            .and_then(|reply| reply.from)
+            .as_ref()
+            .and_then(|reply| reply.from.as_ref())
             .is_some_and(|author| author.id == bot_id);
         if !(is_private || addressed || replied_to_bot) {
             return None;
@@ -500,6 +511,13 @@ fn classify(message: Message, bot_id: i64, bot_name: &str, allowed: bool) -> Opt
                 user_id,
                 username,
                 text,
+                reply_to: message.reply_to_message.map(|reply| Quoted {
+                    message_id: reply.message_id,
+                    from_bot: reply
+                        .from
+                        .is_some_and(|author| author.is_bot || author.id == bot_id),
+                    text: reply.text.or(reply.caption),
+                }),
             })
         } else {
             Action::Reply("Only text messages are supported for now.".into())
@@ -564,29 +582,12 @@ async fn process(chat: Chat, handler: Arc<dyn Handler>, job: Work) -> i64 {
         reply_to, action, ..
     } = job;
     let chat_id = chat.id();
-    let bot = &chat.0.bot;
     let reply = match action {
         Action::Reply(text) => Some(text),
-        Action::Handle(message) => {
-            let typing = async {
-                let mut ticks = time::interval(Duration::from_secs(4));
-                ticks.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
-                loop {
-                    ticks.tick().await;
-                    if let Err(error) = bot.typing(chat_id).await {
-                        tracing::warn!(channel = "telegram", %error, "Telegram typing action failed");
-                    }
-                }
-            };
-            tokio::select! {
-                biased;
-                reply = handler.handle(message, chat.clone()) => reply,
-                _ = typing => None,
-            }
-        }
+        Action::Handle(message) => handler.handle(message, chat.clone()).await,
     };
     if let Some(reply) = reply
-        && let Err(error) = send_text(bot, chat_id, reply_to, &reply).await
+        && let Err(error) = chat.send(&reply, reply_to).await
     {
         tracing::warn!(channel = "telegram", %error, "Telegram reply failed");
     }
@@ -598,9 +599,10 @@ async fn send_text(
     chat_id: i64,
     reply_to: Option<i64>,
     text: &str,
-) -> Result<(), ApiError> {
+) -> Result<Vec<i64>, ApiError> {
+    let mut message_ids = Vec::new();
     for (part, html) in markdown::split(&markdown::render(text)).iter().enumerate() {
-        match bot.send(chat_id, reply_to, html, Some("HTML")).await {
+        let id = match bot.send(chat_id, reply_to, html, Some("HTML")).await {
             Err(error) if error.unparsable() => {
                 tracing::warn!(
                     channel = "telegram",
@@ -609,10 +611,11 @@ async fn send_text(
                     "Telegram could not parse rendered Markdown; resending as plain text"
                 );
                 bot.send(chat_id, reply_to, &markdown::plain(html), None)
-                    .await?;
+                    .await?
             }
             result => result?,
-        }
+        };
+        message_ids.push(id);
     }
-    Ok(())
+    Ok(message_ids)
 }

@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import type { Task } from '../../shared/protocol.js';
 import { api } from '../api';
-import { Badge, Confirm, CopyButton, Empty, ErrorLine, Fields, Icon, Markdown, useResource, type Notify } from '../components';
+import { Badge, Confirm, CopyButton, Empty, ErrorLine, Fields, Icon, Markdown, TopicTag, useResource, type Notify } from '../components';
 import { dateTime, errorText, originLabel, relativeTime, repeatInterval, shellQuote } from '../format';
 
 const taskKind = { at: '定时', delay: '延时', now: '后台' };
@@ -42,6 +42,7 @@ export function TasksScreen({ timezone, notify }: { timezone: string; notify: No
         <div className="grow">
           <h2>任务 #{task.id}</h2>
           <div className="tags"><Badge tone="accent">{taskKind[task.start]}</Badge><Badge>{originLabel(task.origin)}</Badge>
+            <TopicTag topic={task.topic} title={task.topic_title} />
             {task.every_minutes != null && <span>{repeatInterval(task.every_minutes)}</span>}
             {task.running && <Badge tone="accent">运行中</Badge>}</div>
         </div>

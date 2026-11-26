@@ -267,7 +267,7 @@ impl Outbox for TaskOutbox {
         tape == CLI_TAPE
     }
 
-    async fn send(&self, tape: &str, text: &str) -> Result<(), BoxError> {
+    async fn send(&self, tape: &str, _: &str, text: &str) -> Result<(), BoxError> {
         assert_eq!(tape, CLI_TAPE);
         self.0.send(text.into()).unwrap();
         Ok(())

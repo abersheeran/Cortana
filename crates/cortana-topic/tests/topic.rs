@@ -1,28 +1,32 @@
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
+    future::pending,
     sync::{Arc, Mutex},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use async_trait::async_trait;
 use cortana_core::{
-    Agent, AssistantMessage, BoxError, Delta, EntryKind, LlmRequest, LlmResponse, Message, Model,
-    RunOptions, Tape, ToolCall, ToolResult,
+    Agent, AssistantMessage, BoxError, Delta, EntryKind, Hook, InMemoryTapeStore, LlmRequest,
+    LlmResponse, Message, Model, RunContext, RunOptions, Tape, ToolCall, ToolResult,
 };
-use cortana_topic::Topic;
+use cortana_topic::{
+    JudgeKind, RouteHint, RouteHow, TOPIC_STATE_KEY, TopicState, Topics, TopicsConfig, run_topic,
+};
 use serde_json::{Value, json};
+use tokio::{sync::Barrier, time::Instant};
 
-type Reply = Result<&'static str, &'static str>;
-
+#[derive(Default)]
 struct Script {
-    replies: Mutex<VecDeque<Reply>>,
+    replies: Mutex<VecDeque<Result<&'static str, &'static str>>>,
     requests: Mutex<Vec<LlmRequest>>,
 }
 
 impl Script {
-    fn new(replies: impl IntoIterator<Item = Reply>) -> Arc<Self> {
+    fn new(replies: impl IntoIterator<Item = Result<&'static str, &'static str>>) -> Arc<Self> {
         Arc::new(Self {
             replies: Mutex::new(replies.into_iter().collect()),
-            requests: Mutex::default(),
+            ..Self::default()
         })
     }
 }
@@ -41,379 +45,704 @@ impl Model for Script {
             .unwrap()
             .pop_front()
             .expect("unexpected model call")?;
-        Ok(LlmResponse {
-            message: AssistantMessage {
-                content: text.into(),
-                ..Default::default()
-            },
-            ..Default::default()
-        })
+        Ok(response(text, None))
     }
 }
 
-fn agent(
-    model: &Arc<Script>,
-    judge: &Arc<Script>,
-    summarizer: &Arc<Script>,
-    context_tokens: usize,
-) -> Agent {
-    Agent::builder(model.clone())
-        .hook(
-            Topic {
-                judge: judge.clone(),
-                summarizer: summarizer.clone(),
-                context_tokens,
-            }
-            .hook(),
-        )
-        .build()
+fn response(text: &str, provider_data: Option<Value>) -> LlmResponse {
+    LlmResponse {
+        message: AssistantMessage {
+            content: text.into(),
+            provider_data,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
 }
 
-async fn run(agent: &Agent, tape: &Tape, prompt: &str) -> String {
-    agent
-        .run(tape, prompt, RunOptions::default())
+fn setup(judge: Arc<dyn Model>, kind: JudgeKind) -> (Arc<InMemoryTapeStore>, Topics) {
+    let store = Arc::new(InMemoryTapeStore::default());
+    let unused = Script::new([]);
+    let config = TopicsConfig::new(judge, kind, unused.clone(), unused, 64_000);
+    (store.clone(), Topics::new(store, config))
+}
+
+async fn user(tape: &Tape, text: &str) -> u64 {
+    tape.append(EntryKind::Message(Message::User(text.into())), Value::Null)
         .await
         .unwrap()
-        .text
+        .at
 }
 
-async fn record(tape: &Tape, message: Message) {
-    tape.append(EntryKind::Message(message), Value::Null)
+#[tokio::test]
+async fn legacy_tape_is_opened_once_with_its_current_fallback_title() {
+    let judge = Script::new([]);
+    let (store, topics) = setup(judge.clone(), JudgeKind::OpenAi);
+    let legacy = Tape::new("conv", store.clone());
+    user(&legacy, "Archived text").await;
+    legacy
+        .handoff("topic", json!("previous topic"))
         .await
         .unwrap();
-}
-
-fn tool_call(arguments: Value) -> ToolCall {
-    ToolCall {
-        id: "call".into(),
-        name: "lookup".into(),
-        arguments,
-    }
-}
-
-fn tool_result(content: &str) -> Message {
-    Message::Tool(ToolResult {
-        call_id: "call".into(),
-        name: "lookup".into(),
-        content: content.into(),
-        is_error: false,
-    })
-}
-
-#[tokio::test]
-async fn first_messages_and_task_boundaries_skip_the_judge() {
-    let unused = Script::new([]);
-    let main = Script::new([Ok("hello"), Ok("task done")]);
-    let agent = agent(&main, &unused, &unused, 1);
-    let chat = agent.tape("chat");
-    assert_eq!(run(&agent, &chat, "First message").await, "hello");
-
-    let task = agent.tape("task");
-    record(&task, Message::User("previous occurrence".into())).await;
-    task.handoff("task", Value::Null).await.unwrap();
-    assert_eq!(run(&agent, &task, "Run the task again").await, "task done");
-    assert!(unused.requests.lock().unwrap().is_empty());
+    user(&legacy, "Latest notes").await;
+    let last_at = user(&legacy, "Newest message").await;
+    let first = topics.list("conv", true).await.unwrap().pop().unwrap();
     assert_eq!(
-        main.requests.lock().unwrap()[1].messages,
-        [Message::User("Run the task again".into())]
+        (
+            first.id,
+            first.tape.as_str(),
+            first.title.as_str(),
+            first.last_at
+        ),
+        (1, "conv", "Latest notes", last_at)
     );
-}
-
-#[tokio::test]
-async fn new_topic_is_recorded_before_input_and_excludes_prior_messages() {
-    let main = Script::new([Ok("old reply"), Ok("new reply"), Ok("follow-up reply")]);
-    let judge = Script::new([Ok("  NeW because the subject changed"), Ok("continue")]);
-    let agent = agent(&main, &judge, &Script::new([]), 100);
-    let tape = agent.tape("chat");
-    run(&agent, &tape, "Old topic").await;
-    assert_eq!(run(&agent, &tape, "Unrelated message").await, "new reply");
-
-    let entries = tape.entries().await.unwrap();
+    assert_eq!(topics.get("conv", 1).await.unwrap(), Some(first));
     assert_eq!(
-        entries[0].kind,
-        EntryKind::Message(Message::User("Old topic".into()))
-    );
-    assert!(matches!(&entries[3].kind, EntryKind::Anchor { name, state }
-        if name == "topic" && state.as_str().is_some_and(|note| note.contains("minutes ago")
-            && note.contains("transcript_search"))));
-    assert_eq!(
-        entries[4].kind,
-        EntryKind::Message(Message::User("Unrelated message".into()))
-    );
-    assert_eq!(
-        run(&agent, &tape, "Follow-up on new topic").await,
-        "follow-up reply"
-    );
-    let requests = main.requests.lock().unwrap();
-    assert!(
-        matches!(&requests[1].messages[..], [Message::User(note), Message::User(prompt)]
-        if note.starts_with("[handoff: topic]\n") && prompt == "Unrelated message")
-    );
-    let judge_requests = judge.requests.lock().unwrap();
-    assert_eq!(judge_requests.len(), 2);
-    assert!(
-        matches!(&judge_requests[1].messages[..], [Message::User(excerpt)]
-        if !excerpt.contains("Current topic summary:") && excerpt.contains("Owner: Unrelated message"))
-    );
-}
-
-#[tokio::test]
-async fn continued_topic_has_no_new_boundary() {
-    let main = Script::new([Ok("reply")]);
-    let judge = Script::new([Ok("cOnTiNuE\nThe request follows up")]);
-    let agent = agent(&main, &judge, &Script::new([]), 100);
-    let tape = agent.tape("chat");
-    record(&tape, Message::User("Earlier message".into())).await;
-    assert_eq!(run(&agent, &tape, "Follow-up").await, "reply");
-    assert_eq!(
-        main.requests.lock().unwrap()[0].messages,
-        [
-            Message::User("Earlier message".into()),
-            Message::User("Follow-up".into()),
-        ]
-    );
-    assert!(
-        !tape
+        Tape::new("conv~topics", store)
             .entries()
             .await
             .unwrap()
-            .iter()
-            .any(|entry| matches!(entry.kind, EntryKind::Anchor { .. }))
+            .len(),
+        1
     );
+    assert!(judge.requests.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
-async fn judge_failures_and_unexpected_answers_continue_the_topic() {
-    for answer in [Err("judge unavailable"), Ok("unrecognized verdict")] {
-        let main = Script::new([Ok("reply")]);
-        let judge = Script::new([answer]);
-        let agent = agent(&main, &judge, &Script::new([]), 100);
-        let tape = agent.tape("chat");
-        record(&tape, Message::User("Earlier message".into())).await;
-        assert_eq!(run(&agent, &tape, "Follow-up").await, "reply");
-        assert_eq!(
-            main.requests.lock().unwrap()[0].messages,
-            [
-                Message::User("Earlier message".into()),
-                Message::User("Follow-up".into()),
-            ]
-        );
-        assert!(
-            !tape
-                .entries()
-                .await
-                .unwrap()
-                .iter()
-                .any(|entry| matches!(entry.kind, EntryKind::Anchor { .. }))
-        );
-    }
-}
-
-#[tokio::test]
-async fn judge_sees_bounded_recent_text_without_tool_payloads() {
-    let judge = Script::new([Ok("continue")]);
-    let main = Script::new([Ok("reply")]);
-    let agent = agent(&main, &judge, &Script::new([]), 64_000);
-    let tape = agent.tape("chat");
-    record(&tape, Message::User("text before the anchor".into())).await;
-    let summary = format!("A retained summary {} omitted summary", "草".repeat(1200));
-    tape.handoff("compact", json!(summary)).await.unwrap();
-    for i in 0..7 {
-        let text = format!("message-{i} {} omitted message", "字".repeat(650));
-        record(&tape, Message::User(text)).await;
-    }
-    record(
-        &tape,
-        Message::Assistant(AssistantMessage {
-            content: "Recent reply".into(),
-            tool_calls: vec![tool_call(json!("secret tool argument"))],
-            provider_data: Some(json!("secret reasoning")),
-        }),
-    )
-    .await;
-    record(&tape, tool_result("secret tool result")).await;
-    tape.event("audit", json!("secret event")).await.unwrap();
-    let prompt = format!("Incoming message {} omitted prompt", "話".repeat(1100));
-    run(&agent, &tape, &prompt).await;
-
-    let requests = judge.requests.lock().unwrap();
-    let [request] = requests.as_slice() else {
-        panic!("expected one judge request")
-    };
-    assert!(request.system.contains("exactly one word: continue or new"));
-    assert!(request.tools.is_empty());
-    let [Message::User(excerpt)] = request.messages.as_slice() else {
-        panic!("expected one excerpt")
-    };
-    assert!(excerpt.contains("Last message was 0 minutes ago."));
-    assert!(excerpt.contains("A retained summary") && excerpt.contains("Cortana: Recent reply"));
-    assert!(excerpt.contains("New message:\nIncoming message"));
-    assert!(excerpt.chars().count() < 5700);
-    assert!(excerpt.ends_with(&prompt.chars().take(1000).collect::<String>()));
-    let lines: Vec<_> = excerpt
-        .lines()
-        .filter_map(|line| line.strip_prefix("Owner: "))
-        .collect();
-    assert_eq!(lines.len(), 5);
-    for (i, line) in (2..7).zip(lines) {
-        assert!(line.starts_with(&format!("message-{i} ")));
-        assert_eq!(line.chars().count(), 600);
-    }
-    for excluded in ["text before the anchor", "omitted", "secret", "lookup"] {
-        assert!(!excerpt.contains(excluded), "found {excluded}");
-    }
-}
-
-#[tokio::test]
-async fn oversized_topic_becomes_a_summary_before_the_next_input() {
-    let main = Script::new([Ok("reply")]);
-    let judge = Script::new([Ok("continue")]);
-    let summary = Script::new([Ok("  Keep the decision and open question.\n")]);
-    let agent = agent(&main, &judge, &summary, 10);
-    let tape = agent.tape("chat");
-    record(&tape, Message::User("An earlier topic".into())).await;
-    tape.handoff("compact", json!("Prior summary"))
+async fn openai_routes_empty_single_and_numbered_candidates() {
+    let judge = Script::new([
+        Ok("continue"),
+        Ok("2"),
+        Ok("new"),
+        Ok(" 3 extra"),
+        Ok("9 invalid"),
+    ]);
+    let (store, topics) = setup(judge.clone(), JudgeKind::OpenAi);
+    let first = topics
+        .route("conv", "1", "Topic one", RouteHint::Auto)
         .await
         .unwrap();
-    record(&tape, Message::User("Remember Project Iris".into())).await;
-    record(
-        &tape,
-        Message::Assistant(AssistantMessage {
-            content: "I'll find the decision".into(),
-            tool_calls: vec![tool_call(json!({"query": "Project Iris"}))],
-            ..Default::default()
-        }),
-    )
-    .await;
-    record(&tape, tool_result("Decision: ship Friday")).await;
-    assert_eq!(run(&agent, &tape, "Any open issues?").await, "reply");
-
-    {
-        let requests = summary.requests.lock().unwrap();
-        let [request] = requests.as_slice() else {
-            panic!("expected one summary request")
-        };
-        assert!(request.tools.is_empty());
-        assert!(
-            request.system.contains("open questions")
-                && request.system.contains("critical terms verbatim")
-        );
-        let [Message::User(transcript)] = request.messages.as_slice() else {
-            panic!("expected one transcript")
-        };
-        for text in [
-            "Previous summary: Prior summary",
-            "Owner: Remember Project Iris",
-            "Cortana: I'll find the decision",
-            "Tool call lookup: {\"query\":\"Project Iris\"}",
-            "Tool result lookup: Decision: ship Friday",
-        ] {
-            assert!(transcript.contains(text), "missing {text}");
-        }
-        assert!(
-            !transcript.contains("An earlier topic") && !transcript.contains("Any open issues?")
-        );
-    }
-    let entries = tape.entries().await.unwrap();
-    assert!(matches!(&entries[5].kind, EntryKind::Anchor { name, state }
-        if name == "compact" && state == "Keep the decision and open question."));
     assert_eq!(
-        entries[6].kind,
-        EntryKind::Message(Message::User("Any open issues?".into()))
+        (first.topic_id, first.is_new, first.how, first.uncertain),
+        (1, true, RouteHow::Auto, false)
+    );
+    let tape = Tape::new(&*first.tape, store);
+    user(&tape, "first owner text").await;
+    tape.handoff("compact", json!("retained summary"))
+        .await
+        .unwrap();
+    user(&tape, "old dialogue excluded").await;
+    user(&tape, "recent one").await;
+    user(&tape, "recent two").await;
+    assert_eq!(
+        topics
+            .route("conv", "2", "Follow-up", RouteHint::Auto)
+            .await
+            .unwrap()
+            .topic_id,
+        1
+    );
+    let second = topics
+        .route("conv", "3", "Second topic", RouteHint::New)
+        .await
+        .unwrap();
+    assert_eq!(
+        (second.topic_id, second.how, second.tape.as_str()),
+        (2, RouteHow::Explicit, "conv~t2")
+    );
+    let activity = HashMap::from([(1, "work in progress".into())]);
+    let picked = topics
+        .route_with_activity(
+            "conv",
+            "4",
+            "  keep spacing\n",
+            RouteHint::Quoted {
+                text: Some("quoted data".into()),
+            },
+            &activity,
+        )
+        .await
+        .unwrap();
+    assert_eq!(picked.topic_id, 1);
+    assert_eq!(
+        topics
+            .lookup_routed_message("conv", "4")
+            .await
+            .unwrap()
+            .unwrap()
+            .text,
+        "  keep spacing\n"
+    );
+    assert!(
+        topics
+            .route("conv", "5", "Third topic", RouteHint::Auto)
+            .await
+            .unwrap()
+            .is_new
+    );
+    for i in 4..=6 {
+        topics
+            .route(
+                "conv",
+                &format!("m-{i}"),
+                &format!("Topic {i}"),
+                RouteHint::New,
+            )
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        topics
+            .route("conv", "6", "Numbered", RouteHint::Auto)
+            .await
+            .unwrap()
+            .topic_id,
+        4
+    );
+    let invalid = topics
+        .route("conv", "7", "Bad judge answer", RouteHint::Auto)
+        .await
+        .unwrap();
+    assert_eq!(
+        (invalid.topic_id, invalid.how, invalid.uncertain),
+        (4, RouteHow::Fallback, true)
+    );
+
+    let requests = judge.requests.lock().unwrap();
+    assert_eq!(requests.len(), 5);
+    assert!(requests[0].system.contains("continue or new"));
+    let [Message::User(excerpt)] = requests[1].messages.as_slice() else {
+        panic!("expected route excerpt");
+    };
+    for present in [
+        "Candidate 1",
+        "Candidate 2",
+        "first owner text",
+        "retained summary",
+        "recent one",
+        "recent two",
+        "State: running",
+        "work in progress",
+        "quoted data",
+    ] {
+        assert!(excerpt.contains(present), "missing {present}");
+    }
+    assert!(!excerpt.contains("old dialogue excluded"));
+    let [Message::User(candidates)] = requests[3].messages.as_slice() else {
+        panic!("expected route excerpt");
+    };
+    assert_eq!(candidates.matches("Candidate ").count(), 5);
+    assert!(candidates.contains("Title: Topic one"));
+    assert!(!candidates.contains("Title: Second topic"));
+}
+
+struct Classifier {
+    barrier: Barrier,
+    answers: HashMap<&'static str, Result<(&'static str, Value), &'static str>>,
+}
+
+#[async_trait]
+impl Model for Classifier {
+    async fn complete(
+        &self,
+        request: &LlmRequest,
+        _: &mut (dyn FnMut(Delta) + Send),
+    ) -> Result<LlmResponse, BoxError> {
+        self.barrier.wait().await;
+        assert!(request.system.contains("continue or new"));
+        let [Message::User(input)] = request.messages.as_slice() else {
+            panic!("missing input")
+        };
+        let title = input
+            .lines()
+            .next()
+            .unwrap()
+            .strip_prefix("Title: ")
+            .unwrap();
+        let (choice, data) = self.answers[title].as_ref().map_err(|error| *error)?;
+        Ok(response(choice, Some(data.clone())))
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn typesafe_compares_binary_probabilities_in_parallel() {
+    for (probabilities, expected) in [
+        ([0.68, 0.75, 0.44], (2, RouteHow::Auto, true)),
+        ([0.20, 0.66, 0.44], (2, RouteHow::Auto, false)),
+        ([0.20, 0.63, 0.44], (2, RouteHow::Auto, true)),
+        ([0.20, 0.49, 0.44], (4, RouteHow::Auto, false)),
+    ] {
+        let answers = ["A", "B", "C"]
+            .into_iter()
+            .zip(probabilities.map(|p| {
+                Ok((
+                    if p >= 0.5 { "continue" } else { "new" },
+                    json!({"probabilities":{"continue":p}}),
+                ))
+            }))
+            .collect();
+        let (_, topics) = setup(
+            Arc::new(Classifier {
+                barrier: Barrier::new(3),
+                answers,
+            }),
+            JudgeKind::TypeSafe,
+        );
+        for title in ["A", "B", "C"] {
+            topics
+                .route("conv", title, title, RouteHint::New)
+                .await
+                .unwrap();
+        }
+        let start = Instant::now();
+        let verdict = topics
+            .route("conv", "shape", "Find the best match", RouteHint::Auto)
+            .await
+            .unwrap();
+        assert_eq!((verdict.topic_id, verdict.how, verdict.uncertain), expected);
+        assert_eq!(start.elapsed(), Duration::ZERO);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn typesafe_handles_missing_probabilities_failures_and_one_candidate() {
+    let (_, empty) = setup(
+        Arc::new(Classifier {
+            barrier: Barrier::new(2),
+            answers: HashMap::from([("A", Err("failed")), ("B", Err("failed"))]),
+        }),
+        JudgeKind::TypeSafe,
+    );
+    for title in ["A", "B"] {
+        empty
+            .route("conv", title, title, RouteHint::New)
+            .await
+            .unwrap();
+    }
+    let fallback = empty
+        .route("conv", "text", "Ask", RouteHint::Auto)
+        .await
+        .unwrap();
+    assert_eq!(
+        (fallback.topic_id, fallback.how, fallback.uncertain),
+        (2, RouteHow::Fallback, true)
+    );
+
+    let (_, topics) = setup(
+        Arc::new(Classifier {
+            barrier: Barrier::new(2),
+            answers: HashMap::from([
+                ("A", Ok(("continue", json!({"confidence":0.61})))),
+                ("B", Err("failed")),
+            ]),
+        }),
+        JudgeKind::TypeSafe,
+    );
+    for title in ["A", "B"] {
+        topics
+            .route("conv", title, title, RouteHint::New)
+            .await
+            .unwrap();
+    }
+    let best = topics
+        .route("conv", "text", "Ask", RouteHint::Auto)
+        .await
+        .unwrap();
+    assert_eq!((best.topic_id, best.uncertain), (1, true));
+
+    let (_, one) = setup(
+        Arc::new(Classifier {
+            barrier: Barrier::new(1),
+            answers: HashMap::from([(
+                "A",
+                Ok(("continue", json!({"probabilities":{"continue":0.61}}))),
+            )]),
+        }),
+        JudgeKind::TypeSafe,
+    );
+    one.route("conv", "A", "A", RouteHint::New).await.unwrap();
+    assert!(
+        one.route("conv", "B", "Ask", RouteHint::Auto)
+            .await
+            .unwrap()
+            .uncertain
+    );
+}
+
+struct Slow;
+
+#[async_trait]
+impl Model for Slow {
+    async fn complete(
+        &self,
+        _: &LlmRequest,
+        _: &mut (dyn FnMut(Delta) + Send),
+    ) -> Result<LlmResponse, BoxError> {
+        pending().await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn after_eight_seconds_the_judge_falls_back_with_uncertainty() {
+    for (count, kind) in [(1, JudgeKind::OpenAi), (3, JudgeKind::TypeSafe)] {
+        let (_, topics) = setup(Arc::new(Slow), kind);
+        for n in 1..=count {
+            topics
+                .route("conv", &n.to_string(), "Old topic", RouteHint::New)
+                .await
+                .unwrap();
+        }
+        let start = Instant::now();
+        let route = topics
+            .route("conv", "next", "Follow-up", RouteHint::Auto)
+            .await
+            .unwrap();
+        assert_eq!(
+            (route.topic_id, route.how, route.uncertain),
+            (count, RouteHow::Fallback, true)
+        );
+        assert_eq!(start.elapsed(), Duration::from_secs(8));
+    }
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+async fn seed(ledger: &Tape, id: u64, age_hours: u64) {
+    let tape = if id == 1 {
+        "conv".into()
+    } else {
+        format!("conv~t{id}")
+    };
+    ledger
+        .event(
+            "topic_open",
+            json!({"topic":id, "tape": tape, "at": now() - age_hours * 3_600_000,
+        "fallback_title":format!("Title {id}")}),
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn explicit_routes_wake_dormant_topics_and_auto_considers_the_latest() {
+    let judge = Script::new([Ok("continue")]);
+    let (store, topics) = setup(judge.clone(), JudgeKind::OpenAi);
+    let ledger = Tape::new("conv~topics", store);
+    seed(&ledger, 1, 27).await;
+    seed(&ledger, 2, 25).await;
+    assert!(topics.list("conv", false).await.unwrap().is_empty());
+    assert!(topics.get("conv", 2).await.unwrap().unwrap().dormant);
+    let route = topics
+        .route("conv", "morning", "Continue", RouteHint::Auto)
+        .await
+        .unwrap();
+    assert_eq!(route.topic_id, 2);
+    assert_eq!(
+        topics
+            .route("conv", "old", "Earlier", RouteHint::Topic(1))
+            .await
+            .unwrap()
+            .how,
+        RouteHow::Explicit
+    );
+    assert!(!topics.get("conv", 1).await.unwrap().unwrap().dormant);
+    assert!(
+        topics
+            .route("conv", "bad", "Unknown", RouteHint::Topic(99))
+            .await
+            .is_err()
+    );
+    assert_eq!(judge.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn snapshots_preserve_topics_recent_routes_and_task_triggers() {
+    let (store, topics) = setup(Script::new([]), JudgeKind::OpenAi);
+    let ledger = Tape::new("conv~topics", store);
+    seed(&ledger, 1, 800).await;
+    let old = now() - 31 * 86_400_000;
+    ledger
+        .event(
+            "topic_route",
+            json!({"topic":1,"message":"8","how":"auto","at":old,"text":"old"}),
+        )
+        .await
+        .unwrap();
+    ledger
+        .event("topic_sent", json!({"topic":1,"messages":[9],"at":old}))
+        .await
+        .unwrap();
+    ledger
+        .event(
+            "topic_task",
+            json!({"topic":1,"task_id":3,"trigger_message_id":8,"at":old}),
+        )
+        .await
+        .unwrap();
+    topics
+        .route("conv", "21", "fresh", RouteHint::New)
+        .await
+        .unwrap();
+    topics
+        .record_reply("conv", 2, &[31, 32], Some(21))
+        .await
+        .unwrap();
+    topics.record_task("conv", 2, 4, Some(21)).await.unwrap();
+    for _ in 0..100 {
+        topics.touch("conv", 2).await.unwrap();
+    }
+    let entries = ledger.entries().await.unwrap();
+    let snapshot = entries
+        .iter()
+        .rev()
+        .find_map(|entry| match &entry.kind {
+            EntryKind::Anchor { name, state } if name == "topics" => Some(state),
+            _ => None,
+        })
+        .unwrap();
+    assert!(snapshot["topics"].get("1").is_some());
+    assert!(snapshot["routed"].get("8").is_none());
+    assert!(snapshot["sent"].get("9").is_none());
+    assert!(snapshot["tasks"].get("3").is_none());
+    assert_eq!(
+        topics.lookup_external_message("conv", 32).await.unwrap(),
+        Some(2)
     );
     assert_eq!(
-        main.requests.lock().unwrap()[0].messages,
+        topics.lookup_reply_trigger("conv", 31).await.unwrap(),
+        Some(21)
+    );
+    assert_eq!(
+        topics.lookup_task_trigger("conv", 4, 2).await.unwrap(),
+        Some(21)
+    );
+    assert_eq!(
+        topics.lookup_task_trigger("conv", 3, 1).await.unwrap(),
+        None
+    );
+    assert_eq!(
+        topics.lookup_task_trigger("conv", 999, 2).await.unwrap(),
+        Some(21)
+    );
+    let moved = topics.record_move("conv", "21", 1, "fresh").await.unwrap();
+    assert_eq!(moved.id, 1);
+    assert_eq!(
+        topics.lookup_external_message("conv", 21).await.unwrap(),
+        Some(1)
+    );
+}
+
+struct Compact(Topics);
+
+#[async_trait]
+impl Hook for Compact {
+    async fn on_run_start(&self, run: &RunContext, prompt: &str) -> Result<(), BoxError> {
+        self.0.compact_with_input(run, prompt).await
+    }
+}
+
+#[tokio::test]
+async fn compaction_counts_tool_payloads_summarizes_and_never_opens_a_topic_anchor() {
+    let store = Arc::new(InMemoryTapeStore::default());
+    let summary = Script::new([Ok("  Keep the decision.\n")]);
+    let judge = Script::new([]);
+    let topics = Topics::new(
+        store.clone(),
+        TopicsConfig::new(
+            judge.clone(),
+            JudgeKind::OpenAi,
+            judge.clone(),
+            summary.clone(),
+            10,
+        ),
+    );
+    let main = Script::new([Ok("Done")]);
+    let agent = Agent::builder(main.clone())
+        .store(store)
+        .hook(Arc::new(Compact(topics)))
+        .build();
+    let tape = agent.tape("conv");
+    tape.handoff("topic", json!("Legacy boundary"))
+        .await
+        .unwrap();
+    user(&tape, "Earlier owner input").await;
+    tape.append(
+        EntryKind::Message(Message::Assistant(AssistantMessage {
+            tool_calls: vec![ToolCall {
+                id: "call".into(),
+                name: "lookup".into(),
+                arguments: json!({"file":"notes"}),
+            }],
+            ..Default::default()
+        })),
+        Value::Null,
+    )
+    .await
+    .unwrap();
+    tape.append(
+        EntryKind::Message(Message::Tool(ToolResult {
+            call_id: "call".into(),
+            name: "lookup".into(),
+            content: "Pinned result".into(),
+            is_error: false,
+        })),
+        Value::Null,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        agent
+            .run(&tape, "Follow-up", RunOptions::default())
+            .await
+            .unwrap()
+            .text,
+        "Done"
+    );
+    let entries = tape.entries().await.unwrap();
+    let anchors: Vec<_> = entries
+        .iter()
+        .filter_map(|entry| match &entry.kind {
+            EntryKind::Anchor { name, state } => Some((name.as_str(), state.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        anchors,
         [
-            Message::User("[handoff: compact]\n\"Keep the decision and open question.\"".into()),
-            Message::User("Any open issues?".into()),
+            ("topic", Some("Legacy boundary")),
+            ("compact", Some("Keep the decision."))
         ]
     );
+    let summaries = summary.requests.lock().unwrap();
+    let [Message::User(input)] = summaries[0].messages.as_slice() else {
+        panic!("missing summary input");
+    };
+    assert!(input.contains("Tool call lookup:") && input.contains("Pinned result"));
+    assert!(!input.contains("Legacy boundary"));
+    assert_eq!(
+        main.requests.lock().unwrap()[0].messages.last(),
+        Some(&Message::User("Follow-up".into()))
+    );
+    assert!(judge.requests.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
-async fn budget_counts_utf8_bytes_in_state_tool_payloads_and_new_input() {
-    let large = "話".repeat(12);
-    for field in ["state", "arguments", "result", "input"] {
-        let main = Script::new([Ok("reply")]);
-        let judge = Script::new([Ok("continue")]);
-        let summary = Script::new([Ok("summary")]);
-        let agent = agent(&main, &judge, &summary, 10);
-        let tape = agent.tape("chat");
-        if field == "state" {
-            tape.handoff("compact", json!(large)).await.unwrap();
-        }
-        record(&tape, Message::User("Prior".into())).await;
-        if field == "arguments" || field == "result" {
-            let (arguments, result) = if field == "arguments" {
-                (json!(&large), "OK")
-            } else {
-                (json!({}), large.as_str())
-            };
-            record(
-                &tape,
-                Message::Assistant(AssistantMessage {
-                    tool_calls: vec![tool_call(arguments)],
-                    ..Default::default()
-                }),
+async fn titles_are_generated_once_and_other_topics_only_show_their_titles_and_statuses() {
+    let store = Arc::new(InMemoryTapeStore::default());
+    let judge = Script::new([]);
+    let title = Script::new([Ok("  “一二三四五六七八九十甲乙丙丁！”\nextra")]);
+    let topics = Topics::new(
+        store,
+        TopicsConfig::new(
+            judge.clone(),
+            JudgeKind::TypeSafe,
+            title.clone(),
+            judge.clone(),
+            64_000,
+        ),
+    );
+    for i in 1..=8 {
+        topics
+            .route(
+                "private:secret",
+                &i.to_string(),
+                &format!("Topic {i}"),
+                RouteHint::New,
             )
-            .await;
-            record(&tape, tool_result(result)).await;
-        }
-        let prompt = if field == "input" {
-            &large
-        } else {
-            "Follow-up"
-        };
-        run(&agent, &tape, prompt).await;
-        assert_eq!(
-            summary.requests.lock().unwrap().len(),
-            1,
-            "missing {field} bytes"
-        );
+            .await
+            .unwrap();
     }
+    let result = topics
+        .generate_title("private:secret", 8, "Message", "Response")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(result, "一二三四五六七八九十甲乙");
+    assert!(
+        topics
+            .generate_title("private:secret", 8, "Again", "Again")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(title.requests.lock().unwrap().len(), 1);
+    assert!(judge.requests.lock().unwrap().is_empty());
+    let prompt = topics
+        .other_topics_prompt("private:secret", 7, &HashMap::from([(8, "running")]))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(prompt.len() <= 900 && prompt.contains(&format!("{result} (running)")));
+    assert_eq!(prompt.matches("\n- ").count(), 5);
+    assert!(!prompt.contains("private:secret") && !prompt.contains("Topic 7"));
+}
+
+#[test]
+fn topic_state_round_trips_and_accepts_missing_reply_to() {
+    let metadata = TopicState {
+        id: 2,
+        title: "work".into(),
+        tape: "conv~t2".into(),
+        reply_to: None,
+    };
+    let state = serde_json::to_value(&metadata).unwrap();
+    assert!(state.get("reply_to").is_none());
+    let run = RunContext {
+        run_id: "test".into(),
+        tape: Tape::new("conv~t2", Arc::new(InMemoryTapeStore::default())),
+        state: Arc::new(serde_json::Map::from_iter([(
+            TOPIC_STATE_KEY.into(),
+            state,
+        )])),
+        step: 1,
+    };
+    assert_eq!(run_topic(&run), Some(metadata));
 }
 
 #[tokio::test]
-async fn unsuccessful_summarization_keeps_the_context_and_the_run_succeeds() {
-    for answer in [Err("summarizer unavailable"), Ok(" \n")] {
-        let main = Script::new([Ok("reply")]);
-        let judge = Script::new([Ok("continue")]);
-        let summary = Script::new([answer]);
-        let agent = agent(&main, &judge, &summary, 1);
-        let tape = agent.tape("chat");
-        record(&tape, Message::User("Earlier message".into())).await;
-        assert_eq!(run(&agent, &tape, "Follow-up").await, "reply");
-        assert_eq!(summary.requests.lock().unwrap().len(), 1);
-        assert_eq!(
-            main.requests.lock().unwrap()[0].messages,
-            [
-                Message::User("Earlier message".into()),
-                Message::User("Follow-up".into()),
-            ]
-        );
-        assert!(
-            !tape
-                .entries()
-                .await
-                .unwrap()
-                .iter()
-                .any(|entry| matches!(entry.kind, EntryKind::Anchor { .. }))
-        );
-    }
-}
-
-#[tokio::test]
-async fn judge_considers_a_summary_even_without_subsequent_messages() {
-    let main = Script::new([Ok("reply")]);
-    let judge = Script::new([Ok("continue")]);
-    let agent = agent(&main, &judge, &Script::new([]), 100);
-    let tape = agent.tape("chat");
-    tape.handoff("compact", json!("Previous decision"))
+async fn punctuated_judge_tokens_and_running_dormant_topics_route_cleanly() {
+    let judge = Script::new([Ok("2.")]);
+    let (store, topics) = setup(judge.clone(), JudgeKind::OpenAi);
+    let ledger = Tape::new("conv~topics", store);
+    seed(&ledger, 1, 25).await;
+    topics
+        .route("conv", "m2", "Fresh topic", RouteHint::New)
         .await
         .unwrap();
-    run(&agent, &tape, "Keep going").await;
-    let requests = judge.requests.lock().unwrap();
-    assert_eq!(requests.len(), 1);
-    assert!(matches!(&requests[0].messages[..], [Message::User(excerpt)]
-        if excerpt.contains("Current topic summary:\nPrevious decision") && excerpt.contains("New message:\nKeep going")));
+
+    let routed = topics
+        .route_with_activity(
+            "conv",
+            "m3",
+            "Follow up on dormant work",
+            RouteHint::Auto,
+            &HashMap::from([(1, "running dormant job".into())]),
+        )
+        .await
+        .unwrap();
+    assert_eq!(routed.topic_id, 1);
+    assert_eq!(routed.how, RouteHow::Auto);
+    assert!(!routed.uncertain);
+    assert!(matches!(
+        &judge.requests.lock().unwrap()[0].messages[0],
+        Message::User(text) if text.contains("Title 1")
+    ));
+
+    let (_store2, single) = setup(Script::new([Ok("continue.")]), JudgeKind::OpenAi);
+    single
+        .route("one", "a", "First", RouteHint::New)
+        .await
+        .unwrap();
+    let follow = single
+        .route("one", "b", "Second", RouteHint::Auto)
+        .await
+        .unwrap();
+    assert_eq!(follow.topic_id, 1);
+    assert_eq!(follow.how, RouteHow::Auto);
+    assert!(!follow.uncertain);
 }

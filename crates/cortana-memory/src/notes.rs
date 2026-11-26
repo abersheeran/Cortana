@@ -40,10 +40,10 @@ impl Memory {
             "memory",
             match scope {
                 WriteScope::ShortTerm => {
-                    "View short-term and long-term notes under /memories. Outside sleep, write only to /memories/SHORT-TERM.md."
+                    "View short-term and long-term notes under /memories. Outside sleep, write only to /memories/SHORT-TERM.md. Prefer insert or str_replace when updating this file to preserve additions from other topics. Use create for new files."
                 }
                 WriteScope::AllNotes => {
-                    "View or edit short-term and long-term notes under /memories."
+                    "View or edit short-term and long-term notes under /memories. Prefer insert or str_replace when updating existing notes such as SHORT-TERM.md or MEMORY.md. Use create for new files."
                 }
             },
             json!({

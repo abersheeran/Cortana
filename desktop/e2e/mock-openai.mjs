@@ -18,9 +18,12 @@ export const turns = {
   denial: '先不要运行。',
   slow: '慢速回复',
   slowDelta: '正在慢慢回复。',
+  parallel: '并行的慢速回复',
+  parallelDelta: '另一条回复仍在运行。',
   queued: '排队测试',
   queuedReply: '排队消息已处理。',
 };
+export const topicTitle = '银杏记录';
 
 function chunk(response, delta, finishReason = null) {
   const choices = [{ index: 0, delta, finish_reason: finishReason }];
@@ -54,6 +57,16 @@ async function complete(request, response, plain, requests) {
     requests.push('topic');
     return reply(response, 'continue');
   }
+  if (system.startsWith("Route the owner's new message")) {
+    requests.push('topic-multiple');
+    const candidates = messages.at(-1).content.split(/\nCandidate (\d+)\n/);
+    const match = candidates.findIndex((part, index) => index % 2 === 0 && part.startsWith('Title: ' + topicTitle + '\n'));
+    return reply(response, match > 0 ? candidates[match - 1] : '1');
+  }
+  if (system.startsWith('Give this topic a title')) {
+    requests.push('title');
+    return reply(response, messages.at(-1).content.includes(turns.plain) ? topicTitle : '测试话题');
+  }
   if (system.startsWith('Summarize the current topic')) {
     requests.push('compact');
     return reply(response, 'The owner is exercising the Cortana desktop conversation.');
@@ -86,8 +99,8 @@ async function complete(request, response, plain, requests) {
     }] });
     return finish(response, 'tool_calls');
   }
-  if (input === turns.slow) {
-    chunk(response, { content: turns.slowDelta });
+  if (input === turns.slow || input === turns.parallel) {
+    chunk(response, { content: input === turns.slow ? turns.slowDelta : turns.parallelDelta });
     const timer = setTimeout(() => reply(response, '慢速回复完成。'), 30_000);
     response.once('close', () => clearTimeout(timer));
     return;

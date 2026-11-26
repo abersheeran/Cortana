@@ -4,6 +4,17 @@ use serde::Serialize;
 
 use crate::{SqliteTapeStore, decode_entry, validate_name};
 
+/// A tape record with its database-wide append position.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SequencedEntry {
+    /// Global SQLite sequence number, shared by all tapes.
+    pub seq: u64,
+    /// Tape containing the record.
+    pub tape: String,
+    /// Record, including its tape-local ID.
+    pub entry: TapeEntry,
+}
+
 /// Activity on one tape.
 #[derive(Debug, Serialize)]
 pub struct TapeSummary {
@@ -65,6 +76,37 @@ pub struct TranscriptHit {
 }
 
 impl SqliteTapeStore {
+    /// Read records from the selected tapes in database-wide append order.
+    pub async fn entries_for_tapes(
+        &self,
+        tapes: &[String],
+    ) -> Result<Vec<SequencedEntry>, BoxError> {
+        if tapes.is_empty() {
+            return Ok(Vec::new());
+        }
+        for tape in tapes {
+            validate_name(tape)?;
+        }
+        let tapes = serde_json::to_string(tapes)?;
+        self.with_connection(move |connection| {
+            let mut statement = connection.prepare_cached(
+                "SELECT id, at, kind, meta, payload, seq, tape FROM entries
+                 WHERE tape IN (SELECT value FROM json_each(?1)) ORDER BY seq",
+            )?;
+            let mut rows = statement.query([tapes])?;
+            let mut entries = Vec::new();
+            while let Some(row) = rows.next()? {
+                entries.push(SequencedEntry {
+                    seq: row.get::<_, i64>(5)?.try_into()?,
+                    tape: row.get(6)?,
+                    entry: decode_entry(row)?,
+                });
+            }
+            Ok(entries)
+        })
+        .await
+    }
+
     /// List nonempty tapes, newest activity first.
     pub async fn tapes(&self) -> Result<Vec<TapeSummary>, BoxError> {
         self.with_connection(|connection| {

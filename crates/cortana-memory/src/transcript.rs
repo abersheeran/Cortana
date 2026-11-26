@@ -10,6 +10,7 @@ use crate::{Memory, State, format_utc};
 struct Search {
     query: Option<String>,
     tape: Option<String>,
+    conversation: Option<String>,
     limit: Option<usize>,
 }
 
@@ -27,10 +28,11 @@ impl Memory {
         let search_store = store.clone();
         let search = tool(
             "transcript_search",
-            "Search the original transcripts for all words in a query. Transcripts cover conversations and task runs, including earlier topics that left the context. Results are newest first. Omit the query to see the latest activity.",
+            "Search the original transcripts for all words in a query. Transcripts cover conversations and task runs. Filter by conversation to search its topic tapes together. Results are newest first. Omit the query to see the latest activity.",
             json!({
                 "type": "object", "properties": {
                     "query": {"type": "string"}, "tape": {"type": "string"},
+                    "conversation": {"type": "string", "description": "Conversation whose topic tapes to search."},
                     "limit": {"type": "integer", "minimum": 0, "default": 20}
                 }
             }),
@@ -72,7 +74,19 @@ impl Memory {
         let query = search.query.unwrap_or_default().to_lowercase();
         let terms: Vec<_> = query.split_whitespace().collect();
         let mut hits = Vec::new();
-        for tape in self.tapes(search.tape).await? {
+        let mut tapes = self.tapes(search.tape).await?;
+        if let Some(conversation) = search
+            .conversation
+            .as_deref()
+            .map(str::trim)
+            .filter(|conversation| !conversation.is_empty())
+        {
+            let prefix = format!("{conversation}~");
+            tapes.retain(|tape| {
+                (tape == conversation || tape.starts_with(&prefix)) && !tape.ends_with("~topics")
+            });
+        }
+        for tape in tapes {
             for entry in store.read(&tape).await? {
                 if matches!(
                     entry.kind,

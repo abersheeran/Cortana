@@ -1655,3 +1655,52 @@ async fn memory_tools_and_dream_input_hide_both_lock_files() {
         assert!(!input.contains(name));
     }
 }
+
+#[tokio::test]
+async fn transcript_search_filters_conversation_topics_and_intersects_with_tape() {
+    let temp = Temp::new();
+    let memory = temp.memory();
+    let store = Arc::new(InMemoryTapeStore::default());
+    for name in ["conv", "conv~t2", "conv~topics", "conv2", "conv2~t2"] {
+        let tape = Tape::new(name, store.clone());
+        register(&memory, tape.clone()).await;
+        tape.append(
+            EntryKind::Message(Message::User("phrase".into())),
+            Value::Null,
+        )
+        .await
+        .unwrap();
+    }
+    assert!(
+        !temp.state()["tapes"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("conv~topics"))
+    );
+    // Even an older registration cannot make an internal ledger searchable here.
+    let mut state = temp.state();
+    state["tapes"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("conv~topics"));
+    fs::write(temp.dir().join(".state.json"), state.to_string()).unwrap();
+    let tools = memory.transcript_tools(store);
+    let search = &*tools[0];
+    let hits = call(search, json!({"conversation":"conv","query":"phrase"}))
+        .await
+        .unwrap();
+    assert_eq!(hits.lines().count(), 2);
+    assert!(hits.contains("conv#1") && hits.contains("conv~t2#1"));
+    assert!(!hits.contains("conv~topics") && !hits.contains("conv2"));
+    let hit = call(search, json!({"conversation":"conv","tape":"conv~t2"}))
+        .await
+        .unwrap();
+    assert_eq!(hit.lines().count(), 1);
+    assert!(hit.starts_with("conv~t2#1"));
+    assert_eq!(
+        call(search, json!({"conversation":"conv","tape":"conv2"}))
+            .await
+            .unwrap(),
+        "No matching transcript entries."
+    );
+}

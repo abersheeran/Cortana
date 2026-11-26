@@ -5,46 +5,46 @@ mod prompts;
 mod stdio;
 
 use std::{
-    collections::VecDeque,
     fs::{self, File, OpenOptions, TryLockError},
     num::NonZeroU64,
     path::Path,
-    pin::{Pin, pin},
+    pin::pin,
     sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use async_trait::async_trait;
 use cortana_channel_telegram::Reply;
 use cortana_claude_code::ClaudeCode;
-use cortana_core::{BoxError, RunEvent, Tape};
-use cortana_live::Outbox;
+use cortana_core::BoxError;
 use cortana_mcp::Mcp;
 use cortana_store_sqlite::SqliteTapeStore;
+use cortana_topic::RouteHint;
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use tokio::{
     io::{self, AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt},
-    sync::{mpsc, oneshot, watch},
+    sync::{mpsc, oneshot},
     task::JoinSet,
     time,
 };
 
 use crate::{
-    app::{App, Conversation},
+    app::App,
     channels::{Channels, RouterOutbox},
     config::{Config, ShellApproval},
     config_write::{ChannelError, Update},
-    mcp_prompts::clip,
+    hub::{RetopicTarget, StopTarget, Submission, Surface},
 };
 
+pub(super) use history::REPLY_EVENT;
 pub(super) use prompts::DesktopPrompt;
 pub(super) use stdio::{Stdin, Stdout};
 
 pub(super) const DESKTOP_TAPE: &str = "desktop";
+const PROTOCOL: u8 = 3;
 
 type Frames = mpsc::UnboundedReceiver<Option<Value>>;
-type Queue = Arc<Mutex<VecDeque<SendParams>>>;
+type Commands = mpsc::UnboundedSender<(String, Value, PendingResponse)>;
 
 #[derive(Clone)]
 pub(super) struct Desktop {
@@ -64,14 +64,26 @@ impl Desktop {
         )
     }
 
-    fn emit(&self, frame: Value) -> Result<(), BoxError> {
+    pub(super) fn emit(&self, frame: Value) -> Result<(), BoxError> {
         self.frames
             .send(Some(frame))
             .map_err(|_| "Desktop output closed".into())
     }
 
-    pub(super) fn notice(&self, text: &str) -> Result<(), BoxError> {
-        self.emit(json!({"event": "message", "kind": "notice", "text": text, "at": now()}))
+    pub(super) fn notice(&self, text: &str, topic: Option<u64>) -> Result<(), BoxError> {
+        self.emit(json!({"event": "message", "kind": "notice", "text": text, "at": now(), "topic": topic}))
+    }
+
+    pub(super) fn task_message(
+        &self,
+        text: &str,
+        topic: Option<u64>,
+        task: Option<u64>,
+    ) -> Result<(), BoxError> {
+        self.emit(
+            json!({"event": "message", "kind": "task", "text": text, "at": now(),
+            "topic": topic, "task": task}),
+        )
     }
 
     /// Emit a channel state change without touching the conversation queue.
@@ -91,20 +103,6 @@ impl Desktop {
                 response
             }
         });
-    }
-}
-
-#[async_trait]
-impl Outbox for Desktop {
-    fn accepts(&self, tape: &str) -> bool {
-        tape == DESKTOP_TAPE
-    }
-
-    async fn send(&self, tape: &str, text: &str) -> Result<(), BoxError> {
-        if !self.accepts(tape) {
-            return Err("Desktop cannot deliver to that conversation".into());
-        }
-        self.emit(json!({"event": "message", "kind": "task", "text": text, "at": now()}))
     }
 }
 
@@ -145,7 +143,7 @@ pub(super) fn status(config_path: &Path, config: &Config) -> Result<Value, BoxEr
         &config.data_dir
     })?;
     Ok(json!({
-        "protocol": 2,
+        "protocol": PROTOCOL,
         "version": env!("CARGO_PKG_VERSION"),
         "config_path": config_path.display().to_string(),
         "data_dir": data_dir.display().to_string(),
@@ -187,6 +185,9 @@ impl Server {
         mut frames: Frames,
         shutdown: impl Future<Output = ()>,
     ) -> Result<(), BoxError> {
+        self.app
+            .hub
+            .attach(DESKTOP_TAPE, Surface::Desktop(self.desktop.clone()));
         let mut ready = self.status();
         ready["event"] = json!("ready");
         self.desktop.emit(ready)?;
@@ -214,7 +215,6 @@ impl Server {
             Ok::<_, io::Error>(())
         });
         let mut requests = JoinSet::new();
-        let mut turn = None;
         let mut output_finished = false;
         let result = tokio::select! {
             biased;
@@ -223,13 +223,16 @@ impl Server {
                 output_finished = true;
                 result.map_err(BoxError::from)
             }
-            result = self.drive(&mut input, &mut requests, &mut turn) => result,
+            result = self.drive(&mut input, &mut requests) => result,
         };
         let deadline = time::Instant::now() + Duration::from_secs(12);
         let drain = Duration::from_millis(250);
         let mut close = pin!(async {
-            drop(turn);
             requests.shutdown().await;
+            self.app
+                .hub
+                .cancel_conversation(&self.app, DESKTOP_TAPE)
+                .await;
             self.channels.shutdown().await;
             let _ = stop_scheduler.send(());
             let stopped = scheduler.await;
@@ -271,46 +274,39 @@ impl Server {
         self: &Arc<Self>,
         input: &mut (impl AsyncBufRead + Unpin),
         requests: &mut JoinSet<()>,
-        running: &mut Option<Turn>,
     ) -> Result<(), BoxError> {
-        let queue = Queue::default();
+        // Keep send, stop and retopic in receive order while answers and read RPCs
+        // remain available during a slow route decision.
+        let (commands, mut inbox) = mpsc::unbounded_channel::<(String, Value, PendingResponse)>();
+        let server = self.clone();
+        requests.spawn(async move {
+            while let Some((method, params, response)) = inbox.recv().await {
+                response.complete(server.data_request(&method, params).await);
+            }
+        });
         let mut line = Vec::new();
         let mut tick = time::interval(Duration::from_secs(1));
         tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
         let mut previous = Value::Null;
         loop {
-            if running.is_none()
-                && let Some(message) = queue.lock().unwrap().pop_front()
-            {
-                *running = Some(self.start_turn(message, queue.clone()));
-            }
-            let activity = self.activity(&queue, running.as_ref());
-            if activity != previous {
-                let mut event = activity.clone();
-                event["event"] = json!("activity");
-                let _ = self.desktop.emit(event);
-                previous = activity;
-            }
             tokio::select! {
-                result = async {
-                    match running.as_mut() {
-                        Some(turn) => turn.work.as_mut().await,
-                        None => std::future::pending().await,
-                    }
-                } => {
-                    let turn = running.take().expect("a turn finished");
-                    self.finish_turn(&turn.id, Some(result));
-                }
                 bytes = input.read_until(b'\n', &mut line) => {
                     if bytes? == 0 {
                         return Ok(());
                     }
                     if let Some(request) = Request::read(&line, &self.desktop) {
-                        self.request(request, &queue, running, requests);
+                        self.request(request, &commands, requests);
                     }
                     line.clear();
                 }
-                _ = tick.tick() => (),
+                _ = tick.tick() => {
+                    let mut activity = self.app.hub.activity(&self.app, DESKTOP_TAPE);
+                    if activity != previous {
+                        previous = activity.clone();
+                        activity["event"] = json!("activity");
+                        let _ = self.desktop.emit(activity);
+                    }
+                }
                 Some(result) = requests.join_next() => {
                     if let Err(error) = result {
                         tracing::error!(%error, "Desktop request failed");
@@ -320,45 +316,14 @@ impl Server {
         }
     }
 
-    fn activity(&self, queue: &Queue, turn: Option<&Turn>) -> Value {
-        let (sleeping, tasks_running) = self.app.live.activity();
-        json!({
-            "busy": turn.is_some(),
-            "queued": queue.lock().unwrap().len(),
-            "sleeping": sleeping,
-            "tasks_running": tasks_running,
-        })
-    }
-
     fn request(
         self: &Arc<Self>,
         request: Request,
-        queue: &Queue,
-        running: &mut Option<Turn>,
+        commands: &Commands,
         requests: &mut JoinSet<()>,
     ) {
         let Request { id, method, params } = request;
         let result = match method.as_str() {
-            "send" => decode::<SendParams>(params).and_then(|message| {
-                if message.text.trim().is_empty() {
-                    return Err("Invalid params: text must not be blank".into());
-                }
-                if message.message_id.trim().is_empty() {
-                    return Err("Invalid params: message_id must not be blank".into());
-                }
-                queue.lock().unwrap().push_back(message);
-                Ok(json!({}))
-            }),
-            "stop" => no_params(params).map(|()| {
-                let stopped = if let Some(turn) = running.take() {
-                    drop(turn.work);
-                    self.finish_turn(&turn.id, None);
-                    true
-                } else {
-                    false
-                };
-                json!({"stopped": stopped})
-            }),
             "answer" => decode::<AnswerParams>(params).and_then(|answer| {
                 let (id, reply) = match answer {
                     AnswerParams::Button { prompt_id, button } => {
@@ -370,43 +335,114 @@ impl Server {
                 Ok(json!({}))
             }),
             "prompts" => no_params(params).map(|()| self.desktop.open_prompts()),
-            "state" => no_params(params).map(|()| {
-                let mut state = self.activity(queue, running.as_ref());
-                state["turn"] = json!(running.as_ref().map(|turn| &turn.id));
-                state
-            }),
+            "state" => no_params(params).map(|()| self.app.hub.activity(&self.app, DESKTOP_TAPE)),
             "status" => no_params(params).map(|()| self.status()),
             _ => {
-                let server = self.clone();
-                let turn_finished = match (method.as_str(), running.as_ref()) {
-                    ("sleep", Some(turn)) => Some(turn.finished.subscribe()),
-                    _ => None,
-                };
                 let response = PendingResponse {
                     id: Some(id),
                     desktop: self.desktop.clone(),
                 };
-                requests.spawn(async move {
-                    response.complete(server.data_request(&method, params, turn_finished).await);
-                });
+                if matches!(method.as_str(), "send" | "stop" | "retopic") {
+                    let _ = commands.send((method, params, response));
+                } else {
+                    let server = self.clone();
+                    requests.spawn(async move {
+                        response.complete(server.data_request(&method, params).await);
+                    });
+                }
                 return;
             }
         };
         self.desktop.respond(id, result);
     }
 
-    async fn data_request(
-        &self,
-        method: &str,
-        params: Value,
-        turn_finished: Option<watch::Receiver<()>>,
-    ) -> Result<Value, BoxError> {
+    async fn data_request(&self, method: &str, params: Value) -> Result<Value, BoxError> {
         match method {
+            "send" => {
+                let SendParams {
+                    message_id,
+                    text,
+                    topic,
+                } = decode(params)?;
+                if text.trim().is_empty() {
+                    return Err("Invalid params: text must not be blank".into());
+                }
+                if message_id.trim().is_empty() {
+                    return Err("Invalid params: message_id must not be blank".into());
+                }
+                let hint = match topic {
+                    None | Some(TopicParam::Name(TopicName::Auto)) => RouteHint::Auto,
+                    Some(TopicParam::Name(TopicName::New)) => RouteHint::New,
+                    Some(TopicParam::Id(id)) => RouteHint::Topic(id),
+                };
+                self.app
+                    .hub
+                    .submit(
+                        &self.app,
+                        DESKTOP_TAPE,
+                        Submission::new(message_id, text, hint),
+                    )
+                    .await?;
+                Ok(json!({}))
+            }
+            "stop" => {
+                let StopParams { turn, topic } = decode(params)?;
+                let target = match (turn, topic) {
+                    (Some(_), Some(_)) => return Err("Invalid params: supply turn or topic".into()),
+                    (Some(turn), None) => StopTarget::Turn(turn),
+                    (None, Some(topic)) => StopTarget::Topic(topic),
+                    (None, None) => StopTarget::All,
+                };
+                let stopped = self.app.hub.stop(&self.app, DESKTOP_TAPE, target).await;
+                Ok(json!({"stopped": stopped}))
+            }
+            "topics" => {
+                let TopicsParams { include_dormant } = decode(params)?;
+                let topics = self
+                    .app
+                    .hub
+                    .topics(&self.app, DESKTOP_TAPE, include_dormant)
+                    .await?;
+                Ok(json!({"topics": topics}))
+            }
+            "retopic" => {
+                let RetopicParams { message_id, topic } = decode(params)?;
+                let target = match topic {
+                    TopicParam::Id(id) => RetopicTarget::Topic(id),
+                    TopicParam::Name(TopicName::New) => RetopicTarget::New,
+                    TopicParam::Name(TopicName::Auto) => {
+                        return Err("Invalid params: supply a topic ID or new".into());
+                    }
+                };
+                let topic = self
+                    .app
+                    .hub
+                    .retopic(&self.app, DESKTOP_TAPE, &message_id, target)
+                    .await?;
+                Ok(json!({"topic": topic.id, "title": topic.title}))
+            }
             "history" => {
                 let request = decode::<HistoryParams>(params)?;
                 let limit = page_limit(request.limit)?;
-                let entries = self.app.agent.tape(DESKTOP_TAPE).entries().await?;
+                let topics = match request.topic {
+                    Some(id) => {
+                        let info = self
+                            .app
+                            .topics
+                            .get(DESKTOP_TAPE, id)
+                            .await?
+                            .ok_or_else(|| format!("Unknown topic {id}"))?;
+                        vec![(id, info.tape)]
+                    }
+                    None => self.app.topics.all_topic_tapes(DESKTOP_TAPE).await?,
+                };
+                let tapes = topics
+                    .iter()
+                    .map(|(_, tape)| tape.clone())
+                    .collect::<Vec<_>>();
+                let entries = self.store.entries_for_tapes(&tapes).await?;
                 Ok(history::history(
+                    &topics,
                     &entries,
                     request.before.map(NonZeroU64::get),
                     limit,
@@ -414,10 +450,6 @@ impl Server {
             }
             "sleep" => {
                 no_params(params)?;
-                // A slash command can hold a desktop turn without a Live turn guard.
-                if let Some(mut finished) = turn_finished {
-                    let _ = finished.changed().await;
-                }
                 Ok(json!({"summary": self.app.live.sleep().await?}))
             }
             "channels" => {
@@ -436,7 +468,20 @@ impl Server {
             }
             "tasks" => {
                 no_params(params)?;
-                Ok(json!({"tasks": self.app.live.tasks(&*self.outbox, &self.app.agent).await?}))
+                let tasks = self.app.live.tasks(&*self.outbox, &self.app.agent).await?;
+                let mut items = Vec::with_capacity(tasks.len());
+                for task in tasks {
+                    let topic = self
+                        .app
+                        .topics
+                        .find_by_tape(&task.origin, task.thread.as_deref().unwrap_or(&task.origin))
+                        .await?;
+                    let mut item = serde_json::to_value(task)?;
+                    item["topic"] = json!(topic.as_ref().map(|info| info.id));
+                    item["topic_title"] = json!(topic.map(|info| info.title));
+                    items.push(item);
+                }
+                Ok(json!({"tasks": items}))
             }
             "task_cancel" => {
                 let request = decode::<CancelParams>(params)?;
@@ -456,8 +501,26 @@ impl Server {
                 Ok(json!({"enabled": self.claude_code.is_some(), "sessions": sessions}))
             }
             "mcp_status" => {
-                no_params(params)?;
-                Ok(self.mcp_status().await)
+                let TopicParams { topic } = decode(params)?;
+                let tape = match topic {
+                    Some(id) => {
+                        self.app
+                            .topics
+                            .get(DESKTOP_TAPE, id)
+                            .await?
+                            .ok_or_else(|| format!("Unknown topic {id}"))?
+                            .tape
+                    }
+                    None => self
+                        .app
+                        .topics
+                        .list(DESKTOP_TAPE, true)
+                        .await?
+                        .into_iter()
+                        .next()
+                        .map_or_else(|| DESKTOP_TAPE.to_owned(), |topic| topic.tape),
+                };
+                Ok(self.mcp_status(&tape).await)
             }
             "mcp_revoke" => {
                 let request = decode::<RevokeParams>(params)?;
@@ -509,12 +572,12 @@ impl Server {
         }
     }
 
-    async fn mcp_status(&self) -> Value {
+    async fn mcp_status(&self, tape: &str) -> Value {
         let Some(mcp) = &self.mcp else {
             return json!({"enabled": false});
         };
         let status = mcp.status();
-        let mounted = mcp.mounted(&self.app.agent.tape(DESKTOP_TAPE)).await;
+        let mounted = mcp.mounted(&self.app.agent.tape(tape)).await;
         let servers = status.servers.into_iter().map(|server| json!({
             "name": server.name,
             "description": mcp.server_description(&server.name).map(crate::mcp_prompts::one_line),
@@ -531,101 +594,6 @@ impl Server {
             "enabled": true, "configured": self.mcp_configured, "enabled_servers": status.enabled,
             "servers": servers, "mounted": mounted, "approvals": status.approvals, "sites": status.sites,
         })
-    }
-
-    fn start_turn(&self, message: SendParams, queue: Queue) -> Turn {
-        let id = message.message_id;
-        let _ = self
-            .desktop
-            .emit(json!({"event": "turn_started", "turn": id}));
-        let conversation = Arc::new(DesktopConversation {
-            desktop: self.desktop.clone(),
-            queue,
-            turn: id.clone(),
-            tape: self.app.agent.tape(DESKTOP_TAPE),
-        });
-        let app = self.app.clone();
-        let work = Box::pin(async move {
-            let mut on_event = |event| conversation.run_event(event);
-            app.respond(
-                DESKTOP_TAPE,
-                &message.text,
-                Some(conversation.clone()),
-                Some(&mut on_event),
-            )
-            .await
-        });
-        Turn {
-            id,
-            work,
-            finished: watch::Sender::new(()),
-        }
-    }
-
-    fn finish_turn(&self, id: &str, result: Option<Result<String, BoxError>>) {
-        let cancelled = result.is_none();
-        let (text, error) = match result {
-            Some(Ok(text)) => (Some(text), None),
-            Some(Err(error)) => (None, Some(error.to_string())),
-            None => (None, None),
-        };
-        let _ = self.desktop.emit(json!({
-            "event": "turn_finished", "turn": id, "text": text, "error": error, "cancelled": cancelled,
-        }));
-    }
-}
-
-struct Turn {
-    id: String,
-    work: Pin<Box<dyn Future<Output = Result<String, BoxError>> + Send>>,
-    // Closing this channel marks the end of the turn, including on cancellation.
-    finished: watch::Sender<()>,
-}
-
-struct DesktopConversation {
-    desktop: Desktop,
-    queue: Queue,
-    turn: String,
-    tape: Tape,
-}
-
-#[async_trait]
-impl Conversation for DesktopConversation {
-    fn next_if(&self, accept: &dyn Fn(&str) -> bool) -> Option<String> {
-        let mut queue = self.queue.lock().unwrap();
-        if !accept(&queue.front()?.text) {
-            return None;
-        }
-        let message = queue.pop_front()?;
-        let _ = self.desktop.emit(json!({
-            "event": "interjected", "turn": self.turn, "message_id": message.message_id,
-        }));
-        Some(message.text)
-    }
-
-    async fn send(&self, text: &str) -> Result<(), BoxError> {
-        let entry = self.tape.event(history::REPLY_EVENT, json!(text)).await?;
-        self.desktop.emit(json!({
-            "event": "message", "kind": "reply", "turn": self.turn, "text": text, "at": entry.at,
-        }))
-    }
-}
-
-impl DesktopConversation {
-    fn run_event(&self, event: RunEvent) {
-        let turn = &self.turn;
-        let _ = self.desktop.emit(match event {
-            RunEvent::Text(delta) => json!({"event": "text", "turn": turn, "delta": delta}),
-            RunEvent::Reasoning(delta) => json!({"event": "reasoning", "turn": turn, "delta": delta}),
-            RunEvent::ToolStart(call) => json!({
-                "event": "tool_started", "turn": turn, "call_id": call.id, "name": call.name,
-                "arguments": clip(&call.arguments.to_string(), 500),
-            }),
-            RunEvent::ToolEnd(result) => json!({
-                "event": "tool_finished", "turn": turn, "call_id": result.call_id,
-                "name": result.name, "is_error": result.is_error, "output": clip(&result.content, 500),
-            }),
-        });
     }
 }
 
@@ -708,6 +676,48 @@ fn page_limit(limit: Option<usize>) -> Result<usize, BoxError> {
 struct SendParams {
     message_id: String,
     text: String,
+    topic: Option<TopicParam>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum TopicParam {
+    Id(u64),
+    Name(TopicName),
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum TopicName {
+    Auto,
+    New,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RetopicParams {
+    message_id: String,
+    topic: TopicParam,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StopParams {
+    turn: Option<String>,
+    topic: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TopicsParams {
+    #[serde(default)]
+    include_dormant: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TopicParams {
+    topic: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -722,6 +732,7 @@ enum AnswerParams {
 struct HistoryParams {
     before: Option<NonZeroU64>,
     limit: Option<usize>,
+    topic: Option<u64>,
 }
 
 #[derive(Deserialize)]

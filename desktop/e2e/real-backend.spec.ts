@@ -6,7 +6,7 @@ import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { _electron, expect, test as base, type ElectronApplication, type Page } from '@playwright/test';
-import { modelName, turns } from './mock-openai.mjs';
+import { modelName, topicTitle, turns } from './mock-openai.mjs';
 import { botUsername, ownerId } from './mock-telegram.mjs';
 import { createRealFixture, memoryTitle, releaseBinary, releaseMissing, running, taskId, taskPrompt } from './real-fixture.mjs';
 
@@ -135,7 +135,7 @@ async function screenshot(page: Page, theme: Theme, view: string) {
 
 async function readTranscript(page: Page) {
   const sources = page.getByRole('complementary', { name: '记录来源' });
-  await expect(sources.getByRole('button', { name: /^桌面/ })).toBeVisible();
+  await expect(sources.getByRole('button', { name: /^桌面 \d+$/ })).toBeVisible();
   await page.getByRole('textbox', { name: '搜索记录' }).fill(turns.keyword);
   await page.getByRole('button', { name: '搜索', exact: true }).click();
   const results = page.getByRole('region', { name: '搜索结果' });
@@ -157,12 +157,15 @@ test('uses the real release backend from conversation through restart', async ({
   await appearance(page, 'light');
   await nav(page, '对话').click();
   const stop = page.getByRole('button', { name: '停止', exact: true });
+  const bar = page.getByRole('navigation', { name: '话题' });
+  expect(await page.evaluate(async () => (await window.cortana.snapshot()).backend.status?.protocol)).toBe(3);
 
   await send(page, turns.plain);
   await expect(inline(page).getByText(turns.firstDelta, { exact: true })).toBeVisible();
   await expect(stop).toBeVisible();
   fixture.mock.releasePlain();
   await expect(inline(page).getByText(plaintextReply, { exact: true })).toBeVisible();
+  await expect(bar.getByRole('button', { name: topicTitle, exact: true })).toBeVisible();
   await expect(stop).toHaveCount(0);
   await page.getByText('思考过程', { exact: true }).click();
   await expect(page.getByText(turns.reasoning, { exact: true })).toBeVisible();
@@ -205,10 +208,23 @@ test('uses the real release backend from conversation through restart', async ({
 
   await send(page, turns.slow);
   await expect(inline(page).getByText(turns.slowDelta, { exact: true })).toBeVisible();
-  await send(page, turns.queued);
-  await expect(page.getByText('1 条排队中', { exact: true })).toBeVisible();
+  await send(page, '/new ' + turns.parallel);
+  await expect(inline(page).getByText(turns.parallelDelta, { exact: true })).toBeVisible();
+  const activity = await page.evaluate(() => window.cortana.request('state'));
+  expect(activity.ok && activity.result.turns).toMatchObject([{ topic: 1 }, { topic: 2 }]);
+  await bar.getByRole('button', { name: '停止 ' + turns.parallel, exact: true }).click();
+  await expect(inline(page).getByText('已停止', { exact: true })).toHaveCount(1);
+  const owner = inline(page).locator('article.owner', {
+    has: page.locator('.owner-text').getByText(turns.slow, { exact: true }),
+  });
+  await owner.getByRole('button', { name: '移到话题', exact: true }).click();
+  await owner.getByRole('button', { name: '作为新话题', exact: true }).click();
+  await expect(owner).toHaveCount(1);
+  await expect(owner.locator('.topic-tag')).toHaveText(turns.slow);
+  await expect(inline(page).getByText(turns.slowDelta, { exact: true })).toHaveCount(2);
   await stop.click();
-  await expect(inline(page).getByText('已停止', { exact: true })).toBeVisible();
+  await expect(inline(page).getByText('已停止', { exact: true })).toHaveCount(3);
+  await send(page, turns.queued);
   await expect(inline(page).getByText(turns.queuedReply, { exact: true })).toBeVisible();
   await expect(stop).toHaveCount(0);
 

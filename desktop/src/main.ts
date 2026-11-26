@@ -9,7 +9,7 @@ import { MemoryNotes } from './main/memory.js';
 import { PreferenceStore } from './main/preferences.js';
 import { backendEnvironment, DiagnosticLog } from './main/system.js';
 import { externalUrl, isActiveChannel, shouldConfirmQuit, type DesktopUpdate, type Preferences, type RevealItem } from './shared/desktop.js';
-import { rpcFailure, type Result } from './shared/protocol.js';
+import { rpcFailure, turnKey, type Result } from './shared/protocol.js';
 
 const testMode = process.env.CORTANA_DESKTOP_E2E === '1';
 const userData = process.env.CORTANA_DESKTOP_USER_DATA;
@@ -250,7 +250,7 @@ function publish(update: DesktopUpdate) {
     item = { body: '收到后台任务结果', key: 'event:' + sequence };
   }
   if (event.event === 'turn_finished' && event.text && !event.cancelled) {
-    item = { body: '收到 Cortana 的回复', key: 'turn:' + event.turn };
+    item = { body: '收到 Cortana 的回复', key: turnKey(event.turn, event.topic) };
   }
   if (!item) return;
   const key = item.key;

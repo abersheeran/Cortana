@@ -33,7 +33,7 @@ function fakeChild(pid: number) {
 
 const start = () => backend.start('fixture-bin', join(root, 'config.toml'), root, {});
 const child = () => children.at(-1)!;
-const ready = (protocol = 2) => child().send({ event: 'ready', protocol, channels: [] });
+const ready = (protocol = 3) => child().send({ event: 'ready', protocol, channels: [] });
 
 beforeEach(() => {
   vi.useFakeTimers();
@@ -57,10 +57,10 @@ afterEach(() => {
   rmSync(root, { recursive: true, force: true });
 });
 
-it('only accepts ready protocol 2 and backs off after fatal startup failures', async () => {
+it('only accepts ready protocol 3 and backs off after fatal startup failures', async () => {
   start();
-  ready(1);
-  expect(backend.state).toMatchObject({ phase: 'fatal', error: '后端协议版本不兼容，需要版本 2。' });
+  ready(2);
+  expect(backend.state).toMatchObject({ phase: 'fatal', error: '后端协议版本不兼容，需要版本 3。' });
   child().close();
   expect(backend.state.retryAt).toBe(Date.now() + 1000);
   await vi.advanceTimersByTimeAsync(999);
@@ -71,7 +71,7 @@ it('only accepts ready protocol 2 and backs off after fatal startup failures', a
   expect(backend.state).toMatchObject({ phase: 'fatal', error: '测试配置无效', retryAt: Date.now() + 2000 });
   await vi.advanceTimersByTimeAsync(2000);
   ready();
-  expect(backend.state).toMatchObject({ phase: 'ready', generation: 3, retryAt: null, status: { protocol: 2 } });
+  expect(backend.state).toMatchObject({ phase: 'ready', generation: 3, retryAt: null, status: { protocol: 3 } });
 });
 
 it('doubles the delay up to 60 seconds and resets after five continuous ready minutes', async () => {
@@ -127,7 +127,7 @@ it('waits 12 seconds after EOF and 3 after SIGTERM before escalating', async () 
 
 it('finishes early on exit and exposes the stopping-channels state', async () => {
   start();
-  child().send({ event: 'ready', protocol: 2, channels: [{ name: 'desktop', state: 'running' }] });
+  child().send({ event: 'ready', protocol: 3, channels: [{ name: 'desktop', state: 'running' }] });
   const done = backend.stop();
   expect(backend.state).toMatchObject({ phase: 'stopping', stoppingChannels: true });
   child().close(0);

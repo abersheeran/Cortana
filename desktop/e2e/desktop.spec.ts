@@ -136,8 +136,87 @@ test('loads a hidden, sandboxed window and streams turns with IME-safe sending',
   await page.getByRole('button', { name: '回到最新消息' }).click();
   await composer(page).fill('/');
   await expect(page.locator('.command-menu').getByText('/mcp login', { exact: true })).toBeVisible();
+  for (const command of ['/new', '/stop', '/topics']) {
+    await expect(page.locator('.command-menu').getByText(command, { exact: true })).toBeVisible();
+  }
   await composer(page).press('Escape');
   await expect(page.locator('.command-menu')).toHaveCount(0);
+});
+
+test('streams concurrent topics, filters history, stops a topic and moves a live message', async ({ launch }) => {
+  const { page } = await launch();
+  const bar = page.getByRole('navigation', { name: '话题' });
+  const timeline = page.getByLabel('对话消息');
+  const target = page.getByRole('combobox', { name: '目标话题' });
+  const stopAll = page.getByRole('button', { name: '停止', exact: true });
+  await expect(composer(page)).toBeEnabled();
+  await expect(bar.getByRole('button', { name: '全部', exact: true })).toHaveAttribute('aria-pressed', 'true');
+  await expect(target).toHaveValue('auto');
+  await send(page, '并行 第一条');
+  await expect(timeline.getByText('正在处理：第一条（日常记录），可以停止。')).toBeVisible();
+  await target.selectOption({ label: '备份检查' });
+  await send(page, '并行 第二条');
+  const second = timeline.locator('article.assistant').filter({ hasText: '正在处理：第二条（备份检查）' });
+  await expect(second).toContainText('可以停止。');
+  await expect(bar.getByRole('button', { name: '停止 日常记录' })).toBeVisible();
+  await expect(bar.getByRole('button', { name: '停止 备份检查' })).toBeVisible();
+  const alignment = await bar.evaluate(async (node) => {
+    await document.fonts.ready;
+    const all = node.querySelector('.topic-pill')!.getBoundingClientRect();
+    const composer = node.closest('.chat-screen')!.querySelector('.composer')!.getBoundingClientRect();
+    const group = node.querySelector('.topic-pill-group:has(.topic-stop)')!;
+    const pill = group.querySelector('.topic-pill')!.getBoundingClientRect();
+    const stop = group.querySelector('.topic-stop')!.getBoundingClientRect();
+    return { left: Math.abs(all.left - composer.left), center: Math.abs(pill.top + pill.height / 2 - stop.top - stop.height / 2) };
+  });
+  expect(Math.max(alignment.left, alignment.center)).toBeLessThanOrEqual(0.5);
+
+  await bar.getByRole('button', { name: '日常记录', exact: true }).click();
+  await expect(target).toHaveValue('1');
+  await expect(timeline.getByText('帮我回顾一下今天的记录。')).toBeVisible();
+  await expect(second).toHaveCount(0);
+  await expect(timeline.getByText('已完成本周备份检查。所有文件都已同步。')).toHaveCount(0);
+  await bar.getByRole('button', { name: '停止 日常记录' }).click();
+  await expect(timeline.getByText('已停止', { exact: true })).toBeVisible();
+  await expect(bar.getByRole('button', { name: '停止 备份检查' })).toBeVisible();
+  await expect(stopAll).toBeVisible();
+
+  await bar.getByRole('button', { name: '全部', exact: true }).click();
+  const owner = timeline.locator('article.owner').filter({ hasText: '并行 第二条' });
+  await owner.getByRole('button', { name: '移到话题', exact: true }).click();
+  await owner.getByRole('button', { name: '日常记录', exact: true }).click();
+  await expect(owner).toHaveCount(1);
+  await expect(owner.locator('.topic-tag')).toHaveText('日常记录');
+  await expect(second.getByText('已停止', { exact: true })).toBeVisible();
+  const moved = timeline.locator('article.assistant').filter({ hasText: '正在处理：第二条（日常记录）' });
+  await expect(moved).toContainText('可以停止。');
+  expect(await second.getAttribute('id')).toMatch(/^turn:.+:2$/);
+  expect(await moved.getAttribute('id')).toBe((await second.getAttribute('id'))?.replace(/:2$/, ':1'));
+
+  await send(page, '/new');
+  await expect(target).toHaveValue('new');
+  await send(page, '/new 每周阅读记录');
+  await expect(target).toHaveValue('auto');
+  const newTopic = bar.getByRole('button', { name: '每周阅读记录', exact: true });
+  await expect(newTopic).toBeVisible();
+  const newOwner = timeline.locator('article.owner').filter({ hasText: '每周阅读记录' });
+  await expect(newOwner.locator('.owner-text')).toHaveText('每周阅读记录');
+  await expect(newOwner.locator('.topic-tag')).toHaveText('每周阅读记录');
+
+  await send(page, '/stop');
+  await expect(moved.getByText('已停止', { exact: true })).toBeVisible();
+  await expect(stopAll).toHaveCount(0);
+  const backup = bar.getByRole('button', { name: '备份检查', exact: true });
+  await backup.click();
+  await expect(owner).toHaveCount(0);
+  await backup.click();
+  await expect(owner).toHaveCount(1);
+  await send(page, '/topics');
+  await expect(newTopic).toBeVisible();
+
+  await nav(page, 'MCP').click();
+  await page.getByRole('combobox', { name: 'MCP 话题' }).selectOption({ label: '备份检查' });
+  await expect(page.getByText('notes__backup_status', { exact: true })).toBeVisible();
 });
 
 test('restores open prompts after reload, applies updates, and stops a turn', async ({ launch }) => {
@@ -146,6 +225,7 @@ test('restores open prompts after reload, applies updates, and stops a turn', as
   await expect(composer(page)).toBeEnabled();
   await send(page, '需要确认（长内容）');
   await expect(tray(page).getByText('归档前需要确认')).toBeVisible();
+  await expect(tray(page).locator('.topic-tag')).toHaveText('日常记录');
   await expect(page.getByRole('button', { name: '允许', exact: true })).toHaveCount(1);
   await expect(inline.getByText('等待确认 · 见下方', { exact: true })).toBeVisible();
   await expect(inline.getByText('归档前需要确认')).toHaveCount(0);
@@ -269,6 +349,8 @@ test('performs task, memory, transcript, and MCP actions', async ({ launch }) =>
   await expect(composer(page)).toBeEnabled();
   await page.keyboard.press('Meta+2');
   await expect(page.getByRole('heading', { name: '任务', exact: true })).toBeVisible();
+  await expect(page.locator('.task-card').filter({ has: page.getByRole('heading', { name: '任务 #4', exact: true }) })
+    .locator('.topic-tag')).toHaveText('日常记录');
   await expect(page.getByText('每天', { exact: true })).toBeVisible();
   await expect(page.getByRole('button', { name: '取消任务', exact: true })).toHaveCount(1);
   await page.getByRole('button', { name: '取消任务', exact: true }).click();

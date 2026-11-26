@@ -35,6 +35,8 @@ struct Parameters {
 pub(super) struct User {
     pub id: i64,
     pub username: Option<String>,
+    #[serde(default)]
+    pub is_bot: bool,
 }
 
 #[derive(Deserialize)]
@@ -65,6 +67,8 @@ pub(super) struct Chat {
 pub(super) struct RepliedMessage {
     pub message_id: i64,
     pub from: Option<User>,
+    pub text: Option<String>,
+    pub caption: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -183,7 +187,7 @@ impl Bot {
         reply_to: Option<i64>,
         text: &str,
         parse_mode: Option<&str>,
-    ) -> Result<(), ApiError> {
+    ) -> Result<i64, ApiError> {
         let mut body = json!({"chat_id": chat_id, "text": text});
         if let Some(mode) = parse_mode {
             body["parse_mode"] = json!(mode);
@@ -192,9 +196,28 @@ impl Bot {
             body["reply_parameters"] =
                 json!({"message_id": message_id, "allow_sending_without_reply": true});
         }
-        self.call::<Value>("sendMessage", body, REQUEST_TIMEOUT)
+        self.call::<SentMessage>("sendMessage", body, REQUEST_TIMEOUT)
             .await
-            .map(|_| ())
+            .map(|sent| sent.message_id)
+    }
+
+    pub(super) async fn set_reaction(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+        emoji: Option<&str>,
+    ) -> Result<(), ApiError> {
+        let reaction: Vec<_> = emoji
+            .map(|emoji| json!({"type": "emoji", "emoji": emoji}))
+            .into_iter()
+            .collect();
+        self.call::<bool>(
+            "setMessageReaction",
+            json!({"chat_id": chat_id, "message_id": message_id, "reaction": reaction}),
+            REQUEST_TIMEOUT,
+        )
+        .await
+        .map(|_| ())
     }
 
     pub(super) async fn typing(&self, chat_id: i64) -> Result<(), ApiError> {
@@ -212,17 +235,17 @@ impl Bot {
         chat_id: i64,
         html: &str,
         buttons: &[Vec<Button>],
+        reply_to: Option<i64>,
     ) -> Result<i64, ApiError> {
-        let sent: SentMessage = self
-            .call(
-                "sendMessage",
-                json!({
-                    "chat_id":chat_id, "text":html, "parse_mode":"HTML",
-                    "reply_markup":{"inline_keyboard":buttons}
-                }),
-                REQUEST_TIMEOUT,
-            )
-            .await?;
+        let mut body = json!({
+            "chat_id": chat_id, "text": html, "parse_mode": "HTML",
+            "reply_markup": {"inline_keyboard": buttons}
+        });
+        if let Some(message_id) = reply_to {
+            body["reply_parameters"] =
+                json!({"message_id": message_id, "allow_sending_without_reply": true});
+        }
+        let sent: SentMessage = self.call("sendMessage", body, REQUEST_TIMEOUT).await?;
         Ok(sent.message_id)
     }
 

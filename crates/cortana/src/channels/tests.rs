@@ -1,10 +1,24 @@
-use std::{fs, future::pending, io, path::Path, time::Duration};
+use std::{
+    fs,
+    future::pending,
+    io,
+    path::Path,
+    sync::{
+        Mutex,
+        atomic::{AtomicI64, AtomicUsize, Ordering::SeqCst},
+    },
+    time::{Duration, Instant},
+};
 
-use cortana_core::{Delta, InMemoryTapeStore, LlmRequest, LlmResponse, Model};
+use cortana_core::{
+    AssistantMessage, Delta, InMemoryTapeStore, LlmRequest, LlmResponse, Model, ToolCall,
+};
 use cortana_live::LiveConfig;
 use cortana_memory::Memory;
+use cortana_shell::{ApprovalMode, Shell, ShellConfig};
 use cortana_skills::{Skills, SkillsConfig};
-use serde_json::Value;
+use serde_json::{Value, json};
+use tokio::time;
 
 use super::{
     lease::Lease,
@@ -17,7 +31,7 @@ use crate::{
     config::Config,
     desktop::Desktop,
     terminal::Terminal,
-    test_support::{TOKEN, Temp, USER, no_processes},
+    test_support::{BotApi, BotReply, TOKEN, Temp, USER, no_processes},
 };
 
 #[test]
@@ -168,21 +182,27 @@ async fn approval_and_delivery_routes_match_and_close_together() {
         owners.reach(CLI_TAPE),
         Some(Destination::Terminal(_))
     ));
-    outbox.send(&origin, "Telegram only").await.unwrap();
+    outbox
+        .send(&origin, &origin, "Telegram only")
+        .await
+        .unwrap();
     assert_eq!(
         api.matching("sendMessage", |call| call.body["chat_id"] == USER),
         1
     );
     assert!(frames.try_recv().is_err());
 
-    outbox.send(DESKTOP_TAPE, "Desktop only").await.unwrap();
+    outbox
+        .send(DESKTOP_TAPE, DESKTOP_TAPE, "Desktop only")
+        .await
+        .unwrap();
     let frame = frames.recv().await.unwrap().unwrap();
     assert_eq!(frame["text"], "Desktop only");
     assert_eq!(api.matching("sendMessage", |_| true), 1);
     owners.set_telegram(None);
     assert!(owners.reach(&origin).is_none());
     assert!(!outbox.accepts(&origin));
-    assert!(outbox.send(&origin, "Unavailable").await.is_err());
+    assert!(outbox.send(&origin, &origin, "Unavailable").await.is_err());
     assert!(frames.try_recv().is_err());
     assert_eq!(api.matching("sendMessage", |_| true), 1);
 }
@@ -220,6 +240,7 @@ fn cli_app(dir: &Path) -> Arc<App> {
             Memory::open(dir.join("memory")).unwrap(),
             AppSettings {
                 context_tokens: 64_000,
+                judge_kind: cortana_topic::JudgeKind::OpenAi,
                 max_steps: None,
                 persona: String::new(),
                 live: LiveConfig {
@@ -294,4 +315,186 @@ async fn cli_preflight_errors_have_the_holder_and_keep_tokens_out_of_the_message
         Lease::acquire(&temp.0, TELEGRAM, Host::Desktop).unwrap(),
         Lease::Acquired { .. }
     ));
+}
+
+#[derive(Default)]
+struct ShellApprovalModel {
+    steps: AtomicUsize,
+}
+
+#[async_trait]
+impl Model for ShellApprovalModel {
+    async fn complete(
+        &self,
+        request: &LlmRequest,
+        _: &mut (dyn FnMut(Delta) + Send),
+    ) -> Result<LlmResponse, BoxError> {
+        if request.system.starts_with("Give this topic a title") {
+            return Ok(LlmResponse {
+                message: AssistantMessage {
+                    content: "脚本检查".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+        }
+        let step = self.steps.fetch_add(1, SeqCst);
+        let message = if step == 0 {
+            AssistantMessage {
+                tool_calls: vec![ToolCall {
+                    id: "shell-1".into(),
+                    name: "shell".into(),
+                    arguments: json!({"command": "echo hi"}),
+                }],
+                ..Default::default()
+            }
+        } else {
+            AssistantMessage {
+                content: "审批已关闭，未执行命令。".into(),
+                ..Default::default()
+            }
+        };
+        Ok(LlmResponse {
+            message,
+            ..Default::default()
+        })
+    }
+}
+
+#[tokio::test]
+async fn shutdown_closes_pending_telegram_approval_before_draining_turns() {
+    let temp = Temp::new();
+    let updates = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let feed = updates.clone();
+    let next_sent = AtomicI64::new(100);
+    let api = BotApi::start(move |call| {
+        Some(match call.method.as_str() {
+            "getUpdates" => {
+                let offset = call.body["offset"].as_i64().unwrap_or(0);
+                let ready: Vec<_> = feed
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|update| update["update_id"].as_i64().unwrap() >= offset)
+                    .cloned()
+                    .collect();
+                BotReply::ok(json!(ready))
+            }
+            "sendMessage" => BotReply::ok(json!({"message_id": next_sent.fetch_add(1, SeqCst)})),
+            _ => BotReply::normal(call),
+        })
+    })
+    .await;
+
+    let model = Arc::new(ShellApprovalModel::default());
+    let owners = Arc::new(Owners::default());
+    let shell = Shell::new(
+        ShellConfig {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into()],
+            env: Default::default(),
+            home: temp.0.clone(),
+            approval: ApprovalMode::Ask,
+            allow: Vec::new(),
+        },
+        owners.clone(),
+    );
+    let skills = Skills::open(
+        SkillsConfig {
+            dir: temp.0.join("skills"),
+            records: temp.0.join("skills.json"),
+            git: "git".into(),
+        },
+        model.clone(),
+    )
+    .unwrap();
+    let app = Arc::new(
+        App::new(
+            model.clone(),
+            model.clone(),
+            Arc::new(InMemoryTapeStore::default()),
+            Memory::open(temp.0.join("memory")).unwrap(),
+            AppSettings {
+                context_tokens: 64_000,
+                judge_kind: cortana_topic::JudgeKind::OpenAi,
+                max_steps: Some(8),
+                persona: "Offline".into(),
+                live: LiveConfig {
+                    tasks_path: temp.0.join("tasks.json"),
+                    offset: Default::default(),
+                    idle: Duration::ZERO,
+                },
+                claude_code: None,
+                shell: Some(shell),
+                mcp: None,
+                skills,
+                home: Some(temp.0.clone()),
+                ask: None,
+            },
+        )
+        .unwrap(),
+    );
+    owners.bind_topics(&app);
+
+    let config_path = temp.0.join("config.toml");
+    fs::write(
+        &config_path,
+        format!(
+            "[model]\nname = 'fixture'\n[telegram]\ntoken = '{TOKEN}'\napi_base = '{}'\nallowed_users = [{USER}]\n",
+            api.base
+        ),
+    )
+    .unwrap();
+    let channels = Channels::new(
+        app.clone(),
+        owners,
+        Host::Desktop,
+        temp.0.clone(),
+        config_path.clone(),
+        Config::load(&config_path, true).unwrap().telegram,
+    )
+    .with_processes(no_processes);
+    channels.start().await;
+
+    updates.lock().unwrap().push(json!({
+        "update_id": 1,
+        "message": {
+            "message_id": 1,
+            "chat": {"id": USER, "type": "private"},
+            "from": {"id": USER},
+            "text": "run shell"
+        }
+    }));
+    api.wait("sendMessage", |call| {
+        call.body["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("Shell 命令请求"))
+    })
+    .await;
+    let origin = format!("telegram:{USER}");
+    assert_eq!(
+        app.hub.activity(&app, &origin)["turns"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let started = Instant::now();
+    time::timeout(Duration::from_secs(3), channels.shutdown())
+        .await
+        .expect("shutdown should close pending approvals before draining in-flight turns");
+    assert!(started.elapsed() < Duration::from_secs(3));
+    assert!(
+        api.matching("editMessageReplyMarkup", |call| call.body["chat_id"]
+            == USER)
+            >= 1
+    );
+    assert!(
+        app.hub.activity(&app, &origin)["turns"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(model.steps.load(SeqCst), 2);
 }

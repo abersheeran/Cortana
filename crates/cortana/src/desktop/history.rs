@@ -1,12 +1,16 @@
 use std::collections::{HashMap, VecDeque};
 
-use cortana_core::{EntryKind, Message, TapeEntry};
+use cortana_core::{EntryKind, Message};
+use cortana_store_sqlite::SequencedEntry;
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::app::INTERJECTION_FRAME;
+use crate::{
+    app::INTERJECTION_FRAME,
+    hub::{MOVE_IGNORE_FRAME, task_reply_id},
+};
 
-pub(super) const REPLY_EVENT: &str = "desktop_reply";
+pub(crate) const REPLY_EVENT: &str = "desktop_reply";
 
 #[derive(Serialize)]
 struct Tool<'a> {
@@ -14,20 +18,60 @@ struct Tool<'a> {
     is_error: bool,
 }
 
-pub(super) fn history(entries: &[TapeEntry], before: Option<u64>, limit: usize) -> Value {
+pub(super) fn history(
+    topics: &[(u64, String)],
+    entries: &[SequencedEntry],
+    before: Option<u64>,
+    limit: usize,
+) -> Value {
+    let mut tapes: HashMap<_, Vec<_>> = HashMap::new();
+    for entry in entries {
+        tapes.entry(entry.tape.as_str()).or_default().push(entry);
+    }
+    let mut items = Vec::new();
+    for (topic, tape) in topics {
+        if let Some(entries) = tapes.remove(tape.as_str()) {
+            items.extend(tape_history(*topic, &entries, before, limit));
+        }
+    }
+    items.sort_unstable_by_key(|(seq, _)| *seq);
+    let more = items.len() > limit;
+    let skip = items.len().saturating_sub(limit);
+    let items: Vec<_> = items.into_iter().skip(skip).map(|(_, item)| item).collect();
+    json!({"items": items, "more": more})
+}
+
+fn tape_history(
+    topic: u64,
+    entries: &[&SequencedEntry],
+    before: Option<u64>,
+    limit: usize,
+) -> VecDeque<(u64, Value)> {
     let mut items = VecDeque::new();
     let mut tools = Vec::new();
     let mut run = None;
     let first_hidden =
-        entries.partition_point(|entry| before.is_none_or(|before| entry.id < before));
-    for (index, entry) in entries[..first_hidden].iter().enumerate() {
-        if let Some(id) = entry.meta["run_id"].as_str()
-            && run != Some(id)
+        entries.partition_point(|entry| before.is_none_or(|before| entry.seq < before));
+    for (index, row) in entries[..first_hidden].iter().enumerate() {
+        let entry = &row.entry;
+        let entry_run = entry.meta["run_id"].as_str();
+        let same_run = entry_run.is_some() && entry_run == run;
+        if let Some(id) = entry_run
+            && !same_run
         {
             run = Some(id);
             tools.clear();
         }
-        let item = match &entry.kind {
+        let item = |role, text: &str| json!({"id": row.seq, "at": entry.at, "role": role, "text": text, "topic": topic});
+        let assistant = |text: &str, tools: &[Tool<'_>]| {
+            let mut item = item("cortana", text);
+            if !tools.is_empty() {
+                item["tools"] = json!(tools);
+            }
+            item
+        };
+        let visible = match &entry.kind {
+            EntryKind::Message(Message::User(text)) if text == MOVE_IGNORE_FRAME => None,
             EntryKind::Message(Message::User(text)) => {
                 let text = if let Some(text) = text.strip_prefix(INTERJECTION_FRAME) {
                     text
@@ -35,18 +79,18 @@ pub(super) fn history(entries: &[TapeEntry], before: Option<u64>, limit: usize) 
                     tools.clear();
                     text
                 };
-                Some(item(entry, "owner", text))
+                Some(item("owner", text))
             }
             EntryKind::Message(Message::Assistant(message)) => {
                 let task = entry.meta["source"] == "task"
-                    || (entry.meta.is_null() && is_task_reply(&message.content));
+                    || (entry.meta.is_null() && task_reply_id(&message.content).is_some());
                 let visible = (!message.content.trim().is_empty()).then(|| {
                     if task {
-                        let mut visible = item(entry, "cortana", &message.content);
+                        let mut visible = item("cortana", &message.content);
                         visible["source"] = json!("task");
                         visible
                     } else {
-                        assistant(entry, &message.content, &tools)
+                        assistant(&message.content, &tools)
                     }
                 });
                 if !message.tool_calls.is_empty() {
@@ -62,7 +106,7 @@ pub(super) fn history(entries: &[TapeEntry], before: Option<u64>, limit: usize) 
                 visible
             }
             EntryKind::Event { name, data } if name == REPLY_EVENT => data.as_str().map(|text| {
-                let mut visible = assistant(entry, text, &tools);
+                let mut visible = assistant(text, &tools);
                 visible["source"] = json!("reply");
                 visible
             }),
@@ -71,43 +115,27 @@ pub(super) fn history(entries: &[TapeEntry], before: Option<u64>, limit: usize) 
                 run = None;
                 None
             }
-            EntryKind::Anchor { .. } => {
+            EntryKind::Anchor { .. } if !same_run => {
                 tools.clear();
                 run = None;
                 None
             }
             _ => None,
         };
-        if let Some(item) = item {
+        if let Some(item) = visible {
             if items.len() > limit {
                 items.pop_front();
             }
-            items.push_back(item);
+            items.push_back((row.seq, item));
         }
     }
-    let more = items.len() > limit;
-    if more {
-        items.pop_front();
-    }
-    json!({"items": items, "more": more})
+    items
 }
 
-fn item(entry: &TapeEntry, role: &str, text: &str) -> Value {
-    json!({"id": entry.id, "at": entry.at, "role": role, "text": text})
-}
-
-fn assistant(entry: &TapeEntry, text: &str, tools: &[Tool<'_>]) -> Value {
-    let mut item = item(entry, "cortana", text);
-    if !tools.is_empty() {
-        item["tools"] = json!(tools);
-    }
-    item
-}
-
-fn batch_results(entries: &[TapeEntry]) -> HashMap<&str, bool> {
+fn batch_results<'a>(entries: &[&'a SequencedEntry]) -> HashMap<&'a str, bool> {
     let mut results = HashMap::new();
     for entry in entries {
-        match &entry.kind {
+        match &entry.entry.kind {
             EntryKind::Message(Message::Tool(result)) => {
                 results.insert(result.call_id.as_str(), result.is_error);
             }
@@ -118,8 +146,82 @@ fn batch_results(entries: &[TapeEntry]) -> HashMap<&str, bool> {
     results
 }
 
-fn is_task_reply(text: &str) -> bool {
-    text.strip_prefix("[Task #")
-        .and_then(|text| text.split_once("] "))
-        .is_some_and(|(id, _)| id.parse::<u64>().is_ok())
+#[cfg(test)]
+mod tests {
+    use cortana_core::{AssistantMessage, TapeEntry, ToolCall, ToolResult};
+
+    use super::*;
+
+    #[test]
+    fn history_preserves_tools_only_across_anchors_from_the_current_run() {
+        for (anchor_meta, expected) in [
+            (
+                json!({"run_id": "active"}),
+                json!([{"name": "work", "is_error": false}]),
+            ),
+            (json!({"run_id": "other"}), Value::Null),
+            (Value::Null, Value::Null),
+        ] {
+            let active = json!({"run_id":"active"});
+            let entries: Vec<_> = [
+                (
+                    EntryKind::Message(Message::User("Do the work".into())),
+                    active.clone(),
+                ),
+                (
+                    EntryKind::Message(Message::Assistant(AssistantMessage {
+                        tool_calls: vec![ToolCall {
+                            id: "call".into(),
+                            name: "work".into(),
+                            arguments: json!({}),
+                        }],
+                        ..Default::default()
+                    })),
+                    active.clone(),
+                ),
+                (
+                    EntryKind::Message(Message::Tool(ToolResult {
+                        call_id: "call".into(),
+                        name: "work".into(),
+                        content: "Completed".into(),
+                        is_error: false,
+                    })),
+                    active.clone(),
+                ),
+                (
+                    EntryKind::Anchor {
+                        name: "compact".into(),
+                        state: json!("Work recorded"),
+                    },
+                    anchor_meta,
+                ),
+                (
+                    EntryKind::Message(Message::Assistant(AssistantMessage {
+                        content: "The work is done".into(),
+                        ..Default::default()
+                    })),
+                    active,
+                ),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(index, (kind, meta))| {
+                let id = index as u64 + 1;
+                SequencedEntry {
+                    seq: id,
+                    tape: "desktop".into(),
+                    entry: TapeEntry {
+                        id,
+                        at: 0,
+                        kind,
+                        meta,
+                    },
+                }
+            })
+            .collect();
+            let page = history(&[(1, "desktop".into())], &entries, None, 10);
+            assert_eq!(page["items"][1]["text"], "The work is done");
+            assert_eq!(page["items"][1]["tools"], expected);
+        }
+    }
 }

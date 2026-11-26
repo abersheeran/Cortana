@@ -19,7 +19,7 @@ use serde_json::{Value, value::RawValue};
 use tokio::runtime::Handle;
 
 pub use import::ImportReport;
-pub use queries::{TapeSummary, TranscriptEntry, TranscriptHit, TranscriptPage};
+pub use queries::{SequencedEntry, TapeSummary, TranscriptEntry, TranscriptHit, TranscriptPage};
 
 /// A SQLite store for named, append-only tapes on a local filesystem.
 ///

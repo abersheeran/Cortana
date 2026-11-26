@@ -699,3 +699,49 @@ async fn transcript_view_extracts_conversation_and_event_fields() {
     }
     assert!(rows.next().unwrap().is_none());
 }
+
+#[tokio::test]
+async fn selected_tapes_share_one_append_sequence() {
+    let scratch = ScratchDir::new();
+    let store = scratch.store();
+    let first = store
+        .append("chat", user("one"), Value::Null)
+        .await
+        .unwrap();
+    store
+        .append("unrelated", user("omit"), Value::Null)
+        .await
+        .unwrap();
+    let second = store
+        .append("chat~t2", user("two"), Value::Null)
+        .await
+        .unwrap();
+    let third = store
+        .append("chat", user("three"), Value::Null)
+        .await
+        .unwrap();
+    assert!(store.entries_for_tapes(&[]).await.unwrap().is_empty());
+    let selected = store
+        .entries_for_tapes(&["chat~t2".into(), "chat".into(), "chat".into()])
+        .await
+        .unwrap();
+    let rows: Vec<_> = selected
+        .into_iter()
+        .map(|row| (row.seq, row.tape, row.entry))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            (1, "chat".into(), first),
+            (3, "chat~t2".into(), second),
+            (4, "chat".into(), third)
+        ]
+    );
+    assert_eq!(
+        Connection::open(scratch.database())
+            .unwrap()
+            .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
+            .unwrap(),
+        1
+    );
+}

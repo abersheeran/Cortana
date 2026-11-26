@@ -1,13 +1,10 @@
 use std::{
-    io::{self, BufRead, Write},
+    io::{self, BufRead, IsTerminal, Write},
     sync::{Arc, Mutex},
 };
 
-use async_trait::async_trait;
 use cortana_core::BoxError;
 use tokio::sync::{Mutex as AsyncMutex, MutexGuard, mpsc, oneshot};
-
-use crate::app::Conversation;
 
 #[derive(Clone, Default)]
 pub(super) struct Terminal(Arc<Inner>);
@@ -93,6 +90,9 @@ impl Terminal {
     }
 
     fn route(&self, line: String) -> Option<String> {
+        if line.trim() == "/stop" {
+            return Some(line);
+        }
         match self.0.input.lock().unwrap().waiting.take() {
             Some(waiting) => waiting.send(line).err(),
             None => Some(line),
@@ -107,55 +107,23 @@ impl Terminal {
 }
 
 /// Access to the terminal chat's queued input and output.
-pub(super) struct TerminalChat(AsyncMutex<ChatLines>);
-
-struct ChatLines {
-    receiver: mpsc::UnboundedReceiver<io::Result<String>>,
-    // Keep a line here when the handler declines to consume it.
-    head: Option<io::Result<String>>,
-}
+pub(super) struct TerminalChat(mpsc::UnboundedReceiver<io::Result<String>>);
 
 impl TerminalChat {
     fn new(receiver: mpsc::UnboundedReceiver<io::Result<String>>) -> Self {
-        Self(AsyncMutex::new(ChatLines {
-            receiver,
-            head: None,
-        }))
+        Self(receiver)
     }
 
     /// Wait for the next line or input error in arrival order.
-    pub(super) async fn recv(&self) -> Option<io::Result<String>> {
-        let mut lines = self.0.lock().await;
-        match lines.head.take() {
-            Some(line) => Some(line),
-            None => lines.receiver.recv().await,
-        }
+    pub(super) async fn recv(&mut self) -> Option<io::Result<String>> {
+        self.0.recv().await
     }
 }
 
-#[async_trait]
-impl Conversation for TerminalChat {
-    fn next_if(&self, accept: &dyn Fn(&str) -> bool) -> Option<String> {
-        // The chat loop waits in recv only between responses.
-        let mut lines = self.0.try_lock().ok()?;
-        loop {
-            let line = lines
-                .head
-                .take()
-                .or_else(|| lines.receiver.try_recv().ok())?;
-            match line {
-                Ok(text) if text.trim().is_empty() => continue,
-                Ok(text) if accept(&text) => return Some(text),
-                line => {
-                    lines.head = Some(line);
-                    return None;
-                }
-            }
-        }
-    }
-
-    async fn send(&self, text: &str) -> Result<(), BoxError> {
-        print_message(text)
+pub(super) fn print_prompt() {
+    let mut stdout = io::stdout().lock();
+    if stdout.is_terminal() {
+        let _ = write!(stdout, "> ").and_then(|()| stdout.flush());
     }
 }
 
@@ -204,9 +172,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn chat_queue_preserves_declined_lines_and_read_errors() {
+    async fn chat_queue_preserves_lines_and_read_errors() {
         let (send, receive) = mpsc::unbounded_channel();
-        let chat = TerminalChat::new(receive);
+        let mut chat = TerminalChat::new(receive);
         for text in ["first", "  ", "second", "/dream", "later"] {
             send.send(Ok(text.into())).unwrap();
         }
@@ -217,14 +185,9 @@ mod tests {
         .unwrap();
         drop(send);
 
-        let accept = |text: &str| text != "/dream";
-        assert_eq!(chat.next_if(&accept).as_deref(), Some("first"));
-        assert_eq!(chat.next_if(&accept).as_deref(), Some("second"));
-        assert!(chat.next_if(&accept).is_none());
-        assert!(chat.next_if(&accept).is_none());
-        assert_eq!(chat.recv().await.unwrap().unwrap(), "/dream");
-        assert_eq!(chat.recv().await.unwrap().unwrap(), "later");
-        assert!(chat.next_if(&accept).is_none());
+        for text in ["first", "  ", "second", "/dream", "later"] {
+            assert_eq!(chat.recv().await.unwrap().unwrap(), text);
+        }
         assert_eq!(
             chat.recv().await.unwrap().unwrap_err().kind(),
             io::ErrorKind::InvalidData

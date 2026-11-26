@@ -58,7 +58,7 @@ fn normal(call: &Call, updates: &[Value]) -> Reply {
             ..ok(json!([]))
         },
         "sendMessage" => ok(json!({"message_id":20})),
-        "sendChatAction" => ok(json!(true)),
+        "sendChatAction" | "setMessageReaction" => ok(json!(true)),
         "answerCallbackQuery" | "editMessageReplyMarkup" | "editMessageText" => ok(json!(true)),
         method => panic!("unexpected Bot API method {method}"),
     }
@@ -268,7 +268,8 @@ async fn advances_offset_and_applies_allowlist_and_private_notice() {
             message_id: 112,
             user_id: 1,
             username: Some("owner".into()),
-            text: "accepted".into()
+            text: "accepted".into(),
+            reply_to: None
         }]
     );
 }
@@ -390,28 +391,28 @@ async fn splits_long_replies_at_last_newline_and_utf16_boundaries() {
 
 #[tokio::test]
 async fn outbound_client_sends_html_chunks_without_polling() {
-    let mock = Mock::start(|call, _| {
+    let mock = Mock::start(|call, index| {
         assert_eq!(call.method, "sendMessage");
-        ok(json!({"message_id": 20}))
+        ok(json!({"message_id": 20 + index}))
     })
     .await;
     let client = Client::new(&mock.config([])).unwrap();
     let first = format!("{}\n", "x".repeat(4089));
     let second = "🙂".repeat(2048);
-    client
-        .send(-123, &format!("{first}{second}end"))
+    let sent = client
+        .send(-123, &format!("{first}{second}end"), Some(8))
         .await
         .unwrap();
-    client.send(-123, "").await.unwrap();
+    assert_eq!(sent, [20, 21, 22]);
+    assert!(client.send(-123, "", None).await.unwrap().is_empty());
     let calls = mock.calls("sendMessage");
-    assert_eq!(
-        calls.iter().map(|call| &call.body).collect::<Vec<_>>(),
-        [
-            &json!({"chat_id": -123, "text": first, "parse_mode": "HTML"}),
-            &json!({"chat_id": -123, "text": second, "parse_mode": "HTML"}),
-            &json!({"chat_id": -123, "text": "end", "parse_mode": "HTML"}),
-        ]
-    );
+    for (call, text) in calls.iter().zip([first.as_str(), second.as_str(), "end"]) {
+        assert_eq!(
+            call.body,
+            json!({"chat_id": -123, "text": text, "parse_mode": "HTML",
+            "reply_parameters":{"message_id":8,"allow_sending_without_reply":true}})
+        );
+    }
 }
 
 #[tokio::test]
@@ -447,8 +448,8 @@ async fn resends_a_part_as_plain_text_when_telegram_cannot_parse_it() {
     })
     .await;
     let client = Client::new(&mock.config([])).unwrap();
-    client.send(-1, "**a & b**").await.unwrap();
-    client.send(-1, "*next*").await.unwrap();
+    client.send(-1, "**a & b**", None).await.unwrap();
+    client.send(-1, "*next*", None).await.unwrap();
     let calls = mock.calls("sendMessage");
     assert_eq!(
         calls.iter().map(|call| &call.body).collect::<Vec<_>>(),
@@ -498,7 +499,11 @@ async fn reports_other_send_errors_without_resending() {
     })
     .await;
     let client = Client::new(&mock.config([])).unwrap();
-    let error = client.send(-1, "**hi**").await.unwrap_err().to_string();
+    let error = client
+        .send(-1, "**hi**", None)
+        .await
+        .unwrap_err()
+        .to_string();
     assert!(error.contains("chat not found"), "{error}");
     assert_eq!(mock.calls("sendMessage").len(), 1);
 }
@@ -694,7 +699,7 @@ impl Handler for Gated {
 }
 
 #[tokio::test]
-async fn one_chat_runs_serially_while_another_replies_and_typing_is_sent() {
+async fn one_chat_runs_serially_without_automatic_typing() {
     let mock = Mock::start(|call, _| {
         normal(
             call,
@@ -714,8 +719,7 @@ async fn one_chat_runs_serially_while_another_replies_and_typing_is_sent() {
     let running = Running::start(mock.config([1]), gated.clone());
     let replies = mock.wait_for("sendMessage", 1).await;
     assert_eq!(replies[0].body["text"], "other");
-    let typing = mock.wait_for("sendChatAction", 1).await;
-    assert_eq!(typing[0].body, json!({"chat_id":1,"action":"typing"}));
+    assert!(mock.calls("sendChatAction").is_empty());
     let mut started = [events.try_recv().unwrap(), events.try_recv().unwrap()];
     started.sort();
     assert_eq!(started, ["first", "other"]);
@@ -728,89 +732,63 @@ async fn one_chat_runs_serially_while_another_replies_and_typing_is_sent() {
     assert_eq!(replies[2].body["text"], "second");
 }
 
-#[derive(Default)]
-struct TakesQueuedText(Notify);
+struct Reacts;
 
 #[async_trait]
-impl Handler for TakesQueuedText {
+impl Handler for Reacts {
     async fn handle(&self, message: Incoming, chat: Chat) -> Option<String> {
-        assert_eq!(chat.id(), message.chat_id);
-        if message.text == "first" {
-            self.0.notified().await;
-            let accept = |message: &Incoming| message.text != "ordinary";
-            for expected in ["second", "third"] {
-                let taken = chat.next_if(accept).unwrap();
-                assert_eq!(taken.chat_id, chat.id());
-                assert_eq!(taken.text, expected);
-            }
-            assert!(chat.next_if(accept).is_none());
-            chat.send("<progress>").await.unwrap();
-        }
-        if message.text == "before photo" {
-            assert!(chat.next_if(|_| true).is_none());
-        }
-        Some(format!("echo {}", message.text))
+        let quote = message.reply_to.unwrap();
+        assert_eq!(quote.message_id, 77);
+        assert!(quote.from_bot);
+        assert_eq!(quote.text.as_deref(), Some("quoted caption"));
+        chat.react(message.message_id, Some("👀")).await.unwrap();
+        chat.typing().await.unwrap();
+        assert_eq!(
+            chat.send("progress", Some(message.message_id))
+                .await
+                .unwrap(),
+            [20]
+        );
+        chat.react(message.message_id, None).await.unwrap();
+        None
     }
 }
 
 #[tokio::test]
-async fn takes_only_accepted_text_at_the_head_and_sends_extra_messages() {
-    let ready = Arc::new(AtomicBool::new(false));
-    let queued = Arc::new(Notify::new());
-    let mock = Mock::start({
-        let ready = ready.clone();
-        let queued = queued.clone();
-        move |call, _| {
-            if call.method == "getUpdates" {
-                if call.body["offset"] == 11 && ready.load(Ordering::SeqCst) {
-                    return ok(json!([
-                        replying(11, -1, Some("second")),
-                        replying(12, -1, Some("third")),
-                        replying(13, -1, Some("ordinary")),
-                        replying(14, -1, Some("before photo")),
-                        replying(15, -1, None),
-                        replying(16, -1, Some("after photo")),
-                    ]));
-                }
-                if call.body["offset"] == 17 {
-                    queued.notify_one();
-                }
-            }
-            normal(call, &[replying(10, -1, Some("first"))])
-        }
-    })
-    .await;
-    let handler = Arc::new(TakesQueuedText::default());
-    let running = Running::start(mock.config([1]), handler.clone());
-    mock.wait_for("sendChatAction", 1).await;
-    ready.store(true, Ordering::SeqCst);
-    time::timeout(Duration::from_secs(3), queued.notified())
-        .await
-        .unwrap();
-    assert!(mock.calls("sendMessage").is_empty());
-    handler.0.notify_one();
-
-    let replies = mock.wait_for("sendMessage", 6).await;
+async fn incoming_quotes_expose_text_and_handlers_can_react_and_send() {
+    let mut incoming = replying(10, -1, Some("first"));
+    incoming["message"]["reply_to_message"]["message_id"] = json!(77);
+    incoming["message"]["reply_to_message"]["caption"] = json!("quoted caption");
+    let mock = Mock::start(move |call, _| normal(call, std::slice::from_ref(&incoming))).await;
+    let running = Running::start(mock.config([1]), Arc::new(Reacts));
+    let reactions = mock.wait_for("setMessageReaction", 2).await;
     running.stop().await;
     assert_eq!(
-        replies[0].body,
-        json!({"chat_id":-1,"text":"&lt;progress&gt;","parse_mode":"HTML"})
+        reactions[0].body,
+        json!({"chat_id":-1,"message_id":110,
+        "reaction":[{"type":"emoji","emoji":"👀"}]})
     );
-    assert_eq!(replies[2].body["reply_parameters"]["message_id"], 113);
+    assert_eq!(reactions[1].body["reaction"], json!([]));
+    assert_eq!(mock.calls("sendChatAction").len(), 1);
     assert_eq!(
-        replies
-            .iter()
-            .map(|call| call.body["text"].as_str().unwrap())
-            .collect::<Vec<_>>(),
-        [
-            "&lt;progress&gt;",
-            "echo first",
-            "echo ordinary",
-            "echo before photo",
-            "Only text messages are supported for now.",
-            "echo after photo",
-        ]
+        mock.calls("sendMessage")[0].body["reply_parameters"]["message_id"],
+        110
     );
+}
+
+#[tokio::test]
+async fn a_prompt_can_quote_its_trigger() {
+    let mock = Mock::start(|call, _| normal(call, &[])).await;
+    let client = Client::new(&mock.config([])).unwrap();
+    let asking = client
+        .ask_with_reply(-1, &prompt("Question", "answer"), Some(17))
+        .await
+        .unwrap();
+    assert_eq!(
+        mock.calls("sendMessage")[0].body["reply_parameters"],
+        json!({"message_id":17,"allow_sending_without_reply":true})
+    );
+    asking.close("closed").await.unwrap();
 }
 
 #[tokio::test]
@@ -1097,7 +1075,7 @@ async fn closes_outstanding_approvals_and_rejects_stale_client_handles() {
     let mut asking = client.ask(100000001, &prompt).await.unwrap();
     client.stop_sending();
     assert!(client.ask(100000001, &prompt).await.is_err());
-    assert!(client.send(100000001, "late").await.is_err());
+    assert!(client.send(100000001, "late", None).await.is_err());
     client.close_prompts().await;
     assert_eq!(asking.reply().await, None);
     drop(asking);

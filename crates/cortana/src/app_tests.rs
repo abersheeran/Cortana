@@ -10,9 +10,13 @@ use std::{
 };
 
 use cortana_core::{AssistantMessage, Delta, InMemoryTapeStore, LlmRequest, LlmResponse};
+use serde_json::json;
 use tokio::sync::Notify;
 
 use super::*;
+
+#[path = "long_run_tests.rs"]
+mod long_runs;
 
 #[path = "transcript_tests.rs"]
 mod transcripts;
@@ -38,6 +42,16 @@ impl Temp {
     }
 
     fn app(&self, model: Arc<dyn Model>, judge: Arc<dyn Model>, store: Arc<dyn TapeStore>) -> App {
+        self.app_with_context_tokens(model, judge, store, 64_000)
+    }
+
+    fn app_with_context_tokens(
+        &self,
+        model: Arc<dyn Model>,
+        judge: Arc<dyn Model>,
+        store: Arc<dyn TapeStore>,
+        context_tokens: usize,
+    ) -> App {
         let skills = self.skills(model.clone());
         App::new(
             model,
@@ -45,7 +59,8 @@ impl Temp {
             store,
             Memory::open(&self.0).unwrap(),
             AppSettings {
-                context_tokens: 64_000,
+                context_tokens,
+                judge_kind: cortana_topic::JudgeKind::OpenAi,
                 max_steps: None,
                 persona: "Persona".into(),
                 live: self.live_config(),
@@ -150,8 +165,7 @@ impl TestConversation {
     }
 }
 
-#[async_trait]
-impl Conversation for TestConversation {
+impl TestConversation {
     fn next_if(&self, accept: &dyn Fn(&str) -> bool) -> Option<String> {
         let mut queue = self.queued.lock().unwrap();
         if accept(queue.front()?) {
@@ -159,6 +173,14 @@ impl Conversation for TestConversation {
         } else {
             None
         }
+    }
+}
+
+#[async_trait]
+impl Conversation for TestConversation {
+    fn interjection(&self, accept: &dyn Fn(&str) -> bool) -> Option<Interjection> {
+        self.next_if(accept)
+            .map(|text| Interjection { id: None, text })
     }
 
     async fn send(&self, text: &str) -> Result<(), BoxError> {
@@ -176,7 +198,7 @@ fn call(name: &str, arguments: serde_json::Value) -> ToolCall {
 }
 
 #[tokio::test]
-async fn telegram_treats_new_as_text_and_supports_manual_dreaming() {
+async fn owner_commands_bypass_the_model_and_support_manual_dreaming() {
     let dir = Temp::new();
     let model = Arc::new(Script::default());
     let judge = Arc::new(Script {
@@ -186,11 +208,15 @@ async fn telegram_treats_new_as_text_and_supports_manual_dreaming() {
     let store = Arc::new(InMemoryTapeStore::default());
     let app = dir.app(model.clone(), judge.clone(), store.clone());
     let conversation = Arc::new(TestConversation::default());
-    let reply = |text| app.telegram_reply(123, text, conversation.clone());
+    let reply = async |text: &str| {
+        app.respond("cli", text, Some(conversation.clone()), None)
+            .await
+            .unwrap()
+    };
     assert!(reply("/start payload").await.contains("I'm Cortana"));
     assert!(model.requests.lock().unwrap().is_empty());
     assert_eq!(reply("remember my words").await, "Scripted reply");
-    assert_eq!(reply("/new").await, "Scripted reply");
+    assert_eq!(reply("remember the follow-up").await, "Scripted reply");
     {
         let calls = model.requests.lock().unwrap();
         let request = &calls[0];
@@ -221,15 +247,15 @@ async fn telegram_treats_new_as_text_and_supports_manual_dreaming() {
         );
         assert!(matches!(&calls[1].messages[..],
             [Message::User(old), Message::Assistant(_), Message::User(input)]
-            if old == "remember my words" && input == "/new"));
+            if old == "remember my words" && input == "remember the follow-up"));
     }
-    let entries = store.read("telegram:123").await.unwrap();
+    let entries = store.read("cli").await.unwrap();
     assert_eq!(entries.len(), 6);
     assert_eq!(
         entries[3].kind,
-        EntryKind::Message(Message::User("/new".into()))
+        EntryKind::Message(Message::User("remember the follow-up".into()))
     );
-    assert_eq!(judge.requests.lock().unwrap().len(), 1);
+    assert_eq!(judge.requests.lock().unwrap().len(), 0);
     let report = reply("/dream").await;
     assert!(
         report.contains("Consolidated 6 entries across 1 conversation")
@@ -239,7 +265,7 @@ async fn telegram_treats_new_as_text_and_supports_manual_dreaming() {
         reply("/dream").await,
         "No new conversations to consolidate."
     );
-    assert_eq!(judge.requests.lock().unwrap().len(), 1);
+    assert_eq!(judge.requests.lock().unwrap().len(), 0);
 }
 
 #[tokio::test]
@@ -258,6 +284,7 @@ async fn respond_returns_and_records_the_wrap_up_at_the_configured_step_limit() 
         Memory::open(&dir.0).unwrap(),
         AppSettings {
             context_tokens: 64_000,
+            judge_kind: cortana_topic::JudgeKind::OpenAi,
             max_steps: Some(2),
             persona: "Persona".into(),
             live: dir.live_config(),
@@ -515,15 +542,35 @@ async fn new_topic_in_the_app_excludes_the_previous_conversation_from_the_model_
         judge.clone(),
         Arc::new(InMemoryTapeStore::default()),
     );
+    let first = app
+        .topics
+        .route(
+            "cli",
+            "first",
+            "The first topic",
+            cortana_topic::RouteHint::Auto,
+        )
+        .await
+        .unwrap();
     assert_eq!(
-        app.respond("cli", "The first topic", None, None)
+        app.respond(&first.tape, "The first topic", None, None)
             .await
             .unwrap(),
         "Scripted reply"
     );
-    assert!(judge.requests.lock().unwrap().is_empty());
+    let second = app
+        .topics
+        .route(
+            "cli",
+            "second",
+            "A separate question",
+            cortana_topic::RouteHint::Auto,
+        )
+        .await
+        .unwrap();
+    assert_eq!(second.tape, "cli~t2");
     assert_eq!(
-        app.respond("cli", "A separate question", None, None)
+        app.respond(&second.tape, "A separate question", None, None)
             .await
             .unwrap(),
         "Scripted reply"
@@ -536,8 +583,7 @@ async fn new_topic_in_the_app_excludes_the_previous_conversation_from_the_model_
     let calls = model.requests.lock().unwrap();
     assert_eq!(calls.len(), 2);
     assert!(
-        matches!(&calls[1].messages[..], [Message::User(note), Message::User(input)]
-        if note.contains("Search transcripts with transcript_search") && input == "A separate question")
+        matches!(&calls[1].messages[..], [Message::User(input)] if input == "A separate question")
     );
 }
 
@@ -642,6 +688,7 @@ async fn conversations_hand_claude_code_to_background_tasks() {
         Memory::open(&dir.0).unwrap(),
         AppSettings {
             context_tokens: 64_000,
+            judge_kind: cortana_topic::JudgeKind::OpenAi,
             max_steps: None,
             persona: "Persona".into(),
             live: dir.live_config(),
@@ -674,43 +721,57 @@ async fn conversations_hand_claude_code_to_background_tasks() {
 }
 
 #[tokio::test]
-async fn task_runs_may_call_claude_code() {
-    let run = |origin: Option<&str>| RunContext {
-        run_id: "test".into(),
-        tape: cortana_core::Tape::new(
-            if origin.is_some() {
-                "cortana:task:1"
-            } else {
-                "telegram:1"
-            },
-            Arc::new(InMemoryTapeStore::default()),
-        ),
-        state: Arc::new(origin.map_or_else(serde_json::Map::new, |origin| {
-            serde_json::Map::from_iter([("cortana.live.origin".into(), origin.into())])
-        })),
-        step: 1,
-    };
+async fn topic_tape_names_do_not_make_foreground_turns_background_tasks() {
     let decide = async |run: &RunContext, name: &str| {
         let mut call = ToolCall {
             id: "call".into(),
             name: name.into(),
-            arguments: serde_json::json!({}),
+            arguments: json!({}),
         };
         BackgroundClaudeCode
             .before_tool_call(run, &mut call)
             .await
             .unwrap()
     };
+    let legacy = RunContext {
+        run_id: "test".into(),
+        tape: cortana_core::Tape::new("telegram:1", Arc::new(InMemoryTapeStore::default())),
+        state: Arc::default(),
+        step: 1,
+    };
+    let topic_turn = RunContext {
+        run_id: "test".into(),
+        tape: cortana_core::Tape::new("cli~t2", Arc::new(InMemoryTapeStore::default())),
+        state: Arc::new(serde_json::Map::from_iter([
+            (cortana_live::ORIGIN.into(), json!("cli")),
+            (cortana_live::THREAD.into(), json!("cli~t2")),
+        ])),
+        step: 1,
+    };
+    let background_task = RunContext {
+        run_id: "test".into(),
+        tape: cortana_core::Tape::new("cortana:task:1", Arc::new(InMemoryTapeStore::default())),
+        state: Arc::new(serde_json::Map::from_iter([
+            (cortana_live::ORIGIN.into(), json!("cli")),
+            (cortana_live::THREAD.into(), json!("cli~t2")),
+            (cortana_live::TASK_ID.into(), json!(1)),
+        ])),
+        step: 1,
+    };
     assert_eq!(
-        decide(&run(None), "claude_code").await,
+        decide(&legacy, "claude_code").await,
         ToolDecision::Deny(FOREGROUND_CLAUDE_CODE.into())
     );
     assert_eq!(
-        decide(&run(None), "claude_code_sessions").await,
+        decide(&topic_turn, "claude_code").await,
+        ToolDecision::Deny(FOREGROUND_CLAUDE_CODE.into())
+    );
+    assert_eq!(
+        decide(&topic_turn, "claude_code_sessions").await,
         ToolDecision::Proceed
     );
     assert_eq!(
-        decide(&run(Some("telegram:1")), "claude_code").await,
+        decide(&background_task, "claude_code").await,
         ToolDecision::Proceed
     );
 }
@@ -734,6 +795,7 @@ async fn exposes_claude_code_tools_when_enabled() {
         Memory::open(&dir.0).unwrap(),
         AppSettings {
             context_tokens: 64_000,
+            judge_kind: cortana_topic::JudgeKind::OpenAi,
             max_steps: None,
             persona: "Persona".into(),
             live: dir.live_config(),
@@ -845,6 +907,7 @@ impl Temp {
             Memory::open(&self.0).unwrap(),
             AppSettings {
                 context_tokens: 64_000,
+                judge_kind: cortana_topic::JudgeKind::OpenAi,
                 max_steps: None,
                 persona: "Persona".into(),
                 live: self.live_config(),
@@ -891,6 +954,7 @@ async fn only_apps_with_shell_settings_offer_the_shell_tool() {
             Memory::open(&dir.0).unwrap(),
             AppSettings {
                 context_tokens: 64_000,
+                judge_kind: cortana_topic::JudgeKind::OpenAi,
                 max_steps: None,
                 persona: "Persona".into(),
                 live: dir.live_config(),
@@ -954,6 +1018,7 @@ async fn auto_shell_uses_the_main_model_when_no_separate_judge_is_configured() {
         Memory::open(&dir.0).unwrap(),
         AppSettings {
             context_tokens: 64_000,
+            judge_kind: cortana_topic::JudgeKind::OpenAi,
             max_steps: None,
             persona: "Persona".into(),
             live: dir.live_config(),
@@ -1021,7 +1086,9 @@ async fn mcp_shows_status_and_revokes_approvals_without_running_the_model() {
     let reply = async |input: &str| app.respond("cli", input, None, None).await.unwrap();
 
     assert_eq!(
-        app.telegram_reply(7, "/mcp", conversation.clone()).await,
+        app.respond("telegram:7", "/mcp", Some(conversation.clone()), None)
+            .await
+            .unwrap(),
         "MCP 服务器：3 个启用\n\
          - edge    stdio  未连接 · 工具尚未发现\n\
          - github  stdio  未连接 · 工具尚未发现\n\
@@ -1120,10 +1187,11 @@ async fn skill_usage_and_owner_management_bypass_the_conversation_turn() {
     let reply = async |input: &str| {
         time::timeout(
             Duration::from_secs(3),
-            app.telegram_reply(7, input, conversation.clone()),
+            app.respond("telegram:7", input, Some(conversation.clone()), None),
         )
         .await
         .expect("skill command did not bypass the held Live turn")
+        .unwrap()
     };
     assert!(reply("/skill").await.contains("还没有安装"));
     for input in [
@@ -1743,7 +1811,12 @@ struct FakeAsk {
 
 #[async_trait]
 impl Ask for FakeAsk {
-    async fn ask(&self, tape: &str, question: &str) -> Result<Option<String>, BoxError> {
+    async fn ask(
+        &self,
+        tape: &str,
+        question: &str,
+        _: &PromptContext,
+    ) -> Result<Option<String>, BoxError> {
         self.asked
             .lock()
             .unwrap()
@@ -2003,4 +2076,50 @@ async fn mcp_tools_mount_for_the_topic_only_on_servers_that_set_mount() {
             assert!(!status.contains("本话题已挂载"), "{status}");
         }
     }
+}
+
+#[tokio::test]
+async fn cli_topics_route_to_distinct_tapes_with_one_permit() {
+    use crate::hub::{Submission, Surface};
+    use cortana_topic::RouteHint;
+
+    let dir = Temp::new();
+    let model = Arc::new(Script::default());
+    let judge = Arc::new(Script {
+        reply: Some(Ok("new")),
+        ..Default::default()
+    });
+    let app = Arc::new(dir.app(model.clone(), judge, Arc::new(InMemoryTapeStore::default())));
+    app.hub.attach("cli", Surface::Terminal);
+    for (id, input) in [("first", "hold"), ("second", "a different subject")] {
+        app.hub
+            .submit(
+                &app,
+                "cli",
+                Submission::new(id.into(), input.into(), RouteHint::Auto),
+            )
+            .await
+            .unwrap();
+        if id == "first" {
+            time::timeout(Duration::from_secs(3), model.started.notified())
+                .await
+                .unwrap();
+        }
+    }
+    assert_eq!(
+        app.hub.activity(&app, "cli")["turns"],
+        json!([{"turn":"first","topic":1}])
+    );
+    assert_eq!(app.hub.activity(&app, "cli")["queued"], 1);
+    assert!(app.agent.tape("cli~t2").entries().await.unwrap().is_empty());
+    model.release.notify_one();
+    time::timeout(Duration::from_secs(3), app.hub.wait_idle("cli"))
+        .await
+        .unwrap();
+    let requests = model.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        requests[1].messages,
+        [Message::User("a different subject".into())]
+    );
 }

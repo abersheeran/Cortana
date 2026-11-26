@@ -44,6 +44,7 @@ pub(crate) fn no_processes() -> std::io::Result<String> {
     Ok(String::new())
 }
 
+#[derive(Clone)]
 pub(crate) struct Call {
     pub method: String,
     pub token: String,
@@ -150,6 +151,16 @@ impl BotApi {
             .iter()
             .filter(|call| call.method == method && predicate(call))
             .count()
+    }
+
+    pub(crate) fn records(&self, method: &str) -> Vec<Call> {
+        self.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|call| call.method == method)
+            .cloned()
+            .collect()
     }
 
     pub(crate) async fn wait(&self, method: &str, predicate: impl Fn(&Call) -> bool) {

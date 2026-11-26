@@ -42,7 +42,7 @@ fn cards_show_the_server_tool_warnings_and_compact_arguments() {
         ),
     );
     assert_eq!(
-        card(Format::Html, &request),
+        card(Format::Html, &PromptContext::default(), &request),
         "<b>MCP 工具请求</b>\n\
          服务器：github（主人的 GitHub 仓库、issue 和 PR）\n\
          工具：create_issue — Create a new issue in a GitHub repository.\n\
@@ -52,7 +52,7 @@ fn cards_show_the_server_tool_warnings_and_compact_arguments() {
          <pre>{&quot;owner&quot;:&quot;abersheeran&quot;,&quot;repo&quot;:&quot;cortana&quot;}</pre>"
     );
     assert_eq!(
-        card(Format::Plain, &request),
+        card(Format::Plain, &PromptContext::default(), &request),
         "MCP 工具请求\n\
          服务器：github（主人的 GitHub 仓库、issue 和 PR）\n\
          工具：create_issue — Create a new issue in a GitHub repository.\n\
@@ -70,12 +70,20 @@ fn cards_leave_out_what_is_missing_and_show_only_applicable_warnings() {
     read_only.read_only = true;
     read_only.open_world = false;
     assert_eq!(
-        card(Format::Plain, &request(Some("  "), read_only)),
+        card(
+            Format::Plain,
+            &PromptContext::default(),
+            &request(Some("  "), read_only)
+        ),
         "MCP 工具请求\n服务器：github\n工具：list_issues\n参数：\n{}"
     );
     let mut closed = target("update_issue", "Update.", &arguments);
     closed.open_world = false;
-    let text = card(Format::Plain, &request(None, closed));
+    let text = card(
+        Format::Plain,
+        &PromptContext::default(),
+        &request(None, closed),
+    );
     assert!(text.contains("⚠ 可能修改外部数据\n参数："), "{text}");
     assert!(!text.contains("外部网络"), "{text}");
 }
@@ -85,15 +93,27 @@ fn cards_show_a_site_and_clip_the_current_page_when_present() {
     let arguments = json!({});
     let mut click = target("browser_click", "Click the button.", &arguments);
     click.site = Some("x.com:3000");
-    let html = card(Format::Html, &request(None, click));
+    let html = card(
+        Format::Html,
+        &PromptContext::default(),
+        &request(None, click),
+    );
     assert!(html.contains("\n网站：x.com:3000\n"), "{html}");
     assert!(!html.contains("当前页面"), "{html}");
 
     let page = format!("https://www.x.com:3000/a?b=1&long={}", "x".repeat(1_000));
     click.page = Some(&page);
-    let html = card(Format::Html, &request(None, click));
+    let html = card(
+        Format::Html,
+        &PromptContext::default(),
+        &request(None, click),
+    );
     assert!(html.contains("网站：x.com:3000\n当前页面：https://www.x.com:3000/a?b=1&amp;long="));
-    let plain = card(Format::Plain, &request(None, click));
+    let plain = card(
+        Format::Plain,
+        &PromptContext::default(),
+        &request(None, click),
+    );
     let line = plain
         .lines()
         .find(|line| line.starts_with("当前页面："))
@@ -113,7 +133,7 @@ fn cards_escape_server_text_and_stay_within_one_message() {
             &arguments,
         ),
     );
-    let html = card(Format::Html, &request);
+    let html = card(Format::Html, &PromptContext::default(), &request);
     assert!(
         html.contains("服务器：github（&lt;b&gt;owner&lt;/b&gt; &amp; co）"),
         "{html}"
@@ -135,7 +155,7 @@ fn cards_escape_server_text_and_stay_within_one_message() {
         server_description: Some(&huge),
         target: target(&huge, &huge, &arguments),
     };
-    let html = card(Format::Html, &request);
+    let html = card(Format::Html, &PromptContext::default(), &request);
     assert!(html.len() <= BODY_LIMIT, "{}", html.len());
     assert!(html.starts_with("<b>MCP 工具请求</b>") && html.ends_with("</pre>"));
 }
@@ -174,7 +194,7 @@ fn resource_cards_show_the_uri_template_and_size() {
         None,
     );
     assert_eq!(
-        card(Format::Plain, &notes(weekly)),
+        card(Format::Plain, &PromptContext::default(), &notes(weekly)),
         "MCP 资源读取请求\n\
          服务器：notes（主人的笔记）\n\
          资源：notes://weekly/2026-W47\n\
@@ -183,7 +203,7 @@ fn resource_cards_show_the_uri_template_and_size() {
     let mut big = resource("notes://archive/all", None, Some(30_000));
     big.resource.as_mut().unwrap().truncated = true;
     assert_eq!(
-        card(Format::Plain, &notes(big)),
+        card(Format::Plain, &PromptContext::default(), &notes(big)),
         "MCP 资源读取请求\n\
          服务器：notes（主人的笔记）\n\
          资源：notes://archive/all\n\
@@ -192,6 +212,7 @@ fn resource_cards_show_the_uri_template_and_size() {
     );
     let html = card(
         Format::Html,
+        &PromptContext::default(),
         &request(None, resource("x://a?<b>&c", Some("x://{q}"), Some(512))),
     );
     assert_eq!(
@@ -208,7 +229,7 @@ fn resource_cards_show_the_uri_template_and_size() {
 fn arguments_are_cut_to_fifteen_hundred_characters() {
     let arguments = json!({"text": "a".repeat(3_000)});
     let request = request(None, target("write", "", &arguments));
-    let text = card(Format::Plain, &request);
+    let text = card(Format::Plain, &PromptContext::default(), &request);
     let shown = text.rsplit_once("参数：\n").unwrap().1;
     assert_eq!(shown.chars().count(), ARGUMENT_CHARS);
     assert!(shown.starts_with("{\"text\":\"aa") && shown.ends_with("a…"));
@@ -340,7 +361,53 @@ async fn approvals_and_notices_without_an_owner_channel_are_refused() {
                 .to_string(),
             reason
         );
-        let asked = owner.ask(tape, "运行 notes / standup 需要参数 team").await;
+        let asked = owner
+            .ask(
+                tape,
+                "运行 notes / standup 需要参数 team",
+                &PromptContext::default(),
+            )
+            .await;
         assert_eq!(asked.unwrap_err().to_string(), reason);
     }
+}
+
+#[tokio::test]
+async fn telegram_mcp_approval_quotes_the_turn_and_notices_name_its_topic() {
+    let owners = Owners::default();
+    let (channel, api) = crate::channels::fake_telegram().await;
+    owners.set_telegram(Some(channel));
+    let origin = format!("telegram:{}", crate::test_support::USER);
+    let mut run = run(&format!("{origin}~t2"));
+    run.state = Arc::new(Map::from_iter([
+        (cortana_live::ORIGIN.into(), json!(&origin)),
+        (
+            cortana_topic::TOPIC_STATE_KEY.into(),
+            json!(cortana_topic::TopicState {
+                id: 2,
+                title: "审批话题".into(),
+                tape: format!("{origin}~t2"),
+                reply_to: Some(17),
+            }),
+        ),
+    ]));
+    {
+        let arguments = json!({});
+        let request = request(None, target("create_issue", "", &arguments));
+        let work = owners.approve(&run, &request);
+        tokio::pin!(work);
+        tokio::select! {
+            result = &mut work => panic!("approval ended before it was answered: {result:?}"),
+            () = api.wait("sendMessage", |call| {
+                call.body["reply_parameters"]["message_id"] == 17
+                    && call.body["text"].as_str().unwrap().contains("话题：审批话题")
+            }) => (),
+        }
+    }
+    owners.notify(&run, "Check complete").await.unwrap();
+    assert_eq!(
+        api.matching("sendMessage", |call| call.body["text"]
+            == "〔审批话题〕 Check complete"),
+        1
+    );
 }

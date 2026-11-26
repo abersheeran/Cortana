@@ -189,7 +189,14 @@ export class Backend {
     // Publish snapshots in stdio order, alongside live channel events.
     const redact = (text: string) => this.#redact(text);
     switch (method) {
-      case 'status': return readStatus(value);
+      case 'status': {
+        const status = readStatus(value);
+        const { channels } = readChannels((value as { channels: unknown }).channels, redact);
+        return {
+          ...status, channels: channels.map(({ name, label, configured, enabled, state }) =>
+            ({ name, label, configured, enabled, state })),
+        };
+      }
       case 'channels': {
         const channels = readChannels(value, redact);
         this.#set({ channels });

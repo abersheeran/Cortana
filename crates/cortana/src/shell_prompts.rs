@@ -2,7 +2,7 @@
 
 use async_trait::async_trait;
 use cortana_core::RunContext;
-use cortana_live::origin;
+use cortana_live::is_task;
 use cortana_shell::{Approval, ApprovalRequest, Approver, Escalation};
 
 use crate::claude_prompts::{
@@ -10,6 +10,7 @@ use crate::claude_prompts::{
     format::{Body, Format},
     html_approval, terminal_approval, unavailable,
 };
+use crate::prompt_surface::PromptContext;
 
 const TELEGRAM_HINT: &str = "回复这条消息：拒绝，并告诉 Cortana 应该怎么做。";
 const TERMINAL_HINT: &str = "输入选项编号；或者输入文字，表示拒绝并告诉 Cortana 应该怎么做。";
@@ -24,14 +25,15 @@ impl Approver for Owners {
             Destination::Html(_) => Format::Html,
             Destination::Terminal(_) => Format::Plain,
         };
-        let body = match card(format, run, request) {
+        let context = self.prompt_context(run).await;
+        let body = match card(format, &context, run, request) {
             Ok(body) => body,
             Err(reason) => return Approval::Deny(Some(reason)),
         };
         let options = ApprovalOptions::Once;
         let decision = match destination {
             Destination::Html(surface) => {
-                html_approval(surface, &body, TELEGRAM_HINT, options).await
+                html_approval(surface, &body, TELEGRAM_HINT, options, &context).await
             }
             Destination::Terminal(terminal) => {
                 terminal_approval(terminal, body, TERMINAL_HINT, options).await
@@ -54,9 +56,15 @@ fn approval(decision: ApprovalChoice<'_>) -> Approval {
     }
 }
 
-fn card(format: Format, run: &RunContext, request: &ApprovalRequest<'_>) -> Result<String, String> {
+fn card(
+    format: Format,
+    context: &PromptContext,
+    run: &RunContext,
+    request: &ApprovalRequest<'_>,
+) -> Result<String, String> {
     let mut body = Body::start(format, "Shell 命令请求");
-    if origin(run) != run.tape.name() {
+    body.topic(context);
+    if is_task(run) {
         body.line("来源：后台任务", 80);
     }
     if let Some(escalation) = request.escalation {

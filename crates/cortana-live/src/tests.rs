@@ -83,11 +83,21 @@ fn offset() -> UtcOffset {
 }
 
 async fn invoke(live: &Live, origin: &str, name: &str, args: Value) -> Result<String, BoxError> {
-    let tape = Tape::new(origin, Arc::new(InMemoryTapeStore::default()));
+    invoke_on(live, origin, Arc::default(), name, args).await
+}
+
+async fn invoke_on(
+    live: &Live,
+    tape: &str,
+    state: Arc<serde_json::Map<String, Value>>,
+    name: &str,
+    args: Value,
+) -> Result<String, BoxError> {
+    let tape = Tape::new(tape, Arc::new(InMemoryTapeStore::default()));
     let run = RunContext {
         run_id: "test".into(),
         tape,
-        state: Arc::default(),
+        state,
         step: 1,
     };
     let call = tool_call(name, args.clone());
@@ -170,9 +180,9 @@ impl Outbox for Recorder {
         tape == ORIGIN
     }
 
-    async fn send(&self, tape: &str, text: &str) -> Result<(), BoxError> {
-        assert!(self.accepts(tape));
-        let entries = self.agent.tape(tape).entries().await?;
+    async fn send(&self, origin: &str, thread: &str, text: &str) -> Result<(), BoxError> {
+        assert!(self.accepts(origin));
+        let entries = self.agent.tape(thread).entries().await?;
         assert!(matches!(&entries.last().unwrap().kind,
             EntryKind::Message(Message::Assistant(message)) if message.content == text));
         self.sent.send(text.into()).unwrap();

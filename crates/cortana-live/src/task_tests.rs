@@ -518,6 +518,9 @@ struct TaskOrigin;
 impl Hook for TaskOrigin {
     async fn on_run_start(&self, run: &RunContext, _: &str) -> Result<(), BoxError> {
         assert_eq!(origin(run), ORIGIN);
+        assert!(is_task(run));
+        assert_eq!(task_id(run), Some(1));
+        assert!(matches!(thread(run), ORIGIN | "chat~t2"));
         Ok(())
     }
 }
@@ -736,7 +739,7 @@ impl Outbox for SwitchOutbox {
         tape == ORIGIN && self.accepted.load(SeqCst)
     }
 
-    async fn send(&self, tape: &str, text: &str) -> Result<(), BoxError> {
+    async fn send(&self, tape: &str, _: &str, text: &str) -> Result<(), BoxError> {
         assert!(self.accepts(tape));
         self.sent.send(text.into()).unwrap();
         if self.fail.load(SeqCst) {
@@ -976,4 +979,60 @@ async fn a_durable_final_answer_is_delivered_after_stop_before_the_run_event() {
     let (_runner, mut sent) = Runner::start(&live, &agent);
     assert_eq!(reply(&mut sent).await, "[Task #1] Result is durable");
     wait_for_count(&queue, 0).await;
+}
+
+#[tokio::test]
+async fn tasks_without_a_thread_still_deliver_to_the_original_tape() {
+    let queue = Queue::new();
+    let live = queue.live();
+    create(&live, ORIGIN, json!({"prompt":"legacy"})).await;
+    let mut file = queue.document();
+    file["tasks"][0].as_object_mut().unwrap().remove("thread");
+    fs::write(queue.path(), file.to_string()).unwrap();
+
+    let agent = Arc::new(
+        Agent::builder(Arc::new(Script(|_: LlmRequest| async {
+            say("legacy result")
+        })))
+        .hook(Arc::new(TaskOrigin))
+        .build(),
+    );
+    let (_runner, mut replies) = Runner::start(&live, &agent);
+    assert_eq!(reply(&mut replies).await, "[Task #1] legacy result");
+    assert_eq!(agent.tape(ORIGIN).entries().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn delivery_to_topic_two_does_not_wait_for_topic_one() {
+    let queue = Queue::new();
+    let live = queue.live();
+    let topic = "chat~t2";
+    invoke_on(
+        &live,
+        topic,
+        Arc::new(serde_json::Map::from_iter([
+            (crate::ORIGIN.into(), json!(ORIGIN)),
+            (crate::THREAD.into(), json!(topic)),
+        ])),
+        "task_create",
+        json!({"prompt":"topic two"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(queue.document()["tasks"][0]["thread"], topic);
+    let agent = Arc::new(
+        Agent::builder(Arc::new(Script(|_: LlmRequest| async {
+            say("topic result")
+        })))
+        .hook(Arc::new(TaskOrigin))
+        .build(),
+    );
+    let _topic_one = live.turn(ORIGIN).await;
+    let (_runner, mut replies) = Runner::start(&live, &agent);
+    assert_eq!(reply(&mut replies).await, "[Task #1] topic result");
+    assert!(agent.tape(ORIGIN).entries().await.unwrap().is_empty());
+    assert_eq!(
+        agent.tape(topic).entries().await.unwrap()[0].meta["task_id"],
+        1
+    );
 }

@@ -433,6 +433,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "cortana-core",
+ "serde",
  "serde_json",
  "tokio",
  "tracing",

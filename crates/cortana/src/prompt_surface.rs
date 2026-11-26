@@ -1,7 +1,35 @@
 use cortana_channel_telegram::{Asking, Client, Prompt, Reply, escape_html};
 use cortana_core::BoxError;
+use serde::Serialize;
 
 use crate::desktop::{Desktop, DesktopPrompt};
+
+/// User-visible source of an owner prompt.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum PromptSource {
+    Turn(String),
+    Task(u64),
+}
+
+/// Topic and channel metadata that follows a prompt through its entire lifetime.
+#[derive(Clone, Default, Debug)]
+pub(super) struct PromptContext {
+    pub topic: Option<u64>,
+    pub topic_title: Option<String>,
+    pub source: Option<PromptSource>,
+    pub reply_to: Option<i64>,
+}
+
+impl PromptContext {
+    pub(super) fn background(&self) -> bool {
+        matches!(self.source, Some(PromptSource::Task(_)))
+    }
+}
+
+pub(super) fn topic_label(title: &str, separator: &str, text: &str) -> String {
+    format!("〔{title}〕{separator}{text}")
+}
 
 /// A conversation that can display HTML cards and accept button or text replies.
 pub(super) enum HtmlSurface<'a> {
@@ -15,19 +43,35 @@ pub(super) enum HtmlAsking {
 }
 
 impl HtmlSurface<'_> {
-    pub(super) async fn ask(self, prompt: &Prompt, hint: &str) -> Result<HtmlAsking, BoxError> {
+    pub(super) async fn ask(
+        self,
+        prompt: &Prompt,
+        hint: &str,
+        context: &PromptContext,
+    ) -> Result<HtmlAsking, BoxError> {
         Ok(match self {
-            Self::Telegram(client, chat_id) => {
-                HtmlAsking::Telegram(client.ask(chat_id, &with_hint(prompt, hint)).await?)
-            }
-            Self::Desktop(desktop) => HtmlAsking::Desktop(desktop.ask(prompt, hint)?),
+            Self::Telegram(client, chat_id) => HtmlAsking::Telegram(
+                client
+                    .ask_with_reply(chat_id, &with_hint(prompt, hint), context.reply_to)
+                    .await?,
+            ),
+            Self::Desktop(desktop) => HtmlAsking::Desktop(desktop.ask(prompt, hint, context)?),
         })
     }
 
-    pub(super) async fn notice(self, text: &str) -> Result<(), BoxError> {
+    pub(super) async fn notice(self, text: &str, context: &PromptContext) -> Result<(), BoxError> {
         match self {
-            Self::Telegram(client, chat_id) => client.send(chat_id, text).await,
-            Self::Desktop(desktop) => desktop.notice(text),
+            Self::Telegram(client, chat_id) => {
+                let tagged = context
+                    .topic_title
+                    .as_ref()
+                    .map(|title| topic_label(title, " ", text));
+                client
+                    .send(chat_id, tagged.as_deref().unwrap_or(text), None)
+                    .await?;
+                Ok(())
+            }
+            Self::Desktop(desktop) => desktop.notice(text, context.topic),
         }
     }
 }

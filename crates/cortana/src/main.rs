@@ -5,6 +5,7 @@ mod config;
 mod config_write;
 mod desktop;
 mod expand;
+mod hub;
 mod loop_guard;
 mod mcp_prompts;
 mod prompt_args;
@@ -16,7 +17,7 @@ mod transcripts;
 
 use std::{
     env,
-    io::{self, BufRead, IsTerminal, Write},
+    io::{self, BufRead},
     path::PathBuf,
     pin::pin,
     process::ExitCode,
@@ -24,13 +25,14 @@ use std::{
 };
 
 use cortana_claude_code::ClaudeCode;
-use cortana_core::{BoxError, Model, RunEvent};
+use cortana_core::{BoxError, Model};
 use cortana_mcp::Mcp;
 use cortana_memory::Memory;
 use cortana_provider_openai::OpenAiModel;
 use cortana_provider_typesafe::TypeSafeModel;
 use cortana_shell::{ApprovalMode, Shell, ShellConfig};
 use cortana_skills::{Skills, SkillsConfig};
+use cortana_topic::{JudgeKind, RouteHint};
 use tokio::{
     signal,
     sync::{mpsc, oneshot},
@@ -39,9 +41,10 @@ use tokio::{
 use tracing_subscriber::EnvFilter;
 
 use app::{App, AppSettings, consolidate};
-use channels::{Channels, Host, RouterOutbox};
+use channels::{Channels, Host, RouterOutbox, topic_list};
 use claude_prompts::Owners;
 use config::{Command, Config, JudgeConfig, ShellApproval, ShellSetup};
+use hub::{StopTarget, Submission, Surface};
 use terminal::Terminal;
 
 const CLI_TAPE: &str = "cli";
@@ -147,6 +150,11 @@ async fn run_command(
         };
     }
 
+    let judge_kind = if matches!(&config.judge, Some(JudgeConfig::TypeSafe(_))) {
+        JudgeKind::TypeSafe
+    } else {
+        JudgeKind::OpenAi
+    };
     let judge = build_judge(config.judge, &model)?;
     let (desktop, frames) = if command == Command::Desktop {
         let (desktop, frames) = desktop::Desktop::channel();
@@ -195,6 +203,7 @@ async fn run_command(
                 memory,
                 AppSettings {
                     context_tokens: config.context_tokens,
+                    judge_kind,
                     max_steps: config.max_steps,
                     persona: config.persona,
                     live: config.live,
@@ -211,6 +220,7 @@ async fn run_command(
             let Some(app) = input.during_startup(assemble).await? else {
                 return Ok(());
             };
+            owners.bind_topics(&app);
             let channels = Channels::new(
                 app.clone(),
                 owners,
@@ -244,6 +254,7 @@ async fn run_command(
                 .await
         } else {
             let app = assemble.await?;
+            owners.bind_topics(&app);
             let (stop, stopped) = oneshot::channel();
             let scheduler = tokio::spawn(app.live.clone().run_until(
                 app.agent.clone(),
@@ -253,10 +264,12 @@ async fn run_command(
                 },
             ));
             let result = if let Some(terminal) = terminal {
-                tokio::select! {
+                let result = tokio::select! {
                     result = chat(&app, terminal) => result,
                     () = shutdown => Ok(()),
-                }
+                };
+                app.hub.cancel_conversation(&app, CLI_TAPE).await;
+                result
             } else {
                 let channels = Channels::new(
                     app,
@@ -384,50 +397,62 @@ async fn mcp_login(mcp: &Mcp, server: &str) -> Result<(), BoxError> {
     }
 }
 
-async fn chat(app: &App, terminal: Terminal) -> Result<(), BoxError> {
-    let chat = Arc::new(terminal.read_stdin()?);
-    let mut stdout = io::stdout();
-    loop {
-        if stdout.is_terminal() {
-            write!(stdout, "> ")?;
-            stdout.flush()?;
-        }
-        let Some(line) = chat.recv().await else {
-            break;
-        };
+async fn chat(app: &Arc<App>, terminal: Terminal) -> Result<(), BoxError> {
+    let mut chat = terminal.read_stdin()?;
+    app.hub.attach(CLI_TAPE, Surface::Terminal);
+    let session = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    terminal::print_prompt();
+    while let Some(line) = chat.recv().await {
         let line = line?;
-        if line.trim().is_empty() {
-            continue;
+        let trimmed = line.trim();
+        match trimmed {
+            "" => continue,
+            "/new" => {
+                app.hub.new_on_next_message(CLI_TAPE);
+                terminal::print_message("好的，下一条消息会开启新话题。")?;
+            }
+            "/topics" => {
+                let topics = app.hub.topics(app, CLI_TAPE, false).await?;
+                terminal::print_message(&topic_list(&topics))?;
+            }
+            "/stop" => {
+                let stopped = app.hub.stop(app, CLI_TAPE, StopTarget::All).await;
+                terminal::print_message(if stopped.is_empty() {
+                    "当前没有在运行的话题。"
+                } else {
+                    "已停止当前话题。"
+                })?;
+            }
+            _ => {
+                let seq = app.hub.conversation(CLI_TAPE).owner_message();
+                let mut message = Submission::new(
+                    format!("cli-{session}-{}-{seq}", std::process::id()),
+                    line,
+                    RouteHint::Auto,
+                );
+                if let Some(text) = message
+                    .text
+                    .trim_start()
+                    .strip_prefix("/new")
+                    .filter(|text| text.starts_with(char::is_whitespace))
+                {
+                    message.text = text.trim_start().into();
+                    message.hint = RouteHint::New;
+                    message.allow_commands = false;
+                }
+                if let Err(error) = app.hub.submit(app, CLI_TAPE, message).await {
+                    eprintln!("Error: {error}");
+                    terminal::print_prompt();
+                }
+                continue;
+            }
         }
-        let mut streamed = false;
-        let mut write_result = Ok(());
-        let result = app
-            .respond(
-                CLI_TAPE,
-                &line,
-                Some(chat.clone()),
-                Some(&mut |event| {
-                    if let RunEvent::Text(delta) = event
-                        && write_result.is_ok()
-                    {
-                        streamed = true;
-                        write_result = stdout
-                            .write_all(delta.as_bytes())
-                            .and_then(|_| stdout.flush());
-                    }
-                }),
-            )
-            .await;
-        write_result?;
-        if streamed {
-            writeln!(stdout)?;
-        }
-        match result {
-            Ok(text) if !streamed => writeln!(stdout, "{text}")?,
-            Err(error) => eprintln!("Error: {error}"),
-            _ => (),
-        }
+        terminal::print_prompt();
     }
+    app.hub.wait_idle(CLI_TAPE).await;
     Ok(())
 }
 

@@ -4,6 +4,8 @@ use cortana_channel_telegram::escape_html;
 use cortana_claude_code::{Permission, Question, SessionInfo};
 use serde_json::Value;
 
+use crate::prompt_surface::PromptContext;
+
 pub(crate) const BODY_LIMIT: usize = 3300;
 
 /// How owner prompt text is rendered.
@@ -72,12 +74,22 @@ impl Body {
         body
     }
 
-    fn new(format: Format, session: &SessionInfo, heading: &str) -> Self {
+    fn new(format: Format, session: &SessionInfo, heading: &str, context: &PromptContext) -> Self {
         let mut body = Self::start(format, heading);
+        body.topic(context);
+        if context.background() {
+            body.line("来源：后台任务", 80);
+        }
         body.line(&format!("会话：{}", session.title), 210);
         body.line(&format!("目录：{}", session.cwd.to_string_lossy()), 450);
         body.text.push('\n');
         body
+    }
+
+    pub(crate) fn topic(&mut self, context: &PromptContext) {
+        if let Some(title) = &context.topic_title {
+            self.line(&format!("话题：{title}"), 210);
+        }
     }
 
     /// Adds a line of literal text cut to `limit` bytes and to the room left.
@@ -145,11 +157,17 @@ impl Body {
     }
 }
 
-pub(super) fn permission(format: Format, session: &SessionInfo, request: &Permission) -> String {
+pub(super) fn permission(
+    format: Format,
+    session: &SessionInfo,
+    request: &Permission,
+    context: &PromptContext,
+) -> String {
     let mut body = Body::new(
         format,
         session,
         &format!("Claude Code 请求使用 {}", request.tool),
+        context,
     );
     if let Some(path) = &request.blocked_path {
         body.line(&format!("受限路径：{path}"), 350);
@@ -226,8 +244,13 @@ fn pretty(input: &Value) -> String {
     serde_json::to_string_pretty(input).expect("JSON value serializes")
 }
 
-pub(super) fn question(format: Format, session: &SessionInfo, question: &Question) -> String {
-    let mut body = Body::new(format, session, "Claude Code 提问");
+pub(super) fn question(
+    format: Format,
+    session: &SessionInfo,
+    question: &Question,
+    context: &PromptContext,
+) -> String {
+    let mut body = Body::new(format, session, "Claude Code 提问", context);
     body.add(&question.header, 220, ("<b>", "</b>"));
     body.line(&question.question, 720);
     body.text.push('\n');

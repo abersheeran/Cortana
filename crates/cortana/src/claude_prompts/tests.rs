@@ -44,7 +44,12 @@ fn shows_bash_description_command_and_blocked_path_with_html_escaping() {
     let mut request = permission("Bash", json!({"command":"echo \"a < b\" && pwd"}));
     request.description = Some("Display <output>".into());
     request.blocked_path = Some("/tmp/<blocked>".into());
-    let html = format::permission(Format::Html, &session(), &request);
+    let html = format::permission(
+        Format::Html,
+        &session(),
+        &request,
+        &PromptContext::default(),
+    );
     for part in [
         "<b>Claude Code 请求使用 Bash</b>",
         "会话：Fix &lt;feature&gt;",
@@ -55,7 +60,12 @@ fn shows_bash_description_command_and_blocked_path_with_html_escaping() {
     ] {
         assert!(html.contains(part), "{html}");
     }
-    let plain = format::permission(Format::Plain, &session(), &request);
+    let plain = format::permission(
+        Format::Plain,
+        &session(),
+        &request,
+        &PromptContext::default(),
+    );
     assert!(
         plain.contains("Display <output>\necho \"a < b\" && pwd"),
         "{plain}"
@@ -69,7 +79,7 @@ fn shows_edit_write_web_and_plan_details() {
         "Edit",
         json!({"file_path":"/a<b.rs","old_string":"let a = 1;","new_string":"let a = 2;"}),
     );
-    let html = format::permission(Format::Html, &session(), &edit);
+    let html = format::permission(Format::Html, &session(), &edit, &PromptContext::default());
     assert!(
         html.contains("/a&lt;b.rs\n修改前\n<pre>let a = 1;</pre>\n修改后\n<pre>let a = 2;</pre>")
     );
@@ -77,7 +87,7 @@ fn shows_edit_write_web_and_plan_details() {
         "MultiEdit",
         json!({"file_path":"/a.rs","edits":[{"old_string":"a","new_string":"b"},{"old_string":"c","new_string":"d"}]}),
     );
-    let html = format::permission(Format::Html, &session(), &multi);
+    let html = format::permission(Format::Html, &session(), &multi, &PromptContext::default());
     assert!(html.contains("/a.rs\n修改前\n<pre>a</pre>\n修改后\n<pre>b</pre>\n另有 1 处修改"));
     let write = permission(
         "Write",
@@ -85,7 +95,7 @@ fn shows_edit_write_web_and_plan_details() {
             "file_path":"/out","content":"<new>\n2\n3\n4\n5\n6\n7\n8\n9"
         }),
     );
-    let html = format::permission(Format::Html, &session(), &write);
+    let html = format::permission(Format::Html, &session(), &write, &PromptContext::default());
     assert!(html.contains("/out\n<pre>&lt;new&gt;\n2\n3\n4\n5\n6\n7\n8\n…</pre>"));
     assert!(!html.contains("\n9"));
     let notebook = permission(
@@ -93,23 +103,33 @@ fn shows_edit_write_web_and_plan_details() {
         json!({"notebook_path":"/out.ipynb","new_source":"print(\"Hi\")"}),
     );
     assert!(
-        format::permission(Format::Html, &session(), &notebook)
-            .contains("/out.ipynb\n<pre>print(&quot;Hi&quot;)</pre>")
+        format::permission(
+            Format::Html,
+            &session(),
+            &notebook,
+            &PromptContext::default()
+        )
+        .contains("/out.ipynb\n<pre>print(&quot;Hi&quot;)</pre>")
     );
     let web = permission("WebFetch", json!({"url":"https://example.com/?a=1&b=2"}));
     assert!(
-        format::permission(Format::Html, &session(), &web)
+        format::permission(Format::Html, &session(), &web, &PromptContext::default())
             .contains("https://example.com/?a=1&amp;b=2")
     );
     let plan = permission("ExitPlanMode", json!({"plan":"# Plan\n1. Fix <code>"}));
     assert!(
-        format::permission(Format::Html, &session(), &plan).contains("# Plan\n1. Fix &lt;code&gt;")
+        format::permission(Format::Html, &session(), &plan, &PromptContext::default())
+            .contains("# Plan\n1. Fix &lt;code&gt;")
     );
     let fallback = permission("Other", json!({"nested":{"text":"<x>"}}));
     assert!(
-        format::permission(Format::Html, &session(), &fallback).contains(
-            "<pre>{\n  &quot;nested&quot;: {\n    &quot;text&quot;: &quot;&lt;x&gt;&quot;"
+        format::permission(
+            Format::Html,
+            &session(),
+            &fallback,
+            &PromptContext::default()
         )
+        .contains("<pre>{\n  &quot;nested&quot;: {\n    &quot;text&quot;: &quot;&lt;x&gt;&quot;")
     );
 }
 
@@ -125,14 +145,14 @@ fn bounds_html_even_with_entities_and_unicode_while_showing_full_terminal_plans(
         blocked_path: Some(heavy.clone()),
         ..permission("ExitPlanMode", json!({"plan":heavy}))
     };
-    let html = format::permission(Format::Html, &session, &request);
+    let html = format::permission(Format::Html, &session, &request, &PromptContext::default());
     assert!(html.len() <= 3300 && html.contains('…'));
     assert!(html.split('&').skip(1).all(|text| {
         ["lt;", "gt;", "amp;", "quot;", "#39;"]
             .iter()
             .any(|entity| text.starts_with(entity))
     }));
-    let plain = format::permission(Format::Plain, &session, &request);
+    let plain = format::permission(Format::Plain, &session, &request, &PromptContext::default());
     assert!(plain.ends_with(&heavy));
 
     let mut question = question(true);
@@ -142,17 +162,23 @@ fn bounds_html_even_with_entities_and_unicode_while_showing_full_terminal_plans(
         option.label = heavy.clone();
         option.description = heavy.clone();
     }
-    assert!(format::question(Format::Html, &session, &question).len() <= 3300);
+    assert!(
+        format::question(Format::Html, &session, &question, &PromptContext::default()).len()
+            <= 3300
+    );
     assert!(Format::Html.excerpt(&heavy, 450).len() <= 450);
 }
 
 #[test]
 fn shows_question_choices_and_joins_multiselect_labels_in_order() {
     let multi = question(true);
-    let html = format::question(Format::Html, &session(), &multi);
+    let html = format::question(Format::Html, &session(), &multi, &PromptContext::default());
     assert!(html.contains("<b>A &amp; B</b>\nWhich &lt;option&gt;?"));
     assert!(html.contains("<b>One</b>\nPick &lt;One&gt;"));
-    assert!(format::question(Format::Plain, &session(), &multi).contains("1. One\nPick <One>"));
+    assert!(
+        format::question(Format::Plain, &session(), &multi, &PromptContext::default())
+            .contains("1. One\nPick <One>")
+    );
     let buttons = question_buttons(&multi, &[false, true, false]);
     assert_eq!(buttons[0][0].label, "☐ One");
     assert_eq!(buttons[1][0].label, "☑ Two");

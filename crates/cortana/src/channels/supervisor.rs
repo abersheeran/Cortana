@@ -713,6 +713,10 @@ impl Supervisor {
             let _ = poll.await;
         }
         channel.client.close_prompts().await;
+        self.app
+            .hub
+            .drain_prefix(&self.app, "telegram:", Duration::from_secs(10))
+            .await;
         match outcome {
             None => Attempt::Stopped,
             Some(Ok(Err(error))) => poll_failure(error, healthy),

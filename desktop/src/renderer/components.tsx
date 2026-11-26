@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from 'react';
 import { externalUrl } from '../shared/desktop.js';
 import { api } from './api';
-import { errorText } from './format';
+import { errorText, topicLabel } from './format';
 import { renderMarkdown, sanitizePrompt } from './sanitize';
 
 const iconPaths = {
@@ -42,6 +42,12 @@ export function PresenceMark({ state = 'idle', small = false }: { state?: string
 
 export function Badge({ children, tone = '' }: { children: ReactNode; tone?: 'accent' | 'warning' | 'danger' | '' }) {
   return <span className={`badge ${tone}`}>{children}</span>;
+}
+
+export function TopicTag({ topic, title }: { topic?: number | null; title?: string | null }) {
+  const label = topic == null ? title : topicLabel(topic, title);
+  if (!label) return null;
+  return <span className={`badge topic-tag${topic == null ? '' : ' topic-color-' + topic % 6}`} title={label}>{label}</span>;
 }
 
 export function Empty({ children }: { children: ReactNode }) {

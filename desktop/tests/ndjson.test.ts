@@ -22,9 +22,11 @@ describe('NDJSON', () => {
       { id: 1, method: 'sleep' }, { id: 2, method: 'history', params: { before: 8 } },
     ]);
     rpc.receive('{"event":"activity","sleeping":true}');
+    rpc.receive('{"event":"topic","id":2,"title":"第二个话题"}');
     rpc.receive('{"id":2,"result":{"items":[]}}');
     await expect(fast).resolves.toEqual({ items: [] });
     expect(event).toHaveBeenCalledWith({ event: 'activity', sleeping: true });
+    expect(event).toHaveBeenCalledWith({ event: 'topic', id: 2, title: '第二个话题' });
     rpc.receive('{"id":1,"result":{"summary":"完成"}}');
     await expect(slow).resolves.toEqual({ summary: '完成' });
   });
@@ -47,8 +49,8 @@ describe('NDJSON', () => {
     await expect(rpc.request('stop')).rejects.toThrow('pipe closed');
     const second = rpc.request('stop');
     rpc.receive('{"id":1,"result":{}}');
-    rpc.receive('{"id":2,"result":{"stopped":false}}');
-    await expect(second).resolves.toEqual({ stopped: false });
+    rpc.receive('{"id":2,"result":{"stopped":[]}}');
+    await expect(second).resolves.toEqual({ stopped: [] });
   });
 
   it.each(['revision_conflict', 'token_rejected', 'verify_unreachable', 'invalid', undefined])(

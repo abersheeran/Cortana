@@ -2,21 +2,24 @@ pub(super) mod format;
 
 use std::{
     fmt::Write,
-    sync::{Arc, RwLock},
+    sync::{Arc, OnceLock, RwLock},
 };
 
 use async_trait::async_trait;
 use cortana_channel_telegram::{Button, Prompt, Reply};
 use cortana_claude_code::{Approval, Approver, Permission, Question, SessionInfo};
 use cortana_core::{BoxError, RunContext};
-use cortana_live::origin;
+use cortana_live::{is_task, origin, task_id, thread};
+use cortana_topic::{Topics, run_topic};
+use serde_json::Value;
 
 use self::format::Format;
 use crate::{
     CLI_TAPE,
     channels::{Channel, origin_name},
     desktop::{DESKTOP_TAPE, Desktop},
-    prompt_surface::{HtmlAsking, HtmlSurface},
+    hub::{Hub, TURN_STATE_KEY},
+    prompt_surface::{HtmlAsking, HtmlSurface, PromptContext, PromptSource},
     terminal::Terminal,
 };
 
@@ -28,6 +31,7 @@ pub(super) struct Owners {
     /// Local terminal conversation, when this is a terminal chat.
     pub terminal: Option<Terminal>,
     telegram: RwLock<Option<Arc<dyn Channel>>>,
+    topics: OnceLock<(Topics, Hub)>,
 }
 
 pub(super) enum Destination<'a> {
@@ -53,6 +57,54 @@ impl Owners {
     /// Read the currently available Telegram route.
     pub(super) fn telegram(&self) -> Option<Arc<dyn Channel>> {
         self.telegram.read().unwrap().clone()
+    }
+
+    pub(super) fn bind_topics(&self, app: &crate::app::App) {
+        let _ = self.topics.set((app.topics.clone(), app.hub.clone()));
+    }
+
+    pub(super) fn topic_services(&self) -> Option<&(Topics, Hub)> {
+        self.topics.get()
+    }
+
+    pub(super) async fn prompt_context(&self, run: &RunContext) -> PromptContext {
+        let mut context = PromptContext {
+            source: if is_task(run) {
+                task_id(run).map(PromptSource::Task)
+            } else {
+                run.state
+                    .get(TURN_STATE_KEY)
+                    .and_then(Value::as_str)
+                    .map(|turn| PromptSource::Turn(turn.to_owned()))
+            },
+            ..PromptContext::default()
+        };
+        if let Some(topic) = run_topic(run) {
+            context.topic = Some(topic.id);
+            context.topic_title = Some(topic.title);
+            context.reply_to = topic.reply_to;
+        } else if is_task(run)
+            && let Some((topics, _)) = self.topics.get()
+        {
+            match topics.find_by_tape(origin(run), thread(run)).await {
+                Ok(Some(topic)) => {
+                    context.topic = Some(topic.id);
+                    context.topic_title = Some(topic.title);
+                    if let Some(task) = task_id(run) {
+                        context.reply_to = topics
+                            .lookup_task_trigger(origin(run), task, topic.id)
+                            .await
+                            .unwrap_or_else(|error| {
+                                tracing::debug!(%error, "Could not resolve task prompt trigger");
+                                None
+                            });
+                    }
+                }
+                Ok(None) => (),
+                Err(error) => tracing::debug!(%error, "Could not resolve task prompt topic"),
+            }
+        }
+        context
     }
 
     /// Where to reach the owner of the run's origin conversation.
@@ -86,19 +138,21 @@ impl Approver for Owners {
         } else {
             ApprovalOptions::Once
         };
+        let context = self.prompt_context(run).await;
         let decision = match self.destination(run) {
             Some(Destination::Html(surface)) => {
-                let body = format::permission(Format::Html, session, request);
+                let body = format::permission(Format::Html, session, request, &context);
                 html_approval(
                     surface,
                     &body,
                     "回复这条消息：拒绝，并告诉 Claude Code 应该怎么做。",
                     options,
+                    &context,
                 )
                 .await
             }
             Some(Destination::Terminal(terminal)) => {
-                let body = format::permission(Format::Plain, session, request);
+                let body = format::permission(Format::Plain, session, request, &context);
                 terminal_approval(
                     terminal,
                     body,
@@ -125,10 +179,13 @@ impl Approver for Owners {
         session: &SessionInfo,
         question: &Question,
     ) -> Option<String> {
+        let context = self.prompt_context(run).await;
         let answer = match self.destination(run) {
-            Some(Destination::Html(surface)) => html_question(surface, session, question).await,
+            Some(Destination::Html(surface)) => {
+                html_question(surface, session, question, &context).await
+            }
             Some(Destination::Terminal(terminal)) => {
-                let mut body = format::question(Format::Plain, session, question);
+                let mut body = format::question(Format::Plain, session, question, &context);
                 let _ = write!(body, "\n{}. 跳过", question.options.len() + 1);
                 body.push_str(if question.multi_select {
                     "\n输入选项编号，多个用逗号分隔；或者输入文字作为自定义答案。"
@@ -257,12 +314,13 @@ pub(super) async fn html_approval<'a>(
     body: &str,
     hint: &str,
     options: ApprovalOptions<'a>,
+    context: &PromptContext,
 ) -> Result<ApprovalChoice<'a>, BoxError> {
     let prompt = Prompt {
         html: body.into(),
         buttons: options.buttons(),
     };
-    let mut asking = surface.ask(&prompt, hint).await?;
+    let mut asking = surface.ask(&prompt, hint, context).await?;
     let approval = loop {
         if let Some(approval) = options.reply(asking.reply().await?) {
             break approval;
@@ -316,8 +374,9 @@ async fn html_question(
     surface: HtmlSurface<'_>,
     session: &SessionInfo,
     question: &Question,
+    context: &PromptContext,
 ) -> Result<Option<String>, BoxError> {
-    let body = format::question(Format::Html, session, question);
+    let body = format::question(Format::Html, session, question, context);
     let hint = if question.multi_select {
         "可以多选，选好后点「提交」。回复这条消息可以输入自定义答案。"
     } else {
@@ -328,7 +387,7 @@ async fn html_question(
         html: body.clone(),
         buttons: question_buttons(question, &selected),
     };
-    let mut asking = surface.ask(&prompt, hint).await?;
+    let mut asking = surface.ask(&prompt, hint, context).await?;
     let answer = loop {
         match asking.reply().await? {
             Reply::Text(text) => break Some(text),

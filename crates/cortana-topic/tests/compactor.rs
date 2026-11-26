@@ -9,7 +9,7 @@ use cortana_core::{
     LlmRequest, LlmResponse, Message, Model, RunContext, RunOptions, Tape, ToolCall, ToolResult,
     Usage, tool,
 };
-use cortana_topic::Compactor;
+use cortana_topic::{Compactor, JudgeKind, Topics, TopicsConfig};
 use serde_json::{Value, json};
 
 struct Script {
@@ -198,6 +198,53 @@ async fn large_system_and_checkpoint_wait_for_enough_new_work() {
 }
 
 #[tokio::test]
+async fn a_run_start_checkpoint_does_not_trigger_another_summary_at_step_one() {
+    struct RunStartCompact(Topics);
+
+    #[async_trait]
+    impl Hook for RunStartCompact {
+        async fn on_run_start(&self, run: &RunContext, input: &str) -> Result<(), BoxError> {
+            self.0.compact_with_input(run, input).await
+        }
+    }
+
+    let store = Arc::new(InMemoryTapeStore::default());
+    let main = Script::new([Ok(reply("Done"))]);
+    let summarizer = Script::new([Ok(reply(&"Large checkpoint.".repeat(250)))]);
+    let in_run = Script::new([]);
+    let topics = Topics::new(
+        store.clone(),
+        TopicsConfig::new(
+            Script::new([]),
+            JudgeKind::OpenAi,
+            Script::new([]),
+            summarizer.clone(),
+            40,
+        ),
+    );
+    let agent = Agent::builder(main)
+        .store(store)
+        .hook(Arc::new(RunStartCompact(topics)))
+        .hook(Compactor::new(in_run.clone(), 40).hook())
+        .build();
+    let tape = agent.tape("chat");
+    tape.append(
+        EntryKind::Message(Message::Assistant(
+            reply(&"Earlier work.".repeat(20)).message,
+        )),
+        Value::Null,
+    )
+    .await
+    .unwrap();
+    agent
+        .run(&tape, "Follow up", RunOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(summarizer.requests.lock().unwrap().len(), 1);
+    assert!(in_run.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn failed_and_blank_checkpoints_retry_four_steps_later_without_stopping() {
     let main = Script::new(
         (1..=9)
@@ -344,6 +391,79 @@ async fn resumed_run_clips_an_oversized_utf8_tool_result_and_keeps_the_goal_and_
             .system
             .contains("compacted into a checkpoint during this run")
     );
+}
+
+#[tokio::test]
+async fn compact_with_input_clips_oversized_tool_output_within_the_summary_budget() {
+    let store = Arc::new(InMemoryTapeStore::default());
+    let summarizer = Script::new([Ok(reply("Bounded run-start summary"))]);
+    let topics = Topics::new(
+        store.clone(),
+        TopicsConfig::new(
+            Script::new([]),
+            JudgeKind::OpenAi,
+            Script::new([]),
+            summarizer.clone(),
+            24_000,
+        ),
+    );
+    let tape = Tape::new("chat~t1", store);
+    tape.handoff(
+        "compact",
+        json!("Previous checkpoint with exact job ID xyz"),
+    )
+    .await
+    .unwrap();
+    record(&tape, Message::User("Complete the original task".into())).await;
+    for step in 1..=4 {
+        let assistant = work(step, "", 0).message;
+        let call_id = assistant.tool_calls[0].id.clone();
+        record(&tape, Message::Assistant(assistant)).await;
+        let content = if step == 1 {
+            format!(
+                "huge result beginning {} huge result end",
+                "🦀".repeat(100_000)
+            )
+        } else {
+            format!("verified record {step}")
+        };
+        record(
+            &tape,
+            Message::Tool(ToolResult {
+                call_id,
+                name: "work".into(),
+                content,
+                is_error: false,
+            }),
+        )
+        .await;
+    }
+    let run = RunContext {
+        run_id: "start".into(),
+        tape: tape.clone(),
+        step: 1,
+        state: Arc::default(),
+    };
+    topics.compact_with_input(&run, "Follow up").await.unwrap();
+
+    let entries = tape.entries().await.unwrap();
+    let summaries = summarizer.requests.lock().unwrap();
+    assert_eq!(summaries.len(), 1);
+    let input = transcript(&summaries[0]);
+    assert!(input.len() <= 24_000 * 4);
+    assert!(input.contains("Previous summary: Previous checkpoint with exact job ID xyz"));
+    assert!(input.contains("Owner: Complete the original task"));
+    assert!(input.contains("huge result beginning"));
+    assert!(!input.contains("huge result end"));
+    assert!(input.contains("🦀"));
+    assert!(input.contains("[clipped]"));
+    for step in 2..=4 {
+        assert!(input.contains(&format!("verified record {step}")));
+    }
+    assert!(matches!(
+        entries.last().map(|entry| &entry.kind),
+        Some(EntryKind::Anchor { name, state }) if name == "compact" && state == &json!("Bounded run-start summary")
+    ));
 }
 
 async fn record(tape: &Tape, message: Message) {

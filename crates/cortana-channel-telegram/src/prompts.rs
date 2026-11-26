@@ -12,9 +12,8 @@ use tokio::{
     time,
 };
 
-use crate::{Identity, PollError, TelegramConfig, api::Bot, send_text, username_char};
+use crate::{Error, Identity, PollError, TelegramConfig, api::Bot, send_text, username_char};
 
-type Error = Box<dyn std::error::Error + Send + Sync>;
 type MessageKey = (i64, i64);
 
 /// A button that sends data back to the application when pressed.
@@ -161,19 +160,49 @@ impl Client {
     }
 
     /// Send Markdown to a chat as Telegram HTML, splitting long messages at
-    /// Telegram's length limit.
-    pub async fn send(&self, chat_id: i64, text: &str) -> Result<(), Error> {
+    /// Telegram's length limit and returning each sent message ID in order.
+    pub async fn send(
+        &self,
+        chat_id: i64,
+        text: &str,
+        reply_to: Option<i64>,
+    ) -> Result<Vec<i64>, Error> {
         let mut sending = self.0.sending.subscribe();
         tokio::select! {
             biased;
             _ = sending.wait_for(|active| !active) => Err("Telegram delivery is unavailable".into()),
-            result = send_text(self.bot(), chat_id, None, text) => Ok(result?),
+            result = send_text(self.bot(), chat_id, reply_to, text) => Ok(result?),
         }
+    }
+
+    /// Set a reaction on a message, or clear the bot's reaction with `None`.
+    pub async fn react(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+        emoji: Option<&str>,
+    ) -> Result<(), Error> {
+        Ok(self.bot().set_reaction(chat_id, message_id, emoji).await?)
+    }
+
+    /// Send a typing action to a chat.
+    pub async fn typing(&self, chat_id: i64) -> Result<(), Error> {
+        Ok(self.bot().typing(chat_id).await?)
     }
 
     /// Send an HTML prompt with an inline keyboard. Pass a clone of this client
     /// to [`run`](crate::run) to receive its replies.
     pub async fn ask(&self, chat_id: i64, prompt: &Prompt) -> Result<Asking, Error> {
+        self.ask_with_reply(chat_id, prompt, None).await
+    }
+
+    /// Send an inline prompt, optionally quoting the message that triggered it.
+    pub async fn ask_with_reply(
+        &self,
+        chat_id: i64,
+        prompt: &Prompt,
+        reply_to: Option<i64>,
+    ) -> Result<Asking, Error> {
         prompt.validate()?;
         let client = self.clone();
         let html = prompt.html.clone();
@@ -188,7 +217,7 @@ impl Client {
             }
             while prompts.background.try_join_next().is_some() {}
             prompts.background.spawn(async move {
-                let result = client.open_prompt(chat_id, &html, &buttons).await;
+                let result = client.open_prompt(chat_id, &html, &buttons, reply_to).await;
                 let _ = answer.send(result);
             });
         }
@@ -202,11 +231,15 @@ impl Client {
         chat_id: i64,
         html: &str,
         buttons: &[Vec<Button>],
+        reply_to: Option<i64>,
     ) -> Result<Asking, Error> {
         if !*self.0.sending.borrow() {
             return Err("Telegram approvals are unavailable".into());
         }
-        let message_id = self.bot().send_prompt(chat_id, html, buttons).await?;
+        let message_id = self
+            .bot()
+            .send_prompt(chat_id, html, buttons, reply_to)
+            .await?;
         let key = (chat_id, message_id);
         let (sender, replies) = mpsc::unbounded_channel();
         let closed = {
