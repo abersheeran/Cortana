@@ -1,4 +1,4 @@
-//! Provider-neutral text messages that can be replayed from a tape.
+//! Provider-neutral conversation messages and model request attachments.
 
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
@@ -14,6 +14,15 @@ pub struct ToolCall {
     pub arguments: Value,
 }
 
+/// A base64-encoded image attached to a tool result for multimodal models.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Image {
+    /// MIME type, such as `image/jpeg` or `image/png`.
+    pub mime_type: String,
+    /// Base64-encoded image bytes.
+    pub data: String,
+}
+
 /// A model-facing tool outcome.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolResult {
@@ -25,6 +34,9 @@ pub struct ToolResult {
     pub content: String,
     /// Whether the tool call failed or was denied.
     pub is_error: bool,
+    /// Optional images attached for a model call, omitted from serialization when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<Image>,
 }
 
 /// A completed assistant reply, optionally requesting tools.
@@ -47,7 +59,7 @@ fn present_value<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Va
     Value::deserialize(deserializer).map(Some)
 }
 
-/// A text-only conversation message, serialized with a `role` tag.
+/// A conversation message, serialized with a `role` tag.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "role", content = "data", rename_all = "snake_case")]
 pub enum Message {

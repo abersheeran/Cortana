@@ -271,6 +271,7 @@ auth = "oauth"
 | `idle_minutes` | `10` | Nonnegative whole minutes without an active request before a connection is eligible to close. `0` keeps it open. |
 | `max_result_chars` | `20000` | Positive character budget for tool results, resource reads, and rendered prompts. |
 | `max_mounted` | `16` | Positive cap on distinct mounted tools per topic. Set a server's `mount = false` to turn off its mounts. |
+| `max_images` | `3` | Nonnegative whole number of recent MCP tool-result images to attach per model request. Set `0` to disable saving and attaching images for text-only models. |
 
 | `[mcp.servers.<name>]` field | Default | Meaning |
 | --- | --- | --- |
@@ -319,6 +320,24 @@ Playwright marks every browser tool as open-world. With `sites = true`, choose �
 
 `--background` keeps Edge from taking focus. Without `--executable-path`, Playwright first looks for the extension in Edge's profile folder, which macOS can block for apps other than Edge, and then reports that the extension is not installed. With the path, it hands the connection to the running Edge directly.
 
+### Your Mac desktop (Computer Use)
+
+Peekaboo (`openclaw/Peekaboo`) exposes screenshots, UI inspection, and desktop actions over stdio on macOS 15 or later. Install it with `brew install openclaw/tap/peekaboo`, or use Node.js 22 or later to start it with `npx -y @steipete/peekaboo mcp`. In macOS System Settings, grant Screen Recording and Accessibility to the host that runs Peekaboo. Check the host and its permissions with `peekaboo permissions status`. Some input tools also require Event Synthesizing. [Peekaboo](https://github.com/openclaw/Peekaboo) · [MCP setup](https://github.com/openclaw/Peekaboo/blob/main/docs/MCP.md) · [macOS permissions](https://github.com/openclaw/Peekaboo/blob/main/docs/permissions.md)
+
+```toml
+[mcp.servers.mac]
+command = "/opt/homebrew/bin/peekaboo"
+args = ["mcp"]
+description = "Observe and control apps and windows on my Mac"
+allow = ["image", "see", "inspect_ui", "permissions", "sleep"]
+ask = ["type", "press", "paste", "set_value", "clipboard", "action"]
+mount = true
+```
+
+Use the path from `command -v peekaboo` if your Homebrew prefix differs. For npm, set `command = "npx"` and `args = ["-y", "@steipete/peekaboo", "mcp"]`. The `allow` list approves the listed observation and wait tools. The `ask` list prompts each time for keyboard input, clipboard access, and custom actions. Clicks, scrolling, dragging, and changes to apps, windows, or menus use the default `ask` policy.
+
+`see` returns an inline screenshot. For a screenshot alone, use `image` with `format = "data"`. A vision-capable model can also see images returned by Edge's `browser_take_screenshot`. For a text-only model, set `max_images = 0` under `[mcp]` to keep the image placeholders. [Peekaboo MCP tools](https://github.com/openclaw/Peekaboo/blob/main/docs/MCP.md#observation-targets) · [Playwright MCP](https://github.com/microsoft/playwright-mcp)
+
 ### Environment expansion
 
 On enabled servers, Cortana expands `command`, each `args` item, `env` values, `cwd`, `url`, `headers` values, and `redirect_uri` from its own process environment. Table keys and fields such as `client_id` stay literal.
@@ -357,6 +376,8 @@ MCP server 'home': headers.Authorization: conflicts with auth = "oauth", which s
 ## Data directory
 
 `mcp-catalog.json` keeps the server directory and definitions. To force discovery again, stop Cortana and remove that cache. Saved approvals live in `mcp-approvals.json`, OAuth logins in `mcp-credentials.json`, and downloaded binary resources under `mcp-resources/`. The three JSON files use format version 1. An unsupported version or malformed JSON is treated as empty.
+
+`mcp-images/` holds MCP tool-result images with owner-only permissions. On save, Cortana removes files older than 24 hours and keeps at most the 100 newest regular files. The transcript stores image metadata and text placeholders.
 
 `skills/` holds installed copies. `skills.json` contains versioned installation records, review outcomes, activation state, and content digests. Manage these records through the owner commands.
 

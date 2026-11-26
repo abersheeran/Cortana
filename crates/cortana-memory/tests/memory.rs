@@ -778,6 +778,7 @@ async fn searches_only_registered_transcript_text_and_reads_numbered_entries() {
             name: "job_lookup".into(),
             content: "UTF result".into(),
             is_error: false,
+            images: Vec::new(),
         })),
         Value::Null,
     )
@@ -1337,6 +1338,7 @@ async fn record_result(tape: &Tape, id: &str, name: &str, is_error: bool) {
             name: name.into(),
             content: "fixture result".into(),
             is_error,
+            images: Vec::new(),
         })),
         Value::Null,
     )

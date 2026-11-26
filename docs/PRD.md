@@ -28,7 +28,7 @@ Cortana 是一个个人 agent。架构沿用 [bub](https://github.com/bubbuild/b
 | `cortana-store-sqlite` | 原始记录（tape）的 SQLite 存储 |
 | `cortana`（可执行程序） | 读取配置、装配应用、托管通道，并按来源投递任务结果和审批 |
 
-不在当前范围：插件动态发现、文件编辑等通用工具（编码和多步修改交给 Claude Code）、Shell 命令的「始终允许」与撤销、需要终端输入的交互式命令、命令的沙箱隔离、多模态输入、其他 channel 与 provider、按日历规则（工作日、每月某日等）重复的任务、带夏令时的时区、向主人实时转发 Claude Code 的中间进度、代答 MCP 服务器的交互输入（elicitation、sampling、roots）、MCP 服务器以 task 作答的任务委派、MCP 资源订阅、MCP 参数自动补全、旧版 SSE 与 WebSocket 传输的 MCP 服务器、Cortana 自行安装或修改 skill、从 `~/.claude/skills` 等其他位置发现 skill、需要登录的 Git 仓库和压缩包形式的 skill、skill 的自动更新、skill 声明的工具授权（如 `allowed-tools`）。
+不在当前范围：插件动态发现、文件编辑等通用工具（编码和多步修改交给 Claude Code）、Shell 命令的「始终允许」与撤销、需要终端输入的交互式命令、命令的沙箱隔离、主人发送的多模态消息输入、其他 channel 与 provider、按日历规则（工作日、每月某日等）重复的任务、带夏令时的时区、向主人实时转发 Claude Code 的中间进度、代答 MCP 服务器的交互输入（elicitation、sampling、roots）、MCP 服务器以 task 作答的任务委派、MCP 资源订阅、MCP 参数自动补全、旧版 SSE 与 WebSocket 传输的 MCP 服务器、Cortana 自行安装或修改 skill、从 `~/.claude/skills` 等其他位置发现 skill、需要登录的 Git 仓库和压缩包形式的 skill、skill 的自动更新、skill 声明的工具授权（如 `allowed-tools`）。
 
 ## 内核：model–tool–hook–tape 循环
 
@@ -54,7 +54,7 @@ Cortana 是一个个人 agent。架构沿用 [bub](https://github.com/bubbuild/b
    - 最后一个允许的 Step 照常向工具来源取工具并提供工具定义，禁止模型调用工具，并提示模型根据已有进展收尾作答。如果模型仍请求工具，记录这条 assistant 消息，跳过工具执行，Run 以错误结束。
    - Hook 可以通过 `disable_tool_calls` 要求当前 Step 直接作答。如果模型仍请求工具，内核记录 assistant 消息和对应的工具错误，发出工具开始和结束事件，并调用 `after_tool_call`。这一步跳过工具执行和 `before_tool_call`，下一步能看到完整的拒绝结果。显式硬上限的最后一步按上一条处理。
    - 工具来源返回错误时，在调用模型前中止 Run。
-2. **记录**：用户输入、assistant 消息（含工具调用）、工具结果都写入 Tape；每次 Run 结束时写入一条 run event（状态、步数、用量）。system prompt 每个 Step 渲染，不写入 Tape。
+2. **记录**：用户输入、assistant 消息（含工具调用）、工具结果都写入 Tape；每次 Run 结束时写入一条 run event（状态、步数、用量）。system prompt 每个 Step 渲染，不写入 Tape。Hook 可以给模型请求中的 `ToolResult` 添加临时图片附件，Tape 上的工具结果只保存文本和调用信息。
 3. **上下文来自 Tape**：Run 不在内存中维护私有的消息数组，每个 Step 都从 Tape 重建上下文。
 4. **工具失败不中断 Run**：工具报错、未知工具、参数无效，都作为错误结果返回给模型，由模型决定下一步。
 5. **Hook 语义**：
@@ -82,6 +82,7 @@ Cortana 是一个个人 agent。架构沿用 [bub](https://github.com/bubbuild/b
 - 对接 OpenAI Chat Completions 兼容接口（OpenAI、DeepSeek、OpenRouter、各类自托管服务等），流式返回文本增量、推理增量、工具调用和用量。
 - 配置：接口地址、API key、模型名，以及原样并入请求体的附加参数（如 temperature、max_tokens、reasoning_effort）。
 - 模型返回的推理内容随 assistant 消息保存；是否在后续请求中回传由配置决定，以兼容要求回传和拒绝回传的不同服务。
+- 工具结果的图片以多段内容的 `user` 消息发送，紧接在同一组连续的 `tool` 消息之后。如果下一条消息是 `user`，就把其中的文本和图片合入同一条消息。
 - 遇到连接失败、限流和服务端临时错误时，在开始输出之前有限次重试；其余错误直接返回。
 
 ### TypeSafe System One provider
@@ -249,6 +250,8 @@ Cortana 通过主人配置的 MCP 服务器使用外部工具和资源。对话�
 
 主人现有的 Edge 浏览器也由 Cortana 控制：通过浏览器扩展接入主人正在使用的 Edge，沿用真实的 profile 和登录状态，不另起干净的浏览器，也不需要主人改变 Edge 的启动方式或重启它。Cortana 只操作它自己标签组里的标签和主人拖进这个组的标签。
 
+Cortana 可以通过主人配置的 macOS Computer Use MCP 服务器（如 Peekaboo）观察和控制 Mac 桌面。工具沿用 MCP 的发现、挂载、审批和审计规则。
+
 **服务器只来自主人配置**：服务器全部写在主人的配置文件里（见「应用」）。不读取 `~/.claude.json`、`.mcp.json`，也不从插件发现服务器。服务器可以是本机 stdio 进程，也可以是远程 Streamable HTTP 服务器。需要认证的 HTTP 服务器可以使用配置里的请求头（例如 bearer token）或 OAuth。OAuth 由主人登录，Cortana 保存并自动刷新 token（见下文「登录」）。不支持旧版 SSE 和 WebSocket。
 
 Cortana **按需发现**工具。system prompt 里只列启用的服务器、主人写的一句话说明、可见工具数和工具名，目录过长时只列数量；有资源的服务器另作标记。服务器自己的说明不放进 system prompt，可以出现在工具搜索结果里。
@@ -308,9 +311,11 @@ Cortana 按 URI 读取服务器提供的只读**资源**，例如笔记和文档
 
 服务器提供的 **Prompts** 只由主人运行，无需额外审批。主人可以列出 prompt、说明和参数（必填项标 `*`），运行时行内填写参数，格式见应用 README 的 [MCP 命令](../crates/cortana/README.md#mcp-commands)。没填的必填参数逐个询问，可以取消；没有自动补全。服务器返回的消息压平成一条主人消息，保留来源标头，内容放进带 `user:` / `assistant:` 标签的引用块，超长时截断，然后在原会话启动正常的 run。服务器要求交互输入时直接在命令回复说明，不启动 run。`prompts = false` 会关闭该服务器的 prompt。
 
-工具调用在工具解析成功后、资源读取在进入审批后，无论被拒绝还是返回，都在当前 tape 上写入**审计事件**：`mcp_call` 记服务器、工具原名、可确定的网站、审批依据、耗时和是否出错，`mcp_read` 记服务器、URI、匹配的模板、审批依据、耗时和是否出错。要求交互输入时另记 `mcp_input_required`，每个新挂载记 `mcp_mount`。
+工具调用在工具解析成功后、资源读取在进入审批后，无论被拒绝还是返回，都在当前 tape 上写入**审计事件**：`mcp_call` 记服务器、工具原名、可确定的网站、审批依据、耗时和是否出错，`mcp_read` 记服务器、URI、匹配的模板、审批依据、耗时和是否出错。要求交互输入时另记 `mcp_input_required`，每个新挂载记 `mcp_mount`，保存工具结果图片时用 `mcp_image` 记录调用 ID、服务器、工具原名和图片文件名、类型、哈希及大小。
 
-工具调用和资源读取的结果按配置的字符上限截断，保留首尾并注明截掉的长度。工具结果里的图片、音频和二进制内容用占位符显示。服务器拒绝工具参数时，错误附上输入 schema。工具说明和结果来自外部服务，Cortana 将它们作为数据处理。
+工具调用和资源读取的文本结果按配置的字符上限截断，保留首尾并注明截掉的长度。服务器拒绝工具参数时，错误附上输入 schema。工具说明和结果来自外部服务，Cortana 将它们作为数据处理。
+
+工具结果支持 PNG、JPEG、WebP 和 GIF 图片，单张解码后最多 10 MiB。图片保存在数据目录的 `mcp-images/`，只有主人可读写。保存时清理超过 24 小时的普通文件，并最多保留 100 个最新的普通文件。模型调用从当前话题最后一个 anchor 之后的记录中，为请求里对应的工具结果附上最近的 `max_images` 张可读取图片。图片的 base64 仅用于模型请求。`max_images` 默认 3，设为 0 时停用保存和附加图片，保留文本占位符。不支持的格式、无效或过大的图片，以及音频和二进制内容，都用占位符显示。
 
 主人可以用 **`/mcp`** 在任一对话查看启用服务器的状态（可见工具数、prompt 数、是否有资源、常驻工具数、目录是否待刷新、OAuth 登录情况）、当前话题挂载的工具、「始终允许」和「已放行网站」的列表。凭据被拒时显示登录或检查请求头的提示。查看状态和撤销只访问本地数据。撤销支持单条和全部。MCP 命令直接由应用处理，其中只有成功渲染的 prompt 会作为主人输入进入模型，并计为活动。
 
@@ -354,7 +359,7 @@ Skill 是面向某类任务的一组说明和配套文件：一个目录，根�
 - 原始记录保存在数据目录的 `transcripts.db`。启动 `chat`、`telegram`、`desktop` 或 `dream` 时，数据目录里如果还有旧版的 `tapes/`，先自动导入，成功后归档为 `tapes.imported/`（同名时加时间后缀）。导入失败时应用报错退出，旧记录保留在原处。
 - 默认 persona：Cortana 以第一性原理理解需求，找出每个请求背后的目标；请求看起来偏离目标（X-Y 问题）时直接指出，并给出更直接的做法。它从全局考虑问题，而不只看眼前的局部；做事克制，不过度设计，也不为尚未出现的需要做准备。说话像人聊天，而不是写报告：消息简短平实，先说要紧的，略去主人不需要的内容，不用标题，不复述请求，结尾也不客套。不逐步播报，不发没人要的进度更新；只在事情办完、需要主人决定或出了问题时开口。事情办完时用一两句话说清改了什么、能不能用。代码、diff、日志等实现细节，主人要了才给。配置中的 persona 替换这段默认内容。
 - MCP 配置：
-  - `[mcp]` 设所有服务器的单次调用超时、空闲关闭时长（默认 10 分钟，0 表示不关闭）、结果文本的字符预算（默认 20,000），以及每个话题最多挂载的工具数 `max_mounted`（默认 16，必须大于 0，关闭挂载按服务器使用 `mount = false`）。
+  - `[mcp]` 设所有服务器的单次调用超时、空闲关闭时长（默认 10 分钟，0 表示不关闭）、结果文本的字符预算（默认 20,000）、模型请求的工具结果图片上限 `max_images`（默认 3，0 表示关闭），以及每个话题最多挂载的工具数 `max_mounted`（默认 16，必须大于 0，关闭挂载按服务器使用 `mount = false`）。
   - 每个 `[mcp.servers.<名字>]` 是一个服务器，名字在加载时校验。传输类型 `type` 为 `stdio`（默认）或 `http`（别名 `streamable-http`）；stdio 用 `command`、`args`、`env`、`cwd`；http 用 `url`、`headers` 和可选的 `auth = "oauth"`（另可设 `client_id`、`redirect_uri`）。
   - 另有主人写的一句话说明、工具过滤、审批规则（`allow`、`ask`、`approval`、`trust_read_only`）、网站授权开关 `sites`（默认关）、资源和 prompt 开关（`resources`、`prompts`，默认开）、常驻工具 `always_load`、按话题挂载的开关 `mount`（默认关）和 `enabled`。
   - 服务器进程继承 Cortana 的环境变量，再加上 `env`。`command`、`args`、`env` 的值、`cwd`、`url`、`headers` 的值和 `redirect_uri` 中的 `${VAR}`、`${VAR:-default}` 由应用在加载配置时展开（`client_id` 不展开），扩展不读环境变量；变量未设置又没有默认值时配置报错。`enabled = false` 的服务器只检查结构，不展开变量，也不启用。

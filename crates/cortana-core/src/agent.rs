@@ -429,6 +429,7 @@ impl Agent {
             name: call.name.clone(),
             content,
             is_error,
+            images: Vec::new(),
         }
     }
 }

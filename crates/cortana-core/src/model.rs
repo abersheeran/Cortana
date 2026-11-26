@@ -27,7 +27,7 @@ pub struct ToolSpec {
 pub struct LlmRequest {
     /// System prompt for this step.
     pub system: String,
-    /// Conversation context selected from the tape.
+    /// Conversation context selected from the tape and any hook-supplied tool attachments.
     pub messages: Vec<Message>,
     /// Tool definitions sent with this request.
     pub tools: Vec<ToolSpec>,

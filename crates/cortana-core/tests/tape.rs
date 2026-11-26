@@ -9,8 +9,8 @@ use std::{
 };
 
 use cortana_core::{
-    AssistantMessage, Context, EntryKind, InMemoryTapeStore, JsonlTapeStore, LastAnchor, Message,
-    Tape, TapeStore, ToolCall, ToolResult,
+    AssistantMessage, Context, EntryKind, Image, InMemoryTapeStore, JsonlTapeStore, LastAnchor,
+    Message, Tape, TapeStore, ToolCall, ToolResult,
 };
 use futures::future::join_all;
 use serde_json::{Value, json};
@@ -33,6 +33,7 @@ fn tool_result(id: &str) -> ToolResult {
         name: "work".into(),
         content: "worked".into(),
         is_error: false,
+        images: Vec::new(),
     }
 }
 
@@ -42,6 +43,28 @@ fn interrupted(id: &str) -> Message {
         is_error: true,
         ..tool_result(id)
     })
+}
+
+#[test]
+fn tool_result_images_round_trip_and_legacy_results_stay_text_only() {
+    let legacy = json!({"call_id":"one", "name":"work", "content":"worked", "is_error":false});
+    let mut result: ToolResult = serde_json::from_value(legacy.clone()).unwrap();
+    assert_eq!(result, tool_result("one"));
+    assert_eq!(serde_json::to_value(&result).unwrap(), legacy);
+
+    result.images.push(Image {
+        mime_type: "image/jpeg".into(),
+        data: "YWJj".into(),
+    });
+    let encoded = serde_json::to_value(&result).unwrap();
+    assert_eq!(
+        encoded["images"],
+        json!([{"mime_type":"image/jpeg","data":"YWJj"}])
+    );
+    assert_eq!(
+        serde_json::from_value::<ToolResult>(encoded).unwrap(),
+        result
+    );
 }
 
 #[test]

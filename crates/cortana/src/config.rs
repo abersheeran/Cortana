@@ -596,6 +596,7 @@ struct McpSettings {
     idle_minutes: Option<u64>,
     max_result_chars: Option<usize>,
     max_mounted: Option<usize>,
+    max_images: Option<usize>,
     // TOML tables are unique by key. Without toml's `preserve_order` they arrive sorted by
     // name, which is also the order servers appear in the catalog and `/mcp`.
     #[serde(default)]
@@ -697,9 +698,11 @@ impl McpSettings {
             catalog_path: data_dir.join("mcp-catalog.json"),
             approvals_path: data_dir.join("mcp-approvals.json"),
             resources_dir: data_dir.join("mcp-resources"),
+            images_dir: data_dir.join("mcp-images"),
             credentials_path: data_dir.join("mcp-credentials.json"),
             max_result_chars,
             max_mounted,
+            max_images: self.max_images.unwrap_or(defaults.max_images),
         })
     }
 }

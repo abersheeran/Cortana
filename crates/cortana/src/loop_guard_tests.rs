@@ -98,6 +98,7 @@ impl Harness {
                     name: call.name.clone(),
                     content: content.into(),
                     is_error,
+                    images: Vec::new(),
                 },
             )
             .await
@@ -234,6 +235,7 @@ async fn parallel_batches_ignore_call_ids_and_order_and_count_all_results() {
                 name: call.name.clone(),
                 content: if is_error { "failed" } else { "verified" }.into(),
                 is_error,
+                images: Vec::new(),
             };
             harness
                 .guard

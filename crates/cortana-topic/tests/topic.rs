@@ -590,6 +590,7 @@ async fn compaction_counts_tool_payloads_summarizes_and_never_opens_a_topic_anch
             name: "lookup".into(),
             content: "Pinned result".into(),
             is_error: false,
+            images: Vec::new(),
         })),
         Value::Null,
     )

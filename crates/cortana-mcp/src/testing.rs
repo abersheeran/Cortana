@@ -570,6 +570,7 @@ impl Harness {
             catalog_path: dir.path("catalog.json"),
             approvals_path: dir.path("approvals.json"),
             resources_dir: dir.path("resources"),
+            images_dir: dir.path("mcp-images"),
             max_result_chars: 1_000,
             ..McpConfig::default()
         };

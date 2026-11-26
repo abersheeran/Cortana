@@ -17,6 +17,8 @@ pub struct McpConfig {
     pub approvals_path: PathBuf,
     /// Directory for binary resource contents. Defaults to `mcp-resources`.
     pub resources_dir: PathBuf,
+    /// Private directory for recent tool-result images. Defaults to `mcp-images`.
+    pub images_dir: PathBuf,
     /// OAuth logins of HTTP servers, keyed by the authorization server's issuer and then by
     /// server name. Holds secrets, so it is written with mode 0600 and its directory with mode
     /// 0700. Defaults to `mcp-credentials.json`.
@@ -25,6 +27,9 @@ pub struct McpConfig {
     pub max_result_chars: usize,
     /// Maximum natively mounted tools per topic. Defaults to 16.
     pub max_mounted: usize,
+    /// Maximum recent MCP tool-result images per call and per model request. Defaults to 3.
+    /// Set to 0 to disable saving and attaching images.
+    pub max_images: usize,
 }
 
 impl Default for McpConfig {
@@ -34,9 +39,11 @@ impl Default for McpConfig {
             catalog_path: "mcp-catalog.json".into(),
             approvals_path: "mcp-approvals.json".into(),
             resources_dir: "mcp-resources".into(),
+            images_dir: "mcp-images".into(),
             credentials_path: "mcp-credentials.json".into(),
             max_result_chars: 20_000,
             max_mounted: 16,
+            max_images: 3,
         }
     }
 }

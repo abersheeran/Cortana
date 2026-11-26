@@ -185,6 +185,7 @@ mod tests {
                         name: "work".into(),
                         content: "Completed".into(),
                         is_error: false,
+                        images: Vec::new(),
                     })),
                     active.clone(),
                 ),

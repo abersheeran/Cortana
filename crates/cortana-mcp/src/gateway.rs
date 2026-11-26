@@ -30,7 +30,7 @@ use crate::{
     config::{HttpAuth, McpConfig, ServerConfig, Transport},
     connect::{Connector, Transports},
     credentials::Credentials,
-    glob, http,
+    glob, http, images,
     mount::{self, Mounts},
     names::{ServerName, split_id},
     policy::Owner,
@@ -68,6 +68,10 @@ pub(crate) struct Inner {
     pub(crate) max_result_chars: usize,
     /// Where binary resources are written.
     pub(crate) resources_dir: PathBuf,
+    /// Where recent tool-result images are written.
+    pub(crate) images_dir: PathBuf,
+    /// The image limit for one tool result or model request.
+    pub(crate) max_images: usize,
     /// When each server and tool or resource last told the owner about an input request,
     /// keyed by server, `tool` or `uri`, and name.
     pub(crate) notified: StdMutex<HashMap<(String, &'static str, String), Instant>>,
@@ -282,6 +286,8 @@ impl Mcp {
             owner,
             max_result_chars: config.max_result_chars,
             resources_dir: config.resources_dir,
+            images_dir: config.images_dir,
+            max_images: config.max_images,
             notified: StdMutex::default(),
             reaper: StdMutex::default(),
             pinned: OnceLock::new(),
@@ -321,11 +327,11 @@ impl Mcp {
         tools::discover(&self.0, &scope).await;
     }
 
-    /// A hook that appends the `## MCP servers` catalog to the system prompt on every model
-    /// call, and forgets the tools [`Mcp::tool_source`] gave a run when it ends.
+    /// A hook that appends the `## MCP servers` catalog and attaches recent tool-result images
+    /// on model calls, and forgets the tools [`Mcp::tool_source`] gave a run when it ends.
     ///
     /// The section comes only from config and the catalog cache, so it changes only when they
-    /// do, and the hook never connects or fails. Without servers it adds nothing.
+    /// do, and the hook never connects or fails. Without servers it omits the catalog.
     pub fn hook(&self) -> Arc<dyn Hook> {
         Arc::new(CatalogHook(self.0.clone()))
     }
@@ -583,20 +589,21 @@ impl Mcp {
     }
 }
 
-/// Appends the server catalog to the system prompt and forgets a run's mounted tools.
+/// Appends the catalog, attaches recent tool images, and forgets a run's mounted tools.
 struct CatalogHook(Arc<Inner>);
 
 #[async_trait]
 impl Hook for CatalogHook {
     async fn before_llm_call(
         &self,
-        _run: &RunContext,
+        run: &RunContext,
         request: &mut LlmRequest,
     ) -> Result<Option<String>, BoxError> {
         if let Some(section) = self.0.catalog_section() {
             request.system.push_str("\n\n");
             request.system.push_str(&section);
         }
+        images::hydrate(&self.0, run, request).await;
         Ok(None)
     }
 

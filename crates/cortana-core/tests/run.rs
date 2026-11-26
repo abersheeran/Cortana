@@ -91,6 +91,7 @@ fn result(call: &ToolCall, content: &str, is_error: bool) -> ToolResult {
         name: call.name.clone(),
         content: content.into(),
         is_error,
+        images: Vec::new(),
     }
 }
 

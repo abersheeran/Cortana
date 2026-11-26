@@ -64,6 +64,7 @@ impl Context for LastAnchor {
                             name: call.name.clone(),
                             content: "tool call interrupted: no result recorded".into(),
                             is_error: true,
+                            images: Vec::new(),
                         });
                     messages.push(Message::Tool(result));
                 }

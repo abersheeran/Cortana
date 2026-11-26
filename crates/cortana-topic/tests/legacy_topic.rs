@@ -97,6 +97,7 @@ fn tool_result(content: &str) -> Message {
         name: "lookup".into(),
         content: content.into(),
         is_error: false,
+        images: Vec::new(),
     })
 }
 

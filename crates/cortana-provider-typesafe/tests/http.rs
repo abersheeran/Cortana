@@ -238,6 +238,7 @@ async fn joins_messages_in_order_and_omits_blank_instructions() {
                 name: "lookup".into(),
                 content: "Found it.".into(),
                 is_error: false,
+                images: Vec::new(),
             }),
         ],
         tools: vec![],

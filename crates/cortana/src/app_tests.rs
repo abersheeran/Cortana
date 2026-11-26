@@ -18,6 +18,9 @@ use super::*;
 #[path = "long_run_tests.rs"]
 mod long_runs;
 
+#[path = "mcp_images_tests.rs"]
+mod mcp_images;
+
 #[path = "transcript_tests.rs"]
 mod transcripts;
 

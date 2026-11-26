@@ -18,7 +18,7 @@ pub use agent::{Agent, AgentBuilder, RunEvent, RunOptions, RunOutput};
 pub use context::{Context, LastAnchor};
 pub use error::{BoxError, Error};
 pub use hook::{Hook, RunContext, ToolDecision};
-pub use message::{AssistantMessage, Message, ToolCall, ToolResult};
+pub use message::{AssistantMessage, Image, Message, ToolCall, ToolResult};
 pub use model::{Delta, LlmRequest, LlmResponse, Model, ToolSpec, Usage};
 pub use store::{InMemoryTapeStore, JsonlTapeStore};
 pub use tape::{EntryKind, Tape, TapeEntry, TapeStore};

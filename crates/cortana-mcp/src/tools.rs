@@ -19,7 +19,7 @@ use crate::{
     config::ServerConfig,
     connect,
     gateway::{self, Inner},
-    glob, mount,
+    glob, images, mount,
     names::{hashed_id, split_id, tool_id},
     policy::{self, Approval, ApprovalRequest, Basis, Decision, Target},
     render::{self, clip, one_line},
@@ -1090,9 +1090,12 @@ async fn outcome(
     let limit = inner.max_result_chars;
     let name = &server.config.name;
     match response {
-        Ok(CallToolResponse::Complete(result)) => render::render_call_result(&result)
-            .map(|text| render::truncate(&text, limit))
-            .map_err(|text| render::truncate(&text, limit)),
+        Ok(CallToolResponse::Complete(result)) => {
+            images::process_call_result(inner, ctx, name.as_ref(), &tool.name, &result)
+                .await
+                .map(|text| render::truncate(&text, limit))
+                .map_err(|text| render::truncate(&text, limit))
+        }
         Ok(CallToolResponse::InputRequired(request)) => {
             Err(input_required(inner, ctx, server, Subject::Tool(&tool.name), &request).await)
         }

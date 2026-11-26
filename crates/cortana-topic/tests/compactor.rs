@@ -361,6 +361,7 @@ async fn resumed_run_clips_an_oversized_utf8_tool_result_and_keeps_the_goal_and_
                 name: "work".into(),
                 content,
                 is_error: false,
+                images: Vec::new(),
             }),
         )
         .await;
@@ -434,6 +435,7 @@ async fn compact_with_input_clips_oversized_tool_output_within_the_summary_budge
                 name: "work".into(),
                 content,
                 is_error: false,
+                images: Vec::new(),
             }),
         )
         .await;

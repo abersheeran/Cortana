@@ -116,45 +116,70 @@ impl OpenAiModel {
         if !request.system.is_empty() {
             messages.push(json!({"role": "system", "content": request.system}));
         }
-        messages.extend(request.messages.iter().map(|message| match message {
-            Message::System(text) => json!({"role": "system", "content": text}),
-            Message::User(text) => json!({"role": "user", "content": text}),
-            Message::Assistant(message) => {
-                let mut value = json!({"role": "assistant", "content": message.content});
-                if !message.tool_calls.is_empty() {
-                    if message.content.is_empty() {
-                        value["content"] = Value::Null;
+        let mut remaining = request.messages.iter().peekable();
+        let mut image_parts = Vec::new();
+        while let Some(message) = remaining.next() {
+            let encoded = match message {
+                Message::System(text) => json!({"role": "system", "content": text}),
+                Message::User(text) => json!({"role": "user", "content": text}),
+                Message::Assistant(message) => {
+                    let mut value = json!({"role": "assistant", "content": message.content});
+                    if !message.tool_calls.is_empty() {
+                        if message.content.is_empty() {
+                            value["content"] = Value::Null;
+                        }
+                        value["tool_calls"] = Value::Array(
+                            message
+                                .tool_calls
+                                .iter()
+                                .map(|call| {
+                                    let arguments = match &call.arguments {
+                                        Value::String(raw) => raw.clone(),
+                                        parsed => parsed.to_string(),
+                                    };
+                                    json!({"id": call.id, "type": "function", "function": {
+                                        "name": call.name, "arguments": arguments
+                                    }})
+                                })
+                                .collect(),
+                        );
                     }
-                    value["tool_calls"] = Value::Array(
-                        message
-                            .tool_calls
-                            .iter()
-                            .map(|call| {
-                                let arguments = match &call.arguments {
-                                    Value::String(raw) => raw.clone(),
-                                    parsed => parsed.to_string(),
-                                };
-                                json!({"id": call.id, "type": "function", "function": {
-                                    "name": call.name, "arguments": arguments
-                                }})
-                            })
-                            .collect(),
-                    );
+                    if self.echo_reasoning
+                        && let Some(reasoning) = message
+                            .provider_data
+                            .as_ref()
+                            .and_then(|data| data["reasoning_content"].as_str())
+                    {
+                        value["reasoning_content"] = json!(reasoning);
+                    }
+                    value
                 }
-                if self.echo_reasoning
-                    && let Some(reasoning) = message
-                        .provider_data
-                        .as_ref()
-                        .and_then(|data| data["reasoning_content"].as_str())
+                Message::Tool(result) => {
+                    for image in &result.images {
+                        image_parts.push(json!({
+                            "type": "text",
+                            "text": format!("Image from tool {} ({}):", result.name, result.call_id),
+                        }));
+                        image_parts.push(json!({
+                            "type": "image_url",
+                            "image_url": {"url": format!("data:{};base64,{}", image.mime_type, image.data)},
+                        }));
+                    }
+                    json!({"role": "tool", "tool_call_id": result.call_id, "content": result.content})
+                }
+            };
+            messages.push(encoded);
+            // The whole tool reply block must be contiguous. Chat Completions accepts
+            // image parts on a user message, so attach them after the block.
+            if !image_parts.is_empty() && !matches!(remaining.peek(), Some(Message::Tool(_))) {
+                if let Some(Message::User(text)) =
+                    remaining.next_if(|message| matches!(message, Message::User(_)))
                 {
-                    value["reasoning_content"] = json!(reasoning);
+                    image_parts.push(json!({"type": "text", "text": text}));
                 }
-                value
+                messages.push(json!({"role": "user", "content": std::mem::take(&mut image_parts)}));
             }
-            Message::Tool(result) => json!({
-                "role": "tool", "tool_call_id": result.call_id, "content": result.content
-            }),
-        }));
+        }
         let mut body = self.extra.clone();
         body.insert("model".into(), json!(self.model));
         body.insert("messages".into(), Value::Array(messages));

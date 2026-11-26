@@ -913,6 +913,7 @@ call_timeout_seconds = 120
 idle_minutes = 5
 max_result_chars = 9000
 max_mounted = 4
+max_images = 7
 
 [mcp.servers.github]
 type = "stdio"
@@ -945,8 +946,10 @@ enabled = true
     assert_eq!(mcp.catalog_path, data_dir.join("mcp-catalog.json"));
     assert_eq!(mcp.approvals_path, data_dir.join("mcp-approvals.json"));
     assert_eq!(mcp.resources_dir, data_dir.join("mcp-resources"));
+    assert_eq!(mcp.images_dir, data_dir.join("mcp-images"));
     assert_eq!(mcp.credentials_path, data_dir.join("mcp-credentials.json"));
     assert_eq!((mcp.max_result_chars, mcp.max_mounted), (9000, 4));
+    assert_eq!(mcp.max_images, 7);
     let [server] = &mcp.servers[..] else {
         panic!("expected one server: {:?}", mcp.servers);
     };
@@ -1003,6 +1006,7 @@ fn mcp_defaults_apply_to_the_table_and_each_server() {
     let defaults = McpConfig::default();
     assert_eq!(mcp.max_result_chars, defaults.max_result_chars);
     assert_eq!(mcp.max_mounted, defaults.max_mounted);
+    assert_eq!(mcp.max_images, 3);
     let expected = ServerConfig::new(
         "notes".parse().unwrap(),
         Transport::Stdio {
@@ -1024,10 +1028,18 @@ fn mcp_defaults_apply_to_the_table_and_each_server() {
 
     let empty = parse_mcp("[mcp]\n").unwrap().mcp.unwrap();
     assert!(empty.servers.is_empty());
+    assert_eq!(empty.max_images, 3);
     assert_eq!(
         empty.catalog_path,
         Path::new(CONFIG_DIR).join("mcp-catalog.json")
     );
+}
+
+#[test]
+fn mcp_accepts_zero_to_disable_images() {
+    let mcp = parse_mcp("[mcp]\nmax_images = 0\n").unwrap().mcp.unwrap();
+    assert_eq!(mcp.max_images, 0);
+    assert!(mcp_error("[mcp]\nmax_images = -1\n").contains("max_images"));
 }
 
 #[test]

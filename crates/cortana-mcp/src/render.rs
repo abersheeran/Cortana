@@ -1,6 +1,6 @@
 //! Text the model sees: tool results and the L0 catalog of servers.
 
-use rmcp::model::{CallToolResult, ContentBlock, ResourceContents};
+use rmcp::model::{CallToolResult, ContentBlock, ImageContent, ResourceContents};
 
 /// Most characters of the L0 catalog section before it drops tool names.
 const CATALOG_BUDGET: usize = 6_000;
@@ -57,13 +57,25 @@ fn marker(cut: usize) -> String {
 /// Renders content blocks as text joined by newlines. Text is kept as is; media and binary
 /// resources become placeholders, since the tape holds only text.
 pub(crate) fn content_blocks(blocks: &[ContentBlock]) -> String {
-    blocks.iter().map(block).collect::<Vec<_>>().join("\n")
+    content_blocks_with(blocks, |_, image| unshown_image(image))
 }
 
-fn block(block: &ContentBlock) -> String {
+fn content_blocks_with(
+    blocks: &[ContentBlock],
+    mut render_image: impl FnMut(usize, &ImageContent) -> String,
+) -> String {
+    blocks
+        .iter()
+        .enumerate()
+        .map(|(index, content)| block(content, |image| render_image(index, image)))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn block(block: &ContentBlock, render_image: impl FnOnce(&ImageContent) -> String) -> String {
     match block {
         ContentBlock::Text(text) => text.text.clone(),
-        ContentBlock::Image(image) => media("image", &image.mime_type, &image.data),
+        ContentBlock::Image(image) => render_image(image),
         ContentBlock::Audio(audio) => media("audio", &audio.mime_type, &audio.data),
         ContentBlock::Resource(embedded) => match &embedded.resource {
             ResourceContents::TextResourceContents { text, .. } => text.clone(),
@@ -88,6 +100,11 @@ fn media(kind: &str, mime_type: &str, data: &str) -> String {
     format!("[{kind} {mime_type}, {} KB — not shown]", kilobytes(data))
 }
 
+/// The legacy text placeholder for an image block.
+pub(crate) fn unshown_image(image: &ImageContent) -> String {
+    media("image", &image.mime_type, &image.data)
+}
+
 /// Decoded size of base64 `data` in kilobytes, rounded up.
 fn kilobytes(data: &str) -> usize {
     (data.trim_end_matches('=').len() * 3 / 4).div_ceil(1024)
@@ -98,7 +115,15 @@ fn kilobytes(data: &str) -> usize {
 /// Structured content is shown, as compact JSON, only when no block is text; the spec asks
 /// servers to repeat it as text, which then reads better.
 pub(crate) fn render_call_result(result: &CallToolResult) -> Result<String, String> {
-    let mut text = content_blocks(&result.content);
+    render_call_result_with(result, |_, image| unshown_image(image))
+}
+
+/// Renders a tool result with a custom placeholder for each image, keyed by block index.
+pub(crate) fn render_call_result_with(
+    result: &CallToolResult,
+    render_image: impl FnMut(usize, &ImageContent) -> String,
+) -> Result<String, String> {
+    let mut text = content_blocks_with(&result.content, render_image);
     let has_text = result
         .content
         .iter()

@@ -11,6 +11,7 @@ mod files;
 mod gateway;
 mod glob;
 mod http;
+mod images;
 mod mount;
 mod names;
 mod policy;

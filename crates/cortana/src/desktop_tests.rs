@@ -1818,6 +1818,7 @@ async fn desktop_history_pages_use_global_ids_and_keep_tool_results_on_their_tap
                 name: tool.into(),
                 content: "result".into(),
                 is_error,
+                images: Vec::new(),
             })),
             Value::Null,
         )

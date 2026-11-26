@@ -64,8 +64,10 @@ fn defaults_follow_the_design() {
     assert!(config.servers.is_empty());
     assert_eq!(config.catalog_path, PathBuf::from("mcp-catalog.json"));
     assert_eq!(config.approvals_path, PathBuf::from("mcp-approvals.json"));
+    assert_eq!(config.images_dir, PathBuf::from("mcp-images"));
     assert_eq!(config.max_result_chars, 20_000);
     assert_eq!(config.max_mounted, 16);
+    assert_eq!(config.max_images, 3);
 }
 
 #[test]

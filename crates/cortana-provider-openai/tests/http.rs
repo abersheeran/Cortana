@@ -5,7 +5,8 @@ use std::{
 };
 
 use cortana_core::{
-    AssistantMessage, Delta, LlmRequest, Message, Model, ToolCall, ToolResult, ToolSpec, Usage,
+    AssistantMessage, Delta, Image, LlmRequest, Message, Model, ToolCall, ToolResult, ToolSpec,
+    Usage,
 };
 use cortana_provider_openai::{OpenAiConfig, OpenAiModel};
 use serde_json::{Value, json};
@@ -267,12 +268,14 @@ async fn maps_chat_history_tools_extra_and_optional_reasoning_echo() {
                 name: "lookup".into(),
                 content: "answer".into(),
                 is_error: false,
+                images: Vec::new(),
             }),
             Message::Tool(ToolResult {
                 call_id: "two".into(),
                 name: "lookup".into(),
                 content: "bad input".into(),
                 is_error: true,
+                images: Vec::new(),
             }),
             Message::Assistant(AssistantMessage {
                 content: "plain assistant".into(),
@@ -316,6 +319,96 @@ async fn maps_chat_history_tools_extra_and_optional_reasoning_echo() {
     assert_eq!(log[2].headers["authorization"], "Bearer test-key");
     expected["messages"][3]["reasoning_content"] = json!("plan");
     assert_eq!(log[2].body, expected);
+}
+
+#[tokio::test]
+async fn places_tool_images_after_the_block_and_folds_an_adjacent_user_turn() {
+    let tool = |id: &str, images: &[(&str, &str)]| {
+        Message::Tool(ToolResult {
+            call_id: id.into(),
+            name: "screenshot".into(),
+            content: format!("Result {id}"),
+            is_error: false,
+            images: images
+                .iter()
+                .map(|(mime, data)| Image {
+                    mime_type: (*mime).into(),
+                    data: (*data).into(),
+                })
+                .collect(),
+        })
+    };
+    let tool_json = |id: &str| {
+        json!({
+            "role": "tool", "tool_call_id": id, "content": format!("Result {id}"),
+        })
+    };
+    let first = json!({"type":"text","text":"Image from tool screenshot (one):"});
+    let jpeg = json!({"type":"image_url","image_url":{"url":"data:image/jpeg;base64,YQ=="}});
+    let first_parts = json!({"role":"user","content":[first, jpeg]});
+    let assistant = Message::Assistant(AssistantMessage {
+        content: "observed".into(),
+        ..Default::default()
+    });
+    let cases = [
+        (
+            vec![tool("one", &[("image/jpeg", "YQ==")])],
+            json!([tool_json("one"), first_parts]),
+        ),
+        (
+            vec![
+                tool("one", &[("image/jpeg", "YQ==")]),
+                tool("two", &[]),
+                tool("three", &[("image/png", "Yg=="), ("image/jpeg", "Yw==")]),
+                tool("four", &[]),
+            ],
+            json!([tool_json("one"), tool_json("two"), tool_json("three"), tool_json("four"),
+                {"role":"user","content":[first, jpeg,
+                    {"type":"text","text":"Image from tool screenshot (three):"},
+                    {"type":"image_url","image_url":{"url":"data:image/png;base64,Yg=="}},
+                    {"type":"text","text":"Image from tool screenshot (three):"},
+                    {"type":"image_url","image_url":{"url":"data:image/jpeg;base64,Yw=="}}
+                ]}
+            ]),
+        ),
+        (
+            vec![
+                tool("one", &[("image/jpeg", "YQ==")]),
+                Message::User("next".into()),
+            ],
+            json!([tool_json("one"), {"role":"user","content":[first,jpeg,{"type":"text","text":"next"}]}]),
+        ),
+        (
+            vec![tool("one", &[("image/jpeg", "YQ==")]), assistant],
+            json!([tool_json("one"), first_parts, {"role":"assistant","content":"observed"}]),
+        ),
+        (
+            vec![
+                tool("one", &[("image/jpeg", "YQ==")]),
+                Message::System("guidance".into()),
+            ],
+            json!([tool_json("one"), first_parts, {"role":"system","content":"guidance"}]),
+        ),
+        (
+            vec![tool("one", &[]), Message::User("next".into())],
+            json!([tool_json("one"), {"role":"user","content":"next"}]),
+        ),
+    ];
+    let mock = Mock::start(vec![plain("200 OK", "", "data: [DONE]\n"); cases.len()]).await;
+    let model = OpenAiModel::new(mock.config()).unwrap();
+    for (index, (messages, expected)) in cases.into_iter().enumerate() {
+        let request = LlmRequest {
+            system: String::new(),
+            messages,
+            tools: Vec::new(),
+            disable_tool_calls: false,
+        };
+        model.complete(&request, &mut |_| {}).await.unwrap();
+        assert_eq!(
+            mock.requests.lock().unwrap()[index].body["messages"],
+            expected
+        );
+    }
 }
 
 #[tokio::test]

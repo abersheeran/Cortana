@@ -578,6 +578,7 @@ async fn round_trip_preserves_provider_data_unicode_and_large_tool_results() {
         name: "large".into(),
         content: "输出\n".repeat(300_000),
         is_error: false,
+        images: Vec::new(),
     });
     written.push(
         store
@@ -635,6 +636,7 @@ async fn transcript_view_extracts_conversation_and_event_fields() {
         name: "lookup".into(),
         content: "failed".into(),
         is_error: true,
+        images: Vec::new(),
     });
     for message in [
         Message::System("instructions".into()),
