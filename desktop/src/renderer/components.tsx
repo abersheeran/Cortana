@@ -11,6 +11,8 @@ const iconPaths = {
   memory: <><path d="M12 6.5c-2.7-1.8-5.7-2-8.3-.8v12c2.7-1.2 5.6-1 8.3.8 2.7-1.8 5.6-2 8.3-.8v-12c-2.6-1.2-5.6-1-8.3.8Zm0 0v12"/></>,
   records: <><rect x="5" y="4.5" width="14" height="15" rx="2"/><path d="M9 9h6m-6 3.5h6M9 16h4"/></>,
   mcp: <><path d="m9 8 3-3a3.5 3.5 0 0 1 5 5l-3 3m1 3-3 3a3.5 3.5 0 0 1-5-5l3-3m-1.5 4.5 7-7"/></>,
+  channels: <><path d="M5.6 18.4a9 9 0 0 1 0-12.8m12.8 0a9 9 0 0 1 0 12.8M8.5 15.5a5 5 0 0 1 0-7m7 0a5 5 0 0 1 0 7"/><circle cx="12" cy="12" r="1.5"/></>,
+  desktop: <><rect x="3.5" y="5" width="17" height="12" rx="2"/><path d="M9 20h6m-3-3v3"/></>,
   settings: <><path d="M4 7h16M4 17h16"/><circle cx="9" cy="7" r="2.2"/><circle cx="15" cy="17" r="2.2"/></>,
   sidebar: <><rect x="3.5" y="5" width="17" height="14" rx="2"/><path d="M9 5v14"/></>,
   send: <path d="M12 19V5m-5 5 5-5 5 5"/>,
@@ -122,8 +124,8 @@ export function Markdown({ text, onRelative, fragment }: {
     dangerouslySetInnerHTML={{ __html: safe }} />;
 }
 
-export function Confirm({ title, children, action, onCancel, onConfirm }: {
-  title: string; children: ReactNode; action: string; onCancel: () => void; onConfirm: () => void;
+export function Confirm({ title, children, action, cancelLabel = '返回', onCancel, onConfirm }: {
+  title: string; children: ReactNode; action: string; cancelLabel?: string; onCancel: () => void; onConfirm: () => void;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
   useEffect(() => { ref.current?.showModal(); }, []);
@@ -134,10 +136,21 @@ export function Confirm({ title, children, action, onCancel, onConfirm }: {
     <h2 id="confirmation-title">{title}</h2>
     <p>{children}</p>
     <div className="actions end">
-      <button className="button" autoFocus onClick={onCancel}>返回</button>
+      <button className="button" autoFocus onClick={onCancel}>{cancelLabel}</button>
       <button className="button danger" onClick={onConfirm}>{action}</button>
     </div>
   </dialog>;
+}
+
+export function useClock(active: boolean) {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    if (!active) return;
+    setNow(Date.now());
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [active]);
+  return now;
 }
 
 export function useResource<T>(load: () => Promise<T>, interval?: number, auto = true) {

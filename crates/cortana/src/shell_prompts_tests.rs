@@ -69,7 +69,7 @@ fn auto_approval_cards_explain_escalation_after_the_heading_or_task_origin() {
 
 #[tokio::test]
 async fn the_owner_is_not_asked_if_the_full_command_does_not_fit() {
-    let owner = OwnerPrompts::Terminal(crate::Terminal::default());
+    let owner = Owners::new(None, Some(crate::Terminal::default()));
     let run = run("cli", None);
     let command = "a".repeat(4000);
     let mut request = ApprovalRequest {
@@ -121,7 +121,7 @@ fn typed_replies_deny_and_keep_the_original_text() {
 
 #[tokio::test]
 async fn an_unavailable_channel_or_unrenderable_command_is_denied() {
-    let owner = OwnerPrompts::Terminal(crate::Terminal::default());
+    let owner = Owners::new(None, Some(crate::Terminal::default()));
     let mut request = ApprovalRequest {
         command: "pwd",
         cwd: Path::new("/path/to/dir"),

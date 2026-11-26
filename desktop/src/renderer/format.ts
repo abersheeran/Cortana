@@ -89,3 +89,7 @@ export function noteLink(current: string, href: string): NoteLocation | null {
     return null;
   }
 }
+
+export function secondsUntil(at: number, now: number) {
+  return Math.max(0, Math.ceil((at - now) / 1000));
+}

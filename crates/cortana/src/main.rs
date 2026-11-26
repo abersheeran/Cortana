@@ -1,6 +1,8 @@
 mod app;
+mod channels;
 mod claude_prompts;
 mod config;
+mod config_write;
 mod desktop;
 mod expand;
 mod mcp_prompts;
@@ -20,22 +22,24 @@ use std::{
     sync::Arc,
 };
 
-use async_trait::async_trait;
-use cortana_channel_telegram::Client as TelegramClient;
 use cortana_claude_code::ClaudeCode;
 use cortana_core::{BoxError, Model, RunEvent};
-use cortana_live::Outbox;
 use cortana_mcp::Mcp;
 use cortana_memory::Memory;
 use cortana_provider_openai::OpenAiModel;
 use cortana_provider_typesafe::TypeSafeModel;
 use cortana_shell::{ApprovalMode, Shell, ShellConfig};
 use cortana_skills::{Skills, SkillsConfig};
-use tokio::{signal, sync::mpsc, time};
+use tokio::{
+    signal,
+    sync::{mpsc, oneshot},
+    time,
+};
 use tracing_subscriber::EnvFilter;
 
 use app::{App, AppSettings, consolidate};
-use claude_prompts::{OwnerPrompts, telegram_chat_id};
+use channels::{Channels, Host, RouterOutbox};
+use claude_prompts::Owners;
 use config::{Command, Config, JudgeConfig, ShellApproval, ShellSetup};
 use terminal::Terminal;
 
@@ -68,6 +72,13 @@ async fn run() -> Result<(), BoxError> {
     result
 }
 
+/// The config file used without `--config`.
+fn default_config_path() -> Option<PathBuf> {
+    env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .map(|home| PathBuf::from(home).join(".cortana/config.toml"))
+}
+
 async fn run_command(
     command: Command,
     config_path: Option<PathBuf>,
@@ -75,12 +86,9 @@ async fn run_command(
 ) -> Result<(), BoxError> {
     let config_path = match config_path {
         Some(path) => path,
-        None => {
-            let home = env::var_os("HOME")
-                .filter(|home| !home.is_empty())
-                .ok_or("HOME must be set to locate the default config file. Use --config PATH to specify a file.")?;
-            PathBuf::from(home).join(".cortana/config.toml")
-        }
+        None => default_config_path().ok_or(
+            "HOME must be set to locate the default config file. Use --config PATH to specify a file.",
+        )?,
     };
     let config = Config::load(&config_path, matches!(command, Command::Telegram))?;
     let filter = match env::var("RUST_LOG") {
@@ -96,7 +104,7 @@ async fn run_command(
         let settings = config
             .mcp
             .ok_or("MCP is not configured. Add [mcp] and the server's [mcp.servers.<name>] table to the config file.")?;
-        let owner = OwnerPrompts::Terminal(Terminal::default());
+        let owner = Owners::new(None, Some(Terminal::default()));
         let mcp = Mcp::open(settings, Arc::new(owner))?;
         let result = mcp_login(&mcp, server).await;
         mcp.shutdown().await;
@@ -139,35 +147,27 @@ async fn run_command(
     }
 
     let judge = build_judge(config.judge, &model)?;
-    let (owner, frames) = match command {
-        Command::Chat => (OwnerPrompts::Terminal(Terminal::default()), None),
-        Command::Telegram => (
-            OwnerPrompts::Telegram(TelegramClient::new(
-                config
-                    .telegram
-                    .as_ref()
-                    .expect("Telegram config was loaded"),
-            )?),
-            None,
-        ),
-        Command::Desktop => {
-            let (desktop, frames) = desktop::Desktop::channel();
-            (OwnerPrompts::Desktop(desktop), Some(frames))
-        }
-        Command::Dream | Command::Help(_) | Command::McpLogin(_) => unreachable!(),
+    let (desktop, frames) = if command == Command::Desktop {
+        let (desktop, frames) = desktop::Desktop::channel();
+        (Some(desktop), Some(frames))
+    } else {
+        (None, None)
     };
+    let terminal = (command == Command::Chat).then(Terminal::default);
+    let owners = Arc::new(Owners::new(desktop.clone(), terminal.clone()));
+    let outbox = Arc::new(RouterOutbox(owners.clone()));
     let claude_code = config
         .claude_code
-        .map(|settings| ClaudeCode::open(settings, Arc::new(owner.clone())))
+        .map(|settings| ClaudeCode::open(settings, owners.clone()))
         .transpose()?;
     let shell = config
         .shell
         .map(|settings| build_shell_config(settings, &model))
         .transpose()?
-        .map(|settings| Shell::new(settings, Arc::new(owner.clone())));
+        .map(|settings| Shell::new(settings, owners.clone()));
     let mcp = config
         .mcp
-        .map(|settings| Mcp::open(settings, Arc::new(owner.clone())))
+        .map(|settings| Mcp::open(settings, owners.clone()))
         .transpose()?;
     let skills = Skills::open(
         SkillsConfig {
@@ -180,6 +180,7 @@ async fn run_command(
     let home = env::var_os("HOME")
         .filter(|home| !home.is_empty())
         .map(PathBuf::from);
+    let mut desktop_served = false;
     let result = async {
         let assemble = async {
             // `always_load` tools are registered once from the catalog during assembly.
@@ -201,7 +202,7 @@ async fn run_command(
                     mcp: mcp.clone(),
                     skills,
                     home,
-                    ask: Some(Arc::new(owner.clone())),
+                    ask: Some(owners.clone()),
                 },
             )?))
         };
@@ -209,20 +210,28 @@ async fn run_command(
             let Some(app) = input.during_startup(assemble).await? else {
                 return Ok(());
             };
-            let OwnerPrompts::Desktop(desktop) = owner else {
-                unreachable!()
-            };
+            let channels = Channels::new(
+                app.clone(),
+                owners,
+                Host::Desktop,
+                config.data_dir.clone(),
+                config_path.clone(),
+                config.telegram,
+            );
             let (input, stop) = input.into_parts();
             let output = desktop_output.expect("desktop has stdout");
             output.ready = true;
+            desktop_served = true;
             let server = desktop::Server {
-                desktop,
+                desktop: desktop.expect("desktop has a conversation"),
                 app,
                 store,
                 status: desktop_status.expect("desktop has status"),
                 claude_code,
                 mcp: mcp.clone(),
                 mcp_configured: config.mcp_configured,
+                outbox,
+                channels,
             };
             Arc::new(server)
                 .serve(
@@ -233,44 +242,49 @@ async fn run_command(
                 )
                 .await
         } else {
-            run_chat_or_telegram(assemble.await?, owner, shutdown).await
+            let app = assemble.await?;
+            let (stop, stopped) = oneshot::channel();
+            let scheduler = tokio::spawn(app.live.clone().run_until(
+                app.agent.clone(),
+                outbox,
+                async {
+                    let _ = stopped.await;
+                },
+            ));
+            let result = if let Some(terminal) = terminal {
+                tokio::select! {
+                    result = chat(&app, terminal) => result,
+                    () = shutdown => Ok(()),
+                }
+            } else {
+                let channels = Channels::new(
+                    app,
+                    owners,
+                    Host::Cli,
+                    config.data_dir.clone(),
+                    config_path,
+                    config.telegram,
+                );
+                let mut terminate = signal::unix::signal(signal::unix::SignalKind::terminate())?;
+                channels
+                    .run_cli(async {
+                        tokio::select! {
+                            () = shutdown => (),
+                            _ = terminate.recv() => (),
+                        }
+                    })
+                    .await
+            };
+            let _ = stop.send(());
+            scheduler.await?;
+            result
         }
     }
     .await;
-    // Tasks have stopped, so nothing reconnects while the servers close.
-    if let Some(mcp) = &mcp {
+    // The desktop server closes MCP within its shutdown budget.
+    if !desktop_served && let Some(mcp) = &mcp {
         mcp.shutdown().await;
     }
-    result
-}
-
-async fn run_chat_or_telegram(
-    app: Arc<App>,
-    owner: OwnerPrompts,
-    shutdown: impl Future<Output = ()>,
-) -> Result<(), BoxError> {
-    let outbox: Arc<dyn Outbox> = match &owner {
-        OwnerPrompts::Terminal(_) => Arc::new(ChatOutbox),
-        OwnerPrompts::Telegram(client) => Arc::new(TelegramOutbox(client.clone())),
-        OwnerPrompts::Desktop(_) => unreachable!(),
-    };
-    let scheduler = tokio::spawn(app.live.clone().run(app.agent.clone(), outbox));
-    let shutdown = async {
-        shutdown.await;
-        scheduler.abort();
-    };
-    let result = match owner {
-        OwnerPrompts::Terminal(terminal) => tokio::select! {
-            result = chat(&app, terminal) => result,
-            _ = shutdown => Ok(()),
-        },
-        OwnerPrompts::Telegram(client) => {
-            cortana_channel_telegram::run(client, app, shutdown).await
-        }
-        OwnerPrompts::Desktop(_) => unreachable!(),
-    };
-    scheduler.abort();
-    let _ = scheduler.await;
     result
 }
 
@@ -369,37 +383,6 @@ async fn mcp_login(mcp: &Mcp, server: &str) -> Result<(), BoxError> {
     }
 }
 
-struct ChatOutbox;
-
-#[async_trait]
-impl Outbox for ChatOutbox {
-    fn accepts(&self, tape: &str) -> bool {
-        tape == CLI_TAPE
-    }
-
-    async fn send(&self, _: &str, text: &str) -> Result<(), BoxError> {
-        terminal::print_message(text)
-    }
-}
-
-struct TelegramOutbox(TelegramClient);
-
-#[async_trait]
-impl Outbox for TelegramOutbox {
-    fn accepts(&self, tape: &str) -> bool {
-        telegram_chat_id(tape).is_some()
-    }
-
-    async fn send(&self, tape: &str, text: &str) -> Result<(), BoxError> {
-        self.0
-            .send(
-                telegram_chat_id(tape).ok_or("Invalid Telegram conversation")?,
-                text,
-            )
-            .await
-    }
-}
-
 async fn chat(app: &App, terminal: Terminal) -> Result<(), BoxError> {
     let chat = Arc::new(terminal.read_stdin()?);
     let mut stdout = io::stdout();
@@ -446,3 +429,6 @@ async fn chat(app: &App, terminal: Terminal) -> Result<(), BoxError> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod test_support;

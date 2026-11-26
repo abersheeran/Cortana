@@ -1,4 +1,6 @@
 import { StringDecoder } from 'node:string_decoder';
+import { RpcError } from '../shared/protocol.js';
+import { redactDiagnostic } from './system.js';
 
 export class Lines {
   #decoder = new StringDecoder('utf8');
@@ -27,9 +29,16 @@ type WriteLine = (line: string, onError: (error: Error | null | undefined) => vo
 
 export class Rpc {
   #nextId = 1;
-  #pending = new Map<number, { resolve: (value: unknown) => void; reject: (error: Error) => void }>();
+  #pending = new Map<number, {
+    method: string; resolve: (value: unknown) => void; reject: (error: Error) => void;
+  }>();
 
-  constructor(private readonly write: WriteLine, private readonly onEvent: (value: Record<string, unknown>) => void) {}
+  constructor(
+    private readonly write: WriteLine,
+    private readonly onEvent: (value: Record<string, unknown>) => void,
+    private readonly readResult: (method: string, value: unknown) => unknown = (_method, value) => value,
+    private readonly redact = redactDiagnostic,
+  ) {}
 
   request(method: string, params?: unknown): Promise<unknown> {
     const id = this.#nextId++;
@@ -37,7 +46,7 @@ export class Rpc {
       const failed = (error: Error | null | undefined) => {
         if (error && this.#pending.delete(id)) reject(error);
       };
-      this.#pending.set(id, { resolve, reject });
+      this.#pending.set(id, { method, resolve, reject });
       try {
         this.write(JSON.stringify({ id, method, params }) + '\n', failed);
       } catch (error) {
@@ -63,9 +72,16 @@ export class Rpc {
     const pending = this.#pending.get(value.id);
     if (!pending) return true;
     this.#pending.delete(value.id);
-    if (typeof value.error === 'string') pending.reject(new Error(value.error));
-    else if (Object.hasOwn(value, 'result')) pending.resolve(value.result);
-    else pending.reject(new Error('后端返回了无效的响应'));
+    if (typeof value.error === 'string') {
+      const code = typeof value.code === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(value.code) ? value.code : undefined;
+      pending.reject(new RpcError(this.redact(value.error), code));
+    } else if (Object.hasOwn(value, 'result')) {
+      try {
+        pending.resolve(this.readResult(pending.method, value.result));
+      } catch (error) {
+        pending.reject(error as Error);
+      }
+    } else pending.reject(new RpcError('后端返回了无效的响应'));
     return true;
   }
 

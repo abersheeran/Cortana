@@ -1,9 +1,12 @@
 pub(super) mod format;
 
-use std::fmt::Write;
+use std::{
+    fmt::Write,
+    sync::{Arc, RwLock},
+};
 
 use async_trait::async_trait;
-use cortana_channel_telegram::{Button, Client, Prompt, Reply};
+use cortana_channel_telegram::{Button, Prompt, Reply};
 use cortana_claude_code::{Approval, Approver, Permission, Question, SessionInfo};
 use cortana_core::{BoxError, RunContext};
 use cortana_live::origin;
@@ -11,16 +14,20 @@ use cortana_live::origin;
 use self::format::Format;
 use crate::{
     CLI_TAPE,
+    channels::{Channel, origin_name},
     desktop::{DESKTOP_TAPE, Desktop},
     prompt_surface::{HtmlAsking, HtmlSurface},
     terminal::Terminal,
 };
 
-#[derive(Clone)]
-pub(super) enum OwnerPrompts {
-    Telegram(Client),
-    Desktop(Desktop),
-    Terminal(Terminal),
+/// Owner approvals and notices are routed to the conversation that requested them.
+#[derive(Default)]
+pub(super) struct Owners {
+    /// Local desktop conversation, when this is a desktop host.
+    pub desktop: Option<Desktop>,
+    /// Local terminal conversation, when this is a terminal chat.
+    pub terminal: Option<Terminal>,
+    telegram: RwLock<Option<Arc<dyn Channel>>>,
 }
 
 pub(super) enum Destination<'a> {
@@ -28,11 +35,26 @@ pub(super) enum Destination<'a> {
     Terminal(&'a Terminal),
 }
 
-pub(super) fn telegram_chat_id(tape: &str) -> Option<i64> {
-    tape.strip_prefix("telegram:")?.parse().ok()
-}
+impl Owners {
+    /// Create the local routes. A supervisor can mount Telegram after taking its lease.
+    pub(super) fn new(desktop: Option<Desktop>, terminal: Option<Terminal>) -> Self {
+        Self {
+            desktop,
+            terminal,
+            ..Self::default()
+        }
+    }
 
-impl OwnerPrompts {
+    /// Change the shared Telegram route used by approvals and the outbox.
+    pub(super) fn set_telegram(&self, channel: Option<Arc<dyn Channel>>) {
+        *self.telegram.write().unwrap() = channel;
+    }
+
+    /// Read the currently available Telegram route.
+    pub(super) fn telegram(&self) -> Option<Arc<dyn Channel>> {
+        self.telegram.read().unwrap().clone()
+    }
+
     /// Where to reach the owner of the run's origin conversation.
     pub(super) fn destination(&self, run: &RunContext) -> Option<Destination<'_>> {
         self.reach(origin(run))
@@ -40,22 +62,19 @@ impl OwnerPrompts {
 
     /// Where to reach the owner of the conversation on `tape`.
     pub(super) fn reach(&self, tape: &str) -> Option<Destination<'_>> {
-        match self {
-            Self::Telegram(client) => Some(Destination::Html(HtmlSurface::Telegram(
-                client,
-                telegram_chat_id(tape)?,
-            ))),
-            Self::Desktop(desktop) if tape == DESKTOP_TAPE => {
-                Some(Destination::Html(HtmlSurface::Desktop(desktop)))
-            }
-            Self::Terminal(terminal) if tape == CLI_TAPE => Some(Destination::Terminal(terminal)),
-            _ => None,
+        match tape {
+            DESKTOP_TAPE => self
+                .desktop
+                .as_ref()
+                .map(|desktop| Destination::Html(HtmlSurface::Desktop(desktop))),
+            CLI_TAPE => self.terminal.as_ref().map(Destination::Terminal),
+            _ => self.telegram()?.html_surface(tape).map(Destination::Html),
         }
     }
 }
 
 #[async_trait]
-impl Approver for OwnerPrompts {
+impl Approver for Owners {
     async fn approve(
         &self,
         run: &RunContext,
@@ -125,8 +144,11 @@ impl Approver for OwnerPrompts {
         };
         match answer {
             Ok(answer) => answer,
-            Err(error) => {
-                tracing::warn!(%error, session = %session.id, origin = origin(run), "Could not deliver Claude Code question");
+            Err(_) => {
+                tracing::warn!(
+                    channel = origin_name(origin(run)),
+                    "Could not deliver Claude Code question"
+                );
                 None
             }
         }
@@ -134,7 +156,10 @@ impl Approver for OwnerPrompts {
 }
 
 pub(super) fn unavailable(run: &RunContext) -> String {
-    format!("No owner prompt channel is available for {}.", origin(run))
+    format!(
+        "No owner prompt channel is available for {}.",
+        origin_name(origin(run))
+    )
 }
 
 pub(super) fn button(label: impl Into<String>, data: impl Into<String>) -> Button {
@@ -239,7 +264,7 @@ pub(super) async fn html_approval<'a>(
     };
     let mut asking = surface.ask(&prompt, hint).await?;
     let approval = loop {
-        if let Some(approval) = options.reply(asking.reply().await) {
+        if let Some(approval) = options.reply(asking.reply().await?) {
             break approval;
         }
     };
@@ -305,7 +330,7 @@ async fn html_question(
     };
     let mut asking = surface.ask(&prompt, hint).await?;
     let answer = loop {
-        match asking.reply().await {
+        match asking.reply().await? {
             Reply::Text(text) => break Some(text),
             Reply::Button(data) if data == "skip" => break None,
             Reply::Button(data) if data == "submit" && question.multi_select => {
@@ -342,8 +367,9 @@ pub(super) async fn close(asking: HtmlAsking, original: &str, outcome: &str) {
         "{original}\n\n<b>{}</b>",
         Format::Html.excerpt(outcome, 450)
     );
-    if let Err(error) = asking.close(&final_html).await {
-        tracing::warn!(%error, "Could not close the owner prompt");
+    let channel = asking.channel();
+    if asking.close(&final_html).await.is_err() {
+        tracing::warn!(channel, "Could not close the owner prompt");
     }
 }
 

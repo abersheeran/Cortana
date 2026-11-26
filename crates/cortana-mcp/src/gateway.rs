@@ -350,8 +350,8 @@ impl Mcp {
     pub async fn mounted(&self, tape: &Tape) -> Vec<String> {
         match tape.entries().await {
             Ok(entries) => mount::available(&self.0, &entries),
-            Err(error) => {
-                tracing::warn!(tape = tape.name(), %error, "cannot read the mounted MCP tools");
+            Err(_) => {
+                tracing::warn!("cannot read the mounted MCP tools");
                 Vec::new()
             }
         }

@@ -5,7 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use cortana_channel_telegram::TelegramConfig;
+use cortana_channel_telegram::{DEFAULT_API_BASE, TelegramConfig};
 use cortana_claude_code::ClaudeCodeConfig;
 use cortana_core::BoxError;
 use cortana_live::LiveConfig;
@@ -92,7 +92,8 @@ pub(super) struct Config {
     pub context_tokens: usize,
     /// Maximum steps per conversation reply or task run.
     pub max_steps: usize,
-    pub telegram: Option<TelegramConfig>,
+    /// Telegram settings, including a configured but disabled section.
+    pub telegram: Option<TelegramSetup>,
     pub claude_code: Option<ClaudeCodeConfig>,
     pub shell: Option<ShellSetup>,
     pub persona: String,
@@ -149,11 +150,12 @@ impl Config {
             .map_err(|error| format!("Invalid config file {} ({error})", path.display()).into())
     }
 
-    fn parse(text: &str, config_dir: &Path, telegram: bool) -> Result<Self, BoxError> {
+    /// Parse config using the process environment, as at startup.
+    pub(super) fn parse(text: &str, config_dir: &Path, telegram: bool) -> Result<Self, BoxError> {
         Self::parse_with(text, config_dir, telegram, &|name| env::var(name).ok())
     }
 
-    /// Parses with `lookup` resolving shell environment variables and MCP settings.
+    /// Parses with `lookup` resolving Telegram, shell and MCP settings.
     fn parse_with(
         text: &str,
         config_dir: &Path,
@@ -163,7 +165,16 @@ impl Config {
         let file: ConfigFile = toml::from_str(text).map_err(|mut error| {
             // A TOML source excerpt can contain credentials.
             error.set_input(None);
-            format!("TOML error: {}", error.to_string().trim_end())
+            let rendered = error.to_string();
+            if let Some(at) = rendered.strip_prefix(error.message()).map(str::trim)
+                && (at == "in `telegram`" || at.starts_with("in `telegram."))
+                && (error.message().starts_with("invalid type")
+                    || error.message().starts_with("invalid value"))
+            {
+                // Serde can include the invalid literal, including a pasted token or user ID.
+                return format!("TOML error: invalid type or value {at}");
+            }
+            format!("TOML error: {}", rendered.trim_end())
         })?;
         let model = file.model.ok_or("model.name must be set")?;
         if model.name.trim().is_empty() {
@@ -194,19 +205,19 @@ impl Config {
             },
             None,
         )?;
-        let telegram = match file.telegram {
-            Some(settings) => {
-                let token = settings
-                    .token
-                    .filter(|token| !token.trim().is_empty())
-                    .ok_or("telegram.token must be set")?;
-                Some(TelegramConfig::new(token, settings.allowed_users))
+        let settings = file
+            .telegram
+            .map(|settings| settings.resolve(lookup))
+            .transpose()?;
+        if telegram {
+            match &settings {
+                None => return Err("telegram.token must be set for the telegram command".into()),
+                Some(settings) if !settings.enabled => {
+                    return Err("Telegram 已在配置中停用（telegram.enabled = false）。在桌面应用中启用它，或删除这一行后再运行。".into());
+                }
+                Some(_) => (),
             }
-            None if telegram => {
-                return Err("telegram.token must be set for the telegram command".into());
-            }
-            None => None,
-        };
+        }
         let data_dir = match file.data_dir {
             Some(dir) if dir.as_os_str().is_empty() => {
                 return Err("data_dir must be a directory path".into());
@@ -259,7 +270,7 @@ impl Config {
             judge,
             context_tokens,
             max_steps,
-            telegram,
+            telegram: settings,
             claude_code,
             shell,
             persona: file.system_prompt.unwrap_or_else(|| DEFAULT_PERSONA.into()),
@@ -388,9 +399,80 @@ fn resolve_judge(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TelegramSettings {
+    enabled: Option<bool>,
     token: Option<String>,
     #[serde(default)]
     allowed_users: HashSet<i64>,
+    api_base: Option<String>,
+}
+
+/// Telegram settings resolved against the current environment.
+#[derive(Clone, Eq, PartialEq)]
+pub(super) struct TelegramSetup {
+    /// Whether this section should run.
+    pub enabled: bool,
+    /// The resolved credential, used only to build the Bot API client.
+    pub token: Option<String>,
+    /// IDs authorized to interact with this bot.
+    pub allowed_users: HashSet<i64>,
+    /// Optional Bot API root override.
+    pub api_base: Option<String>,
+}
+
+impl TelegramSetup {
+    /// Create transport settings if a credential is present, including for verification.
+    pub(super) fn client_config(&self) -> Option<TelegramConfig> {
+        let mut config = TelegramConfig::new(self.token.clone()?, self.allowed_users.clone());
+        config.api_base = self
+            .api_base
+            .as_deref()
+            .unwrap_or(DEFAULT_API_BASE)
+            .to_owned();
+        Some(config)
+    }
+}
+
+impl TelegramSettings {
+    fn resolve(self, lookup: &dyn Fn(&str) -> Option<String>) -> Result<TelegramSetup, BoxError> {
+        let enabled = self.enabled.unwrap_or(true);
+        let token = self
+            .token
+            .as_deref()
+            .map(|value| {
+                crate::expand::expand(value, lookup)
+                    .map_err(|_| "telegram.token could not be expanded")
+            })
+            .transpose()?
+            .filter(|token| !token.trim().is_empty());
+        if let Some(token) = &token {
+            TelegramConfig::validate_token(token)?;
+        } else if enabled {
+            return Err("telegram.token must be set".into());
+        }
+        let api_base = self
+            .api_base
+            .as_deref()
+            .map(|value| {
+                crate::expand::expand(value, lookup)
+                    .map_err(|_| "telegram.api_base could not be expanded")
+            })
+            .transpose()?;
+        if let Some(base) = &api_base {
+            TelegramConfig::validate_api_base(base)?;
+            if token
+                .as_ref()
+                .is_some_and(|token| token.contains(':') && base.contains(token))
+            {
+                return Err("telegram.api_base must not include the bot token".into());
+            }
+        }
+        Ok(TelegramSetup {
+            enabled,
+            token,
+            allowed_users: self.allowed_users,
+            api_base,
+        })
+    }
 }
 
 #[derive(Deserialize)]

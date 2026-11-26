@@ -1,5 +1,5 @@
-import { app, BrowserWindow, clipboard, globalShortcut, ipcMain, nativeTheme, Notification, screen, shell } from 'electron';
-import type { Rectangle } from 'electron';
+import { app, BrowserWindow, clipboard, dialog, globalShortcut, ipcMain, nativeTheme, Notification, powerMonitor, screen, shell } from 'electron';
+import type { MessageBoxOptions, Rectangle } from 'electron';
 import { mkdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
@@ -7,9 +7,9 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Backend } from './main/backend.js';
 import { MemoryNotes } from './main/memory.js';
 import { PreferenceStore } from './main/preferences.js';
-import { backendEnvironment, DiagnosticLog, telegramPids } from './main/system.js';
-import { externalUrl, type DesktopUpdate, type RevealItem } from './shared/desktop.js';
-import type { Result } from './shared/protocol.js';
+import { backendEnvironment, DiagnosticLog } from './main/system.js';
+import { externalUrl, isActiveChannel, shouldConfirmQuit, type DesktopUpdate, type Preferences, type RevealItem } from './shared/desktop.js';
+import { rpcFailure, type Result } from './shared/protocol.js';
 
 const testMode = process.env.CORTANA_DESKTOP_E2E === '1';
 const userData = process.env.CORTANA_DESKTOP_USER_DATA;
@@ -21,6 +21,7 @@ const entryUrl = pathToFileURL(entry).href;
 const hotkey = 'Control+Option+Space';
 const minWidth = 760;
 const minHeight = 540;
+const loginItemAvailable = app.isPackaged && process.platform === 'darwin';
 
 let window: BrowserWindow | null = null;
 let backend: Backend;
@@ -31,6 +32,8 @@ let restarting: Promise<void> | null = null;
 let pendingNavigation: string | null = null;
 let quitting = false;
 let quitReady = false;
+let skipQuitConfirmation = false;
+let quitDialog: AbortController | null = null;
 let saveTimer: ReturnType<typeof setTimeout> | undefined;
 const notifications = new Set<Notification>();
 
@@ -49,11 +52,7 @@ if (!app.requestSingleInstanceLock()) {
   app.quit();
 } else {
   app.on('second-instance', showWindow);
-  app.on('activate', () => {
-    if (testMode || quitting || !backend) return;
-    if (!window) createWindow();
-    showWindow();
-  });
+  app.on('activate', showWindow);
   app.on('window-all-closed', () => {
     if (process.platform !== 'darwin' || testMode) app.quit();
   });
@@ -61,17 +60,30 @@ if (!app.requestSingleInstanceLock()) {
     if (quitReady || !backend) return;
     event.preventDefault();
     if (quitting) return;
-    quitting = true;
-    rememberBounds();
-    globalShortcut.unregisterAll();
-    for (const notification of notifications) notification.close();
-    void Promise.allSettled([backend.stop(), environment]).then(() => {
-      quitReady = true;
-      app.quit();
-    });
+    const channels = backend.state.channels?.channels ?? [];
+    if (!shouldConfirmQuit(channels, preferences.values.confirmQuit, testMode || skipQuitConfirmation)) {
+      beginQuit();
+      return;
+    }
+    if (quitDialog) return;
+    quitDialog = new AbortController();
+    const telegramActive = channels.some((channel) => channel.name === 'telegram' && isActiveChannel(channel));
+    const options: MessageBoxOptions = {
+      type: 'question', title: '退出 Cortana',
+      message: telegramActive ? '退出后 Telegram 将停止接收消息' : '退出后 Cortana 将停止接收消息',
+      buttons: ['退出', '取消'], defaultId: 1, cancelId: 1, checkboxLabel: '不再提示', signal: quitDialog.signal,
+    };
+    const answer = window?.isVisible() ? dialog.showMessageBox(window, options) : dialog.showMessageBox(options);
+    void answer.then(({ response, checkboxChecked }) => {
+      if (quitting || response !== 0) return;
+      if (checkboxChecked) {
+        try { preferences.update({ confirmQuit: false }); } catch { /* quit even if preferences cannot be saved */ }
+      }
+      beginQuit();
+    }).catch(() => log.add('无法显示退出确认')).finally(() => { quitDialog = null; });
   });
-  process.once('SIGTERM', () => app.quit());
-  process.once('SIGINT', () => app.quit());
+  process.once('SIGTERM', quitWithoutConfirmation);
+  process.once('SIGINT', quitWithoutConfirmation);
   void app.whenReady().then(initialize);
 }
 
@@ -81,12 +93,37 @@ function initialize() {
   preferences = new PreferenceStore(join(app.getPath('userData'), 'preferences.json'));
   nativeTheme.themeSource = preferences.values.theme;
   log = new DiagnosticLog(join(app.getPath('logs'), 'backend.log'));
-  backend = new Backend(configOverride || join(homedir(), '.cortana/config.toml'), log, publish);
+  backend = new Backend(configOverride || join(homedir(), '.cortana/config.toml'), log, publish, testMode ? 500 : undefined);
   environment = backendEnvironment(!testMode);
+  const login = loginItemAvailable && !testMode
+    ? app.getLoginItemSettings() as Electron.LoginItemSettings & { wasOpenedAsHidden?: boolean }
+    : null;
+  if (login) preferences.values.openAtLogin = login.openAtLogin;
+  powerMonitor.on('shutdown', (event?: Electron.Event) => {
+    event?.preventDefault();
+    quitWithoutConfirmation();
+  });
   configureIpc();
-  createWindow();
+  if (!login?.wasOpenedAtLogin && !login?.wasOpenedAsHidden) createWindow();
   configureShortcut();
   void startBackend();
+}
+
+function quitWithoutConfirmation() {
+  skipQuitConfirmation = true;
+  quitDialog?.abort();
+  app.quit();
+}
+
+function beginQuit() {
+  quitting = true;
+  rememberBounds();
+  globalShortcut.unregisterAll();
+  for (const notification of notifications) notification.close();
+  void Promise.allSettled([backend.stop(), environment]).then(() => {
+    quitReady = true;
+    app.quit();
+  });
 }
 
 async function startBackend() {
@@ -103,7 +140,11 @@ async function startBackend() {
 }
 
 function showWindow() {
-  if (!window || quitting || testMode) return;
+  if (!backend || quitting || testMode) return;
+  if (!window) {
+    createWindow();
+    return;
+  }
   if (window.isMinimized()) window.restore();
   window.show();
   window.focus();
@@ -217,7 +258,6 @@ function publish(update: DesktopUpdate) {
   notifications.add(notification);
   notification.on('click', () => {
     pendingNavigation = key;
-    if (!window) createWindow();
     showWindow();
     send({ type: 'navigate', key });
     notifications.delete(notification);
@@ -273,9 +313,16 @@ function configureIpc() {
   handle('snapshot', () => {
     const navigation = pendingNavigation;
     pendingNavigation = null;
-    return { backend: backend.state, preferences: preferences.values, navigation };
+    return { backend: backend.state, preferences: preferences.values, navigation, loginItemAvailable };
   });
-  handle('request', (method: unknown, params: unknown) => backend.request(method, params));
+  // Errors thrown by ipcMain.handle lose their properties in the renderer.
+  handle('request', async (method: unknown, params: unknown) => {
+    try {
+      return { ok: true, result: await backend.request(method, params) };
+    } catch (error) {
+      return rpcFailure(error);
+    }
+  });
   handle('restart', () => {
     if (!restarting && !quitting) {
       restarting = backend.stop().then(startBackend).finally(() => { restarting = null; });
@@ -283,10 +330,15 @@ function configureIpc() {
     return restarting;
   });
   handle('logs', () => log.tail());
-  handle('telegram-pids', () => testMode ? [] : telegramPids());
   handle('preferences', (patch: unknown) => {
     const oldShortcut = preferences.values.globalShortcut;
-    const updated = preferences.update(patch);
+    const values = patch && typeof patch === 'object' ? patch as Partial<Preferences> : {};
+    let openAtLogin = preferences.values.openAtLogin;
+    if (loginItemAvailable && !testMode && typeof values.openAtLogin === 'boolean') {
+      app.setLoginItemSettings({ openAtLogin: values.openAtLogin });
+      openAtLogin = app.getLoginItemSettings().openAtLogin;
+    }
+    const updated = preferences.update({ ...values, openAtLogin });
     nativeTheme.themeSource = updated.theme;
     if (updated.globalShortcut !== oldShortcut) configureShortcut();
     return updated;

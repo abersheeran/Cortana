@@ -34,7 +34,10 @@ it('runs a long request alongside other requests and stops the owned process gro
     const pid = backend.state.pid!;
     worker = Number(await readFile(join(root, 'fake-worker.pid'), 'utf8'));
     expect(present(pid) && present(worker)).toBe(true);
-    await expect(backend.request('status')).resolves.toMatchObject({ data_dir: root, protocol: 1 });
+    await expect(backend.request('status')).resolves.toMatchObject({ data_dir: root, protocol: 2 });
+    await expect(backend.request('channels')).resolves.toMatchObject({
+      revision: 'sha256:fixture-1', channels: [{ name: 'desktop' }, { name: 'telegram' }],
+    });
     await expect(backend.request('history', { limit: 2 })).resolves.toMatchObject({ more: true });
     await expect(backend.request('unknown_method')).rejects.toThrow('不支持的后端方法');
     await backend.request('send', { message_id: 'm-test', text: '需要确认' });
@@ -67,8 +70,38 @@ it('retains the startup diagnostic after the process exits', async () => {
     backend.start(fake, config, root, {
       PATH: dirname(process.execPath) + ':/usr/bin:/bin', CORTANA_FAKE_DATA: root,
     });
-    await expect.poll(() => backend.state).toMatchObject({ phase: 'fatal', pid: null, error: expect.stringContaining('测试配置无效') });
+    await expect.poll(() => backend.state).toMatchObject({
+      phase: 'fatal', pid: null, error: expect.stringContaining('测试配置无效'), retryAt: expect.any(Number),
+    });
     expect(log.tail().lines).toContain('配置文件无法解析：测试配置无效。');
+  } finally {
+    await backend.stop();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it('filters rejected token echoes before they can enter diagnostics', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'cortana-backend-test-'));
+  const config = join(root, 'config.toml');
+  const log = new DiagnosticLog(join(root, 'backend.log'));
+  const backend = new Backend(config, log, () => {});
+  const token = 'placeholder-TEST-rejected';
+  try {
+    await writeFile(config, '# isolated test config\n');
+    backend.start(fake, config, root, {
+      PATH: dirname(process.execPath) + ':/usr/bin:/bin', CORTANA_FAKE_DATA: root,
+      https_proxy: 'http://fixture-proxy.invalid:9000', CORTANA_FAKE_READY_CHANNELS: 'array',
+    });
+    await expect.poll(() => backend.state).toMatchObject({ phase: 'ready', proxyConfigured: true });
+    expect(backend.state.channels?.revision).toBeNull();
+    const channels = await backend.request('channels');
+    expect(channels).toEqual(backend.state.channels);
+    await expect(backend.request('channel_update', {
+      name: 'telegram', revision: backend.state.channels?.revision, settings: { token },
+    })).rejects.toMatchObject({ code: 'token_rejected', message: 'Telegram 拒绝凭据 [已隐藏]' });
+    expect(log.tail().lines).toContain('拒绝的占位凭据：[已隐藏]');
+    expect(await readFile(log.path, 'utf8')).not.toContain(token);
+    expect(JSON.stringify(backend.state)).not.toContain('fixture-proxy.invalid');
   } finally {
     await backend.stop();
     await rm(root, { recursive: true, force: true });

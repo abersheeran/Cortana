@@ -1,12 +1,18 @@
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, RwLock},
+    time::Duration,
 };
 
 use serde::Serialize;
-use tokio::{runtime::Handle, sync::mpsc};
+use tokio::{
+    runtime::Handle,
+    sync::{mpsc, oneshot, watch},
+    task::JoinSet,
+    time,
+};
 
-use crate::{TelegramConfig, api::Bot, send_text};
+use crate::{Identity, PollError, TelegramConfig, api::Bot, send_text, username_char};
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 type MessageKey = (i64, i64);
@@ -76,8 +82,16 @@ pub struct Client(Arc<Inner>);
 
 struct Inner {
     bot: Bot,
-    allowed_users: HashSet<i64>,
-    pending: Mutex<HashMap<MessageKey, mpsc::UnboundedSender<Reply>>>,
+    allowed_users: RwLock<HashSet<i64>>,
+    sending: watch::Sender<bool>,
+    prompts: Mutex<Prompts>,
+}
+
+#[derive(Default)]
+struct Prompts {
+    closed: bool,
+    pending: HashMap<MessageKey, mpsc::UnboundedSender<Reply>>,
+    background: JoinSet<()>,
 }
 
 impl Client {
@@ -85,15 +99,76 @@ impl Client {
     pub fn new(config: &TelegramConfig) -> Result<Self, Error> {
         Ok(Self(Arc::new(Inner {
             bot: Bot::new(config)?,
-            allowed_users: config.allowed_users.clone(),
-            pending: Mutex::default(),
+            allowed_users: RwLock::new(config.allowed_users.clone()),
+            sending: watch::Sender::new(true),
+            prompts: Mutex::default(),
         })))
+    }
+
+    /// Confirm the token and read the bot's identity without starting polling.
+    pub async fn get_me(&self) -> Result<Identity, PollError> {
+        let user = self
+            .bot()
+            .get_me()
+            .await
+            .map_err(|error| PollError::from_api(&error, true))?;
+        let username = user
+            .username
+            .filter(|name| {
+                !name.is_empty()
+                    && name.chars().all(username_char)
+                    && !self.bot().exposes_token(name)
+            })
+            .ok_or(PollError::InvalidIdentity)?;
+        Ok(Identity {
+            id: user.id,
+            username,
+        })
+    }
+
+    /// Replace the allowlist used by already-running pollers and their clones.
+    pub fn set_allowed_users(&self, users: HashSet<i64>) {
+        *self.0.allowed_users.write().unwrap() = users;
+    }
+
+    /// Reject new outbound sends and approvals. In-flight chat handler replies
+    /// can still complete during the polling loop's shutdown grace period.
+    pub fn stop_sending(&self) {
+        self.0.sending.send_replace(false);
+    }
+
+    /// Close outstanding prompts and give keyboard removal a bounded grace period.
+    pub async fn close_prompts(&self) {
+        self.stop_sending();
+        let (keys, mut background) = {
+            let mut prompts = self.0.prompts.lock().unwrap();
+            prompts.closed = true;
+            let keys: Vec<_> = prompts.pending.drain().map(|(key, _)| key).collect();
+            (keys, std::mem::take(&mut prompts.background))
+        };
+        for (chat_id, message_id) in keys {
+            let bot = self.bot().clone();
+            background.spawn(async move { bot.remove_keyboard(chat_id, message_id).await });
+        }
+        if time::timeout(Duration::from_millis(750), async {
+            while background.join_next().await.is_some() {}
+        })
+        .await
+        .is_err()
+        {
+            background.shutdown().await;
+        }
     }
 
     /// Send Markdown to a chat as Telegram HTML, splitting long messages at
     /// Telegram's length limit.
     pub async fn send(&self, chat_id: i64, text: &str) -> Result<(), Error> {
-        Ok(send_text(self.bot(), chat_id, None, text).await?)
+        let mut sending = self.0.sending.subscribe();
+        tokio::select! {
+            biased;
+            _ = sending.wait_for(|active| !active) => Err("Telegram delivery is unavailable".into()),
+            result = send_text(self.bot(), chat_id, None, text) => Ok(result?),
+        }
     }
 
     /// Send an HTML prompt with an inline keyboard. Pass a clone of this client
@@ -103,43 +178,72 @@ impl Client {
         let client = self.clone();
         let html = prompt.html.clone();
         let buttons = prompt.buttons.clone();
+        let (answer, asking) = oneshot::channel();
         // If the caller cancels during the send, the task still gets the message ID
         // and drops its Asking, which removes the keyboard.
-        Ok(tokio::spawn(async move {
-            let message_id = client.bot().send_prompt(chat_id, &html, &buttons).await?;
-            let key = (chat_id, message_id);
-            let (sender, replies) = mpsc::unbounded_channel();
-            client.0.pending.lock().unwrap().insert(key, sender);
-            Ok::<_, crate::api::ApiError>(Asking {
-                client,
-                key,
-                replies,
-                runtime: Handle::current(),
-                closed: false,
-            })
+        {
+            let mut prompts = self.0.prompts.lock().unwrap();
+            if !*self.0.sending.borrow() || prompts.closed {
+                return Err("Telegram approvals are unavailable".into());
+            }
+            while prompts.background.try_join_next().is_some() {}
+            prompts.background.spawn(async move {
+                let result = client.open_prompt(chat_id, &html, &buttons).await;
+                let _ = answer.send(result);
+            });
+        }
+        asking
+            .await
+            .map_err(|_| "Telegram approval was interrupted")?
+    }
+
+    async fn open_prompt(
+        &self,
+        chat_id: i64,
+        html: &str,
+        buttons: &[Vec<Button>],
+    ) -> Result<Asking, Error> {
+        if !*self.0.sending.borrow() {
+            return Err("Telegram approvals are unavailable".into());
+        }
+        let message_id = self.bot().send_prompt(chat_id, html, buttons).await?;
+        let key = (chat_id, message_id);
+        let (sender, replies) = mpsc::unbounded_channel();
+        let closed = {
+            let mut prompts = self.0.prompts.lock().unwrap();
+            if !prompts.closed {
+                prompts.pending.insert(key, sender);
+            }
+            prompts.closed
+        };
+        if closed {
+            self.bot().remove_keyboard(chat_id, message_id).await;
+            return Err("Telegram approvals are unavailable".into());
+        }
+        Ok(Asking {
+            client: self.clone(),
+            key,
+            replies,
+            runtime: Handle::current(),
         })
-        .await??)
     }
 
     pub(super) fn bot(&self) -> &Bot {
         &self.0.bot
     }
 
-    pub(super) fn allowed_users(&self) -> &HashSet<i64> {
-        &self.0.allowed_users
+    pub(super) fn allows(&self, user: i64) -> bool {
+        self.0.allowed_users.read().unwrap().contains(&user)
     }
 
     pub(super) fn deliver(&self, key: MessageKey, reply: Reply) -> bool {
         self.0
-            .pending
+            .prompts
             .lock()
             .unwrap()
+            .pending
             .get(&key)
             .is_some_and(|sender| sender.send(reply).is_ok())
-    }
-
-    fn unregister(&self, key: MessageKey) {
-        self.0.pending.lock().unwrap().remove(&key);
     }
 }
 
@@ -150,16 +254,12 @@ pub struct Asking {
     key: MessageKey,
     replies: mpsc::UnboundedReceiver<Reply>,
     runtime: Handle,
-    closed: bool,
 }
 
 impl Asking {
-    /// Wait for the next authorized press or text reply.
-    pub async fn reply(&mut self) -> Reply {
-        self.replies
-            .recv()
-            .await
-            .expect("an open prompt keeps its sender")
+    /// Wait for the next authorized press or text reply, or return `None` at shutdown.
+    pub async fn reply(&mut self) -> Option<Reply> {
+        self.replies.recv().await
     }
 
     /// Update the message's HTML and keyboard while continuing to receive replies.
@@ -174,27 +274,36 @@ impl Asking {
     }
 
     /// Set the final HTML, remove the keyboard, and stop accepting replies.
-    pub async fn close(mut self, html: &str) -> Result<(), Error> {
-        self.client.unregister(self.key);
+    pub async fn close(self, html: &str) -> Result<(), Error> {
         let (chat_id, message_id) = self.key;
         self.client
             .bot()
             .edit_prompt(chat_id, message_id, html, &[])
             .await?;
-        self.closed = true;
+        self.client
+            .0
+            .prompts
+            .lock()
+            .unwrap()
+            .pending
+            .remove(&self.key);
         Ok(())
     }
 }
 
 impl Drop for Asking {
     fn drop(&mut self) {
-        if !self.closed {
-            self.client.unregister(self.key);
+        let mut prompts = self.client.0.prompts.lock().unwrap();
+        if prompts.pending.remove(&self.key).is_some() {
             let bot = self.client.bot().clone();
             let (chat_id, message_id) = self.key;
-            self.runtime.spawn(async move {
-                bot.remove_keyboard(chat_id, message_id).await;
-            });
+            while prompts.background.try_join_next().is_some() {}
+            prompts.background.spawn_on(
+                async move {
+                    bot.remove_keyboard(chat_id, message_id).await;
+                },
+                &self.runtime,
+            );
         }
     }
 }

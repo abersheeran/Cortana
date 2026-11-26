@@ -1,0 +1,113 @@
+// @vitest-environment jsdom
+
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { expect, it, vi } from 'vitest';
+import { redactDiagnostic } from '../src/main/system';
+import { addListEntry, channelDraft, channelNeedsAttention, channelReducer, settingsPatch } from '../src/renderer/channels';
+import { ChannelForm } from '../src/renderer/screens/channels';
+import { shouldConfirmQuit } from '../src/shared/desktop';
+import { readChannels, readEvent, readStatus, type Channel } from '../src/shared/protocol';
+
+const fields = [
+  { key: 'token', kind: 'secret', label: 'Bot token', required: true },
+  { key: 'allowed_users', kind: 'integer_list', label: '允许的用户 ID' },
+  { key: 'api_base', kind: 'url', label: 'API 地址' },
+  { key: 'prefix', kind: 'text', label: '前缀' },
+  { key: 'aliases', kind: 'string_list', label: '别名' },
+  { key: 'verbose', kind: 'bool', label: '详细提示' },
+  { key: 'future', kind: 'future_field', label: '未来设置' },
+];
+const raw = {
+  name: 'telegram', label: 'Telegram', configured: true, enabled: true, state: 'running',
+  fields, settings: { token: '123456:TEST-placeholder', token_set: true, allowed_users: [100000001],
+    api_base: 'http://127.0.0.1:9000', prefix: 'test', aliases: ['sample'], verbose: true, future: 'ignored' },
+  identity: '@fixture_bot',
+};
+const snapshot = readChannels({ revision: 'sha256:test', config_error: null, channels: [raw] }, redactDiagnostic);
+const channel = snapshot.channels[0];
+
+it.each([1, 3, '2', null, undefined])('rejects incompatible status protocol %s', (protocol) => {
+  expect(() => readStatus({ protocol })).toThrow('需要版本 2');
+  expect(() => readEvent({ event: 'ready', protocol, channels: [] }, redactDiagnostic)).toThrow('需要版本 2');
+});
+
+it('accepts both ready channel shapes, tolerates unknown states and omits raw secrets and unsupported values', () => {
+  const obj = readEvent({ event: 'ready', protocol: 2, channels: { ...snapshot, channels: [raw] } }, redactDiagnostic);
+  const array = readEvent({ event: 'ready', protocol: 2, channels: [raw] }, redactDiagnostic);
+  expect(obj).toMatchObject({ event: 'ready', protocol: 2, channels: snapshot });
+  expect(array).toMatchObject({ event: 'ready', channels: { ...snapshot, revision: null } });
+  expect(channel.settings).not.toHaveProperty('token');
+  expect(channel.settings).not.toHaveProperty('future');
+  expect(channel.identity?.username).toBe('@fixture_bot');
+  expect(readEvent({ event: 'channel', ...raw, state: 'new_state' }, redactDiagnostic)).toMatchObject({ state: 'new_state' });
+  expect(readChannels({ channels: [], config_error: '配置错误\ntoken = "123456:TEST-placeholder"' }, redactDiagnostic).config_error)
+    .toBe('配置错误 token = [已隐藏]');
+});
+
+it('supports an unset, retained and replaced token without sending unchanged settings', () => {
+  const unconfigured = { ...channel, configured: false, settings: {} };
+  expect(() => settingsPatch(unconfigured, channelDraft(unconfigured))).toThrow('请输入 Bot token');
+  expect(channelDraft(channel).token.value).toBe('');
+  expect(settingsPatch(channel, channelDraft(channel))).toEqual({});
+  const draft = { ...channelDraft(channel), token: { value: ' 123456:TEST-replacement ' } };
+  expect(settingsPatch(channel, draft)).toEqual({ token: '123456:TEST-replacement' });
+  expect(settingsPatch(channel, { ...draft, token: { value: '' }, allowed_users: { value: [] }, api_base: { value: '' } }))
+    .toEqual({ allowed_users: [], api_base: null });
+  expect(settingsPatch(channel, { ...channelDraft(channel), prefix: { value: 'other' }, verbose: { value: false } }))
+    .toEqual({ prefix: 'other', verbose: false });
+});
+
+it('validates user IDs and merges a pending list input on save', () => {
+  const draft = channelDraft(channel);
+  expect(() => addListEntry(fields[1], { ...draft.allowed_users, entry: '3.14' })).toThrow('请输入整数');
+  expect(() => addListEntry(fields[1], { ...draft.allowed_users, entry: '9007199254740993' })).toThrow('请输入整数');
+  expect(settingsPatch(channel, {
+    ...draft, allowed_users: { ...draft.allowed_users, entry: '100000002' }, aliases: { value: [], entry: 'sample-b' },
+  })).toEqual({ allowed_users: [100000001, 100000002], aliases: ['sample-b'] });
+});
+
+it('renders fields from the schema and leaves every secret input blank', () => {
+  const html = renderToStaticMarkup(createElement(ChannelForm, {
+    channel, operation: null, canSaveWithoutVerification: false, onCancel: vi.fn(), onEdit: vi.fn(), onSave: vi.fn(),
+  }));
+  const document = new DOMParser().parseFromString(html, 'text/html');
+  const secret = document.querySelector<HTMLInputElement>('input[type="password"]')!;
+  expect(secret.value).toBe('');
+  expect(secret.placeholder).toBe('已设置 · 留空则不修改');
+  expect(document.querySelector<HTMLButtonElement>('input[type="password"] + button')?.disabled).toBe(true);
+  expect(document.querySelector('input[inputmode="numeric"]')).toBeTruthy();
+  expect(document.querySelector('.channel-tags')?.textContent).toContain('100000001');
+  expect(document.querySelector('details summary')?.textContent).toBe('高级');
+  expect(document.querySelector('details input[type="url"]')).toBeTruthy();
+  expect(document.querySelector<HTMLInputElement>('input[role="switch"]')?.checked).toBe(true);
+  expect(document.body.textContent).toContain('暂不支持的字段类型');
+  expect(html).not.toContain(raw.settings.token);
+  expect(html).not.toContain(raw.settings.future);
+});
+
+it('replaces snapshots on reconnect and upserts events without losing revisions or other channels', () => {
+  const desktop = { ...channel, name: 'desktop', label: '桌面' };
+  const state = channelReducer(null, { type: 'snapshot', snapshot: { ...snapshot, channels: [desktop, channel] } });
+  const updated = { ...channel, state: 'external' };
+  expect(channelReducer(state, { type: 'event', channel: updated })).toEqual({ ...snapshot, channels: [desktop, updated] });
+  expect(channelReducer(null, { type: 'event', channel: updated })).toEqual({
+    revision: null, config_error: null, channels: [updated],
+  });
+  expect(channelReducer(state, { type: 'snapshot', snapshot: null })).toBeNull();
+});
+
+type StateCase = [Channel['state'], boolean, boolean, boolean];
+it.each<StateCase>([
+  ['running', true, false, true], ['starting', true, false, true], ['retrying', true, false, true],
+  ['external', true, true, false], ['external', false, false, false], ['conflict', true, true, false],
+  ['failed', true, true, false], ['disabled', false, false, false], ['stopping', true, false, false],
+  ['unknown', true, false, false],
+])('applies the badge and quit rules for %s with enabled=%s', (state, enabled, attention, confirm) => {
+  const entry = { ...channel, state, enabled };
+  expect(channelNeedsAttention(entry)).toBe(attention);
+  expect(shouldConfirmQuit([entry], true, false)).toBe(confirm);
+  expect(shouldConfirmQuit([entry], false, false)).toBe(false);
+  expect(shouldConfirmQuit([entry], true, true)).toBe(false);
+  expect(shouldConfirmQuit([], true, false)).toBe(false);
+});

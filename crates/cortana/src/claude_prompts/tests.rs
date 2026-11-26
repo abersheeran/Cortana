@@ -1,6 +1,5 @@
 use std::sync::Arc;
 
-use cortana_channel_telegram::TelegramConfig;
 use cortana_claude_code::Choice;
 use cortana_core::{InMemoryTapeStore, Tape};
 use serde_json::{Map, Value, json};
@@ -205,10 +204,10 @@ fn run(tape: &str, task_origin: Option<&str>) -> RunContext {
 
 #[tokio::test]
 async fn routes_direct_and_task_prompts_only_to_the_matching_channel() {
-    let bot = OwnerPrompts::Telegram(
-        Client::new(&TelegramConfig::new("1:offline", Default::default())).unwrap(),
-    );
-    let terminal = OwnerPrompts::Terminal(Terminal::default());
+    let bot = Owners::default();
+    let (channel, _api) = crate::channels::fake_telegram().await;
+    bot.set_telegram(Some(channel));
+    let terminal = Owners::new(None, Some(Terminal::default()));
     assert!(matches!(
         bot.destination(&run("telegram:-789", None)),
         Some(Destination::Html(HtmlSurface::Telegram(_, -789)))
@@ -237,7 +236,8 @@ async fn routes_direct_and_task_prompts_only_to_the_matching_channel() {
                 .approve(&run, &session(), &permission("Bash", json!({})))
                 .await,
             Approval::Deny(Some(format!(
-                "No owner prompt channel is available for {tape}."
+                "No owner prompt channel is available for {}.",
+                crate::channels::origin_name(tape)
             )))
         );
         assert_eq!(owner.answer(&run, &session(), &question(false)).await, None);

@@ -1,19 +1,25 @@
-import type { Method, ProtocolEvent, RequestArgs, Result, Status } from './protocol.js';
+import type { Channel, Channels, Method, ProtocolEvent, RequestArgs, Result, RpcReply, Status } from './protocol.js';
 
 export interface Preferences {
   theme: 'system' | 'light' | 'dark';
   notifications: boolean;
   globalShortcut: boolean;
   sidebarCollapsed: boolean;
+  openAtLogin: boolean;
+  confirmQuit: boolean;
 }
 
 export interface BackendState {
-  phase: 'starting' | 'ready' | 'fatal' | 'exited';
+  phase: 'starting' | 'ready' | 'fatal' | 'exited' | 'stopping';
   generation: number;
   pid: number | null;
   configPath: string;
   status: Status | null;
   error: string | null;
+  channels: Channels | null;
+  proxyConfigured: boolean;
+  retryAt: number | null;
+  stoppingChannels: boolean;
 }
 
 export interface LogTail {
@@ -32,12 +38,13 @@ export type DesktopUpdate =
   | { type: 'navigate'; key: string };
 
 export interface DesktopApi {
-  snapshot(): Promise<{ backend: BackendState; preferences: Preferences; navigation: string | null }>;
+  snapshot(): Promise<{
+    backend: BackendState; preferences: Preferences; navigation: string | null; loginItemAvailable: boolean;
+  }>;
   subscribe(listener: (update: DesktopUpdate) => void): () => void;
   request<M extends Method>(method: M, ...args: RequestArgs<M>): Promise<Result<M>>;
   restart(): Promise<void>;
   logs(): Promise<LogTail>;
-  telegramPids(): Promise<number[]>;
   preferences(patch: Partial<Preferences>): Promise<Preferences>;
   memoryList(query: string): Promise<{ path: string; bytes: number }[]>;
   memoryRead(path: string): Promise<string>;
@@ -45,6 +52,18 @@ export interface DesktopApi {
   openConfig(): Promise<void>;
   openExternal(url: string): Promise<void>;
   copy(text: string): Promise<void>;
+}
+
+export interface DesktopBridge extends Omit<DesktopApi, 'request'> {
+  request<M extends Method>(method: M, ...args: RequestArgs<M>): Promise<RpcReply<Result<M>>>;
+}
+
+export function isActiveChannel(channel: Channel): boolean {
+  return channel.state === 'running' || channel.state === 'retrying' || channel.state === 'starting';
+}
+
+export function shouldConfirmQuit(channels: readonly Channel[], confirmQuit: boolean, skipConfirmation: boolean): boolean {
+  return confirmQuit && !skipConfirmation && channels.some(isActiveChannel);
 }
 
 export function externalUrl(input: string): string | null {

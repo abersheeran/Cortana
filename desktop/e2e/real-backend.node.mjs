@@ -49,14 +49,15 @@ test('real backend speaks NDJSON through Backend and shuts down cleanly', {
   const state = await waitFor('backend startup', () => backend.state.phase !== 'starting' && backend.state);
   assert.equal(state.phase, 'ready', state.error ?? undefined);
   assert.ok(pid && running(pid));
-  const { event: _, ...ready } = await event('ready');
-  assert.equal(ready.protocol, 1);
+  const { event: _, channels, ...ready } = await event('ready');
+  assert.equal(ready.protocol, 2);
   assert.equal(ready.model, modelName);
   assert.equal(ready.config_path, fixture.config);
   assert.equal(ready.data_dir, fixture.data);
   assert.equal(ready.tape, 'desktop');
   assert.equal(ready.timezone, '+08:00');
-  assert.deepEqual(ready.features, { shell: 'ask', claude_code: false, mcp: false, telegram: false, sleep_idle_minutes: 0 });
+  assert.deepEqual(ready.features, { shell: 'ask', claude_code: false, mcp: false, sleep_idle_minutes: 0 });
+  assert.ok(channels.channels.some(({ name }) => name === 'desktop'));
   assert.deepEqual(await backend.request('status'), ready);
 
   await send('plain', turns.plain);
@@ -118,11 +119,11 @@ test('real backend speaks NDJSON through Backend and shuts down cleanly', {
 
   const { tasks } = await backend.request('tasks');
   assert.equal(tasks.length, 1);
-  assert.deepEqual(tasks[0], {
+  assert.partialDeepStrictEqual(tasks[0], {
     id: taskId, origin: 'cli', prompt: taskPrompt, start: 'at', every_minutes: 1440,
     created: tasks[0].created, next: tasks[0].next, running: false, cancellable: false,
   });
-  await assert.rejects(backend.request('task_cancel', { id: taskId }), /terminal|origin|conversation|cli/i);
+  await assert.rejects(backend.request('task_cancel', { id: taskId }), /terminal|origin|conversation|cli|来源|终端/i);
   const { summary } = await backend.request('sleep');
   assert.match(summary, /Fixture memory consolidation finished\./);
   assert.ok(fixture.mock.requests.includes('topic') && fixture.mock.requests.includes('compact'));

@@ -1,6 +1,5 @@
 use std::sync::Arc;
 
-use cortana_channel_telegram::{Client, TelegramConfig};
 use cortana_core::{InMemoryTapeStore, Tape};
 use cortana_mcp::{ResourceTarget, Target};
 use serde_json::{Map, Value, json};
@@ -311,10 +310,10 @@ fn run(tape: &str) -> RunContext {
 
 #[tokio::test]
 async fn approvals_and_notices_without_an_owner_channel_are_refused() {
-    let bot = OwnerPrompts::Telegram(
-        Client::new(&TelegramConfig::new("1:offline", Default::default())).unwrap(),
-    );
-    let terminal = OwnerPrompts::Terminal(Terminal::default());
+    let bot = Owners::default();
+    let (channel, _api) = crate::channels::fake_telegram().await;
+    bot.set_telegram(Some(channel));
+    let terminal = Owners::new(None, Some(Terminal::default()));
     let arguments = json!({});
     for (owner, tape) in [
         (&bot, "cli"),
@@ -323,7 +322,10 @@ async fn approvals_and_notices_without_an_owner_channel_are_refused() {
         (&terminal, "cortana:task:1"),
     ] {
         let run = run(tape);
-        let reason = format!("No owner prompt channel is available for {tape}.");
+        let reason = format!(
+            "No owner prompt channel is available for {}.",
+            crate::channels::origin_name(tape)
+        );
         assert_eq!(
             owner
                 .approve(&run, &request(None, target("create_issue", "", &arguments)))

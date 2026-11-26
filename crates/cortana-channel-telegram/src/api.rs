@@ -80,10 +80,19 @@ struct SentMessage {
     message_id: i64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Rejection {
+    UpdatesConflict,
+    Webhook,
+    Formatting,
+    Other,
+}
+
 #[derive(Debug)]
 pub(super) struct ApiError {
-    code: Option<u16>,
+    pub(super) code: Option<u16>,
     message: String,
+    rejection: Rejection,
     pub retry_after: Option<u64>,
 }
 
@@ -94,7 +103,15 @@ impl ApiError {
 
     /// Whether Telegram rejected the message's formatting.
     pub(super) fn unparsable(&self) -> bool {
-        self.code == Some(400) && self.message.to_ascii_lowercase().contains("parse entities")
+        self.rejection == Rejection::Formatting
+    }
+
+    pub(super) fn updates_conflict(&self) -> bool {
+        self.rejection == Rejection::UpdatesConflict
+    }
+
+    pub(super) fn webhook(&self) -> bool {
+        self.rejection == Rejection::Webhook
     }
 }
 
@@ -110,24 +127,8 @@ impl Bot {
     pub(super) fn new(
         config: &TelegramConfig,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        if config.token.is_empty()
-            || !config
-                .token
-                .bytes()
-                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b':' | b'_' | b'-'))
-        {
-            return Err("invalid Telegram bot token".into());
-        }
-        let mut base = Url::parse(&config.api_base).map_err(|_| "invalid Telegram API base URL")?;
-        if !matches!(base.scheme(), "http" | "https")
-            || !base.has_host()
-            || !base.username().is_empty()
-            || base.password().is_some()
-            || base.query().is_some()
-            || base.fragment().is_some()
-        {
-            return Err("Telegram API base must be an HTTP(S) URL without credentials, a query, or a fragment".into());
-        }
+        validate_token(&config.token)?;
+        let mut base = api_base(&config.api_base)?;
         base.set_path(&format!(
             "{}/bot{}/",
             base.path().trim_end_matches('/'),
@@ -147,6 +148,14 @@ impl Bot {
             token: Arc::from(config.token.as_str()),
             poll_timeout: config.poll_timeout,
         })
+    }
+
+    pub(super) fn exposes_token(&self, value: &str) -> bool {
+        value == self.token.as_ref()
+            || self
+                .token
+                .split_once(':')
+                .is_some_and(|(_, secret)| value == secret)
     }
 
     pub(super) async fn get_me(&self) -> Result<User, ApiError> {
@@ -241,7 +250,7 @@ impl Bot {
             "chat_id":chat_id, "message_id":message_id, "reply_markup":{"inline_keyboard":[]}
         }), REQUEST_TIMEOUT).await;
         if let Err(error) = result {
-            tracing::debug!(%error, chat_id, message_id, "Could not remove Telegram prompt buttons");
+            tracing::debug!(channel = "telegram", %error, "Could not remove Telegram prompt buttons");
         }
     }
 
@@ -254,7 +263,7 @@ impl Bot {
             .call::<bool>("answerCallbackQuery", body, REQUEST_TIMEOUT)
             .await
         {
-            tracing::warn!(%error, "Could not answer Telegram callback");
+            tracing::warn!(channel = "telegram", %error, "Could not answer Telegram callback");
         }
     }
 
@@ -268,6 +277,7 @@ impl Bot {
         let transport_error = |error: reqwest::Error| ApiError {
             code: None,
             message: format!("Telegram {method}: {}", error.without_url()),
+            rejection: Rejection::Other,
             retry_after: None,
         };
         for attempt in 0..=2 {
@@ -288,36 +298,83 @@ impl Bot {
                 }) if status.is_success() => return Ok(result),
                 Ok(envelope) => (
                     envelope.error_code,
-                    envelope
-                        .description
-                        .unwrap_or_else(|| "missing successful result".into()),
+                    envelope.description.unwrap_or_default(),
                     envelope.parameters.and_then(|params| params.retry_after),
                 ),
                 Err(error) if error.is_timeout() || error.is_body() => {
                     return Err(transport_error(error));
                 }
-                Err(_) => (None, "invalid Bot API response".into(), None),
+                Err(_) => (None, String::new(), None),
             };
             let code = if status.is_success() {
                 code.unwrap_or(status.as_u16())
             } else {
                 status.as_u16()
             };
-            let retry_after = (code == 429).then_some(retry_after.unwrap_or(1));
-            if let Some(seconds) = retry_after.filter(|_| attempt < 2) {
-                tracing::warn!(method, seconds, "Telegram rate limit; retrying");
+            let retry_after = (code == 429).then_some(retry_after.unwrap_or(1).min(86_400));
+            if let Some(seconds) = retry_after.filter(|_| attempt < 2 && method != "getUpdates") {
+                tracing::warn!(
+                    channel = "telegram",
+                    method,
+                    seconds,
+                    "Telegram rate limit; retrying"
+                );
                 time::sleep(Duration::from_secs(seconds)).await;
             } else {
-                let detail = detail.replace(self.token.as_ref(), "[redacted]");
+                // Server-supplied descriptions can echo credentials, message bodies or IDs.
+                let detail = detail.to_ascii_lowercase();
+                let rejection = match code {
+                    409 if detail.contains("webhook") => Rejection::Webhook,
+                    409 if detail.contains("getupdates")
+                        && (detail.contains("other") || detail.contains("terminated")) =>
+                    {
+                        Rejection::UpdatesConflict
+                    }
+                    400 if detail.contains("parse entities") => Rejection::Formatting,
+                    _ => Rejection::Other,
+                };
+                let message = if code == 400 && detail.ends_with("chat not found") {
+                    format!("Telegram {method} failed ({code}): chat not found")
+                } else {
+                    format!("Telegram {method} failed ({code})")
+                };
                 return Err(ApiError {
                     code: Some(code),
-                    message: format!("Telegram {method} ({code}): {detail}"),
+                    message,
+                    rejection,
                     retry_after,
                 });
             }
         }
         unreachable!("the final attempt returns a response or error")
     }
+}
+
+pub(super) fn validate_token(token: &str) -> Result<(), &'static str> {
+    if token.is_empty()
+        || !token
+            .bytes()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b':' | b'_' | b'-'))
+    {
+        return Err("Invalid Telegram bot token");
+    }
+    Ok(())
+}
+
+pub(super) fn api_base(value: &str) -> Result<Url, &'static str> {
+    let url = Url::parse(value).map_err(|_| "Invalid Telegram API base URL")?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.has_host()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(
+            "Telegram API base must be an HTTP(S) URL without credentials, a query, or a fragment",
+        );
+    }
+    Ok(url)
 }
 
 fn is_loopback(url: &Url) -> bool {

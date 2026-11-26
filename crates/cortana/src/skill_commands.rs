@@ -20,6 +20,7 @@ pub(super) const USAGE: &str = "用法：
 pub(super) async fn respond(
     skills: &Skills,
     home: Option<&Path>,
+    tape: &str,
     input: &str,
     conversation: Option<&dyn Conversation>,
 ) -> String {
@@ -34,11 +35,15 @@ pub(super) async fn respond(
         },
         ["install", source] | ["install", source, _] => {
             if let Some(conversation) = conversation
-                && let Err(error) = conversation
+                && conversation
                     .send("正在安装并检查 skill，可能需要几分钟。")
                     .await
+                    .is_err()
             {
-                tracing::warn!(%error, "Failed to send skill install acknowledgement");
+                tracing::warn!(
+                    channel = crate::channels::origin_name(tape),
+                    "Failed to send skill install acknowledgement"
+                );
             }
             match skills.install(source, words.get(2).copied(), home).await {
                 Ok(report) => installed(report),

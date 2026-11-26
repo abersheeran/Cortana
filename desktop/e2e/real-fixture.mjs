@@ -1,10 +1,12 @@
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { modelName, startMockOpenAi } from './mock-openai.mjs';
+import { ownerId, startMockTelegram, token } from './mock-telegram.mjs';
 
-export const releaseBinary = fileURLToPath(new URL('../../target/desktop/release/cortana', import.meta.url));
+export const releaseBinary = process.env.CORTANA_RELEASE_BIN ? resolve(process.env.CORTANA_RELEASE_BIN)
+  : fileURLToPath(new URL('../../target/desktop/release/cortana', import.meta.url));
 export const releaseMissing = `Release backend missing at ${releaseBinary}. Run cargo build --release -p cortana with CARGO_TARGET_DIR=target/desktop from the repo root.`;
 export const memoryTitle = '桌面端测试记忆';
 export const taskPrompt = '在终端检查备份';
@@ -22,31 +24,29 @@ export function running(pid) {
   }
 }
 
-export async function createRealFixture() {
+export async function createRealFixture({ telegram = false } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'cortana-real-e2e-'));
   const home = join(root, 'home');
   const data = join(root, 'data');
   const config = join(root, 'config.toml');
+  const cliConfig = join(root, 'telegram-cli.toml');
   let mock;
+  let bot;
   const close = async () => {
     try {
-      await mock?.close();
+      await Promise.all([mock?.close(), bot?.close()]);
     } finally {
       await rm(root, { recursive: true, force: true });
     }
   };
   try {
     mock = await startMockOpenAi();
+    if (telegram) bot = await startMockTelegram();
     await mkdir(home);
     await mkdir(join(data, 'memory'), { recursive: true });
     const created = Date.now();
     const next = created + 24 * 60 * 60 * 1000;
-    await Promise.all([
-      writeFile(join(data, 'memory/MEMORY.md'), `# ${memoryTitle}\n\n这是本次离线测试预置的记忆。\n`),
-      writeFile(join(data, 'tasks.json'), JSON.stringify({ next_id: taskId + 1, tasks: [{
-        id: taskId, origin: 'cli', prompt: taskPrompt, created, start: { at: next }, next, every_minutes: 1440,
-      }] })),
-      writeFile(config, `data_dir = ${JSON.stringify(data)}
+    const baseConfig = `data_dir = ${JSON.stringify(data)}
 timezone = "+08:00"
 
 [model]
@@ -62,9 +62,24 @@ approval = "ask"
 
 [sleep]
 idle_minutes = 0
-`),
+`;
+    const telegramConfig = bot ? `
+[telegram]
+token = "${token}"
+allowed_users = [${ownerId}]
+api_base = "${bot.baseUrl}"
+` : '';
+    await Promise.all([
+      writeFile(join(data, 'memory/MEMORY.md'), `# ${memoryTitle}\n\n这是本次离线测试预置的记忆。\n`),
+      writeFile(join(data, 'tasks.json'), JSON.stringify({ next_id: taskId + 1, tasks: [{
+        id: taskId, origin: 'cli', prompt: taskPrompt, created, start: { at: next }, next, every_minutes: 1440,
+      }] })),
+      writeFile(config, baseConfig + telegramConfig + (bot ? 'enabled = false\n' : ''), { mode: 0o600 }),
+      ...(bot ? [writeFile(cliConfig, baseConfig + telegramConfig, { mode: 0o600 })] : []),
     ]);
-    return { root, data, config, mock, close, env: { HOME: home, TMPDIR: root, PATH: '/usr/bin:/bin', CORTANA_CONFIG: config } };
+    return {
+      root, data, config, cliConfig, mock, bot, close, env: { HOME: home, TMPDIR: root, PATH: '/usr/bin:/bin', CORTANA_CONFIG: config },
+    };
   } catch (error) {
     await close();
     throw error;

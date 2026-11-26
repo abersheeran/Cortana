@@ -5,7 +5,7 @@ use crate::desktop::{Desktop, DesktopPrompt};
 
 /// A conversation that can display HTML cards and accept button or text replies.
 pub(super) enum HtmlSurface<'a> {
-    Telegram(&'a Client, i64),
+    Telegram(Client, i64),
     Desktop(&'a Desktop),
 }
 
@@ -33,10 +33,20 @@ impl HtmlSurface<'_> {
 }
 
 impl HtmlAsking {
-    pub(super) async fn reply(&mut self) -> Reply {
+    pub(super) fn channel(&self) -> &'static str {
         match self {
-            Self::Telegram(asking) => asking.reply().await,
-            Self::Desktop(asking) => asking.reply().await,
+            Self::Telegram(_) => "telegram",
+            Self::Desktop(_) => "desktop",
+        }
+    }
+
+    pub(super) async fn reply(&mut self) -> Result<Reply, BoxError> {
+        match self {
+            Self::Telegram(asking) => asking
+                .reply()
+                .await
+                .ok_or_else(|| "Telegram approvals are unavailable".into()),
+            Self::Desktop(asking) => Ok(asking.reply().await),
         }
     }
 

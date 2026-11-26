@@ -632,7 +632,7 @@ async fn conversations_hand_claude_code_to_background_tasks() {
             sessions_path: dir.0.join("claude-code-sessions.json"),
             ..Default::default()
         },
-        Arc::new(crate::OwnerPrompts::Terminal(crate::Terminal::default())),
+        Arc::new(crate::Owners::new(None, Some(crate::Terminal::default()))),
     )
     .unwrap();
     let app = App::new(
@@ -724,7 +724,7 @@ async fn exposes_claude_code_tools_when_enabled() {
             sessions_path: dir.0.join("claude-code-sessions.json"),
             ..Default::default()
         },
-        Arc::new(crate::OwnerPrompts::Terminal(crate::Terminal::default())),
+        Arc::new(crate::Owners::new(None, Some(crate::Terminal::default()))),
     )
     .unwrap();
     let app = App::new(
@@ -820,7 +820,7 @@ fn local_mcp(dir: &Temp, names: &[&str], approvals: Value) -> Mcp {
             credentials_path: dir.0.join("mcp-credentials.json"),
             ..Default::default()
         },
-        Arc::new(crate::OwnerPrompts::Terminal(crate::Terminal::default())),
+        Arc::new(crate::Owners::new(None, Some(crate::Terminal::default()))),
     )
     .unwrap()
 }
@@ -881,7 +881,7 @@ async fn only_apps_with_shell_settings_offer_the_shell_tool() {
                     approval: cortana_shell::ApprovalMode::Allow,
                     allow: Vec::new(),
                 },
-                Arc::new(crate::OwnerPrompts::Terminal(crate::Terminal::default())),
+                Arc::new(crate::Owners::new(None, Some(crate::Terminal::default()))),
             )
         });
         let app = App::new(
@@ -960,7 +960,7 @@ async fn auto_shell_uses_the_main_model_when_no_separate_judge_is_configured() {
             claude_code: None,
             shell: Some(Shell::new(
                 shell_settings,
-                Arc::new(crate::OwnerPrompts::Terminal(crate::Terminal::default())),
+                Arc::new(crate::Owners::new(None, Some(crate::Terminal::default()))),
             )),
             mcp: None,
             skills: dir.skills(main_model),
@@ -1396,7 +1396,7 @@ fn oauth_mcp(dir: &Temp, base: &str) -> Mcp {
             credentials_path: dir.0.join("mcp-credentials.json"),
             ..Default::default()
         },
-        Arc::new(crate::OwnerPrompts::Terminal(crate::Terminal::default())),
+        Arc::new(crate::Owners::new(None, Some(crate::Terminal::default()))),
     )
     .unwrap()
 }
@@ -1729,7 +1729,7 @@ fn notes_mcp(dir: &Temp, url: &str, mount: bool) -> Mcp {
             credentials_path: dir.0.join("mcp-credentials.json"),
             ..Default::default()
         },
-        Arc::new(crate::OwnerPrompts::Terminal(crate::Terminal::default())),
+        Arc::new(crate::Owners::new(None, Some(crate::Terminal::default()))),
     )
     .unwrap()
 }

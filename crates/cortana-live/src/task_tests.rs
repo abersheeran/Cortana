@@ -199,7 +199,7 @@ async fn due_tasks_handoff_deliver_success_and_failure_and_skip_empty_replies() 
             "[Task #4] outbox failure"
         ]
     );
-    wait_for_count(&queue, 0).await;
+    wait_for_count(&queue, 1).await;
     let origin = agent.tape(ORIGIN).entries().await.unwrap();
     assert_eq!(origin.len(), 3);
     assert!(replies.try_recv().is_err());
@@ -207,7 +207,6 @@ async fn due_tasks_handoff_deliver_success_and_failure_and_skip_empty_replies() 
         (1, "success", json!(delivered[0])),
         (2, "failure", json!(delivered[1])),
         (3, "empty", Value::Null),
-        (4, "outbox failure", json!(delivered[2])),
     ] {
         let entries = assert_delivery(&agent.tape(format!("cortana:task:{id}")), reply).await;
         let anchor = usize::from(id == 1);
@@ -218,6 +217,10 @@ async fn due_tasks_handoff_deliver_success_and_failure_and_skip_empty_replies() 
                 && prompt.contains("(UTC+08:00)") && prompt.ends_with(&format!("\n\n{keyword}")))
         );
     }
+    let entries = wait_for_event(&agent.tape("cortana:task:4"), "task_delivery_failed").await;
+    assert!(!entries.iter().any(|entry| matches!(
+        &entry.kind, EntryKind::Event { name, .. } if name == "task_delivered"
+    )));
 }
 
 #[tokio::test]
@@ -719,4 +722,258 @@ async fn cancelling_a_task_after_multiple_restarts_aborts_it_and_removes_it() {
     assert_eq!(list(&live).await, json!([]));
     assert_eq!(tape.entries().await.unwrap().len(), 4);
     assert!(replies.try_recv().is_err());
+}
+
+struct SwitchOutbox {
+    accepted: AtomicBool,
+    fail: AtomicBool,
+    sent: mpsc::UnboundedSender<String>,
+}
+
+#[async_trait]
+impl Outbox for SwitchOutbox {
+    fn accepts(&self, tape: &str) -> bool {
+        tape == ORIGIN && self.accepted.load(SeqCst)
+    }
+
+    async fn send(&self, tape: &str, text: &str) -> Result<(), BoxError> {
+        assert!(self.accepts(tape));
+        self.sent.send(text.into()).unwrap();
+        if self.fail.load(SeqCst) {
+            return Err("offline delivery failure".into());
+        }
+        Ok(())
+    }
+}
+
+fn outbox(accepted: bool, fail: bool) -> (Arc<SwitchOutbox>, mpsc::UnboundedReceiver<String>) {
+    let (sent, receive) = mpsc::unbounded_channel();
+    (
+        Arc::new(SwitchOutbox {
+            accepted: AtomicBool::new(accepted),
+            fail: AtomicBool::new(fail),
+            sent,
+        }),
+        receive,
+    )
+}
+
+#[tokio::test]
+async fn reconcile_preserves_and_resumes_released_once_and_recurring_tasks() {
+    for repeat in [false, true] {
+        let queue = Queue::new();
+        let live = queue.live();
+        let args = if repeat {
+            json!({"prompt":"work", "every_minutes":30})
+        } else {
+            json!({"prompt":"work"})
+        };
+        create(&live, ORIGIN, args).await;
+        queue.set_next(now() - 10_000);
+        let started = Arc::new(Notify::new());
+        let stopped = Arc::new(Notify::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let gates = (started.clone(), stopped.clone(), calls.clone());
+        let agent = agent(
+            &live,
+            Arc::default(),
+            Script(move |request: LlmRequest| {
+                let (started, stopped, calls) = gates.clone();
+                async move {
+                    if calls.fetch_add(1, SeqCst) == 0 {
+                        assert_eq!(task_prompt(&request), "work");
+                        let _stop = NotifyDrop(stopped);
+                        started.notify_one();
+                        return pending().await;
+                    }
+                    assert!(matches!(request.messages.last(), Some(Message::User(note))
+                    if note.contains("from where you stopped")));
+                    say("Finished")
+                }
+            }),
+        );
+        let (outbox, mut sent) = outbox(false, false);
+        let runner = Runner(tokio::spawn(
+            live.clone().run(agent.clone(), outbox.clone()),
+        ));
+        outbox.accepted.store(true, SeqCst);
+        live.reconcile().await;
+        wait(started.notified()).await;
+        let next = queue.document()["tasks"][0]["next"].as_i64().unwrap();
+        if repeat {
+            assert!(next > now() + 20 * MINUTE_MS);
+        }
+        outbox.accepted.store(false, SeqCst);
+        live.reconcile().await;
+        assert_eq!(live.activity().1, 0);
+        wait(stopped.notified()).await;
+        assert_eq!(queue.document()["tasks"].as_array().unwrap().len(), 1);
+        assert!(sent.try_recv().is_err());
+
+        outbox.accepted.store(true, SeqCst);
+        live.reconcile().await;
+        assert_eq!(reply(&mut sent).await, "[Task #1] Finished");
+        let entries =
+            assert_delivery(&agent.tape("cortana:task:1"), json!("[Task #1] Finished")).await;
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|entry| matches!(entry.kind, EntryKind::Anchor { .. }))
+                .count(),
+            1
+        );
+        if repeat {
+            assert_eq!(queue.document()["tasks"][0]["next"], next);
+        } else {
+            wait_for_count(&queue, 0).await;
+        }
+        live.reconcile().await;
+        runner.stop().await;
+        assert_eq!(calls.load(SeqCst), 2);
+        assert!(sent.try_recv().is_err());
+    }
+}
+
+#[tokio::test]
+async fn failed_delivery_is_parked_until_reconcile_and_appended_to_origin_once() {
+    let queue = Queue::new();
+    let live = queue.live();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    create(&live, ORIGIN, json!({"prompt":"work once"})).await;
+    let agent = agent(
+        &live,
+        Arc::default(),
+        Script(move |_: LlmRequest| {
+            count.fetch_add(1, SeqCst);
+            async { say("Saved result") }
+        }),
+    );
+    let (outbox, mut sent) = outbox(true, true);
+    let runner = Runner(tokio::spawn(
+        live.clone().run(agent.clone(), outbox.clone()),
+    ));
+    let text = reply(&mut sent).await;
+    let tape = agent.tape("cortana:task:1");
+    let entries = wait_for_event(&tape, "task_delivery_failed").await;
+    assert!(!entries.iter().any(|entry| matches!(&entry.kind,
+        EntryKind::Event { name, .. } if name == "task_delivered")));
+    let snapshots = live.tasks(&*outbox, &agent).await.unwrap();
+    assert_eq!(snapshots.len(), 1);
+    assert!(snapshots[0].pending_delivery);
+
+    outbox.fail.store(false, SeqCst);
+    create(&live, "elsewhere", json!({"prompt":"wake the scheduler"})).await;
+    assert!(
+        time::timeout(Duration::from_millis(70), sent.recv())
+            .await
+            .is_err()
+    );
+    assert_eq!(agent.tape(ORIGIN).entries().await.unwrap().len(), 1);
+    live.reconcile().await;
+
+    assert_eq!(reply(&mut sent).await, text);
+    wait_for_event(&tape, "task_delivered").await;
+    wait_for_count(&queue, 1).await;
+    assert_eq!(calls.load(SeqCst), 1);
+    assert_eq!(agent.tape(ORIGIN).entries().await.unwrap().len(), 1);
+    assert!(sent.try_recv().is_err());
+    runner.stop().await;
+}
+
+#[tokio::test]
+async fn a_repeat_keeps_its_schedule_and_reconciles_earlier_failed_results() {
+    let queue = Queue::new();
+    let live = queue.live();
+    create(
+        &live,
+        ORIGIN,
+        json!({"prompt":"repeat", "every_minutes":30}),
+    )
+    .await;
+    queue.set_next(now() - 1000);
+    let requests = Arc::new(AtomicUsize::new(0));
+    let count = requests.clone();
+    let agent = agent(
+        &live,
+        Arc::default(),
+        Script(move |_: LlmRequest| {
+            let index = count.fetch_add(1, SeqCst);
+            async move { say(if index == 0 { "First" } else { "Second" }) }
+        }),
+    );
+    let (outbox, mut sent) = outbox(true, true);
+    let _runner = Runner(tokio::spawn(
+        live.clone().run(agent.clone(), outbox.clone()),
+    ));
+    let tape = agent.tape("cortana:task:1");
+    assert_eq!(reply(&mut sent).await, "[Task #1] First");
+    wait_for_event(&tape, "task_delivery_failed").await;
+    outbox.fail.store(false, SeqCst);
+
+    queue.set_next(now() - 1000);
+    create(&live, "elsewhere", json!({"prompt":"wake scheduler"})).await;
+    assert_eq!(reply(&mut sent).await, "[Task #1] Second");
+    wait_for_event(&tape, "task_delivered").await;
+    assert!(
+        live.tasks(&*outbox, &agent)
+            .await
+            .unwrap()
+            .iter()
+            .any(|task| task.id == 1 && task.pending_delivery)
+    );
+
+    live.reconcile().await;
+    assert_eq!(reply(&mut sent).await, "[Task #1] First");
+    time::timeout(TIMEOUT, async {
+        while live
+            .tasks(&*outbox, &agent)
+            .await
+            .unwrap()
+            .iter()
+            .any(|task| task.id == 1 && task.pending_delivery)
+        {
+            time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(requests.load(SeqCst), 2);
+    assert_eq!(agent.tape(ORIGIN).entries().await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn a_durable_final_answer_is_delivered_after_stop_before_the_run_event() {
+    let queue = Queue::new();
+    let live = queue.live();
+    create(&live, ORIGIN, json!({"prompt":"work once"})).await;
+    let agent = no_model(&live);
+    let tape = agent.tape("cortana:task:1");
+    tape.append(
+        EntryKind::Anchor {
+            name: "task".into(),
+            state: Value::Null,
+        },
+        json!({"scheduled_at":now()}),
+    )
+    .await
+    .unwrap();
+    tape.append(
+        EntryKind::Message(Message::User("work once".into())),
+        Value::Null,
+    )
+    .await
+    .unwrap();
+    tape.append(
+        EntryKind::Message(Message::Assistant(AssistantMessage {
+            content: "Result is durable".into(),
+            ..Default::default()
+        })),
+        json!({"run_id":"fixture"}),
+    )
+    .await
+    .unwrap();
+    let (_runner, mut sent) = Runner::start(&live, &agent);
+    assert_eq!(reply(&mut sent).await, "[Task #1] Result is durable");
+    wait_for_count(&queue, 0).await;
 }

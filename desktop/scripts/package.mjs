@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 
 const desktop = fileURLToPath(new URL('../', import.meta.url));
 const binary = resolve(process.env.CORTANA_BIN || join(desktop, '../target/desktop/release/cortana'));
+const output = process.env.CORTANA_PACKAGE_OUT;
 
 try {
   if (!statSync(binary).isFile()) throw new Error();
@@ -17,7 +18,9 @@ try {
 const build = spawnSync('npm', ['run', 'build'], { cwd: desktop, stdio: 'inherit' });
 if (build.status !== 0) process.exit(build.status ?? 1);
 await import('electron');
-const result = spawnSync(join(desktop, 'node_modules/.bin/electron-builder'), ['--mac', '--dir'], {
+const args = ['--mac', '--dir'];
+if (output) args.push(`--config.directories.output=${resolve(output)}`);
+const result = spawnSync(join(desktop, 'node_modules/.bin/electron-builder'), args, {
   cwd: desktop, stdio: 'inherit', env: { ...process.env, CORTANA_PACKAGE_BIN: relative(desktop, binary) },
 });
 process.exitCode = result.status ?? 1;

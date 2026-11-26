@@ -7,9 +7,10 @@ mod prompts;
 
 use std::{
     collections::{HashMap, HashSet, VecDeque, hash_map::Entry},
+    fmt,
     future::Future,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use async_trait::async_trait;
@@ -18,6 +19,9 @@ use tokio::{task::JoinSet, time};
 use api::{ApiError, Bot, CallbackQuery, Message, User};
 
 pub use prompts::{Asking, Button, Client, Prompt, Reply, escape_html};
+
+/// The official Telegram Bot API root.
+pub const DEFAULT_API_BASE: &str = "https://api.telegram.org";
 
 /// Connection settings and the users who may reach the handler.
 pub struct TelegramConfig {
@@ -39,10 +43,20 @@ impl TelegramConfig {
     pub fn new(token: impl Into<String>, allowed_users: HashSet<i64>) -> Self {
         Self {
             token: token.into(),
-            api_base: "https://api.telegram.org".into(),
+            api_base: DEFAULT_API_BASE.into(),
             allowed_users,
             poll_timeout: Duration::from_secs(30),
         }
+    }
+
+    /// Check the token syntax without making a network request.
+    pub fn validate_token(token: &str) -> Result<(), &'static str> {
+        api::validate_token(token)
+    }
+
+    /// Validate a Bot API root without making a network request.
+    pub fn validate_api_base(base: &str) -> Result<(), &'static str> {
+        api::api_base(base).map(|_| ())
     }
 }
 
@@ -108,41 +122,156 @@ pub trait Handler: Send + Sync {
     async fn handle(&self, message: Incoming, chat: Chat) -> Option<String>;
 }
 
-/// Receive and handle Telegram updates until `shutdown` resolves. Use clones
-/// of the same client for sending prompts and resolving their replies.
-///
-/// Shutdown stops polling and may drop queued, unhandled messages. Active
-/// handlers and their replies have up to ten seconds to finish.
-pub async fn run(
+/// The connection mode determines who handles a sustained polling conflict.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ConflictPolicy {
+    /// Return the conflict so the hosting process can release the bot.
+    Managed,
+    /// Keep retrying and warn that another program is polling the same bot.
+    Standalone,
+}
+
+/// The identity confirmed by the Bot API.
+#[derive(Clone)]
+pub struct Identity {
+    id: i64,
+    username: String,
+}
+
+impl Identity {
+    /// Bot username without the leading @.
+    pub fn username(&self) -> &str {
+        &self.username
+    }
+}
+
+/// Polling progress. Error strings omit request URLs, tokens and conversation IDs.
+#[derive(Debug, Eq, PartialEq)]
+pub enum PollStatus {
+    /// Polling can start or has recovered from a temporary failure.
+    Connected {
+        /// Bot username without the leading @.
+        username: String,
+    },
+    /// Polling will resume after the current delay.
+    Retrying {
+        /// Short, redacted reason for the delay.
+        error: String,
+        /// Next attempt in Unix milliseconds.
+        retry_at: u64,
+    },
+}
+
+/// A reason polling or bot identification cannot continue.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PollError {
+    /// The Bot API did not recognize the bot credential.
+    Unauthorized,
+    /// A registered webhook prevents polling.
+    Webhook,
+    /// Another client has repeatedly interrupted this client's polling.
+    Conflict,
+    /// A temporary error while identifying the bot.
+    Unreachable,
+    /// The Bot API returned a bot without a usable username.
+    InvalidIdentity,
+    /// A Bot API request failed with this status code.
+    Api(u16),
+    /// An update handler or callback worker failed.
+    Worker,
+}
+
+impl fmt::Display for PollError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unauthorized => f.write_str("Telegram rejected the bot token (401 or 404). Check the token in the configuration."),
+            Self::Webhook => f.write_str("Telegram polling is blocked by an active webhook (409). Remove the webhook before polling."),
+            Self::Conflict => f.write_str("Another program is polling with this Telegram bot token (409). Stop the other poller before retrying."),
+            Self::Unreachable => f.write_str("Could not reach the Telegram Bot API. Check the connection and API base URL."),
+            Self::InvalidIdentity => f.write_str("Telegram returned no valid bot username."),
+            Self::Api(code) => write!(f, "Telegram Bot API request failed ({code})."),
+            Self::Worker => f.write_str("A Telegram update worker failed."),
+        }
+    }
+}
+
+impl std::error::Error for PollError {}
+
+impl PollError {
+    fn from_api(error: &ApiError, identifying: bool) -> Self {
+        match error.code {
+            Some(401) => Self::Unauthorized,
+            Some(404) if identifying => Self::Unauthorized,
+            Some(409) if error.webhook() => Self::Webhook,
+            _ if error.transient() => Self::Unreachable,
+            Some(code) => Self::Api(code),
+            None => Self::Unreachable,
+        }
+    }
+}
+
+/// Identify the bot, then receive and handle updates until shutdown or a terminal error.
+/// The observer is awaited before polling starts or resumes.
+pub async fn run<F: Future<Output = ()>>(
     client: Client,
     handler: Arc<dyn Handler>,
+    policy: ConflictPolicy,
+    observe: impl FnMut(PollStatus) -> F,
     shutdown: impl Future<Output = ()>,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let bot = client.bot();
+) -> Result<(), PollError> {
     tokio::pin!(shutdown);
     let identity = tokio::select! {
         biased;
         _ = &mut shutdown => return Ok(()),
-        identity = bot.get_me() => identity?,
+        identity = client.get_me() => identity?,
     };
-    let username = identity
-        .username
-        .as_deref()
-        .filter(|name| !name.is_empty() && name.chars().all(username_char))
-        .ok_or("Telegram bot has no valid username")?;
+    run_identified(client, identity, handler, policy, observe, shutdown).await
+}
+
+/// Poll with a previously confirmed identity. Clones of the same client share
+/// the current allowlist and the pending prompts.
+///
+/// Shutdown stops polling and may drop queued messages. Active handlers and
+/// their replies have up to ten seconds to finish.
+pub async fn run_identified<F: Future<Output = ()>>(
+    client: Client,
+    identity: Identity,
+    handler: Arc<dyn Handler>,
+    policy: ConflictPolicy,
+    mut observe: impl FnMut(PollStatus) -> F,
+    shutdown: impl Future<Output = ()>,
+) -> Result<(), PollError> {
+    let bot = client.bot();
+    tokio::pin!(shutdown);
+    let connected = || PollStatus::Connected {
+        username: identity.username.clone(),
+    };
+    tokio::select! {
+        biased;
+        _ = &mut shutdown => return Ok(()),
+        _ = observe(connected()) => (),
+    }
     let mut offset = 0;
     let mut backoff = 1;
+    let mut retrying = false;
+    let mut conflicts = Conflicts::default();
     let mut workers = JoinSet::new();
     let mut callbacks = JoinSet::new();
     let mut chats = HashMap::<i64, Chat>::new();
     let mut poll = Box::pin(bot.poll(offset, Duration::ZERO));
-    loop {
+    let result = loop {
         tokio::select! {
             biased;
-            _ = &mut shutdown => break,
-            Some(joined) = callbacks.join_next() => joined?,
+            _ = &mut shutdown => break Ok(()),
+            Some(joined) = callbacks.join_next() => {
+                if joined.is_err() {
+                    break Err(PollError::Worker);
+                }
+            },
             Some(joined) = workers.join_next() => {
-                let id = joined?;
+                let Ok(id) = joined else {
+                    break Err(PollError::Worker);
+                };
                 let chat = &chats[&id];
                 let next = chat.0.queue.lock().unwrap().pop_front();
                 if let Some(job) = next {
@@ -154,6 +283,15 @@ pub async fn run(
             result = &mut poll => {
                 let delay = match result {
                     Ok(updates) => {
+                        if retrying {
+                            tokio::select! {
+                                biased;
+                                _ = &mut shutdown => break Ok(()),
+                                _ = observe(connected()) => (),
+                            }
+                            retrying = false;
+                        }
+                        conflicts = Conflicts::default();
                         let mut next_offset = offset;
                         for update in updates.into_iter().filter(|update| update.update_id >= offset) {
                             next_offset = next_offset.max(update.update_id.saturating_add(1));
@@ -164,7 +302,8 @@ pub async fn run(
                                 if deliver_text(&client, &message) {
                                     None
                                 } else {
-                                    classify(message, identity.id, username, client.allowed_users())
+                                    let allowed = message.from.as_ref().is_some_and(|from| client.allows(from.id));
+                                    classify(message, identity.id, identity.username(), allowed)
                                 }
                             }) {
                                 match chats.entry(job.chat_id) {
@@ -187,19 +326,43 @@ pub async fn run(
                         backoff = 1;
                         Duration::ZERO
                     }
-                    Err(error) if error.transient() => {
+                    Err(error) if error.webhook() || !error.transient() => {
+                        break Err(PollError::from_api(&error, false));
+                    }
+                    Err(error) => {
+                        let conflict = error.updates_conflict();
+                        if conflicts.record(conflict) && policy == ConflictPolicy::Managed {
+                            break Err(PollError::Conflict);
+                        }
                         let seconds = backoff.max(error.retry_after.unwrap_or(0));
-                        tracing::warn!(%error, seconds, "Telegram polling failed; retrying");
+                        let reason = if conflict {
+                            "Another program is polling with this Telegram bot token (409).".to_owned()
+                        } else {
+                            error.to_string()
+                        };
+                        tracing::warn!(channel = "telegram", error = %reason, seconds, "Telegram polling failed; retrying");
                         backoff = (backoff * 2).min(30);
+                        retrying = true;
+                        tokio::select! {
+                            biased;
+                            _ = &mut shutdown => break Ok(()),
+                            _ = observe(PollStatus::Retrying {
+                                error: reason,
+                                retry_at: now().saturating_add(seconds * 1000),
+                            }) => (),
+                        }
                         Duration::from_secs(seconds)
                     }
-                    Err(error) => return Err(error.into()),
                 };
                 poll.set(bot.poll(offset, delay));
             }
         }
-    }
+    };
     drop(poll);
+    if result.is_err() {
+        tokio::join!(workers.shutdown(), callbacks.shutdown());
+        return result;
+    }
     drop(chats);
     match time::timeout(Duration::from_secs(10), async {
         tokio::try_join!(
@@ -220,7 +383,7 @@ pub async fn run(
     })
     .await
     {
-        Ok(result) => result?,
+        Ok(result) => result.map_err(|_| PollError::Worker)?,
         Err(_) => {
             tokio::join!(workers.shutdown(), callbacks.shutdown());
         }
@@ -228,11 +391,36 @@ pub async fn run(
     Ok(())
 }
 
+#[derive(Default)]
+struct Conflicts {
+    first: Option<time::Instant>,
+    consecutive: u8,
+}
+
+impl Conflicts {
+    fn record(&mut self, conflict: bool) -> bool {
+        if !conflict {
+            self.consecutive = 0;
+            return false;
+        }
+        self.consecutive = self.consecutive.saturating_add(1);
+        let first = self.first.get_or_insert_with(time::Instant::now);
+        self.consecutive >= 3 || first.elapsed() >= Duration::from_secs(60)
+    }
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
 fn handle_callback(client: &Client, query: CallbackQuery, callbacks: &mut JoinSet<()>) {
     let key = query
         .message
         .map(|message| (message.chat.id, message.message_id));
-    let (notice, expired) = if !client.allowed_users().contains(&query.from.id) {
+    let (notice, expired) = if !client.allows(query.from.id) {
         (Some("Not authorized."), None)
     } else if key
         .zip(query.data)
@@ -258,7 +446,7 @@ fn deliver_text(client: &Client, message: &Message) -> bool {
     else {
         return false;
     };
-    client.allowed_users().contains(&sender.id)
+    client.allows(sender.id)
         && client.deliver(
             (message.chat.id, reply_to.message_id),
             Reply::Text(text.clone()),
@@ -276,14 +464,14 @@ enum Action {
     Reply(String),
 }
 
-fn classify(message: Message, bot_id: i64, bot_name: &str, allowed: &HashSet<i64>) -> Option<Work> {
+fn classify(message: Message, bot_id: i64, bot_name: &str, allowed: bool) -> Option<Work> {
     let User {
         id: user_id,
         username,
     } = message.from?;
     let chat_id = message.chat.id;
     let is_private = message.chat.kind == "private";
-    let action = if !allowed.contains(&user_id) {
+    let action = if !allowed {
         if !is_private {
             return None;
         }
@@ -386,7 +574,7 @@ async fn process(chat: Chat, handler: Arc<dyn Handler>, job: Work) -> i64 {
                 loop {
                     ticks.tick().await;
                     if let Err(error) = bot.typing(chat_id).await {
-                        tracing::warn!(%error, chat_id, "Telegram typing action failed");
+                        tracing::warn!(channel = "telegram", %error, "Telegram typing action failed");
                     }
                 }
             };
@@ -400,7 +588,7 @@ async fn process(chat: Chat, handler: Arc<dyn Handler>, job: Work) -> i64 {
     if let Some(reply) = reply
         && let Err(error) = send_text(bot, chat_id, reply_to, &reply).await
     {
-        tracing::warn!(%error, chat_id, "Telegram reply failed");
+        tracing::warn!(channel = "telegram", %error, "Telegram reply failed");
     }
     chat_id
 }
@@ -415,8 +603,8 @@ async fn send_text(
         match bot.send(chat_id, reply_to, html, Some("HTML")).await {
             Err(error) if error.unparsable() => {
                 tracing::warn!(
+                    channel = "telegram",
                     %error,
-                    chat_id,
                     part,
                     "Telegram could not parse rendered Markdown; resending as plain text"
                 );

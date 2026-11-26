@@ -1,0 +1,447 @@
+use std::{
+    fmt::{self, Write as _},
+    fs::{self, File, OpenOptions, Permissions},
+    io::{self, Write},
+    ops::Range,
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+use serde::{Deserialize, Deserializer};
+use sha2::{Digest, Sha256};
+use toml_edit::{Array, Document, DocumentMut, Item, Table, Value};
+
+use crate::config::{Config, TelegramSetup};
+
+/// A protocol error with a redacted message and a stable code.
+#[derive(Debug)]
+pub(super) struct ChannelError {
+    /// Machine-readable reason.
+    pub code: &'static str,
+    /// Human-readable diagnostic without configuration values.
+    pub message: String,
+}
+
+impl ChannelError {
+    /// Build a protocol error from a safe diagnostic and its code.
+    pub(super) fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+
+    /// Report a malformed request or a configuration that cannot be applied.
+    pub(super) fn invalid(message: impl Into<String>) -> Self {
+        Self::new("invalid", message)
+    }
+
+    fn conflict() -> Self {
+        Self::new("revision_conflict", "配置文件已更改，请重新加载后再保存。")
+    }
+
+    fn io() -> Self {
+        Self::new("io", "无法读写配置文件，请检查文件和目录的权限。")
+    }
+}
+
+impl fmt::Display for ChannelError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ChannelError {}
+
+/// A targeted Telegram edit. Missing fields retain their existing values.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Update {
+    /// Channel to update.
+    pub name: String,
+    /// Revision of the config the caller edited.
+    pub revision: String,
+    #[serde(default, deserialize_with = "supplied")]
+    enabled: Option<bool>,
+    #[serde(default)]
+    settings: Settings,
+    /// Whether to verify a changed token before saving.
+    #[serde(default, deserialize_with = "supplied")]
+    pub verify: Option<bool>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Settings {
+    #[serde(default, deserialize_with = "supplied")]
+    token: Option<String>,
+    #[serde(default, deserialize_with = "supplied")]
+    allowed_users: Option<Vec<i64>>,
+    #[serde(default, deserialize_with = "supplied")]
+    api_base: Option<Option<String>>,
+}
+
+fn supplied<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
+    value: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(value).map(Some)
+}
+
+/// The current revision and the outcome of parsing the config at that revision.
+pub(super) struct Disk {
+    /// Hash of the current config bytes, if readable.
+    pub revision: Option<String>,
+    /// Validated Telegram section or a redacted config error.
+    pub telegram: Result<Option<TelegramSetup>, ChannelError>,
+}
+
+/// Read the current config and parse it using startup rules.
+pub(super) fn read(path: &Path) -> Disk {
+    match fs::read(path) {
+        Ok(bytes) => Disk {
+            revision: Some(revision(&bytes)),
+            telegram: parse(path, &bytes),
+        },
+        Err(_) => Disk {
+            revision: None,
+            telegram: Err(ChannelError::io()),
+        },
+    }
+}
+
+/// A validated edit which can be verified over the network before being committed.
+pub(super) struct Prepared {
+    target: PathBuf,
+    previous: String,
+    bytes: Vec<u8>,
+    /// Telegram section that will take effect if the edit is committed.
+    pub telegram: Option<TelegramSetup>,
+    /// Whether the resolved credential needs to be checked before committing.
+    pub verify_token: bool,
+}
+
+/// Stage a targeted edit against an exact config revision and validate the result.
+pub(super) fn prepare(path: &Path, change: Update) -> Result<Prepared, ChannelError> {
+    let target = path.canonicalize().map_err(|_| ChannelError::io())?;
+    let _lock = lock(&target)?;
+    let original = fs::read(&target).map_err(|_| ChannelError::io())?;
+    let previous = revision(&original);
+    if change.revision != previous {
+        return Err(ChannelError::conflict());
+    }
+    let text = source(&original)?;
+    let token_supplied = change.settings.token.is_some();
+    let fields = [
+        (
+            "enabled",
+            change
+                .enabled
+                .map(|enabled| (!enabled).then(|| false.into())),
+        ),
+        (
+            "token",
+            change.settings.token.map(|token| Some(token.into())),
+        ),
+        (
+            "allowed_users",
+            change
+                .settings
+                .allowed_users
+                .map(|users| Some(Value::Array(users.into_iter().collect::<Array>()))),
+        ),
+        (
+            "api_base",
+            change.settings.api_base.map(|base| base.map(Value::from)),
+        ),
+    ];
+    let bytes = edit_telegram(text, token_supplied, fields)?.into_bytes();
+    let telegram = parse(path, &bytes)?;
+    let before = parse(path, &original).ok().flatten();
+    let old_token = before.as_ref().and_then(|config| config.token.as_deref());
+    let token = telegram.as_ref().and_then(|config| config.token.as_deref());
+    let verify_token =
+        token_supplied && change.verify != Some(false) && token.is_some() && token != old_token;
+    Ok(Prepared {
+        target,
+        previous,
+        bytes,
+        telegram,
+        verify_token,
+    })
+}
+
+impl Prepared {
+    /// Save the verified edit if the file still has the revision the owner changed.
+    pub(super) fn commit(&self, path: &Path) -> Result<String, ChannelError> {
+        let target = path.canonicalize().map_err(|_| ChannelError::io())?;
+        if self.target != target {
+            return Err(ChannelError::conflict());
+        }
+        let _lock = lock(&target)?;
+        let current = fs::read(&target).map_err(|_| ChannelError::io())?;
+        if revision(&current) != self.previous {
+            return Err(ChannelError::conflict());
+        }
+        atomic_write(&target, &self.bytes).map_err(|_| ChannelError::io())?;
+        Ok(revision(&self.bytes))
+    }
+}
+
+fn parse(path: &Path, bytes: &[u8]) -> Result<Option<TelegramSetup>, ChannelError> {
+    let text = source(bytes)?;
+    let directory = path.parent().unwrap_or_else(|| Path::new("."));
+    match Config::parse(text, directory, false) {
+        Ok(config) => Ok(config.telegram),
+        Err(error) => {
+            document(text)?;
+            // The startup parser may include fields or descriptions authored by the owner.
+            let message = match error.to_string().as_str() {
+                "telegram.token must be set" => "启用 Telegram 时必须提供 token。",
+                "Invalid Telegram bot token" => "Telegram token 格式无效。",
+                "telegram.token could not be expanded" => "无法展开 telegram.token 中的环境变量。",
+                "telegram.api_base could not be expanded" => {
+                    "无法展开 telegram.api_base 中的环境变量。"
+                }
+                "Invalid Telegram API base URL"
+                | "Telegram API base must be an HTTP(S) URL without credentials, a query, or a fragment"
+                | "telegram.api_base must not include the bot token" => {
+                    "Telegram API 地址必须是 HTTP(S) URL，且不得包含凭据、查询参数或片段。"
+                }
+                _ => "配置校验失败，请检查配置字段和环境变量。",
+            };
+            Err(ChannelError::invalid(message))
+        }
+    }
+}
+
+fn source(bytes: &[u8]) -> Result<&str, ChannelError> {
+    std::str::from_utf8(bytes).map_err(|_| ChannelError::invalid("配置文件必须使用 UTF-8。"))
+}
+
+fn document(text: &str) -> Result<Document<&str>, ChannelError> {
+    Document::parse(text).map_err(|error| {
+        let Some(span) = error.span() else {
+            return ChannelError::invalid("配置文件的 TOML 语法无效。");
+        };
+        let prefix = &text[..text.floor_char_boundary(span.start.min(text.len()))];
+        let line = prefix.bytes().filter(|&byte| byte == b'\n').count() + 1;
+        let column = prefix
+            .rsplit('\n')
+            .next()
+            .unwrap_or_default()
+            .chars()
+            .count()
+            + 1;
+        ChannelError::invalid(format!(
+            "配置文件的 TOML 语法无效（第 {line} 行，第 {column} 列）。"
+        ))
+    })
+}
+
+fn edit_telegram(
+    original: &str,
+    token_supplied: bool,
+    fields: [(&str, Option<Option<Value>>); 4],
+) -> Result<String, ChannelError> {
+    let source = document(original)?;
+    let mut edited: DocumentMut = source.clone().into_mut();
+    if !edited.contains_key("telegram") {
+        if !token_supplied {
+            return Err(ChannelError::invalid("请提供 token 以创建 Telegram 配置。"));
+        }
+        edited.insert("telegram", Item::Table(Table::new()));
+    }
+    let config = edited.get_mut("telegram").expect("Telegram item exists");
+    let table = config
+        .as_table_like_mut()
+        .ok_or_else(|| ChannelError::invalid("Telegram 配置必须是一个 TOML 表。"))?;
+    let mut changed = Vec::new();
+    for (key, update) in fields {
+        match update {
+            Some(Some(mut value)) => {
+                if let Some(old) = table.get_mut(key) {
+                    if let Some(old) = old.as_value() {
+                        *value.decor_mut() = old.decor().clone();
+                    }
+                    *old = Item::Value(value);
+                } else {
+                    table.insert(key, Item::Value(value));
+                }
+                changed.push(key);
+            }
+            Some(None) if table.remove(key).is_some() => changed.push(key),
+            _ => (),
+        }
+    }
+    if changed.is_empty() {
+        return Ok(original.to_owned());
+    }
+
+    // Render only the edited values and use the parser spans to retain surrounding
+    // bytes, including mixed line endings, trailing comments and interleaved dotted keys.
+    let (source, insert_at, prefix) = match source.get("telegram") {
+        Some(Item::Table(table)) => {
+            let end = table
+                .iter()
+                .filter_map(|(_, item)| item.span())
+                .chain(table.span())
+                .map(|span| span.end)
+                .max()
+                .unwrap_or(0);
+            (
+                Some(table),
+                line_end(original, end),
+                if table.is_dotted() { "telegram." } else { "" },
+            )
+        }
+        Some(old) => {
+            let span = old
+                .span()
+                .ok_or_else(|| ChannelError::invalid("无法定位 Telegram 配置。"))?;
+            let value = config
+                .as_value()
+                .ok_or_else(|| ChannelError::invalid("Telegram 配置必须是一个 TOML 表。"))?;
+            let mut output = original.to_owned();
+            output.replace_range(span, &render(value));
+            return Ok(output);
+        }
+        None => (None, original.len(), ""),
+    };
+    let mut patches = Vec::<(Range<usize>, String)>::new();
+    let mut additions = Vec::new();
+    let table = config.as_table_like().expect("Telegram item is a table");
+    for key in changed {
+        let new = table.get(key).and_then(Item::as_value);
+        let previous = source.and_then(|table| table.get(key));
+        match (previous, new) {
+            (Some(item), Some(value)) => {
+                let span = item
+                    .as_value()
+                    .and_then(Value::span)
+                    .ok_or_else(|| ChannelError::invalid("Telegram 设置必须使用键值对。"))?;
+                patches.push((span, render(value)));
+            }
+            (Some(item), None) => {
+                let span = item
+                    .as_value()
+                    .and_then(Value::span)
+                    .ok_or_else(|| ChannelError::invalid("Telegram 设置必须使用键值对。"))?;
+                let start = original[..span.start].rfind('\n').map_or(0, |at| at + 1);
+                let end = line_end(original, span.end);
+                let kept_comment = original[span.end..end]
+                    .trim_start_matches([' ', '\t'])
+                    .starts_with('#');
+                // Keep a comment on a deleted field as a comment line in the same place.
+                patches.push((
+                    start..if kept_comment { span.end } else { end },
+                    String::new(),
+                ));
+            }
+            (None, Some(value)) => additions.push(format!("{prefix}{key} = {}", render(value))),
+            (None, None) => (),
+        }
+    }
+    if !additions.is_empty() {
+        let newline = match original[..insert_at].rfind('\n') {
+            Some(index) if original[..index].ends_with('\r') => "\r\n",
+            _ => "\n",
+        };
+        let mut insert = String::new();
+        if insert_at != 0 && !original[..insert_at].ends_with('\n') {
+            insert.push_str(newline);
+        }
+        if source.is_none() {
+            if !original.is_empty() {
+                insert.push_str(newline);
+            }
+            insert.push_str("[telegram]");
+            insert.push_str(newline);
+        }
+        insert.push_str(&additions.join(newline));
+        if insert_at < original.len() || original.ends_with('\n') {
+            insert.push_str(newline);
+        }
+        patches.push((insert_at..insert_at, insert));
+    }
+    let mut output = original.to_owned();
+    patches.sort_by_key(|(span, _)| std::cmp::Reverse(span.start));
+    for (span, replacement) in patches {
+        output.replace_range(span, &replacement);
+    }
+    Ok(output)
+}
+
+fn line_end(text: &str, after: usize) -> usize {
+    text[after..]
+        .find('\n')
+        .map_or(text.len(), |index| after + index + 1)
+}
+
+fn render(value: &Value) -> String {
+    let mut value = value.clone();
+    value.decor_mut().clear();
+    value.to_string()
+}
+
+fn revision(bytes: &[u8]) -> String {
+    let mut revision = String::with_capacity(71);
+    revision.push_str("sha256:");
+    for byte in Sha256::digest(bytes) {
+        let _ = write!(revision, "{byte:02x}");
+    }
+    revision
+}
+
+fn lock(path: &Path) -> Result<File, ChannelError> {
+    let mut sidecar = path.as_os_str().to_owned();
+    sidecar.push(".lock");
+    let file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(sidecar)
+        .map_err(|_| ChannelError::io())?;
+    file.lock().map_err(|_| ChannelError::io())?;
+    Ok(file)
+}
+
+fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let directory = path.parent().expect("canonical file has a parent");
+    let parent = File::open(directory)?;
+    let (temp, mut file) = loop {
+        let name = format!(
+            ".cortana-config-{}-{}.tmp",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        let temp = directory.join(name);
+        match OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&temp)
+        {
+            Ok(file) => break (temp, file),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    };
+    let result = (|| {
+        file.set_permissions(Permissions::from_mode(0o600))?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        fs::rename(&temp, path)?;
+        parent.sync_all()
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
+
+#[cfg(test)]
+#[path = "config_write_tests.rs"]
+mod tests;

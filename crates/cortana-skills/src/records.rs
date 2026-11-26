@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use cap_fs_ext::DirExt;
+use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt, OpenOptionsSyncExt};
 use cap_std::{
     ambient_authority,
     fs::{Dir, DirBuilder, DirBuilderExt, OpenOptions, OpenOptionsExt},
@@ -145,6 +145,29 @@ impl Store {
         Dir::open_ambient_dir(&self.records_path, ambient_authority())
     }
 
+    fn records_lock(&self) -> io::Result<File> {
+        let mut name = self.records_file.clone();
+        name.push(".lock");
+        let file = self.records_dir()?.open_with(
+            name,
+            OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o600)
+                .follow(FollowSymlinks::No)
+                .nonblock(true),
+        )?;
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::other(
+                "expected a regular skills record lock file",
+            ));
+        }
+        let file = file.into_std();
+        file.lock()?;
+        Ok(file)
+    }
+
     pub(crate) fn load(&self) -> Result<Vec<SkillRecord>, BoxError> {
         let dir = self.records_dir()?;
         let file = match open_regular(&dir, &self.records_file) {
@@ -258,6 +281,7 @@ impl Store {
         }
         let root = self.root()?;
         let _lock = lock(&root.open_dir_nofollow(STAGING)?)?;
+        let _records = self.records_lock()?;
         let mut records = self.load()?;
         match records.binary_search_by(|other| other.name.cmp(&record.name)) {
             Ok(index) => records[index] = record.clone(),
@@ -285,6 +309,7 @@ impl Store {
     pub(crate) fn enable(&self, name: &str) -> Result<EnableResult, BoxError> {
         let root = self.root()?;
         let _lock = lock(&root.open_dir_nofollow(STAGING)?)?;
+        let _records = self.records_lock()?;
         let mut records = self.load()?;
         let Some(record) = records.iter_mut().find(|record| record.name == name) else {
             return Ok(EnableResult::Unknown);
@@ -305,6 +330,7 @@ impl Store {
         let stage = self.stage()?;
         let root = self.root()?;
         let _lock = lock(&root.open_dir_nofollow(STAGING)?)?;
+        let _records = self.records_lock()?;
         let mut records = self.load()?;
         let Some(index) = records.iter().position(|record| record.name == name) else {
             // Match the actual spelling on case-insensitive filesystems.

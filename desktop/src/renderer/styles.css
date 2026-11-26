@@ -642,7 +642,44 @@ mark { background: var(--warn-wash); color: var(--warn); border-radius: 2px; }
 }
 .setting-row input[role="switch"]:checked { border-color: var(--accent-solid); background: var(--accent-solid); }
 .setting-row input[role="switch"]:checked::before { left: 17px; background: var(--on-accent); }
+.setting-row input[role="switch"]:disabled { opacity: .52; cursor: default; }
 .log-tail { background: var(--field); margin-top: 8px; color: var(--secondary); padding: 10px; max-height: 180px; overflow: auto; border-radius: 7px; font-size: 11.5px; }
+
+.channel-intro, .channel-note { color: var(--secondary); line-height: 1.65; font-size: 13px; overflow-wrap: anywhere; }
+.channel-card { padding: 16px; }
+.channel-card .setting-row.channel-switch { padding: 0; margin: 0; border: 0; min-height: 32px; }
+.channel-note, .channel-actions, .channel-saved { margin-top: 12px; }
+.channel-saved { color: var(--accent); font-size: 12px; }
+.channel-note kbd { font-family: var(--mono); font-size: .9em; }
+.channel-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 6px 8px 6px 12px;
+  margin-top: 12px;
+  color: var(--warn);
+  background: var(--warn-wash);
+  border: 1px solid var(--warn-line);
+  border-radius: 7px;
+  font-size: 12px;
+}
+.channel-form, .channel-diagnostics { border-top: 1px solid var(--line-soft); margin-top: 14px; padding-top: 12px; }
+.channel-form fieldset { display: grid; gap: 12px; width: min(100%, 450px); min-width: 0; margin: 0; padding: 0; border: 0; }
+.channel-form > .meta { margin-top: 8px; }
+.channel-field:not(.setting-row) { display: grid; gap: 5px; font-size: 13px; }
+.channel-advanced summary { cursor: pointer; color: var(--secondary); font-size: 13px; }
+.channel-advanced .channel-field { margin-top: 10px; }
+.channel-input-row { display: flex; align-items: stretch; gap: 7px; }
+.channel-input-row input { flex: 1; }
+.channel-tags, .channel-diagnostics ul { list-style: none; margin: 0; padding: 0; }
+.channel-tags { display: flex; flex-wrap: wrap; gap: 5px; }
+.channel-tags .chip { gap: 4px; overflow-wrap: anywhere; }
+.channel-tags button { background: none; border: 0; padding: 0 4px; color: var(--muted); }
+.channel-diagnostics { max-height: 180px; overflow: auto; }
+.channel-diagnostics li + li { margin-top: 8px; }
+.channel-diagnostics p { color: var(--secondary); font-size: 13px; overflow-wrap: anywhere; }
 
 .confirm {
   width: min(410px, calc(100% - 36px));

@@ -112,10 +112,13 @@ idle_minutes = 6
     assert!(!judge.echo_reasoning);
     assert_eq!(config.context_tokens, 16_000);
     let telegram = config.telegram.unwrap();
-    assert_eq!(telegram.token, "123:fake-key");
+    assert_eq!(telegram.token.as_deref(), Some("123:fake-key"));
     assert_eq!(telegram.allowed_users, HashSet::from([14, 23]));
-    assert_eq!(telegram.api_base, "https://api.telegram.org");
-    assert_eq!(telegram.poll_timeout, Duration::from_secs(30));
+    assert!(telegram.enabled);
+    assert_eq!(telegram.api_base, None);
+    let transport = telegram.client_config().unwrap();
+    assert_eq!(transport.api_base, "https://api.telegram.org");
+    assert_eq!(transport.poll_timeout, Duration::from_secs(30));
     assert_eq!(config.live.idle, Duration::from_secs(6 * 60));
     assert_eq!(config.live.offset.to_string(), "+08:00");
     assert_eq!(config.live.tasks_path, config.data_dir.join("tasks.json"));
@@ -355,7 +358,7 @@ fn telegram_table_is_required_only_for_telegram() {
     for users in ["", "allowed_users = []"] {
         let text = format!("{MINIMAL}[telegram]\ntoken = '123:fake'\n{users}");
         let config = parse(&text, false).unwrap().telegram.unwrap();
-        assert_eq!(config.token, "123:fake");
+        assert_eq!(config.token.as_deref(), Some("123:fake"));
         assert!(config.allowed_users.is_empty());
     }
 }
@@ -1334,5 +1337,53 @@ fn mcp_rejects_unknown_keys_values_and_bad_limits() {
         ),
     ] {
         assert_eq!(mcp_error(text), expected, "{text}");
+    }
+}
+
+#[test]
+fn telegram_enabled_token_and_api_base_follow_the_same_startup_rules() {
+    use crate::test_support::TOKEN;
+
+    let disabled = format!("{MINIMAL}[telegram]\nenabled = false\n");
+    let setup = parse(&disabled, false).unwrap().telegram.unwrap();
+    assert!(!setup.enabled);
+    assert!(setup.client_config().is_none());
+    let error = parse_error(&disabled, true);
+    assert_eq!(
+        error,
+        "Telegram 已在配置中停用（telegram.enabled = false）。在桌面应用中启用它，或删除这一行后再运行。"
+    );
+    assert!(!error.contains(TOKEN));
+
+    let invalid = parse_error(&format!("{MINIMAL}[telegram]\nenabled = '{TOKEN}'"), false);
+    assert!(!invalid.contains(TOKEN));
+    assert!(invalid.contains("telegram.enabled"));
+
+    let enabled = format!("{MINIMAL}[telegram]\ntoken = '${{BOT}}'\napi_base = '${{BOT_BASE}}'\n");
+    let parsed = Config::parse_with(&enabled, Path::new(CONFIG_DIR), true, &|name| match name {
+        "BOT" => Some(TOKEN.into()),
+        "BOT_BASE" => Some("http://127.0.0.1:8000/bot-api".into()),
+        _ => None,
+    })
+    .unwrap();
+    let settings = parsed.telegram.unwrap();
+    assert!(settings.enabled);
+    assert_eq!(
+        settings.client_config().unwrap().api_base,
+        "http://127.0.0.1:8000/bot-api"
+    );
+
+    for base in [
+        "file:///tmp/api",
+        "/tmp/api",
+        "http://127.0.0.1/?token=fake",
+        "https://name:test@localhost",
+    ] {
+        let error = parse_error(
+            &format!("{disabled}token = '{TOKEN}'\napi_base = '{base}'"),
+            false,
+        );
+        assert!(error.contains("API base"));
+        assert!(!error.contains(TOKEN) && !error.contains(base));
     }
 }

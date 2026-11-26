@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { spawn } from 'node:child_process';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { createInterface } from 'node:readline';
 
@@ -25,10 +25,51 @@ async function run() {
   const hour = 60 * 60_000;
   const ago = (minutes) => now - minutes * 60_000;
   const status = {
-    protocol: 1, version: '0.1.0-test', config_path: config, data_dir: data,
+    protocol: Number(process.env.CORTANA_FAKE_PROTOCOL ?? 2), version: '0.1.0-test', config_path: config, data_dir: data,
     timezone: '+08:00', model: 'cortana-test-model', tape: 'desktop',
-    features: { claude_code: true, shell: 'auto', mcp: true, telegram: true, sleep_idle_minutes: 30 },
+    features: { claude_code: true, shell: 'auto', mcp: true, sleep_idle_minutes: 30 },
   };
+  const desktop = {
+    name: 'desktop', label: '桌面', configured: true, enabled: true, state: 'running', detail: '桌面对话可用。',
+    since: now, holder: null, identity: null, retry_at: null, pending_reload: false, settings: {}, fields: [], recent: [],
+  };
+  const fields = [
+    { key: 'token', kind: 'secret', label: 'Bot token', required: true },
+    { key: 'allowed_users', kind: 'integer_list', label: '允许的用户 ID' },
+    { key: 'api_base', kind: 'url', label: 'API 地址', advanced: true },
+  ];
+  let version = 1;
+  let configError = null;
+  let telegram = {
+    name: 'telegram', label: 'Telegram', configured: true, enabled: true, state: 'running',
+    detail: 'Telegram 正在轮询。', since: ago(6), holder: null, identity: '@cortana_fixture_bot', retry_at: null,
+    pending_reload: false, settings: { token_set: true, allowed_users: [100000001], api_base: 'http://127.0.0.1:9999' },
+    fields, recent: [{ at: ago(2), level: 'info', text: '测试连接已建立。' }],
+  };
+  const revision = () => 'sha256:fixture-' + version;
+  const channels = () => ({ revision: revision(), config_error: configError, channels: [desktop, telegram] });
+  function channelState(state, { host, detail = null, configured = true, enabled = state !== 'disabled',
+    pending_reload = false, config_error, diskChange = false } = {}) {
+    if (diskChange) version++;
+    if (config_error !== undefined) configError = config_error;
+    const holder = state === 'external'
+      ? { host: host ?? 'cli', pid: 12345, started_at: host === 'legacy' ? null : ago(6) }
+      : state === 'running' ? { host: 'desktop', pid: process.pid, started_at: ago(6) } : null;
+    telegram = {
+      ...telegram, state, configured, enabled, detail, holder, pending_reload,
+      since: Date.now(), retry_at: state === 'retrying' ? Date.now() + 30_000 : null,
+      identity: state === 'running' ? '@cortana_fixture_bot' : null,
+      settings: { ...telegram.settings, token_set: configured },
+      recent: detail ? [...telegram.recent.slice(-5), { at: Date.now(), level: 'warn', text: detail }] : telegram.recent,
+    };
+    event('channel', telegram);
+  }
+  const channelError = (code, message) => Object.assign(new Error(message), { code });
+  const audit = (method, params) => appendFileSync(join(data, 'fake-channel-requests.jsonl'),
+    JSON.stringify({ method, ...params }) + '\n');
+  const resumed = () => channelState(telegram.enabled ? 'running' : 'disabled', {
+    configured: telegram.configured, enabled: telegram.enabled, config_error: null,
+  });
   const tasks = [
     { id: 4, origin: 'desktop', prompt: '整理今天的工作记录，保留需要跟进的事项。', start: 'now', every_minutes: null, created: ago(10), next: now, running: true, cancellable: true },
     { id: 7, origin: 'telegram:sample', prompt: '每天检查备份状态。发现异常时告诉我。', start: 'at', every_minutes: 1440, created: ago(180), next: now + hour, running: false, cancellable: false },
@@ -226,6 +267,11 @@ async function run() {
   const handlers = {
     send(params) {
       if (typeof params?.text !== 'string' || !params.text.trim() || typeof params.message_id !== 'string') throw new Error('消息不能为空。');
+      if (params.text.startsWith('fake channels ')) {
+        const { state, ...options } = JSON.parse(params.text.slice('fake channels '.length));
+        channelState(state, options);
+        return {};
+      }
       queue.push({ id: params.message_id, text: params.text });
       announce();
       pump();
@@ -257,6 +303,37 @@ async function run() {
     prompts: () => ({ prompts: [...prompts.values()].map((record) => record.info) }),
     state: () => ({ ...activity(), turn: active?.id ?? null }),
     status: () => status,
+    channels,
+    async channel_update({ name, revision: requested, enabled, settings = {}, verify } = {}) {
+      const { token, ...visible } = settings;
+      audit('channel_update', { name, revision: requested, enabled, ...(Object.keys(settings).length
+        ? { settings: { ...visible, ...(token ? { token: '<provided>' } : {}) } } : {}), verify });
+      if (name !== 'telegram') throw channelError('invalid', '通道不可编辑。');
+      if (requested !== revision()) throw channelError('revision_conflict', '配置文件已更改。');
+      if (token && verify !== false) {
+        await new Promise((resolve) => later(resolve, 250));
+        if (token.endsWith('TEST-rejected')) {
+          process.stderr.write(`拒绝的占位凭据：${token}\n`);
+          throw channelError('token_rejected', `Telegram 拒绝凭据 ${token}`);
+        }
+        if (token.endsWith('TEST-unreachable')) throw channelError('verify_unreachable', '测试验证不可达。');
+      }
+      if (!telegram.configured && !token) throw channelError('invalid', '请提供 token。');
+      telegram = {
+        ...telegram, configured: telegram.configured || !!token,
+        enabled: enabled ?? (telegram.configured ? telegram.enabled : !!token),
+        settings: { ...telegram.settings, ...visible, token_set: telegram.settings.token_set || !!token },
+      };
+      version++;
+      resumed();
+      return { revision: revision(), channel: telegram };
+    },
+    channel_restart({ name } = {}) {
+      audit('channel_restart', { name });
+      if (name !== 'telegram') throw channelError('invalid', '通道不可重启。');
+      resumed();
+      return { revision: revision(), channel: telegram };
+    },
     sleep: () => new Promise((resolve, reject) => {
       if (sleeping || deferredSleep) return reject(new Error('正在整理记忆。'));
       const complete = (summary) => resolve({ summary });
@@ -309,7 +386,9 @@ async function run() {
     worker.unref();
   }
   process.stderr.write('Fake Cortana backend ready.\n');
-  event('ready', status);
+  event('ready', { ...status, channels: process.env.CORTANA_FAKE_READY_CHANNELS === 'array'
+    ? channels().channels.map(({ name, label, configured, enabled, state }) => ({ name, label, configured, enabled, state }))
+    : channels() });
   announce();
   const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
   input.on('line', async (line) => {
@@ -322,7 +401,7 @@ async function run() {
       const result = await handlers[method](params);
       write({ id, result });
     } catch (error) {
-      write({ id, error: String(error.message) });
+      write({ id, error: String(error.message), ...(error.code ? { code: error.code } : {}) });
     }
   });
   process.stdin.on('end', close);

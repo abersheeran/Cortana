@@ -12,6 +12,9 @@ export const turns = {
   deny: '运行命令（文字拒绝）',
   command: 'echo cortana-e2e',
   commandOutput: 'cortana-e2e',
+  telegramAllow: '从 Telegram 运行命令',
+  telegramCommand: 'echo cortana-e2e-telegram',
+  telegramCommandOutput: 'cortana-e2e-telegram',
   denial: '先不要运行。',
   slow: '慢速回复',
   slowDelta: '正在慢慢回复。',
@@ -69,14 +72,15 @@ async function complete(request, response, plain, requests) {
   const input = messages[owner]?.content ?? '';
   if (input.includes('运行命令')) {
     const deny = input === turns.deny;
-    const id = deny ? 'call-deny' : 'call-allow';
+    const telegram = input.includes(turns.telegramAllow);
+    const id = telegram ? 'call-telegram' : deny ? 'call-deny' : 'call-allow';
     const result = messages.slice(owner + 1).find(({ role, tool_call_id }) => role === 'tool' && tool_call_id === id);
     if (result) {
       const stdout = /^exit code: 0\nstdout:\n([^\n]+)/m.exec(result.content)?.[1];
       const denied = /Shell approval was denied\.[\s\S]*?Reason: ([\s\S]+)/.exec(result.content)?.[1];
       return reply(response, stdout ? `命令输出：${stdout}` : denied ? `命令未执行：${denied}` : 'Shell 工具返回错误。');
     }
-    const command = deny ? 'echo cortana-e2e-denied' : turns.command;
+    const command = telegram ? turns.telegramCommand : deny ? 'echo cortana-e2e-denied' : turns.command;
     chunk(response, { tool_calls: [{
       index: 0, id, type: 'function', function: { name: 'shell', arguments: JSON.stringify({ command }) },
     }] });

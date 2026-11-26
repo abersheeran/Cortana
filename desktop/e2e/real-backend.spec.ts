@@ -1,16 +1,20 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { constants, existsSync } from 'node:fs';
-import { access } from 'node:fs/promises';
-import { join } from 'node:path';
+import { access, readFile } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { _electron, expect, test as base, type ElectronApplication, type Page } from '@playwright/test';
 import { modelName, turns } from './mock-openai.mjs';
+import { botUsername, ownerId } from './mock-telegram.mjs';
 import { createRealFixture, memoryTitle, releaseBinary, releaseMissing, running, taskId, taskPrompt } from './real-fixture.mjs';
 
 type Fixture = Awaited<ReturnType<typeof createRealFixture>>;
 type Theme = 'light' | 'dark';
 const desktop = fileURLToPath(new URL('../', import.meta.url));
-const bundle = join(desktop, 'release', process.arch === 'x64' ? 'mac' : `mac-${process.arch}`, 'Cortana.app');
+const bundle = process.env.CORTANA_PACKAGE_APP ? resolve(process.env.CORTANA_PACKAGE_APP)
+  : join(desktop, 'release', process.arch === 'x64' ? 'mac' : `mac-${process.arch}`, 'Cortana.app');
 const packagedBackend = join(bundle, 'Contents/Resources/bin/cortana');
 const plaintextReply = turns.firstDelta + turns.lastDelta;
 const nav = (page: Page, name: string) => page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name, exact: true });
@@ -34,7 +38,7 @@ function processTree(pid: number) {
 }
 
 type Session = { app: ElectronApplication; page: Page; fixture: Fixture; pids: Set<number> };
-const test = base.extend<{ launch: (packaged?: boolean) => Promise<Session> }>({
+const test = base.extend<{ launch: (options?: { packaged?: boolean; telegram?: boolean }) => Promise<Session> }>({
   launch: async ({}, use, info) => {
     let fixture: Fixture | undefined;
     let app: ElectronApplication | undefined;
@@ -42,8 +46,8 @@ const test = base.extend<{ launch: (packaged?: boolean) => Promise<Session> }>({
     const pids = new Set<number>();
     const errors: string[] = [];
     try {
-      await use(async (packaged = false) => {
-        fixture = await createRealFixture();
+      await use(async ({ packaged = false, telegram = false } = {}) => {
+        fixture = await createRealFixture({ telegram });
         app = await _electron.launch({
           executablePath: packaged ? join(bundle, 'Contents/MacOS/Cortana') : undefined,
           args: packaged ? [] : [desktop],
@@ -74,6 +78,7 @@ const test = base.extend<{ launch: (packaged?: boolean) => Promise<Session> }>({
         await expect(page.getByRole('alert')).toHaveCount(0);
         expect(errors).toEqual([]);
         expect(fixture.mock.requests).not.toContain('invalid');
+        expect(fixture.bot?.invalid ?? []).toEqual([]);
       }
     } finally {
       try {
@@ -214,6 +219,7 @@ test('uses the real release backend from conversation through restart', async ({
     ['memory', '记忆', memoryTitle],
     ['records', '记录', plaintextReply],
     ['mcp', 'MCP', 'MCP 尚未启用'],
+    ['channels', '通道', '始终开启'],
     ['settings', '设置', modelName],
   ] as const;
   for (const theme of ['light', 'dark'] as const) {
@@ -245,10 +251,111 @@ test('uses the real release backend from conversation through restart', async ({
   await expect(inline(page).getByText(turns.queuedReply, { exact: true })).toBeVisible();
 });
 
+test('manages Telegram polling, source-specific approvals, lease handoff and Bot API conflicts', async ({ launch }) => {
+  test.skip(!existsSync(releaseBinary), releaseMissing);
+  test.setTimeout(90_000);
+  const { page, fixture, pids } = await launch({ telegram: true });
+  const bot = fixture.bot!;
+  const card = page.getByRole('article', { name: 'Telegram' });
+  const enabled = card.getByRole('switch', { name: '启用 Telegram' });
+  const polling = () => bot.count('getUpdates');
+  const telegramRunning = card.getByText(`运行中 · @${botUsername}`, { exact: true });
+  const sent = (text: string) => bot.calls.find((call) => call.method === 'sendMessage' &&
+    call.body.chat_id === ownerId && typeof call.body.text === 'string' && call.body.text.includes(text));
+
+  await nav(page, '通道').click();
+  await expect(card.getByText('已停用', { exact: true })).toBeVisible();
+  expect(polling()).toBe(0);
+  await enabled.click();
+  await expect(telegramRunning).toBeVisible();
+  await expect.poll(polling).toBeGreaterThan(0);
+  bot.injectMessage(turns.queued);
+  await expect.poll(() => !!sent(turns.queuedReply)).toBe(true);
+
+  await nav(page, '对话').click();
+  bot.injectMessage(turns.telegramAllow);
+  await expect.poll(() => !!sent(turns.telegramCommand)).toBe(true);
+  const telegramPrompt = sent(turns.telegramCommand)!;
+  expect(telegramPrompt.body.text).toContain('Shell 命令请求');
+  const keyboard: { text: string; callback_data: string }[][] = telegramPrompt.body.reply_markup.inline_keyboard;
+  const allow = keyboard.flat().find(({ text }) => text === '允许');
+  expect(allow?.callback_data).toEqual(expect.any(String));
+  await expect(tray(page)).toHaveCount(0);
+  await expect(inline(page).getByText(turns.telegramCommand, { exact: true })).toHaveCount(0);
+
+  const beforeDesktop = bot.calls.length;
+  await send(page, turns.allow);
+  await expect(tray(page).getByText(turns.command, { exact: true })).toBeVisible();
+  await expect(tray(page).getByText(turns.telegramCommand, { exact: true })).toHaveCount(0);
+  expect(bot.calls.slice(beforeDesktop).filter(({ method, body }) =>
+    method === 'sendMessage' && body.text?.includes('Shell 命令请求'))).toEqual([]);
+  await tray(page).getByRole('button', { name: '允许', exact: true }).click();
+  await expect(inline(page).getByText(`命令输出：${turns.commandOutput}`, { exact: true })).toBeVisible();
+  const ownApprovalCount = () => bot.calls.filter(({ method, body }) =>
+    method === 'sendMessage' && body.text?.includes('Shell 命令请求')).length;
+  expect(ownApprovalCount()).toBe(1);
+  bot.injectCallback(telegramPrompt.messageId!, allow!.callback_data);
+  await expect.poll(() => bot.count('answerCallbackQuery')).toBeGreaterThan(0);
+  await expect.poll(() => !!sent(`命令输出：${turns.telegramCommandOutput}`)).toBe(true);
+  await expect(tray(page)).toHaveCount(0);
+
+  await nav(page, '通道').click();
+  await enabled.click();
+  await page.getByRole('dialog', { name: '停用 Telegram' }).getByRole('button', { name: '停用' }).click();
+  await expect(card.getByText('已停用', { exact: true })).toBeVisible();
+  await expect.poll(bot.pendingPolls).toBe(0);
+  const stoppedPollCount = polling();
+  await delay(750);
+  expect(polling()).toBe(stoppedPollCount);
+  expect(bot.pendingPolls()).toBe(0);
+
+  // A new poller with the same data directory proves the file lease is released.
+  const cli = spawn(releaseBinary, ['--config', fixture.cliConfig, 'telegram'], {
+    cwd: fixture.root, env: { ...fixture.env, CORTANA_CONFIG: fixture.cliConfig }, stdio: 'ignore',
+  });
+  const closed = new Promise<void>((resolve) => { cli.once('close', () => resolve()); });
+  const stopCli = async () => {
+    if (cli.pid && cli.exitCode === null && cli.signalCode === null) cli.kill('SIGTERM');
+    const timer = new AbortController();
+    try {
+      await Promise.race([closed, delay(5000, undefined, { signal: timer.signal }).then(() => {
+        if (cli.pid && cli.exitCode === null && cli.signalCode === null) cli.kill('SIGKILL');
+        return closed;
+      })]);
+    } finally {
+      timer.abort();
+    }
+  };
+  try {
+    await once(cli, 'spawn');
+    pids.add(cli.pid!);
+    await expect.poll(polling).toBeGreaterThan(stoppedPollCount);
+    await expect.poll(async () => JSON.parse(await readFile(join(fixture.data, 'telegram.lock'), 'utf8')))
+      .toMatchObject({ pid: cli.pid, host: 'cli' });
+    await enabled.click();
+    await expect(card.getByText(`由命令行运行 · PID ${cli.pid}`, { exact: true })).toBeVisible();
+    await expect(telegramRunning).toHaveCount(0);
+    expect(bot.count('getMe')).toBe(2);
+  } finally {
+    await stopCli();
+  }
+
+  expect(running(cli.pid!)).toBe(false);
+  const beforeTakeover = polling();
+  await expect(telegramRunning).toBeVisible();
+  await expect.poll(polling).toBeGreaterThan(beforeTakeover);
+  const backendPid = await page.evaluate(async () => (await window.cortana.snapshot()).backend.pid);
+  expect(JSON.parse(await readFile(join(fixture.data, 'telegram.lock'), 'utf8')))
+    .toMatchObject({ pid: backendPid, host: 'desktop' });
+  bot.fail('getUpdates', 409);
+  await expect(card.getByText('冲突', { exact: true })).toBeVisible();
+  await expect(nav(page, '通道').locator('.nav-badge')).toHaveText('1');
+});
+
 test('starts the packaged app with its bundled backend @package', async ({ launch }) => {
   test.skip(process.platform !== 'darwin', 'The packaged app is built for macOS');
   await expect(access(packagedBackend, constants.X_OK), 'Run npm run package first').resolves.toBeUndefined();
-  const { app, page, fixture, pids } = await launch(true);
+  const { app, page, fixture, pids } = await launch({ packaged: true });
   expect(await app.evaluate(({ app: electronApp }) => ({
     packaged: electronApp.isPackaged, override: process.env.CORTANA_BIN ?? null,
   }))).toEqual({ packaged: true, override: null });

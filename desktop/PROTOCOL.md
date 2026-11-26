@@ -1,11 +1,11 @@
 # Desktop protocol
 
-`cortana [--config PATH] desktop` runs one desktop conversation for the Electron app in this directory. The app starts it as a child process and talks to it over stdio.
+`cortana [--config PATH] desktop` serves the Electron app's desktop conversation and hosts its enabled channels in the same process. The app starts it as a child process and talks to it over stdio.
 
 - Every line on stdin and stdout is one JSON object in UTF-8. Lines never contain raw newlines. Nothing else is written to stdout.
 - Logs go to stderr. They never contain API keys, tokens, or other credentials.
-- The process exits when stdin closes, on SIGTERM, or on Ctrl-C. It stops the task scheduler and MCP servers before exiting.
-- The conversation uses the tape `desktop`. It shares the config file and data directory with the `chat` and `telegram` commands. It never polls Telegram, so it can run beside a running bot.
+- The process exits when stdin closes, on SIGTERM, or on Ctrl-C. It removes channel routes, pauses their tasks, stops polling, closes pending approvals, and releases channel leases. Active Telegram message handlers have up to 10 seconds to finish. The backend also shuts down the scheduler and MCP connections within an approximately 12-second exit budget.
+- The conversation uses the tape `desktop`. It shares the config file and data directory with `chat` and `telegram`. The backend holds the channel's lease while it polls Telegram.
 - Only one `desktop` process can use a data directory at a time. A second one emits `fatal` and exits with a nonzero code.
 
 Times are milliseconds since the Unix epoch. The app shows them in the owner's fixed offset from `ready.timezone`.
@@ -23,6 +23,7 @@ The backend answers each request exactly once, possibly out of order. A request 
 ```json
 {"id": 7, "result": {}}
 {"id": 8, "error": "Unknown method: foo"}
+{"id": 9, "error": "配置文件已更改，请重新加载后再保存。", "code": "revision_conflict"}
 ```
 
 The backend also emits events. Events have no `id`.
@@ -38,18 +39,22 @@ The app ignores unknown event names and unknown fields, so the backend can add t
 After the backend loads the config and builds the app, it emits `ready` once.
 
 ```json
-{"event": "ready", "protocol": 1, "version": "0.1.0",
+{"event": "ready", "protocol": 2, "version": "0.1.0",
  "config_path": "/Users/owner/.cortana/config.toml",
  "data_dir": "/Users/owner/.cortana",
  "timezone": "+08:00",
  "model": "gpt-4.1",
  "tape": "desktop",
- "features": {"claude_code": true, "shell": "auto", "mcp": true, "telegram": true, "sleep_idle_minutes": 30}}
+ "features": {"claude_code": true, "shell": "auto", "mcp": true, "sleep_idle_minutes": 30},
+ "channels": [
+   {"name": "desktop", "label": "桌面", "configured": true, "enabled": true, "state": "running"},
+   {"name": "telegram", "label": "Telegram", "configured": true, "enabled": true, "state": "starting"}
+ ]}
 ```
 
 - `model` is the main model name only. No base URL, key, or header appears in any message.
 - `features.shell` is `"auto"`, `"ask"`, `"allow"`, or `null` when `[shell]` is absent.
-- `features.telegram` says whether `[telegram]` is configured. The desktop process does not run the bot.
+- `channels` summarizes each slot at startup. Query `channels` for settings and follow the `channel` events for state changes.
 - `features.sleep_idle_minutes` is `0` when automatic sleep is off.
 
 When startup fails, the backend emits `{"event": "fatal", "error": "..."}`, writes the same error to stderr, and exits with a nonzero code. The error follows the CLI's wording for config errors, which never quotes credentials.
@@ -146,11 +151,79 @@ The backend emits `activity` whenever a field changes. `state` returns the same 
 
 ### `status`
 
-Params: none. Result: the `ready` fields without `event`.
+Params: none. Result: the `ready` fields without `event`, with current channel summaries.
 
 ### `sleep`
 
 Params: none. Result: `{"summary": "..."}` after a manual sleep finishes, with the same text as `/dream`. It waits for active work first, like `/dream`.
+
+## Channels
+
+### `channels`
+
+Params are empty. The result is `{"revision":"sha256:<hex>","channels":[...]}`. The revision hashes the current config file bytes and is `null` if the file cannot be read. When the disk config cannot be read or parsed, `config_error` contains a redacted message and the runtime keeps its applied settings.
+
+The desktop slot is always read-only and has an empty `fields` array. The terminal is omitted. The example shows a running Telegram slot.
+
+```json
+{
+  "name": "telegram",
+  "label": "Telegram",
+  "configured": true,
+  "enabled": true,
+  "state": "running",
+  "detail": "Telegram 正在轮询。",
+  "since": 1700000000000,
+  "holder": {"pid": 42001, "host": "desktop", "started_at": 1700000000000},
+  "identity": "@ExampleBot",
+  "retry_at": null,
+  "pending_reload": false,
+  "settings": {"token_set": true, "allowed_users": [100000001], "api_base": null},
+  "fields": [
+    {"key": "token", "kind": "secret", "label": "Bot token", "required": true},
+    {"key": "allowed_users", "kind": "integer_list", "label": "允许的用户"},
+    {"key": "api_base", "kind": "url", "label": "Bot API 地址", "advanced": true}
+  ],
+  "recent": [{"at": 1700000000000, "level": "info", "text": "Telegram 正在轮询。"}]
+}
+```
+
+| State | Meaning |
+| --- | --- |
+| `disabled` | The slot is stopped or has no enabled configuration. |
+| `starting` | The host is acquiring the slot or identifying the bot. |
+| `running` | The host holds the lease and can route messages, tasks, and approvals. |
+| `retrying` | A temporary error caused a retry. `retry_at` is the next attempt. |
+| `external` | Another local process owns the lease, or an older `cortana telegram` uses the same config file. The desktop rechecks every 2 seconds. |
+| `conflict` | The Bot API repeatedly reported another poller. The desktop released the lease and awaits a retry. |
+| `failed` | The slot encountered a terminal error, such as a rejected token or an active webhook. It awaits a retry. |
+| `stopping` | Routes are closed while the host drains active work and releases the lease. |
+
+`since` is the time the state began. `holder` is `null` or has a `pid`, `host` of `desktop`, `cli`, or `legacy`, and `started_at` when known. `identity` is the `@username` from `getMe`, or `null`. The applied settings stay visible when `pending_reload` is true. Use `channel_restart` to apply a changed disk section. An `api_base` of `null` means the official endpoint.
+
+Each schema item has `key`, `kind` and `label`, and may have `required`, `advanced`, and `help`. Kinds are `secret`, `text`, `url`, `integer_list`, `string_list`, and `bool`. A token field only reports `token_set`. The full allowlist is available on this local protocol. Logs omit the allowlist and channel request parameters. The `recent` list contains up to 50 redacted records in chronological order, each with `at`, `level`, and `text`.
+
+### `channel_update`
+
+Params are `name`, `revision`, and optional `enabled`, `settings`, and `verify`. The result is `{"revision":"sha256:<hex>","channel":{...}}`, with the updated slot in the same shape as `channels`. Updates apply to Telegram. Each setting is replaced when supplied. Omitted keys retain their value. Set `settings.api_base` to `null` to remove the override. An enabled slot requires a nonempty token. Supplying a token can create the section. Disabling saves `enabled = false`. Enabling removes the key.
+
+A changed token is verified with `getMe` at the effective API address before saving, unless `verify` is `false`. The allowlist takes effect immediately on the running client. Changing the token, API base, or enabled state starts or stops the slot as needed. Conflicts and terminal failures can be retried after a configuration change.
+
+| Error code | Meaning |
+| --- | --- |
+| `revision_conflict` | The file changed. Fetch `channels` again before saving. |
+| `token_rejected` | `getMe` returned 401 or 404. The edit was not saved. |
+| `verify_unreachable` | The API could not verify the token. The app can offer to save again with `verify: false`. |
+| `invalid` | Invalid parameters, a read-only or unknown channel, or a config validation error. |
+| `io` | The backend could not read or write the config. |
+
+### `channel_restart`
+
+Params are `name`. The backend rereads the disk config and applies that channel's settings. The result has the same shape as `channel_update`. Use it to apply a pending reload, retry a failed slot, or restart a running slot. A read or validation failure leaves the running slot in place.
+
+### `channel` event
+
+Each state change emits `{"event":"channel",...}`, with the channel fields at the top level. The first frame remains `ready`.
 
 ## Tasks
 
@@ -160,16 +233,18 @@ Params: none. Result: `{"tasks": [...]}` with every task in the shared task file
 
 ```json
 {"id": 4, "origin": "desktop", "prompt": "Check the backup", "start": "at", "every_minutes": null,
- "created": 1700000000000, "next": 1700003600000, "running": false, "cancellable": true}
+ "created": 1700000000000, "next": 1700003600000, "running": false, "cancellable": true,
+ "pending_delivery": false}
 ```
 
 - `start` is `now` (background), `at` (a local time), or `delay` (after some minutes).
 - `running` says whether this process is running it now.
-- `cancellable` is `true` only for tasks this process runs, which are the ones from the desktop conversation.
+- `cancellable` is `true` when this backend can deliver to the origin, including Telegram while it runs under the desktop lease.
+- `pending_delivery` marks a saved result awaiting delivery. Reconciliation can resend it without rerunning the task.
 
 ### `task_cancel`
 
-Params: `id`. Result: `{"cancelled": bool}`. Cancelling a running task stops it. Tasks from other conversations are an error that says to ask Cortana there.
+Params: `id`. Result: `{"cancelled": bool}`. Cancelling a running task stops it. A task whose origin is unavailable returns an error that says to ask Cortana there.
 
 ## Claude Code
 

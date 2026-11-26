@@ -2,6 +2,7 @@ import { useCallback, useEffect, useReducer, useRef, useState } from 'react';
 import type { BackendState, Preferences } from '../shared/desktop.js';
 import type { Answer } from '../shared/protocol.js';
 import { api } from './api';
+import { channelReducer } from './channels';
 import { conversationReducer, initialConversation } from './conversation';
 import { errorText } from './format';
 
@@ -9,6 +10,9 @@ export function useDesktop() {
   const [backend, setBackend] = useState<BackendState | null>(null);
   const [prefs, setPrefs] = useState<Preferences | null>(null);
   const [startupError, setStartupError] = useState('');
+  const [loginItemAvailable, setLoginItemAvailable] = useState(false);
+  const [channels, dispatchChannels] = useReducer(channelReducer, null);
+  const [channelError, setChannelError] = useState('');
   const [chat, dispatch] = useReducer(conversationReducer, initialConversation);
   const [historyLoaded, setHistoryLoaded] = useState(false);
   const [historyError, setHistoryError] = useState('');
@@ -29,9 +33,11 @@ export function useDesktop() {
         activeAnswers.current.clear();
         setAnswering([]);
         paging.current = false;
+        setChannelError('');
       }
       current.current = next;
-      if (next.phase === 'exited' || next.phase === 'fatal') dispatch({ type: 'disconnect' });
+      if (next.phase === 'exited' || next.phase === 'fatal' || next.phase === 'stopping') dispatch({ type: 'disconnect' });
+      dispatchChannels({ type: 'snapshot', snapshot: next.channels });
       setBackend(next);
     };
     const unsubscribe = api.subscribe((update) => {
@@ -39,12 +45,16 @@ export function useDesktop() {
       else if (update.type === 'navigate') setTarget({ key: update.key });
       else if (update.generation === current.current?.generation) {
         sequence.current = update.sequence;
-        dispatch({ type: 'event', event: update.event, sequence: update.sequence, at: Date.now() });
+        if (update.event.event === 'channel') {
+          const { event: _, ...channel } = update.event;
+          dispatchChannels({ type: 'event', channel });
+        } else dispatch({ type: 'event', event: update.event, sequence: update.sequence, at: Date.now() });
       }
     });
     void api.snapshot().then((value) => {
       if (!alive) return;
       setPrefs(value.preferences);
+      setLoginItemAvailable(value.loginItemAvailable);
       if (!current.current) lifecycle(value.backend);
       if (value.navigation) setTarget({ key: value.navigation });
     }).catch((error) => {
@@ -55,6 +65,21 @@ export function useDesktop() {
 
   const isReady = backend?.phase === 'ready';
   const generation = backend?.generation;
+  const refreshChannels = useCallback(async () => {
+    const session = current.current?.generation;
+    const connected = () => current.current?.generation === session && current.current?.phase === 'ready';
+    if (!connected()) return null;
+    try {
+      const result = await api.request('channels');
+      if (connected()) {
+        setChannelError('');
+        return result;
+      }
+    } catch (error) {
+      if (connected()) setChannelError(errorText(error));
+    }
+    return null;
+  }, []);
   const loadHistory = useCallback(async () => {
     try {
       const page = await api.request('history', { limit: 50 });
@@ -73,6 +98,7 @@ export function useDesktop() {
     if (!isReady) return;
     let alive = true;
     const since = sequence.current;
+    void refreshChannels();
     void loadHistory();
     void api.request('prompts').then(({ prompts }) => {
       if (alive) dispatch({ type: 'prompts', prompts, at: Date.now() });
@@ -81,7 +107,7 @@ export function useDesktop() {
       if (alive) dispatch({ type: 'state', activity, since });
     }).catch((error) => { if (alive) setHistoryError(errorText(error)); });
     return () => { alive = false; };
-  }, [isReady, generation, loadHistory]);
+  }, [isReady, generation, loadHistory, refreshChannels]);
 
   const loadOlder = useCallback(async () => {
     if (!chat.more || !chat.history.length || paging.current) return false;
@@ -134,7 +160,8 @@ export function useDesktop() {
   }, []);
 
   return {
-    backend, prefs, updatePrefs, chat, historyError, historyLoaded, loadHistory, loadOlder,
+    backend, prefs, updatePrefs, loginItemAvailable, channels, channelError, refreshChannels,
+    chat, historyError, historyLoaded, loadHistory, loadOlder,
     send, answer, answering, target, clearTarget: () => setTarget(null), startupError,
   };
 }

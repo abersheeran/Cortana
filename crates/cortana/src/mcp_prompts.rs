@@ -9,7 +9,7 @@ use cortana_mcp::{Approval, ApprovalRequest, Owner, ResourceTarget, Warning};
 use crate::{
     app::Ask,
     claude_prompts::{
-        ApprovalChoice, ApprovalOptions, Destination, OwnerPrompts, button, close,
+        ApprovalChoice, ApprovalOptions, Destination, Owners, button, close,
         format::{BODY_LIMIT, Body, Format},
         html_approval, terminal_approval, unavailable,
     },
@@ -22,7 +22,7 @@ const TELEGRAM_HINT: &str = "回复这条消息：拒绝，并告诉 Cortana 应
 const TERMINAL_HINT: &str = "输入选项编号；或者输入文字，表示拒绝并告诉 Cortana 应该怎么做。";
 
 #[async_trait]
-impl Owner for OwnerPrompts {
+impl Owner for Owners {
     async fn approve(&self, run: &RunContext, request: &ApprovalRequest<'_>) -> Approval {
         let options = request
             .target
@@ -63,7 +63,7 @@ impl Owner for OwnerPrompts {
 }
 
 #[async_trait]
-impl Ask for OwnerPrompts {
+impl Ask for Owners {
     async fn ask(&self, tape: &str, question: &str) -> Result<Option<String>, BoxError> {
         match self.reach(tape) {
             Some(Destination::Html(surface)) => {
@@ -76,7 +76,7 @@ impl Ask for OwnerPrompts {
                     .ask(&prompt, "回复这条消息填写，或点「取消」。")
                     .await?;
                 let answer = loop {
-                    match asking.reply().await {
+                    match asking.reply().await? {
                         Reply::Text(text) => break Some(text),
                         Reply::Button(data) if data == "cancel" => break None,
                         Reply::Button(_) => continue,
@@ -94,7 +94,11 @@ impl Ask for OwnerPrompts {
                     .await?;
                 Ok(Some(line).filter(|line| !line.trim().is_empty()))
             }
-            None => Err(format!("No owner prompt channel is available for {tape}.").into()),
+            None => Err(format!(
+                "No owner prompt channel is available for {}.",
+                crate::channels::origin_name(tape)
+            )
+            .into()),
         }
     }
 }

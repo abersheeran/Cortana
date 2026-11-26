@@ -1,5 +1,7 @@
+export const protocolVersion = 2;
+
 export interface Status {
-  protocol: number;
+  protocol: typeof protocolVersion;
   version: string;
   config_path: string;
   data_dir: string;
@@ -10,9 +12,58 @@ export interface Status {
     claude_code: boolean;
     shell: 'auto' | 'ask' | 'allow' | null;
     mcp: boolean;
-    telegram: boolean;
     sleep_idle_minutes: number;
   };
+}
+
+export type ChannelState = 'disabled' | 'starting' | 'running' | 'retrying' | 'external' |
+  'conflict' | 'failed' | 'stopping' | (string & {});
+export type FieldKind = 'secret' | 'text' | 'url' | 'integer_list' | 'string_list' | 'bool' | (string & {});
+export type SettingValue = string | number[] | string[] | boolean | null;
+
+export interface ChannelField {
+  key: string;
+  kind: FieldKind;
+  label: string;
+  required?: boolean;
+  help?: string;
+  advanced?: boolean;
+}
+
+export interface Channel {
+  name: string;
+  label: string;
+  configured: boolean;
+  enabled: boolean;
+  state: ChannelState;
+  detail: string | null;
+  since: number | null;
+  holder: { pid: number; host: 'desktop' | 'cli' | 'legacy' | (string & {}); started_at: number | null } | null;
+  identity: { username: string | null } | null;
+  retry_at: number | null;
+  pending_reload: boolean;
+  settings: Record<string, SettingValue>;
+  fields: ChannelField[];
+  recent: { at: number; level: string; text: string }[];
+}
+
+export interface Channels {
+  revision: string | null;
+  config_error: string | null;
+  channels: Channel[];
+}
+
+interface ChannelUpdate {
+  name: string;
+  revision: string;
+  enabled?: boolean;
+  settings?: Record<string, SettingValue>;
+  verify?: boolean;
+}
+
+interface SavedChannel {
+  channel: Channel;
+  revision: string;
 }
 
 export interface Activity {
@@ -53,8 +104,9 @@ export type OwnerMessage = {
 );
 
 export type ProtocolEvent =
-  | ({ event: 'ready' } & Status)
+  | ({ event: 'ready'; channels: Channels } & Status)
   | { event: 'fatal'; error: string }
+  | ({ event: 'channel' } & Channel)
   | ({ event: 'activity' } & Activity)
   | { event: 'turn_started'; turn: string }
   | { event: 'interjected'; turn: string; message_id: string }
@@ -68,7 +120,7 @@ export type ProtocolEvent =
   | { event: 'prompt_closed'; prompt_id: string; html: string | null };
 
 export const eventNames = new Set<string>([
-  'ready', 'fatal', 'activity', 'turn_started', 'interjected', 'text', 'reasoning',
+  'ready', 'fatal', 'channel', 'activity', 'turn_started', 'interjected', 'text', 'reasoning',
   'tool_started', 'tool_finished', 'turn_finished', 'message', 'prompt',
   'prompt_updated', 'prompt_closed',
 ] satisfies ProtocolEvent['event'][]);
@@ -177,6 +229,9 @@ type Methods = {
   prompts: [undefined, { prompts: Prompt[] }];
   state: [undefined, Activity & { turn: string | null }];
   status: [undefined, Status];
+  channels: [undefined, Channels];
+  channel_update: [ChannelUpdate, SavedChannel];
+  channel_restart: [{ name: string }, SavedChannel | null];
   sleep: [undefined, { summary: string }];
   tasks: [undefined, { tasks: Task[] }];
   task_cancel: [{ id: number }, { cancelled: boolean }];
@@ -196,7 +251,171 @@ export type RequestArgs<M extends Method> = Params<M> extends undefined ? [] : [
 
 export const methods = {
   send: true, stop: true, history: true, answer: true, prompts: true, state: true,
-  status: true, sleep: true, tasks: true, task_cancel: true, claude_sessions: true,
+  status: true, channels: true, channel_update: true, channel_restart: true,
+  sleep: true, tasks: true, task_cancel: true, claude_sessions: true,
   mcp_status: true, mcp_revoke: true, mcp_prompts: true, tapes: true,
   transcript_search: true, transcript_read: true,
 } satisfies Record<Method, true>;
+
+export class RpcError extends Error {
+  constructor(message: string, readonly code?: string) {
+    super(message);
+  }
+}
+
+export type RpcReply<T> =
+  | { ok: true; result: T }
+  | { ok: false; error: string; code?: string };
+
+export function rpcFailure(error: unknown): Extract<RpcReply<never>, { ok: false }> {
+  return {
+    ok: false,
+    error: error instanceof Error ? error.message : '后端请求失败',
+    code: error instanceof RpcError ? error.code : undefined,
+  };
+}
+
+export function unwrapReply<T>(reply: RpcReply<T>): T {
+  if (!reply.ok) throw new RpcError(reply.error, reply.code);
+  return reply.result;
+}
+
+function record(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+}
+
+function asText(value: unknown) {
+  return typeof value === 'string' ? value : null;
+}
+
+function timestamp(value: unknown) {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+export function readStatus(value: unknown): Status {
+  const data = record(value);
+  if (data?.protocol !== protocolVersion) {
+    throw new RpcError('后端协议版本不兼容，需要版本 2。');
+  }
+  const features = record(data.features);
+  const shell = features?.shell;
+  return {
+    protocol: protocolVersion,
+    version: asText(data.version) ?? '',
+    config_path: asText(data.config_path) ?? '',
+    data_dir: asText(data.data_dir) ?? '',
+    timezone: asText(data.timezone) ?? '+00:00',
+    model: asText(data.model) ?? '',
+    tape: asText(data.tape) ?? '',
+    features: {
+      claude_code: features?.claude_code === true,
+      shell: shell === 'auto' || shell === 'ask' || shell === 'allow' ? shell : null,
+      mcp: features?.mcp === true,
+      sleep_idle_minutes: timestamp(features?.sleep_idle_minutes) ?? 0,
+    },
+  };
+}
+
+type Redact = (text: string) => string;
+
+function readChannel(value: unknown, redact: Redact): Channel | null {
+  const data = record(value);
+  const name = asText(data?.name);
+  if (!data || !name) return null;
+  const fields: ChannelField[] = [];
+  if (Array.isArray(data.fields)) {
+    for (const value of data.fields) {
+      const field = record(value);
+      const key = asText(field?.key);
+      if (!field || !key || fields.some((field) => field.key === key)) continue;
+      fields.push({
+        key, kind: asText(field.kind) ?? 'unknown', label: redact(asText(field.label) ?? key),
+        required: field.required === true, advanced: field.advanced === true,
+        help: typeof field.help === 'string' ? redact(field.help) : undefined,
+      });
+    }
+  }
+  const settings = record(data.settings);
+  const visible: [string, SettingValue][] = [];
+  for (const { key, kind } of fields) {
+    const value = settings?.[key];
+    if (kind === 'secret') visible.push([key + '_set', settings?.[key + '_set'] === true]);
+    if (kind === 'bool' && typeof value === 'boolean') visible.push([key, value]);
+    if ((kind === 'text' || kind === 'url') && (typeof value === 'string' || value === null)) visible.push([key, value]);
+    if (kind === 'integer_list' && Array.isArray(value)) visible.push([key, value.filter(Number.isSafeInteger)]);
+    if (kind === 'string_list' && Array.isArray(value)) visible.push([key, value.filter((item) => typeof item === 'string')]);
+  }
+  const holder = record(data.holder);
+  const pid = timestamp(holder?.pid);
+  const identity = record(data.identity);
+  const username = asText(identity?.username ?? data.identity);
+  return {
+    name,
+    label: redact(asText(data.label) ?? name),
+    configured: data.configured === true,
+    enabled: data.enabled === true,
+    state: asText(data.state) ?? 'unknown',
+    detail: typeof data.detail === 'string' ? redact(data.detail) : null,
+    since: timestamp(data.since),
+    holder: pid !== null && Number.isSafeInteger(pid) && pid > 0
+      ? { pid, host: asText(holder?.host) ?? 'unknown', started_at: timestamp(holder?.started_at) } : null,
+    identity: identity || username !== null ? { username: username === null ? null : redact(username) } : null,
+    retry_at: timestamp(data.retry_at),
+    pending_reload: data.pending_reload === true,
+    settings: Object.fromEntries(visible),
+    fields,
+    recent: Array.isArray(data.recent) ? data.recent.flatMap((item) => {
+      const entry = record(item);
+      const at = timestamp(entry?.at);
+      return at !== null && typeof entry?.text === 'string'
+        ? [{ at, level: redact(asText(entry.level) ?? 'info'), text: redact(entry.text) }] : [];
+    }) : [],
+  };
+}
+
+export function readChannels(value: unknown, redact: Redact): Channels {
+  const data = record(value);
+  const items = Array.isArray(value) ? value : data?.channels;
+  if (!Array.isArray(items)) throw new RpcError('后端返回了无效的通道列表');
+  return {
+    revision: asText(data?.revision),
+    config_error: typeof data?.config_error === 'string' ? redact(data.config_error).replace(/\s+/g, ' ').trim() : null,
+    channels: items.map((item) => readChannel(item, redact)).filter((channel) => channel !== null),
+  };
+}
+
+export function readSavedChannel(value: unknown, redact: Redact): SavedChannel {
+  const data = record(value);
+  const channel = readChannel(data?.channel, redact);
+  const revision = asText(data?.revision);
+  if (!channel || !revision) throw new RpcError('后端返回了无效的通道保存结果');
+  return { channel, revision };
+}
+
+export function readRestartedChannel(value: unknown, redact: Redact): SavedChannel | null {
+  const data = record(value);
+  return data && Object.hasOwn(data, 'channel') ? readSavedChannel(data, redact) : null;
+}
+
+export function readEvent(value: Record<string, unknown>, redact: Redact): ProtocolEvent | null {
+  if (typeof value.event !== 'string' || !eventNames.has(value.event)) return null;
+  switch (value.event) {
+    case 'ready': return { event: 'ready', ...readStatus(value), channels: readChannels(value.channels, redact) };
+    case 'channel': {
+      const channel = readChannel(value.channel ?? value, redact);
+      return channel ? { event: 'channel', ...channel } : null;
+    }
+    case 'fatal': return { event: 'fatal', error: redact(asText(value.error) ?? '后端启动失败') };
+    default: return value as ProtocolEvent;
+  }
+}
+
+export function withChannel(current: Channels | null, channel: Channel): Channels {
+  const { channels, ...metadata } = current ?? { revision: null, config_error: null, channels: [] };
+  return {
+    ...metadata,
+    channels: channels.some((item) => item.name === channel.name)
+      ? channels.map((item) => item.name === channel.name ? channel : item)
+      : [...channels, channel],
+  };
+}

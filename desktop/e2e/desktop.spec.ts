@@ -23,6 +23,7 @@ const test = base.extend<{ launch: Launch }>({
     const config = join(root, 'config.toml');
     let app: ElectronApplication | undefined;
     let closed = false;
+    const errors: string[] = [];
     const close = async () => {
       if (!app || closed) return;
       await app.close();
@@ -54,22 +55,20 @@ const test = base.extend<{ launch: Launch }>({
             CORTANA_CONFIG: config,
             CORTANA_FAKE_DATA: data,
             CORTANA_FAKE_WORKER: worker ? '1' : '0',
+            https_proxy: 'http://fixture-proxy.invalid:9000',
             PATH: dirname(process.execPath) + ':/usr/bin:/bin',
           },
         });
+        app.context().on('console', (message) => { if (message.type() === 'error') errors.push(message.text()); });
+        app.context().on('weberror', (error) => errors.push(error.error().message));
         const page = await app.firstWindow();
         return { app, page, data, config, close };
       });
+      expect(errors).toEqual([]);
     } finally {
       try {
         await close();
       } finally {
-        for (const name of ['fake-worker.pid', 'fake-backend.pid']) {
-          const pid = Number(await readFile(join(data, name), 'utf8').catch(() => ''));
-          if (pid > 1 && running(pid)) {
-            try { process.kill(pid, 'SIGKILL'); } catch { /* already exiting */ }
-          }
-        }
         await rm(root, { recursive: true, force: true });
       }
     }
@@ -79,6 +78,17 @@ const test = base.extend<{ launch: Launch }>({
 const nav = (page: Page, name: string) => page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name, exact: true });
 const composer = (page: Page) => page.getByRole('textbox', { name: '消息', exact: true });
 const tray = (page: Page) => page.getByRole('complementary', { name: '待确认托盘' });
+const telegram = (page: Page) => page.getByRole('article', { name: 'Telegram' });
+const toggle = (page: Page) => telegram(page).getByRole('switch', { name: '启用 Telegram' });
+const badge = (page: Page) => nav(page, '通道').locator('.nav-badge');
+const requests = async (data: string) => (await readFile(join(data, 'fake-channel-requests.jsonl'), 'utf8'))
+  .trim().split('\n').map((line) => JSON.parse(line));
+
+async function channelState(page: Page, state: string, fields: object = {}) {
+  const text = 'fake channels ' + JSON.stringify({ state, ...fields });
+  expect(await page.evaluate((text) => window.cortana.request('send', { message_id: 'fixture-channel', text }), text))
+    .toEqual({ ok: true, result: {} });
+}
 
 async function send(page: Page, text: string) {
   await composer(page).fill(text);
@@ -87,9 +97,6 @@ async function send(page: Page, text: string) {
 
 test('loads a hidden, sandboxed window and streams turns with IME-safe sending', async ({ launch }) => {
   const { app, page } = await launch();
-  const consoleErrors: string[] = [];
-  page.on('console', (message) => { if (message.type() === 'error') consoleErrors.push(message.text()); });
-  page.on('pageerror', (error) => consoleErrors.push(error.message));
   await expect(page.getByRole('heading', { name: '对话' })).toBeVisible();
   await expect(composer(page)).toBeEnabled();
   expect(await app.evaluate(({ BrowserWindow }) => {
@@ -131,7 +138,6 @@ test('loads a hidden, sandboxed window and streams turns with IME-safe sending',
   await expect(page.locator('.command-menu').getByText('/mcp login', { exact: true })).toBeVisible();
   await composer(page).press('Escape');
   await expect(page.locator('.command-menu')).toHaveCount(0);
-  expect(consoleErrors).toEqual([]);
 });
 
 test('restores open prompts after reload, applies updates, and stops a turn', async ({ launch }) => {
@@ -208,6 +214,7 @@ test('shows every view and captures both appearances', async ({ launch }) => {
     ['memory', '记忆', '记忆索引'],
     ['records', '记录', 'Telegram 会话'],
     ['mcp', 'MCP', '当前话题挂载的工具'],
+    ['channels', '通道', '始终开启'],
     ['settings', '设置', 'cortana-test-model'],
   ] as const;
   for (const theme of ['light', 'dark'] as const) {
@@ -243,9 +250,16 @@ test('shows every view and captures both appearances', async ({ launch }) => {
       await expect(page.getByText(example, { exact: true }).first()).toBeVisible();
       if (id === 'settings') {
         await expect(page.getByText('Fake Cortana backend ready.', { exact: true })).toBeVisible();
-        await expect(page.getByText('暂无机器人进程运行')).toBeVisible();
+        await expect(page.getByText('仅打包版可用')).toBeVisible();
       }
       await capture(id);
+      if (id === 'channels') {
+        await telegram(page).getByRole('button', { name: '编辑设置' }).click();
+        await telegram(page).getByText('高级', { exact: true }).click();
+        await telegram(page).getByLabel('API 地址').scrollIntoViewIfNeeded();
+        await capture('channel-settings');
+        await telegram(page).getByRole('button', { name: '取消' }).click();
+      }
     }
   }
 });
@@ -305,22 +319,217 @@ test('performs task, memory, transcript, and MCP actions', async ({ launch }) =>
   await expect(page.getByText('/mcp prompt notes standup team="核心 \\"一组\\""', { exact: true })).toBeVisible();
 });
 
-test('recovers a startup error and an unexpected exit, then reaps the backend and its worker', async ({ launch }) => {
+test('shows an automatic retry, recovers from backend exit and supports immediate manual restart', async ({ launch }) => {
   const { page, app, close, data, config } = await launch({ invalid: true, worker: true });
   await expect(page.getByRole('heading', { name: 'Cortana 启动失败' })).toBeVisible();
   await expect(page.getByRole('button', { name: '打开配置文件' })).toBeVisible();
   await writeFile(config, '# recovered fixture\n');
-  await page.getByRole('button', { name: '重试' }).click();
   await expect(composer(page)).toBeEnabled();
   const readPid = async (kind: string) => Number(await readFile(join(data, `fake-${kind}.pid`), 'utf8'));
   const first = [await readPid('backend'), await readPid('worker')];
+  const phases = await page.evaluateHandle(() => {
+    const phases: string[] = [];
+    const unsubscribe = window.cortana.subscribe((message) => {
+      if (message.type === 'backend' && message.state.retryAt) phases.push(message.state.phase);
+    });
+    return { phases, unsubscribe };
+  });
   await send(page, '模拟连接中断');
-  await expect(page.getByRole('heading', { name: '后端已断开' })).toBeVisible();
+  await page.keyboard.press('Meta+8');
+  await expect(page.getByText(/已断开 · [1-9]\d* 秒后重试/)).toBeVisible();
   await expect.poll(() => first.every((pid) => !running(pid))).toBe(true);
-  await page.getByRole('button', { name: '重新连接' }).click();
-  await expect(composer(page)).toBeEnabled();
+  await expect(page.getByText('已连接', { exact: true })).toBeVisible();
+  expect(await phases.evaluate(({ phases, unsubscribe }) => { unsubscribe(); return phases; })).toContain('exited');
+  const second = [await readPid('backend'), await readPid('worker')];
+  expect(second[0]).not.toBe(first[0]);
+  await nav(page, '通道').click();
+  await expect(telegram(page).getByText('运行中 · @cortana_fixture_bot', { exact: true })).toBeVisible();
+  await nav(page, '设置').click();
+  await page.getByRole('button', { name: '重启后端' }).click();
+  await expect.poll(() => readPid('backend')).not.toBe(second[0]);
+  await expect(page.getByText('已连接', { exact: true })).toBeVisible();
+  await expect.poll(() => second.every((pid) => !running(pid))).toBe(true);
   const pids = [app.process().pid!, await readPid('backend'), await readPid('worker')];
   expect(pids.every(running)).toBe(true);
   await close();
   await expect.poll(() => pids.every((pid) => !running(pid))).toBe(true);
+});
+
+test('shows every channel state, owner badge, runtime facts and diagnostics', async ({ launch }) => {
+  const { page, data } = await launch();
+  await expect(composer(page)).toBeEnabled();
+  await page.keyboard.press('Meta+7');
+  await expect(page.getByRole('heading', { name: '通道', exact: true })).toBeVisible();
+  const card = telegram(page);
+  await expect(page.getByRole('article', { name: '桌面' }).getByText('始终开启')).toBeVisible();
+  await expect(card.getByText('运行中 · @cortana_fixture_bot', { exact: true })).toBeVisible();
+  await expect(card.getByText('1 人', { exact: true })).toBeVisible();
+  await expect(card.getByText('已使用', { exact: true })).toBeVisible();
+  await expect(page.getByText('fixture-proxy.invalid', { exact: false })).toHaveCount(0);
+  await expect(badge(page)).toHaveCount(0);
+  await channelState(page, 'starting');
+  await expect(card.getByText('正在连接', { exact: true })).toBeVisible();
+  await channelState(page, 'stopping');
+  await expect(card.getByText('正在停止', { exact: true })).toBeVisible();
+  await channelState(page, 'retrying', { detail: '测试网络超时。' });
+  await expect(card.getByText(/网络重试中 · \d+ 秒后/)).toBeVisible();
+  await expect(card.getByText('测试网络超时。', { exact: true })).toBeVisible();
+  await expect(badge(page)).toHaveCount(0);
+  await card.getByRole('button', { name: '查看诊断' }).click();
+  await expect(card.locator('.channel-diagnostics')).toContainText('测试网络超时。');
+  await card.getByRole('button', { name: '收起诊断' }).click();
+  await card.getByRole('button', { name: '立即重试' }).click();
+  await expect(card.getByText('运行中 · @cortana_fixture_bot')).toBeVisible();
+
+  await channelState(page, 'external');
+  await expect(card.getByText('由命令行运行 · PID 12345', { exact: true })).toBeVisible();
+  await expect(card.getByText(/^命令行 PID 12345 · 已运行/)).toBeVisible();
+  await expect(card.getByText('Ctrl-C', { exact: true })).toBeVisible();
+  await expect(card.getByText(/这里会自动接管/)).toBeVisible();
+  await expect(card.getByRole('button', { name: /结束进程|停止进程/ })).toHaveCount(0);
+  await expect(badge(page)).toHaveText('1');
+  await channelState(page, 'external', { host: 'legacy', enabled: false });
+  await expect(card.getByText('旧版进程 · PID 12345', { exact: true })).toBeVisible();
+  await expect(badge(page)).toHaveCount(0);
+
+  await channelState(page, 'conflict');
+  await expect(card.getByText('冲突', { exact: true })).toBeVisible();
+  await expect(card.getByText(/另一个程序正在使用这个 bot token/)).toBeVisible();
+  await expect(badge(page)).toHaveText('1');
+  await card.getByRole('button', { name: '重试', exact: true }).click();
+  await expect(card.getByText('运行中 · @cortana_fixture_bot')).toBeVisible();
+  await expect(badge(page)).toHaveCount(0);
+
+  await channelState(page, 'failed', { detail: 'Telegram Bot API 返回 401 Unauthorized。' });
+  await expect(card.getByText('启动失败', { exact: true })).toBeVisible();
+  await expect(card.getByRole('button', { name: '更新 token' })).toBeVisible();
+  await expect(badge(page)).toHaveText('1');
+  await channelState(page, 'failed', { detail: '该 bot 配置了 webhook。' });
+  await expect(card.getByText(/移除 webhook/)).toBeVisible();
+  await expect(card.getByRole('button', { name: '重试' })).toHaveCount(0);
+  await expect(card.getByRole('button', { name: '更新 token' })).toHaveCount(0);
+  await channelState(page, 'future_state');
+  await expect(card.getByText('未知状态', { exact: true })).toBeVisible();
+  await channelState(page, 'disabled', { configured: false });
+  await expect(card.getByText('已停用', { exact: true })).toBeVisible();
+  await expect(toggle(page)).toBeDisabled();
+  await card.getByRole('button', { name: '设置 Telegram' }).click();
+  await expect(card.getByLabel('Bot token')).toHaveValue('');
+  await expect(card.getByLabel('Bot token')).not.toHaveAttribute('placeholder');
+  await card.getByRole('button', { name: '取消' }).click();
+  await expect(badge(page)).toHaveCount(0);
+
+  await channelState(page, 'running', { pending_reload: true, diskChange: true });
+  await expect(card.getByText('配置文件中的 Telegram 设置已更改')).toBeVisible();
+  await card.getByRole('button', { name: '应用' }).click();
+  await expect(card.getByRole('button', { name: '应用' })).toHaveCount(0);
+  expect(await requests(data)).toEqual(Array.from({ length: 3 }, () => ({ method: 'channel_restart', name: 'telegram' })));
+  await page.keyboard.press('Meta+8');
+  await expect(page.getByRole('heading', { name: '设置', exact: true })).toBeVisible();
+  await expect(page.getByRole('switch', { name: '登录时启动（在后台）' })).toBeDisabled();
+  const confirmQuit = page.getByRole('switch', { name: '退出时确认' });
+  await expect(confirmQuit).toBeChecked();
+  await confirmQuit.click();
+  await expect(confirmQuit).not.toBeChecked();
+  await page.reload();
+  await nav(page, '设置').click();
+  await expect(confirmQuit).not.toBeChecked();
+});
+
+test('confirms disabling Telegram and only saves changed schema values', async ({ launch }) => {
+  const { page, data } = await launch();
+  const card = telegram(page);
+  await nav(page, '通道').click();
+  await expect(toggle(page)).toBeChecked();
+  await toggle(page).click();
+  let confirmation = page.getByRole('dialog', { name: '停用 Telegram' });
+  await expect(confirmation).toContainText('停用后 Telegram 消息不会被处理；进行中的 Telegram 任务会在重新启用后接着做。');
+  await confirmation.getByRole('button', { name: '取消' }).click();
+  await expect(toggle(page)).toBeChecked();
+  await toggle(page).click();
+  confirmation = page.getByRole('dialog', { name: '停用 Telegram' });
+  await confirmation.getByRole('button', { name: '停用', exact: true }).click();
+  await expect(toggle(page)).not.toBeChecked();
+  await expect(card.getByText('已停用')).toBeVisible();
+  await toggle(page).click();
+  await expect(toggle(page)).toBeChecked();
+  await expect(card.getByText('运行中 · @cortana_fixture_bot')).toBeVisible();
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+
+  await card.getByRole('button', { name: '编辑设置' }).click();
+  const token = card.getByLabel('Bot token');
+  await expect(token).toHaveValue('');
+  await expect(token).toHaveAttribute('placeholder', '已设置 · 留空则不修改');
+  const user = card.getByLabel('允许的用户 ID');
+  await user.fill('1.25');
+  await user.press('Enter');
+  await expect(card.getByRole('alert')).toHaveText('请输入整数。');
+  await user.fill('100000002');
+  await card.getByRole('button', { name: '添加', exact: true }).click();
+  await card.getByText('高级', { exact: true }).click();
+  await card.getByLabel('API 地址').clear();
+  await card.getByRole('button', { name: '保存并应用' }).click();
+  await expect(card.getByRole('status')).toHaveText('已保存 · 正在重新连接');
+  await expect(card.getByText('2 人', { exact: true })).toBeVisible();
+  expect(await requests(data)).toEqual([
+    { method: 'channel_update', name: 'telegram', revision: 'sha256:fixture-1', enabled: false },
+    { method: 'channel_update', name: 'telegram', revision: 'sha256:fixture-2', enabled: true },
+    { method: 'channel_update', name: 'telegram', revision: 'sha256:fixture-3',
+      settings: { allowed_users: [100000001, 100000002], api_base: null }, verify: true },
+  ]);
+  await card.getByRole('button', { name: '编辑设置' }).click();
+  await expect(token).toHaveValue('');
+});
+
+test('handles verification and revision errors across IPC without echoing or retaining a token', async ({ launch }) => {
+  const { page, data } = await launch();
+  const card = telegram(page);
+  await nav(page, '通道').click();
+  const edit = card.getByRole('button', { name: '编辑设置' });
+  await edit.click();
+  const token = card.getByLabel('Bot token');
+  const save = card.getByRole('button', { name: '保存并应用' });
+  const rejected = '123456:TEST-rejected';
+  await token.fill(rejected);
+  await card.getByRole('button', { name: '显示', exact: true }).click();
+  await expect(token).toHaveAttribute('type', 'text');
+  await card.getByRole('button', { name: '隐藏', exact: true }).click();
+  await expect(token).toHaveAttribute('type', 'password');
+  await save.click();
+  await expect(card.getByRole('button', { name: '正在验证 token…' })).toBeDisabled();
+  await expect(card.getByRole('alert')).toHaveText('Telegram 拒绝了这个 token');
+  const logs = await page.evaluate(() => window.cortana.logs());
+  expect(logs.lines.join('\n')).not.toContain(rejected);
+  expect(await readFile(logs.path, 'utf8')).not.toContain(rejected);
+  await card.getByRole('button', { name: '取消', exact: true }).click();
+  await edit.click();
+  await expect(token).toHaveValue('');
+  const unreachable = '123456:TEST-unreachable';
+  await token.fill(unreachable);
+  await save.click();
+  await expect(card.getByRole('alert')).toHaveText('无法连接 Telegram 验证');
+  await card.getByRole('button', { name: '仍然保存' }).click();
+  await expect(card.getByRole('status')).toHaveText('已保存 · 正在重新连接');
+  await edit.click();
+  await expect(token).toHaveValue('');
+  expect((await requests(data)).slice(-2)).toEqual([true, false].map((verify) => ({
+    method: 'channel_update', name: 'telegram', revision: 'sha256:fixture-1', settings: { token: '<provided>' }, verify,
+  })));
+
+  await token.fill('123456:TEST-stale');
+  await channelState(page, 'running', { diskChange: true });
+  await save.click();
+  await expect(card.getByRole('alert')).toHaveText('配置文件已在别处修改，已刷新，请重试');
+  await expect(token).toHaveValue('');
+  await token.fill('123456:TEST-fresh');
+  await save.click();
+  await expect(card.getByRole('status')).toHaveText('已保存 · 正在重新连接');
+  expect((await requests(data)).slice(-2).map(({ revision }) => revision)).toEqual(['sha256:fixture-2', 'sha256:fixture-3']);
+  const audit = await readFile(join(data, 'fake-channel-requests.jsonl'), 'utf8');
+  expect(audit).not.toMatch(/TEST-(rejected|unreachable|stale|fresh)/);
+
+  await channelState(page, 'running', { config_error: '示例配置无效\ntoken = "123456:TEST-placeholder"' });
+  await nav(page, '设置').click();
+  await nav(page, '通道').click();
+  await expect(page.getByRole('alert')).toHaveText('示例配置无效 token = [已隐藏]');
 });

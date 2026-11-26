@@ -1,49 +1,29 @@
 use std::{
     future::pending,
-    path::PathBuf,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 use cortana_claude_code::{Approver as ClaudeApprover, Choice, Question, SessionInfo};
 use cortana_core::{
     AssistantMessage, Delta, EntryKind, LlmRequest, LlmResponse, Message, Model, RunContext,
-    ToolCall,
+    ToolCall, ToolContext,
 };
 use cortana_memory::Memory;
 use cortana_shell::{ApprovalMode, Shell, ShellConfig};
 use cortana_skills::{Skills, SkillsConfig};
 use tokio::{
     io::{BufReader, DuplexStream, Lines, ReadHalf, WriteHalf},
-    sync::Notify,
+    sync::{Notify, oneshot},
     task::JoinHandle,
 };
 
 use super::*;
 use crate::{
     app::{AppSettings, Ask},
-    claude_prompts::OwnerPrompts,
+    channels::Host,
+    claude_prompts::Owners,
+    test_support::{BotApi, BotReply, TOKEN, Temp, USER, no_processes},
 };
-
-struct Temp(PathBuf);
-
-impl Temp {
-    fn new() -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "cortana-desktop-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed),
-        ));
-        fs::create_dir(&dir).unwrap();
-        Self(dir)
-    }
-}
-
-impl Drop for Temp {
-    fn drop(&mut self) {
-        fs::remove_dir_all(&self.0).unwrap();
-    }
-}
 
 enum Step {
     Calls(Vec<ToolCall>),
@@ -130,8 +110,18 @@ struct Gui {
 
 impl Gui {
     async fn start(temp: &Temp, model: Arc<Script>, shell: bool) -> (Self, Value) {
+        Self::start_with(temp, model, shell, no_processes, pending()).await
+    }
+
+    async fn start_with(
+        temp: &Temp,
+        model: Arc<Script>,
+        shell: bool,
+        processes: fn() -> io::Result<String>,
+        shutdown: impl Future<Output = ()> + Send + 'static,
+    ) -> (Self, Value) {
         let (desktop, frames) = Desktop::channel();
-        let owner = Arc::new(OwnerPrompts::Desktop(desktop.clone()));
+        let owner = Arc::new(Owners::new(Some(desktop.clone()), None));
         let home = temp.0.join("home");
         fs::create_dir(&home).unwrap();
         let shell = shell.then(|| {
@@ -192,11 +182,20 @@ impl Gui {
                     mcp: mcp.clone(),
                     skills,
                     home: Some(temp.0.clone()),
-                    ask: Some(owner),
+                    ask: Some(owner.clone()),
                 },
             )
             .unwrap(),
         );
+        let channels = Channels::new(
+            app.clone(),
+            owner.clone(),
+            Host::Desktop,
+            config.data_dir,
+            config_path,
+            config.telegram,
+        )
+        .with_processes(processes);
         let server = Arc::new(Server {
             desktop,
             app,
@@ -205,6 +204,8 @@ impl Gui {
             claude_code,
             mcp,
             mcp_configured: config.mcp_configured,
+            outbox: Arc::new(RouterOutbox(owner)),
+            channels,
         });
         let (client, backend) = io::duplex(32 * 1024);
         let (input, output) = io::split(backend);
@@ -213,7 +214,7 @@ impl Gui {
             BufReader::new(input),
             output,
             frames,
-            pending(),
+            shutdown,
         ));
         let mut gui = Self {
             stdin,
@@ -316,14 +317,16 @@ fn shell_call(command: &str) -> Step {
 async fn ready_status_and_request_validation() {
     let temp = Temp::new();
     let (mut gui, mut ready) = Gui::start(&temp, Script::new([]), false).await;
-    assert_eq!(ready["protocol"], 1);
+    assert_eq!(ready["protocol"], 2);
+    assert_eq!(ready["channels"][0]["name"], "desktop");
+    assert_eq!(ready["channels"][1]["state"], "disabled");
     assert_eq!(ready["model"], "scripted");
     assert_eq!(ready["tape"], "desktop");
     assert_eq!(ready["timezone"], "+08:00");
     assert_eq!(
         ready["features"],
         json!({
-            "claude_code": false, "shell": null, "mcp": false, "telegram": false, "sleep_idle_minutes": 0,
+            "claude_code": false, "shell": null, "mcp": false, "sleep_idle_minutes": 0,
         })
     );
     ready.as_object_mut().unwrap().remove("event");
@@ -685,7 +688,7 @@ async fn cancelled_background_task_abandons_its_prompt() {
 async fn multi_select_and_free_text_use_the_same_desktop_prompt_surface() {
     let temp = Temp::new();
     let (mut gui, _) = Gui::start(&temp, Script::new([]), false).await;
-    let owner = OwnerPrompts::Desktop(gui.server.desktop.clone());
+    let owner = gui.server.outbox.0.clone();
     let requester = owner.clone();
     let run = RunContext {
         tape: gui.server.app.agent.tape(DESKTOP_TAPE),
@@ -693,7 +696,7 @@ async fn multi_select_and_free_text_use_the_same_desktop_prompt_surface() {
         state: Arc::default(),
         step: 1,
     };
-    cortana_mcp::Owner::notify(&owner, &run, "An MCP notice")
+    cortana_mcp::Owner::notify(&*owner, &run, "An MCP notice")
         .await
         .unwrap();
     let notice = gui.event("message").await;
@@ -701,7 +704,7 @@ async fn multi_select_and_free_text_use_the_same_desktop_prompt_surface() {
     assert_eq!(notice["text"], "An MCP notice");
     let question = tokio::spawn(async move {
         ClaudeApprover::answer(
-            &requester,
+            &*requester,
             &run,
             &SessionInfo {
                 id: "session".into(),
@@ -950,4 +953,617 @@ fn only_one_desktop_can_lock_a_data_directory() {
     assert!(lock(&temp.0.join("other")).is_ok());
     drop(first);
     assert!(lock(&temp.0).is_ok());
+}
+
+const BASE_CONFIG: &str = "[model]\nname = 'scripted'\n[sleep]\nidle_minutes = 0\n";
+const REJECTED_TOKEN: &str = "123456:TEST-rejected";
+const UNREACHABLE_TOKEN: &str = "123456:TEST-unreachable";
+const NEXT_USER: i64 = 100000003;
+
+fn telegram_config(api: &BotApi) -> String {
+    format!(
+        "{BASE_CONFIG}[telegram]\ntoken = '{TOKEN}'\nallowed_users = [{USER}]\napi_base = '{}'\n",
+        api.base
+    )
+}
+
+fn tg_update(update: i64, user: i64, text: &str) -> Value {
+    json!({"update_id":update, "message": {
+        "message_id": update, "chat": {"id": user, "type": "private"},
+        "from": {"id": user}, "text": text,
+    }})
+}
+
+fn telegram(channels: &Value) -> &Value {
+    &channels["channels"][1]
+}
+
+impl Gui {
+    async fn channel(&mut self, state: &str) -> Value {
+        self.find(|frame| frame["event"] == "channel" && frame["state"] == state)
+            .await
+    }
+
+    async fn channel_update(&mut self, revision: &Value, fields: Value) -> Value {
+        let mut params = json!({"name":"telegram", "revision":revision});
+        params
+            .as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        self.request("channel_update", Some(params)).await
+    }
+}
+
+#[tokio::test]
+async fn channel_updates_verify_credentials_and_change_the_allowlist_in_place() {
+    let updates = Arc::new(AtomicBool::new(false));
+    let enabled = updates.clone();
+    let api = BotApi::start(move |call| {
+        if call.method == "getMe" {
+            match call.token.as_str() {
+                REJECTED_TOKEN => return Some(BotReply {
+                    status: "401 Unauthorized",
+                    body: json!({"ok":false,"description":format!("credential {REJECTED_TOKEN} for {USER}")}),
+                }),
+                UNREACHABLE_TOKEN => return None,
+                _ => (),
+            }
+        }
+        if call.method == "getUpdates" && enabled.load(Ordering::SeqCst) && call.body["offset"] == 0 {
+            return Some(BotReply::ok(json!([
+                tg_update(1, USER, "denied now"),
+                tg_update(2, NEXT_USER, "allowed now"),
+            ])));
+        }
+        Some(BotReply::normal(call))
+    }).await;
+
+    let temp = Temp::new();
+    let config = temp.0.join("config.toml");
+    fs::write(
+        &config,
+        format!("{BASE_CONFIG}[telegram]\nenabled = false\n"),
+    )
+    .unwrap();
+    let model = Script::new([Step::Reply("Allowed reply")]);
+    let (mut gui, ready) = Gui::start(&temp, model.clone(), false).await;
+    assert_eq!(ready["protocol"], 2);
+    let before = gui.result("channels", None).await;
+    assert_eq!(telegram(&before)["state"], "disabled");
+    assert_eq!(telegram(&before)["settings"]["token_set"], false);
+    assert_eq!(before["channels"][0]["fields"], json!([]));
+
+    let enable = gui.channel_update(&before["revision"], json!({
+        "enabled":true, "settings":{"token":TOKEN, "allowed_users":[USER], "api_base":api.base},
+    })).await;
+    assert_eq!(enable["result"]["channel"]["enabled"], true);
+    assert!(!enable.to_string().contains(TOKEN));
+    assert!(!fs::read_to_string(&config).unwrap().contains("enabled"));
+    let starting = gui.channel("starting").await;
+    assert_eq!(starting["settings"]["token_set"], true);
+    let running = gui.channel("running").await;
+    assert_eq!(running["identity"], "@ExampleBot");
+    assert_eq!(running["holder"]["host"], "desktop");
+    api.wait("getUpdates", |_| true).await;
+    assert_eq!(api.matching("getMe", |call| call.token == TOKEN), 2);
+    let connected = gui.result("channels", None).await;
+    assert_eq!(*telegram(&connected), {
+        let mut channel = running;
+        channel.as_object_mut().unwrap().remove("event");
+        channel
+    });
+
+    let changed = gui
+        .channel_update(
+            &connected["revision"],
+            json!({"settings":{"allowed_users":[NEXT_USER]}}),
+        )
+        .await;
+    let updated = &changed["result"];
+    assert_eq!(
+        updated["channel"]["settings"]["allowed_users"],
+        json!([NEXT_USER])
+    );
+    assert_eq!(updated["channel"]["state"], "running");
+    assert_eq!(updated["channel"]["since"], telegram(&connected)["since"]);
+    updates.store(true, Ordering::SeqCst);
+    api.wait("sendMessage", |call| {
+        call.body["chat_id"] == NEXT_USER && call.body["text"] == "Allowed reply"
+    })
+    .await;
+    api.wait("sendMessage", |call| {
+        call.body["chat_id"] == USER
+            && call.body["text"]
+                .as_str()
+                .unwrap()
+                .contains("Not authorized")
+    })
+    .await;
+    assert_eq!(model.requests.lock().unwrap().len(), 1);
+    assert_eq!(api.matching("getMe", |_| true), 2);
+
+    let original = fs::read(&config).unwrap();
+    for (token, code) in [
+        (REJECTED_TOKEN, "token_rejected"),
+        (UNREACHABLE_TOKEN, "verify_unreachable"),
+    ] {
+        let response = gui
+            .channel_update(&updated["revision"], json!({"settings":{"token":token}}))
+            .await;
+        assert_eq!(response["code"], code);
+        assert!(!response.to_string().contains(token));
+        assert!(!response.to_string().contains(&USER.to_string()));
+        assert_eq!(fs::read(&config).unwrap(), original);
+    }
+    let override_save = gui
+        .channel_update(
+            &updated["revision"],
+            json!({
+                "settings":{"token":UNREACHABLE_TOKEN}, "verify":false,
+            }),
+        )
+        .await;
+    assert_eq!(
+        override_save["result"]["channel"]["settings"]["token_set"],
+        true
+    );
+    assert!(!override_save.to_string().contains(UNREACHABLE_TOKEN));
+    assert_eq!(gui.channel("stopping").await["holder"]["host"], "desktop");
+    let retry = gui.channel("retrying").await;
+    assert!(retry["retry_at"].is_u64());
+    assert!(!retry.to_string().contains(UNREACHABLE_TOKEN));
+    let disabled = gui
+        .channel_update(
+            &override_save["result"]["revision"],
+            json!({"enabled":false}),
+        )
+        .await;
+    assert_eq!(disabled["result"]["channel"]["state"], "disabled");
+    assert!(
+        fs::read_to_string(config)
+            .unwrap()
+            .contains("enabled = false")
+    );
+    assert!(!gui.server.outbox.accepts(&format!("telegram:{USER}")));
+    assert!(
+        gui.server
+            .outbox
+            .0
+            .reach(&format!("telegram:{USER}"))
+            .is_none()
+    );
+    assert!(gui.server.outbox.accepts(DESKTOP_TAPE));
+    gui.close().await;
+}
+
+#[tokio::test]
+async fn reload_reports_external_edits_and_revision_conflicts_and_keeps_a_valid_runtime() {
+    let old = BotApi::start(|call| Some(BotReply::normal(call))).await;
+    let new = BotApi::start(|call| Some(BotReply::normal(call))).await;
+    let temp = Temp::new();
+    let path = temp.0.join("config.toml");
+    fs::write(&path, telegram_config(&old)).unwrap();
+    let (mut gui, _) = Gui::start(&temp, Script::new([]), false).await;
+    gui.channel("running").await;
+    let before = gui.result("channels", None).await;
+    fs::write(&path, telegram_config(&new)).unwrap();
+    let pending = gui.result("channels", None).await;
+    assert_ne!(pending["revision"], before["revision"]);
+    assert_eq!(telegram(&pending)["pending_reload"], true);
+    assert_eq!(telegram(&pending)["settings"]["api_base"], old.base);
+    let rejected = gui
+        .channel_update(
+            &before["revision"],
+            json!({"settings":{"token":REJECTED_TOKEN}}),
+        )
+        .await;
+    assert_eq!(rejected["code"], "revision_conflict");
+    assert_eq!(new.matching("getMe", |_| true), 0);
+
+    fs::write(
+        &path,
+        format!("{BASE_CONFIG}[telegram\ntoken = '{TOKEN}'\n"),
+    )
+    .unwrap();
+    let invalid = gui.result("channels", None).await;
+    assert!(invalid["config_error"].is_string());
+    assert!(!invalid.to_string().contains(TOKEN));
+    assert_eq!(telegram(&invalid)["state"], "running");
+    let failure = gui
+        .request("channel_restart", Some(json!({"name":"telegram"})))
+        .await;
+    assert_eq!(failure["code"], "invalid");
+    assert!(!failure.to_string().contains(TOKEN));
+    assert!(gui.server.outbox.accepts(&format!("telegram:{USER}")));
+
+    fs::write(&path, telegram_config(&new)).unwrap();
+    let applied = gui
+        .result("channel_restart", Some(json!({"name":"telegram"})))
+        .await;
+    assert_eq!(applied["channel"]["pending_reload"], false);
+    assert_eq!(applied["channel"]["settings"]["api_base"], new.base);
+    let running = gui.channel("running").await;
+    assert_eq!(running["settings"]["api_base"], new.base);
+    new.wait("getUpdates", |_| true).await;
+    let invalid = gui
+        .request("channel_restart", Some(json!({"name":"desktop"})))
+        .await;
+    assert_eq!(invalid["code"], "invalid");
+    gui.close().await;
+}
+
+#[tokio::test]
+async fn external_lease_holder_releases_to_desktop_without_running_the_same_task_twice() {
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let count = attempts.clone();
+    let api = BotApi::start(move |call| {
+        if call.method == "sendMessage" && count.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Some(BotReply {
+                status: "500 Internal Server Error",
+                body: json!({"ok":false}),
+            });
+        }
+        Some(BotReply::normal(call))
+    })
+    .await;
+    let temp = Temp::new();
+    let path = temp.0.join("config.toml");
+    fs::write(&path, telegram_config(&api)).unwrap();
+    let config = Config::load(&path, true).unwrap();
+    let model = Script::new([Step::Reply("Once")]);
+    let owners = Arc::new(Owners::default());
+    let app = Arc::new(
+        App::new(
+            model.clone(),
+            Arc::new(ContinueTopic),
+            Arc::new(SqliteTapeStore::open(temp.0.join("transcripts.db")).unwrap()),
+            Memory::open(temp.0.join("memory")).unwrap(),
+            AppSettings {
+                context_tokens: 64_000,
+                max_steps: config.max_steps,
+                persona: "Offline CLI".into(),
+                live: config.live,
+                claude_code: None,
+                shell: None,
+                mcp: None,
+                skills: Skills::open(
+                    SkillsConfig {
+                        dir: temp.0.join("skills"),
+                        records: temp.0.join("skills.json"),
+                        git: "git".into(),
+                    },
+                    model.clone(),
+                )
+                .unwrap(),
+                home: Some(temp.0.clone()),
+                ask: Some(owners.clone()),
+            },
+        )
+        .unwrap(),
+    );
+    let (stop_scheduler, scheduler_stopped) = oneshot::channel();
+    let scheduler = tokio::spawn(app.live.clone().run_until(
+        app.agent.clone(),
+        Arc::new(RouterOutbox(owners.clone())),
+        async {
+            let _ = scheduler_stopped.await;
+        },
+    ));
+    let cli = Channels::new(
+        app.clone(),
+        owners,
+        Host::Cli,
+        config.data_dir,
+        path,
+        config.telegram,
+    )
+    .with_processes(no_processes);
+    let (stop_cli, cli_stopped) = oneshot::channel();
+    let running = tokio::spawn(async move {
+        cli.run_cli(async {
+            let _ = cli_stopped.await;
+        })
+        .await
+    });
+    api.wait("getUpdates", |_| true).await;
+
+    let gui_model = Script::new([]);
+    let (mut gui, _) = Gui::start(&temp, gui_model.clone(), false).await;
+    let external = gui.channel("external").await;
+    assert_eq!(external["holder"]["host"], "cli");
+    assert_eq!(external["holder"]["pid"], std::process::id());
+    assert_eq!(api.matching("getMe", |_| true), 1);
+    assert!(!gui.server.outbox.accepts(&format!("telegram:{USER}")));
+
+    schedule_telegram_task(&app, json!({"prompt":"Execute only once"})).await;
+    api.wait("sendMessage", |call| call.body["text"] == "[Task #1] Once")
+        .await;
+    time::timeout(Duration::from_secs(3), async {
+        loop {
+            let tasks = gui.result("tasks", None).await;
+            if tasks["tasks"][0]["pending_delivery"] == true {
+                assert_eq!(tasks["tasks"][0]["cancellable"], false);
+                break;
+            }
+            time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    stop_cli.send(()).unwrap();
+    running.await.unwrap().unwrap();
+    stop_scheduler.send(()).unwrap();
+    scheduler.await.unwrap();
+
+    let active = gui.channel("running").await;
+    assert_eq!(active["holder"]["host"], "desktop");
+    assert!(gui.server.outbox.accepts(&format!("telegram:{USER}")));
+    time::timeout(Duration::from_secs(3), async {
+        while !gui.result("tasks", None).await["tasks"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+        {
+            time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let origin = gui
+        .server
+        .app
+        .agent
+        .tape(format!("telegram:{USER}"))
+        .entries()
+        .await
+        .unwrap();
+    assert_eq!(origin.len(), 1);
+    let entries = gui
+        .server
+        .app
+        .agent
+        .tape("cortana:task:1")
+        .entries()
+        .await
+        .unwrap();
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|entry| matches!(&entry.kind, EntryKind::Anchor { name, .. } if name == "task"))
+            .count(),
+        1
+    );
+    assert_eq!(model.requests.lock().unwrap().len(), 1);
+    assert!(gui_model.requests.lock().unwrap().is_empty());
+    assert_eq!(
+        api.matching("sendMessage", |call| call.body["text"] == "[Task #1] Once"),
+        2
+    );
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    schedule_telegram_task(
+        &gui.server.app,
+        json!({"prompt":"Cancel this task", "delay_minutes":10}),
+    )
+    .await;
+    let tasks = gui.result("tasks", None).await;
+    assert_eq!(tasks["tasks"][0]["cancellable"], true);
+    assert_eq!(
+        gui.result("task_cancel", Some(json!({"id":2}))).await["cancelled"],
+        true
+    );
+    gui.close().await;
+}
+
+async fn schedule_telegram_task(app: &App, arguments: Value) {
+    let run = RunContext {
+        run_id: "fixture".into(),
+        tape: app.agent.tape(format!("telegram:{USER}")),
+        step: 1,
+        state: Arc::default(),
+    };
+    let tool = app
+        .live
+        .tools()
+        .into_iter()
+        .find(|tool| tool.spec().name == "task_create")
+        .unwrap();
+    tool.call(
+        &ToolContext {
+            run,
+            call: call("task_create", arguments.clone()),
+        },
+        arguments,
+    )
+    .await
+    .unwrap();
+}
+
+static LEGACY_PRESENT: AtomicBool = AtomicBool::new(false);
+
+fn legacy_fixture() -> io::Result<String> {
+    if LEGACY_PRESENT.load(Ordering::SeqCst) {
+        return Ok(format!(
+            " {} /tmp/old/cortana --config config.toml telegram\n",
+            std::process::id() + 1
+        ));
+    }
+    Ok(String::new())
+}
+
+#[tokio::test]
+async fn desktop_waits_for_a_legacy_poller_and_takes_its_place() {
+    let api = BotApi::start(|call| Some(BotReply::normal(call))).await;
+    let temp = Temp::new();
+    fs::write(temp.0.join("config.toml"), telegram_config(&api)).unwrap();
+    LEGACY_PRESENT.store(true, Ordering::SeqCst);
+    let (mut gui, _) =
+        Gui::start_with(&temp, Script::new([]), false, legacy_fixture, pending()).await;
+    let external = gui.channel("external").await;
+    assert_eq!(
+        external["holder"],
+        json!({"pid":std::process::id() + 1, "host":"legacy", "started_at":null})
+    );
+    let lock = OpenOptions::new()
+        .write(true)
+        .open(temp.0.join("telegram.lock"))
+        .unwrap();
+    lock.try_lock().unwrap();
+    drop(lock);
+    assert_eq!(api.matching("getMe", |_| true), 0);
+    LEGACY_PRESENT.store(false, Ordering::SeqCst);
+    gui.channel("running").await;
+    api.wait("getUpdates", |_| true).await;
+    gui.close().await;
+}
+
+#[tokio::test]
+async fn sustained_poll_conflicts_release_the_lease_until_explicit_retry() {
+    let conflict = Arc::new(AtomicBool::new(true));
+    let mode = conflict.clone();
+    let api = BotApi::start(move |call| {
+        Some(if call.method == "getUpdates" && mode.load(Ordering::SeqCst) {
+            BotReply { status: "409 Conflict", body: json!({"ok":false,
+                "description":format!("terminated by other getUpdates request {TOKEN} {USER}"),
+            }) }
+        } else {
+            BotReply::normal(call)
+        })
+    }).await;
+    let temp = Temp::new();
+    fs::write(temp.0.join("config.toml"), telegram_config(&api)).unwrap();
+    let (mut gui, _) = Gui::start(&temp, Script::new([]), false).await;
+    gui.channel("running").await;
+    let retry = gui.channel("retrying").await;
+    let tape = format!("telegram:{USER}");
+    assert!(!gui.server.outbox.accepts(&tape));
+    assert!(gui.server.outbox.0.reach(&tape).is_none());
+    assert!(retry["detail"].as_str().unwrap().contains("409"));
+    let final_state = gui.channel("conflict").await;
+    assert_eq!(final_state["holder"], Value::Null);
+    assert_eq!(final_state["retry_at"], Value::Null);
+    assert_eq!(api.matching("getUpdates", |_| true), 3);
+    assert!(!final_state["recent"].to_string().contains(TOKEN));
+    assert!(
+        !final_state["recent"]
+            .to_string()
+            .contains(&USER.to_string())
+    );
+    let lock = OpenOptions::new()
+        .write(true)
+        .open(temp.0.join("telegram.lock"))
+        .unwrap();
+    lock.try_lock().unwrap();
+    drop(lock);
+
+    conflict.store(false, Ordering::SeqCst);
+    gui.result("channel_restart", Some(json!({"name":"telegram"})))
+        .await;
+    let recovered = gui.channel("running").await;
+    assert_eq!(recovered["identity"], "@ExampleBot");
+    assert!(gui.server.outbox.accepts(&tape));
+    gui.close().await;
+}
+
+#[tokio::test]
+async fn shutdown_signal_drains_active_messages_before_releasing_the_lease() {
+    let pending = Arc::new(AtomicUsize::new(0));
+    let polled = pending.clone();
+    let api = BotApi::start(move |call| {
+        Some(
+            if call.method == "getUpdates" && polled.fetch_add(1, Ordering::SeqCst) == 0 {
+                BotReply::ok(json!([tg_update(1, USER, "active work")]))
+            } else {
+                BotReply::normal(call)
+            },
+        )
+    })
+    .await;
+    let temp = Temp::new();
+    fs::write(temp.0.join("config.toml"), telegram_config(&api)).unwrap();
+    let release = Arc::new(Notify::new());
+    let model = Script::new([
+        Step::Wait(release.clone(), vec![call("unknown_tool", json!({}))]),
+        Step::Reply("Graceful reply"),
+    ]);
+    let (shutdown, stopping) = oneshot::channel();
+    let (mut gui, _) = Gui::start_with(&temp, model.clone(), false, no_processes, async {
+        let _ = stopping.await;
+    })
+    .await;
+    gui.channel("running").await;
+    time::timeout(Duration::from_secs(3), async {
+        while model.requests.lock().unwrap().is_empty() {
+            time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let clock = time::Instant::now();
+    shutdown.send(()).unwrap();
+    gui.channel("stopping").await;
+    assert!(!gui.server.outbox.accepts(&format!("telegram:{USER}")));
+    let lock = OpenOptions::new()
+        .write(true)
+        .open(temp.0.join("telegram.lock"))
+        .unwrap();
+    assert!(matches!(lock.try_lock(), Err(TryLockError::WouldBlock)));
+    release.notify_one();
+    api.wait("sendMessage", |call| call.body["text"] == "Graceful reply")
+        .await;
+    time::timeout(Duration::from_secs(12), &mut gui.running)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(clock.elapsed() < Duration::from_secs(12));
+    lock.try_lock().unwrap();
+}
+
+#[tokio::test]
+async fn webhook_failure_waits_for_a_config_change_and_never_removes_the_webhook() {
+    let webhook = Arc::new(AtomicBool::new(true));
+    let active = webhook.clone();
+    let api = BotApi::start(move |call| {
+        Some(if call.method == "getUpdates" && active.load(Ordering::SeqCst) {
+            BotReply { status:"409 Conflict", body:json!({
+                "ok":false, "description":"can't use getUpdates method while webhook is active",
+            }) }
+        } else {
+            BotReply::normal(call)
+        })
+    }).await;
+    let temp = Temp::new();
+    fs::write(temp.0.join("config.toml"), telegram_config(&api)).unwrap();
+    let (mut gui, _) = Gui::start(&temp, Script::new([]), false).await;
+    let failed = gui.channel("failed").await;
+    assert!(
+        failed["detail"]
+            .as_str()
+            .unwrap()
+            .contains("active webhook")
+    );
+    assert_eq!(failed["holder"], Value::Null);
+    assert_eq!(failed["retry_at"], Value::Null);
+    assert_eq!(api.matching("getUpdates", |_| true), 1);
+    assert_eq!(api.matching("deleteWebhook", |_| true), 0);
+
+    webhook.store(false, Ordering::SeqCst);
+    let current = gui.result("channels", None).await;
+    let response = gui
+        .channel_update(
+            &current["revision"],
+            json!({"settings":{"allowed_users":[NEXT_USER]}}),
+        )
+        .await;
+    assert_eq!(
+        response["result"]["channel"]["settings"]["allowed_users"],
+        json!([NEXT_USER])
+    );
+    gui.find(|frame| {
+        frame["event"] == "channel"
+            && frame["state"] == "running"
+            && frame["settings"]["allowed_users"] == json!([NEXT_USER])
+    })
+    .await;
+    gui.close().await;
 }

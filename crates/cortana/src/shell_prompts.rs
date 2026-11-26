@@ -6,7 +6,7 @@ use cortana_live::origin;
 use cortana_shell::{Approval, ApprovalRequest, Approver, Escalation};
 
 use crate::claude_prompts::{
-    ApprovalChoice, ApprovalOptions, Destination, OwnerPrompts,
+    ApprovalChoice, ApprovalOptions, Destination, Owners,
     format::{Body, Format},
     html_approval, terminal_approval, unavailable,
 };
@@ -15,7 +15,7 @@ const TELEGRAM_HINT: &str = "回复这条消息：拒绝，并告诉 Cortana 应
 const TERMINAL_HINT: &str = "输入选项编号；或者输入文字，表示拒绝并告诉 Cortana 应该怎么做。";
 
 #[async_trait]
-impl Approver for OwnerPrompts {
+impl Approver for Owners {
     async fn approve(&self, run: &RunContext, request: &ApprovalRequest<'_>) -> Approval {
         let Some(destination) = self.destination(run) else {
             return Approval::Deny(Some(unavailable(run)));

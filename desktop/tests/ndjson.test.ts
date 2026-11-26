@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { Lines, Rpc } from '../src/main/ndjson';
+import { rpcFailure, RpcError, unwrapReply } from '../src/shared/protocol';
 
 describe('NDJSON', () => {
   it('frames split JSON, multibyte UTF-8, CRLF and a final line', () => {
@@ -49,4 +50,16 @@ describe('NDJSON', () => {
     rpc.receive('{"id":2,"result":{"stopped":false}}');
     await expect(second).resolves.toEqual({ stopped: false });
   });
+
+  it.each(['revision_conflict', 'token_rejected', 'verify_unreachable', 'invalid', undefined])(
+    'preserves the optional error code %s through Rpc and a structured IPC reply', async (code) => {
+      const rpc = new Rpc(() => {}, () => {});
+      const failed = rpc.request('channel_update');
+      rpc.receive(JSON.stringify({ id: 1, error: '无法保存配置', code }));
+      await expect(failed).rejects.toBeInstanceOf(RpcError);
+      const reply = structuredClone(await failed.catch(rpcFailure));
+      expect(reply).toEqual({ ok: false, error: '无法保存配置', code });
+      expect(() => unwrapReply(reply as ReturnType<typeof rpcFailure>)).toThrow(expect.objectContaining({ code }));
+    },
+  );
 });

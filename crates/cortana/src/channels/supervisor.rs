@@ -1,0 +1,756 @@
+use std::{
+    collections::VecDeque,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use cortana_channel_telegram::{Client, PollError, PollStatus};
+use cortana_core::BoxError;
+use serde::Serialize;
+use serde_json::{Value, json};
+use tokio::{
+    sync::{Mutex as AsyncMutex, oneshot},
+    task::JoinHandle,
+    time,
+};
+
+use super::{
+    Channel, Host, Observer, TELEGRAM, Telegram,
+    lease::{Holder, Lease},
+    now,
+    processes::{self, Processes},
+};
+use crate::{
+    app::App,
+    claude_prompts::Owners,
+    config::TelegramSetup,
+    config_write::{self, ChannelError, Update},
+};
+
+const EXTERNAL_RECHECK: Duration = Duration::from_secs(2);
+const HEALTHY: Duration = Duration::from_secs(300);
+const MAX_BACKOFF: Duration = Duration::from_secs(60);
+const VERIFY_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// The static Telegram slot and its lifecycle, shared by the desktop and CLI hosts.
+pub(crate) struct Channels {
+    app: Arc<App>,
+    shared: Arc<Slot>,
+    data_dir: PathBuf,
+    config_path: PathBuf,
+    host: Host,
+    processes: Processes,
+    worker: AsyncMutex<Option<Session>>,
+    edits: AsyncMutex<()>,
+}
+
+struct Session {
+    stop: Option<oneshot::Sender<()>>,
+    task: JoinHandle<Result<(), BoxError>>,
+}
+
+impl Session {
+    fn request_stop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+    }
+}
+
+impl Channels {
+    /// Create the supervisor with the config resolved at application startup.
+    pub(crate) fn new(
+        app: Arc<App>,
+        owners: Arc<Owners>,
+        host: Host,
+        data_dir: PathBuf,
+        config_path: PathBuf,
+        settings: Option<TelegramSetup>,
+    ) -> Self {
+        Self {
+            app,
+            shared: Arc::new(Slot {
+                owners,
+                inner: Mutex::new(Info::new(settings)),
+            }),
+            data_dir,
+            config_path,
+            host,
+            processes: processes::ps,
+            worker: AsyncMutex::default(),
+            edits: AsyncMutex::default(),
+        }
+    }
+
+    /// Inject a process listing without running ps.
+    #[cfg(test)]
+    pub(crate) fn with_processes(mut self, processes: Processes) -> Self {
+        self.processes = processes;
+        self
+    }
+
+    /// Start the slot if the matching configuration is enabled.
+    pub(crate) async fn start(&self) {
+        let mut worker = self.worker.lock().await;
+        if worker.is_none() {
+            *worker = self.spawn();
+        }
+    }
+
+    /// Shut down the slot before the task scheduler is stopped.
+    pub(crate) async fn shutdown(&self) {
+        self.join_stopped(&mut *self.worker.lock().await).await;
+        let mut info = self.shared.inner.lock().unwrap();
+        if !matches!(
+            info.phase,
+            Phase::Disabled | Phase::Conflict | Phase::Failed
+        ) {
+            self.shared.publish(
+                &mut info,
+                Phase::Disabled,
+                "Telegram 已停止。",
+                None,
+                None,
+                None,
+            );
+        }
+    }
+
+    async fn join_stopped(&self, worker: &mut Option<Session>) {
+        if let Some(session) = worker.as_mut() {
+            session.request_stop();
+            let _ = (&mut session.task).await;
+            *worker = None;
+        }
+    }
+
+    /// Run the CLI slot until it exits or the host receives a shutdown signal.
+    pub(crate) async fn run_cli(&self, shutdown: impl Future<Output = ()>) -> Result<(), BoxError> {
+        self.start().await;
+        let mut worker = self.worker.lock().await;
+        let session = worker.as_mut().ok_or("Telegram is disabled")?;
+        let result = tokio::select! {
+            biased;
+            result = &mut session.task => result?,
+            () = shutdown => {
+                session.request_stop();
+                (&mut session.task).await?
+            }
+        };
+        *worker = None;
+        result
+    }
+
+    fn spawn(&self) -> Option<Session> {
+        if !self.shared.inner.lock().unwrap().enabled() {
+            return None;
+        }
+        let (stop, stopped) = oneshot::channel();
+        let task = tokio::spawn(
+            Supervisor {
+                app: self.app.clone(),
+                slot: self.shared.clone(),
+                data_dir: self.data_dir.clone(),
+                config_path: self.config_path.clone(),
+                host: self.host,
+                processes: self.processes,
+            }
+            .run(stopped),
+        );
+        Some(Session {
+            stop: Some(stop),
+            task,
+        })
+    }
+
+    /// Brief channel state for ready and status.
+    pub(crate) fn summary(&self) -> Value {
+        Value::Array(self.channel_list().into_iter().map(|item| json!({
+            "name": item["name"], "label": item["label"], "configured": item["configured"],
+            "enabled": item["enabled"], "state": item["state"],
+        })).collect())
+    }
+
+    /// Read the revision and compare the saved channel section with the applied settings.
+    pub(crate) async fn list(&self) -> Result<Value, ChannelError> {
+        let _edit = self.edits.lock().await;
+        let disk = self.read_disk().await?;
+        let mut response = json!({"revision": disk.revision});
+        match disk.telegram {
+            Ok(settings) => {
+                let mut info = self.shared.inner.lock().unwrap();
+                info.pending_reload = info.config != settings;
+            }
+            Err(error) => response["config_error"] = json!(error.message),
+        }
+        response["channels"] = json!(self.channel_list());
+        Ok(response)
+    }
+
+    /// Validate, optionally verify and save a Telegram edit before applying it.
+    pub(crate) async fn update(&self, update: Update) -> Result<Value, ChannelError> {
+        validate_name(&update.name)?;
+        let _edit = self.edits.lock().await;
+        let path = self.config_path.clone();
+        let prepared = tokio::task::spawn_blocking(move || config_write::prepare(&path, update))
+            .await
+            .map_err(|_| ChannelError::invalid("无法准备 Telegram 配置。"))??;
+        if prepared.verify_token
+            && let Some(settings) = &prepared.telegram
+        {
+            verify(settings).await?;
+        }
+        let path = self.config_path.clone();
+        let (revision, settings) = tokio::task::spawn_blocking(move || {
+            let revision = prepared.commit(&path)?;
+            Ok::<_, ChannelError>((revision, prepared.telegram))
+        })
+        .await
+        .map_err(|_| ChannelError::invalid("无法保存 Telegram 配置。"))??;
+        self.apply(settings, false).await;
+        Ok(json!({"revision": revision, "channel": self.shared.snapshot()}))
+    }
+
+    /// Reload the Telegram section from disk and retry it, including a terminal failure.
+    pub(crate) async fn restart(&self, name: &str) -> Result<Value, ChannelError> {
+        validate_name(name)?;
+        let _edit = self.edits.lock().await;
+        let disk = self.read_disk().await?;
+        self.apply(disk.telegram?, true).await;
+        Ok(json!({"revision": disk.revision, "channel": self.shared.snapshot()}))
+    }
+
+    async fn read_disk(&self) -> Result<config_write::Disk, ChannelError> {
+        let path = self.config_path.clone();
+        tokio::task::spawn_blocking(move || config_write::read(&path))
+            .await
+            .map_err(|_| ChannelError::invalid("无法读取通道配置。"))
+    }
+
+    async fn apply(&self, settings: Option<TelegramSetup>, force: bool) {
+        let mut worker = self.worker.lock().await;
+        let restart = {
+            let mut info = self.shared.inner.lock().unwrap();
+            let restart = force
+                || match (&info.config, &settings) {
+                    (Some(old), Some(new)) if old != new => {
+                        old.token != new.token
+                            || old.api_base != new.api_base
+                            || old.enabled != new.enabled
+                            || matches!(info.phase, Phase::Conflict | Phase::Failed)
+                    }
+                    _ => info.config != settings,
+                };
+            if !restart {
+                if let (Some(client), Some(settings)) = (&info.client, &settings) {
+                    client.set_allowed_users(settings.allowed_users.clone());
+                }
+                info.config = settings.clone();
+                info.pending_reload = false;
+            }
+            restart
+        };
+        if restart {
+            self.join_stopped(&mut worker).await;
+            {
+                let mut info = self.shared.inner.lock().unwrap();
+                info.config = settings;
+                info.pending_reload = false;
+                let (phase, detail) = if info.enabled() {
+                    (Phase::Starting, "Telegram 正在启动。")
+                } else {
+                    (Phase::Disabled, "Telegram 已停用。")
+                };
+                self.shared
+                    .publish(&mut info, phase, detail, None, None, None);
+            }
+            *worker = self.spawn();
+        }
+    }
+
+    fn channel_list(&self) -> Vec<Value> {
+        let mut channels = Vec::new();
+        if self.host == Host::Desktop {
+            channels.push(json!({
+                "name": "desktop", "label": "桌面", "configured": true, "enabled": true,
+                "state": "running", "detail": "桌面对话可用。", "since": self.shared.inner.lock().unwrap().started,
+                "holder": null, "identity": null, "retry_at": null, "pending_reload": false,
+                "settings": {"token_set": false, "allowed_users": [], "api_base": null},
+                "fields": [], "recent": [],
+            }));
+        }
+        channels.push(self.shared.snapshot());
+        channels
+    }
+}
+
+fn validate_name(name: &str) -> Result<(), ChannelError> {
+    match name {
+        TELEGRAM => Ok(()),
+        "desktop" => Err(ChannelError::invalid("桌面通道为只读。")),
+        _ => Err(ChannelError::invalid("未知通道。")),
+    }
+}
+
+async fn verify(settings: &TelegramSetup) -> Result<(), ChannelError> {
+    let config = settings
+        .client_config()
+        .ok_or_else(|| ChannelError::invalid("请提供 Telegram token。"))?;
+    let client =
+        Client::new(&config).map_err(|_| ChannelError::invalid("无法创建 Telegram 客户端。"))?;
+    match time::timeout(VERIFY_TIMEOUT, client.get_me()).await {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(PollError::Unauthorized)) => Err(ChannelError::new(
+            "token_rejected",
+            "Telegram 拒绝了这个 token，请核对后重试。",
+        )),
+        _ => Err(ChannelError::new(
+            "verify_unreachable",
+            "无法通过 Telegram 验证 token，请检查网络与 API 地址。",
+        )),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Phase {
+    Disabled,
+    Starting,
+    Running,
+    Retrying,
+    External,
+    Conflict,
+    Failed,
+    Stopping,
+}
+
+#[derive(Serialize)]
+struct Recent {
+    at: u64,
+    level: &'static str,
+    text: String,
+}
+
+struct Info {
+    config: Option<TelegramSetup>,
+    client: Option<Client>,
+    phase: Phase,
+    detail: String,
+    started: u64,
+    since: u64,
+    running_since: Option<time::Instant>,
+    was_healthy: bool,
+    holder: Option<Holder>,
+    identity: Option<String>,
+    retry_at: Option<u64>,
+    pending_reload: bool,
+    recent: VecDeque<Recent>,
+}
+
+impl Info {
+    fn new(config: Option<TelegramSetup>) -> Self {
+        let (phase, detail) = if config.as_ref().is_some_and(|config| config.enabled) {
+            (Phase::Starting, "Telegram 即将启动。")
+        } else {
+            (Phase::Disabled, "Telegram 已停用。")
+        };
+        let started = now();
+        Self {
+            config,
+            client: None,
+            phase,
+            detail: detail.into(),
+            started,
+            since: started,
+            holder: None,
+            identity: None,
+            retry_at: None,
+            running_since: None,
+            was_healthy: false,
+            pending_reload: false,
+            recent: VecDeque::new(),
+        }
+    }
+
+    fn healthy(&self) -> bool {
+        self.was_healthy
+            || self
+                .running_since
+                .is_some_and(|since| since.elapsed() >= HEALTHY)
+    }
+
+    fn enabled(&self) -> bool {
+        self.config.as_ref().is_some_and(|config| config.enabled)
+    }
+
+    fn snapshot(&self) -> Value {
+        let mut users = self
+            .config
+            .iter()
+            .flat_map(|config| &config.allowed_users)
+            .copied()
+            .collect::<Vec<_>>();
+        users.sort_unstable();
+        json!({
+            "name": TELEGRAM, "label": "Telegram", "configured": self.config.is_some(),
+            "enabled": self.enabled(), "state": self.phase, "detail": self.detail, "since": self.since,
+            "holder": self.holder, "identity": self.identity, "retry_at": self.retry_at,
+            "pending_reload": self.pending_reload,
+            "settings": {
+                "token_set": self.config.as_ref().is_some_and(|config| config.token.is_some()),
+                "allowed_users": users,
+                "api_base": self.config.as_ref().and_then(|config| config.api_base.as_deref()),
+            },
+            "fields": [
+                {"key": "token", "kind": "secret", "label": "Bot token", "required": true,
+                 "help": "启用 Telegram 时需要 BotFather 提供的 token。"},
+                {"key": "allowed_users", "kind": "integer_list", "label": "允许的用户",
+                 "help": "留空时拒绝所有用户。"},
+                {"key": "api_base", "kind": "url", "label": "Bot API 地址", "advanced": true,
+                 "help": "留空时使用 Telegram 官方 Bot API。"},
+            ],
+            "recent": self.recent,
+        })
+    }
+}
+
+struct Slot {
+    owners: Arc<Owners>,
+    inner: Mutex<Info>,
+}
+
+impl Slot {
+    fn snapshot(&self) -> Value {
+        self.inner.lock().unwrap().snapshot()
+    }
+
+    fn state(
+        &self,
+        phase: Phase,
+        detail: impl Into<String>,
+        holder: Option<Holder>,
+        retry_at: Option<u64>,
+    ) {
+        self.publish(
+            &mut self.inner.lock().unwrap(),
+            phase,
+            detail,
+            holder,
+            None,
+            retry_at,
+        );
+    }
+
+    fn publish(
+        &self,
+        info: &mut Info,
+        phase: Phase,
+        detail: impl Into<String>,
+        holder: Option<Holder>,
+        identity: Option<String>,
+        retry_at: Option<u64>,
+    ) {
+        let detail = detail.into();
+        if info.phase == phase
+            && info.detail == detail
+            && info.holder == holder
+            && info.identity == identity
+            && info.retry_at == retry_at
+        {
+            return;
+        }
+        let at = now();
+        if info.phase != phase {
+            info.was_healthy = info.healthy();
+            info.since = at;
+            info.running_since = (phase == Phase::Running).then(time::Instant::now);
+        }
+        info.phase = phase;
+        info.detail = detail.clone();
+        info.holder = holder;
+        info.identity = identity;
+        info.retry_at = retry_at;
+        let level = match phase {
+            Phase::Failed | Phase::Conflict => {
+                tracing::warn!(channel = TELEGRAM, %detail);
+                "error"
+            }
+            Phase::Retrying => "warn",
+            _ => "info",
+        };
+        if info.recent.len() == 50 {
+            info.recent.pop_front();
+        }
+        info.recent.push_back(Recent {
+            at,
+            level,
+            text: detail,
+        });
+        if let Some(desktop) = &self.owners.desktop {
+            desktop.channel_event(info.snapshot());
+        }
+    }
+
+    fn connected(&self, channel: &Arc<Telegram>, holder: Holder) {
+        let mut info = self.inner.lock().unwrap();
+        info.was_healthy = false;
+        if let Some(settings) = &info.config {
+            channel
+                .client
+                .set_allowed_users(settings.allowed_users.clone());
+        }
+        info.client = Some(channel.client.clone());
+        self.mount(&mut info, channel, holder);
+    }
+
+    fn mount(&self, info: &mut Info, channel: &Arc<Telegram>, holder: Holder) {
+        self.owners.set_telegram(Some(channel.clone()));
+        self.publish(
+            info,
+            Phase::Running,
+            "Telegram 正在轮询。",
+            Some(holder),
+            Some(format!("@{}", channel.identity.username())),
+            None,
+        );
+    }
+
+    fn observe(&self, channel: &Arc<Telegram>, holder: Holder, status: PollStatus) -> bool {
+        let mut info = self.inner.lock().unwrap();
+        match (info.phase, status) {
+            (Phase::Retrying, PollStatus::Connected { .. }) => {
+                self.mount(&mut info, channel, holder);
+                true
+            }
+            (Phase::Running | Phase::Retrying, PollStatus::Retrying { error, retry_at }) => {
+                let changed = info.phase == Phase::Running;
+                self.owners.set_telegram(None);
+                let identity = info.identity.clone();
+                self.publish(
+                    &mut info,
+                    Phase::Retrying,
+                    error,
+                    Some(holder),
+                    identity,
+                    Some(retry_at),
+                );
+                changed
+            }
+            _ => false,
+        }
+    }
+
+    fn unmount(&self, channel: &Telegram, holder: Holder) -> bool {
+        let mut info = self.inner.lock().unwrap();
+        let healthy = info.healthy();
+        self.owners.set_telegram(None);
+        channel.client.stop_sending();
+        info.client = None;
+        let identity = info.identity.clone();
+        self.publish(
+            &mut info,
+            Phase::Stopping,
+            "Telegram 正在停止。",
+            Some(holder),
+            identity,
+            None,
+        );
+        healthy
+    }
+}
+
+struct Supervisor {
+    app: Arc<App>,
+    slot: Arc<Slot>,
+    data_dir: PathBuf,
+    config_path: PathBuf,
+    host: Host,
+    processes: Processes,
+}
+
+enum Attempt {
+    Stopped,
+    External(Option<Holder>),
+    Failed(String),
+    Conflict,
+    Retry(String, bool),
+}
+
+impl Supervisor {
+    async fn run(self, mut stop: oneshot::Receiver<()>) -> Result<(), BoxError> {
+        let mut backoff = Duration::from_secs(1);
+        loop {
+            let (phase, detail, holder, wait) = match self.attempt(&mut stop).await {
+                Attempt::Stopped => break,
+                Attempt::External(holder) => {
+                    let message = external_message(holder);
+                    if self.host == Host::Cli {
+                        return Err(message.into());
+                    }
+                    (Phase::External, message, holder, EXTERNAL_RECHECK)
+                }
+                Attempt::Conflict => {
+                    self.slot
+                        .state(Phase::Conflict, PollError::Conflict.to_string(), None, None);
+                    return Ok(());
+                }
+                Attempt::Failed(message) => {
+                    self.slot.state(Phase::Failed, message.clone(), None, None);
+                    return if self.host == Host::Cli {
+                        Err(message.into())
+                    } else {
+                        Ok(())
+                    };
+                }
+                Attempt::Retry(message, healthy) => {
+                    if healthy {
+                        backoff = Duration::from_secs(1);
+                    }
+                    let wait = backoff;
+                    backoff = (backoff * 2).min(MAX_BACKOFF);
+                    tracing::warn!(channel = TELEGRAM, error = %message, seconds = wait.as_secs(), "Restarting Telegram");
+                    (Phase::Retrying, message, None, wait)
+                }
+            };
+            let retry_at = (phase == Phase::Retrying).then(|| now() + wait.as_millis() as u64);
+            self.slot.state(phase, detail, holder, retry_at);
+            tokio::select! {
+                biased;
+                _ = &mut stop => break,
+                _ = time::sleep(wait) => (),
+            }
+        }
+        Ok(())
+    }
+
+    async fn attempt(&self, stop: &mut oneshot::Receiver<()>) -> Attempt {
+        let (_lease, holder) = match Lease::acquire(&self.data_dir, TELEGRAM, self.host) {
+            Ok(Lease::Acquired { file, holder }) => (file, holder),
+            Ok(Lease::Busy(holder)) => return Attempt::External(holder),
+            Err(_) => {
+                return Attempt::Retry("无法获取 Telegram 租约，请检查数据目录。".into(), false);
+            }
+        };
+        let processes = self.processes;
+        let processes = tokio::select! {
+            biased;
+            _ = &mut *stop => return Attempt::Stopped,
+            result = tokio::task::spawn_blocking(processes) => result,
+        };
+        match processes {
+            Ok(Ok(processes)) => {
+                let default = crate::default_config_path();
+                if let Some(pid) = processes::legacy_pid(
+                    &processes,
+                    std::process::id(),
+                    &self.config_path,
+                    default.as_deref(),
+                ) {
+                    return Attempt::External(Some(Holder::legacy(pid)));
+                }
+            }
+            _ => return Attempt::Retry("无法检查本机是否有旧版 Telegram 进程。".into(), false),
+        }
+        self.slot.state(
+            Phase::Starting,
+            "正在连接 Telegram Bot API。",
+            Some(holder),
+            None,
+        );
+        let config = {
+            let info = self.slot.inner.lock().unwrap();
+            info.config.as_ref().and_then(TelegramSetup::client_config)
+        };
+        let Some(config) = config else {
+            return Attempt::Failed("启用 Telegram 时必须提供 token。".into());
+        };
+        let Ok(client) = Client::new(&config) else {
+            return Attempt::Failed("无法创建 Telegram 客户端。".into());
+        };
+        let identity = tokio::select! {
+            biased;
+            _ = &mut *stop => return Attempt::Stopped,
+            identity = client.get_me() => match identity {
+                Ok(identity) => identity,
+                Err(error) => return poll_failure(error, false),
+            },
+        };
+        let channel = Arc::new(Telegram { client, identity });
+        debug_assert_eq!(channel.name(), TELEGRAM);
+        self.slot.connected(&channel, holder);
+        self.app.live.reconcile().await;
+
+        let (poll_stop, stopped) = oneshot::channel();
+        let mut poll = {
+            let channel = channel.clone();
+            let app = self.app.clone();
+            let slot = self.slot.clone();
+            let observe: Observer = Box::new({
+                let channel = channel.clone();
+                let live = app.live.clone();
+                move |status| {
+                    let changed = slot.observe(&channel, holder, status);
+                    let live = live.clone();
+                    Box::pin(async move {
+                        if changed {
+                            live.reconcile().await;
+                        }
+                    })
+                }
+            });
+            tokio::spawn(async move { channel.run(app, holder.host, observe, stopped).await })
+        };
+        let (shutdown, outcome) = tokio::select! {
+            biased;
+            _ = &mut *stop => (true, None),
+            result = &mut poll => (false, Some(result)),
+        };
+        let healthy = self.slot.unmount(&channel, holder);
+        self.app.live.reconcile().await;
+        if shutdown {
+            let _ = poll_stop.send(());
+            let _ = poll.await;
+        }
+        channel.client.close_prompts().await;
+        match outcome {
+            None => Attempt::Stopped,
+            Some(Ok(Err(error))) => poll_failure(error, healthy),
+            Some(Ok(Ok(())) | Err(_)) => Attempt::Retry("Telegram 轮询意外停止。".into(), healthy),
+        }
+    }
+}
+
+fn poll_failure(error: PollError, healthy: bool) -> Attempt {
+    match error {
+        PollError::Conflict => Attempt::Conflict,
+        PollError::Api(404) => Attempt::Failed(PollError::Unauthorized.to_string()),
+        PollError::Unauthorized | PollError::Webhook | PollError::InvalidIdentity => {
+            Attempt::Failed(error.to_string())
+        }
+        _ => Attempt::Retry(error.to_string(), healthy),
+    }
+}
+
+fn external_message(holder: Option<Holder>) -> String {
+    match holder {
+        Some(Holder {
+            pid,
+            host: Host::Desktop,
+            ..
+        }) => format!(
+            "Telegram 已由 Cortana 桌面应用运行（PID {pid}）。在桌面应用的「通道」页停用 Telegram，或退出桌面应用后再运行。"
+        ),
+        Some(Holder {
+            pid,
+            host: Host::Cli,
+            ..
+        }) => format!("另一个 cortana telegram 进程（PID {pid}）正在运行。退出该进程后再运行。"),
+        Some(Holder {
+            pid,
+            host: Host::Legacy,
+            ..
+        }) => format!("旧版 cortana telegram 进程（PID {pid}）正在运行。退出旧进程后再运行。"),
+        None => "Telegram 租约已被另一进程持有，请在该进程退出后重试。".into(),
+    }
+}

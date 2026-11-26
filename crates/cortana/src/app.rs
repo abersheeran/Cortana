@@ -158,6 +158,7 @@ impl App {
                 return Ok(skill_commands::respond(
                     &self.skills,
                     self.home.as_deref(),
+                    tape,
                     skip_words(input, 1),
                     conversation.as_deref(),
                 )

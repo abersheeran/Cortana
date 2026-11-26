@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { api } from './api';
-import { Badge, ErrorLine, Icon, PresenceMark, type IconName, type Notify } from './components';
-import { errorText } from './format';
+import { channelNeedsAttention } from './channels';
+import { Badge, ErrorLine, Icon, PresenceMark, useClock, type IconName, type Notify } from './components';
+import { errorText, secondsUntil } from './format';
+import { ChannelsScreen } from './screens/channels';
 import { ChatScreen } from './screens/chat';
 import { McpScreen } from './screens/mcp';
 import { MemoryScreen } from './screens/memory';
@@ -19,6 +21,7 @@ const views = [
   { key: 'memory', label: '记忆', icon: 'memory' },
   { key: 'records', label: '记录', icon: 'records' },
   { key: 'mcp', label: 'MCP', icon: 'mcp' },
+  { key: 'channels', label: '通道', icon: 'channels' },
   { key: 'settings', label: '设置', icon: 'settings' },
 ] as const satisfies readonly { key: string; label: string; icon: IconName }[];
 
@@ -29,7 +32,7 @@ const presenceLabels = {
 
 function App() {
   const desktop = useDesktop();
-  const { backend, prefs, chat, send, target } = desktop;
+  const { backend, prefs, chat, send, target, channels, channelError, refreshChannels, loginItemAvailable } = desktop;
   const [view, setView] = useState<View>('chat');
   const [toast, setToast] = useState<{ text: string; error: boolean } | null>(null);
   const toastTimer = useRef(0);
@@ -37,6 +40,9 @@ function App() {
   const [stopping, setStopping] = useState(false);
   const [sleep, setSleep] = useState({ pending: false, summary: null as string | null, error: '' });
   const pending = Object.values(chat.prompts).filter((prompt) => prompt.open).length;
+  const channelAlerts = channels?.channels.filter(channelNeedsAttention).length ?? 0;
+  const retryAt = backend?.retryAt ?? null;
+  const now = useClock(retryAt !== null);
   const ready = backend?.phase === 'ready';
   const timezone = backend?.status?.timezone ?? '+00:00';
   const busy = chat.activity.busy || chat.activeTurn !== null;
@@ -94,7 +100,7 @@ function App() {
     const key = (event: KeyboardEvent) => {
       if (!event.metaKey || event.shiftKey || event.altKey || event.ctrlKey || event.isComposing || event.repeat) return;
       if (document.querySelector('dialog[open]')) return;
-      const index = /^[1-7]$/.test(event.key) ? Number(event.key) - 1 : -1;
+      const index = /^[1-8]$/.test(event.key) ? Number(event.key) - 1 : -1;
       if (index >= 0) {
         event.preventDefault();
         setView(views[index].key);
@@ -127,7 +133,7 @@ function App() {
       </div>
       <nav className="navigation" aria-label="主导航">
         {views.map(({ key, icon, label }, index) => {
-          const count = key === 'chat' ? pending : key === 'tasks' ? chat.activity.tasks_running : 0;
+          const count = key === 'chat' ? pending : key === 'tasks' ? chat.activity.tasks_running : key === 'channels' ? channelAlerts : 0;
           return <button className={`nav-item ${key === 'settings' ? 'settings-nav' : ''}`} key={key}
             aria-current={view === key ? 'page' : undefined} aria-label={label} title={`${label} · ⌘${index + 1}`}
             onClick={() => route(key)}>
@@ -151,14 +157,20 @@ function App() {
             onClick={() => void stop()}><Icon name="stop" /> {stopping ? '正在停止…' : '停止'}</button>}
         </div>}
       </header>
-      {view === 'settings' && backend && prefs
+      {phase === 'stopping'
+        ? <div className="connection-screen" role="status">
+          <PresenceMark state="busy" />
+          <h2>{backend?.stoppingChannels ? '正在停止通道…' : '正在停止后端…'}</h2>
+        </div>
+        : view === 'settings' && backend && prefs
         ? <SettingsScreen backend={backend} prefs={prefs} save={desktop.updatePrefs} restart={() => void restart()}
-          restarting={restarting} notify={notify} />
+          restarting={restarting} notify={notify} loginItemAvailable={loginItemAvailable} now={now} />
         : !ready
           ? <div className="connection-screen">
             <PresenceMark state={phase === 'starting' ? 'busy' : 'offline'} />
             <h2>{desktop.startupError || phase === 'fatal' ? 'Cortana 启动失败' : phase === 'exited' ? '后端已断开' : '正在连接 Cortana'}</h2>
             <ErrorLine>{desktop.startupError || backend?.error}</ErrorLine>
+            {retryAt !== null && <p className="meta" role="status">{secondsUntil(retryAt, now)} 秒后重试</p>}
             {(phase === 'fatal' || phase === 'exited') && <>
               {backend?.configPath && <p className="path meta">{backend.configPath}</p>}
               <div className="actions">
@@ -179,7 +191,10 @@ function App() {
                   ? <MemoryScreen sleeping={chat.activity.sleeping} sleep={{ ...sleep, run: () => void runSleep() }} notify={notify} />
                   : view === 'records'
                     ? <RecordsScreen timezone={timezone} />
-                    : view === 'mcp' && <McpScreen command={command} notify={notify} />}
+                    : view === 'mcp'
+                      ? <McpScreen command={command} notify={notify} />
+                      : <ChannelsScreen channels={channels} error={channelError} proxyConfigured={backend.proxyConfigured}
+                        timezone={timezone} refresh={refreshChannels} />}
       {toast && <div className={`toast ${toast.error ? 'error' : ''}`} role={toast.error ? 'alert' : 'status'}>{toast.text}</div>}
     </main>
   </div>;

@@ -1,6 +1,6 @@
 # Cortana 桌面应用
 
-Cortana 的 macOS 桌面端。使用现有的 `~/.cortana/config.toml` 即可启动，也可以和正在运行的 Telegram bot 共用配置及数据目录。
+Cortana 的 macOS 桌面端。应用使用现有的 `~/.cortana/config.toml` 启动，可以在「通道」页管理 Telegram。
 
 ## 开发与安装
 
@@ -16,18 +16,26 @@ npm start
 
 构建后端后，运行 `npm run package`。在 Finder 中打开生成的 `release/mac-*/Cortana.app`（Intel 上是 `release/mac/Cortana.app`），也可以先把它移到「应用程序」。这个应用包使用适合本机使用的临时签名（ad hoc）。它使用内置的 `Contents/Resources/bin/cortana`，从登录 shell 补全环境，并默认读取 `~/.cortana/config.toml`。需要打包其他已构建的后端时，通过 `CORTANA_BIN` 指定它的可执行文件路径。
 
-关闭窗口后，桌面对话发起的任务仍会执行。点击 Dock 图标回到窗口，用 ⌘Q 退出应用及后端。
+关闭窗口后，启用的通道和它们发起的任务会继续运行。点击 Dock 图标回到窗口。打包版可在「设置」开启「登录时启动（在后台）」，登录 macOS 后启动 Cortana 并保持窗口隐藏。
+
+⌘Q 会退出应用及托管的后端。有通道正在运行、连接或进行网络重试时，默认先确认，可以在确认框勾选「不再提示」，也可以在「设置」调整「退出时确认」。系统关机或注销时直接进入关闭流程。退出时会先等待后端完成通道收尾。
 
 ## 后端与配置
 
-桌面端启动 `cortana desktop`，通过 [stdio 协议](PROTOCOL.md) 与后端通信。它优先使用 `CORTANA_BIN`，打包版默认使用 `Cortana.app/Contents/Resources/bin/cortana`，开发版默认使用仓库里的 `target/desktop/release/cortana`。设置 `CORTANA_CONFIG` 可以指定 TOML 配置，否则后端使用 `~/.cortana/config.toml`。配置示例和 MCP 命令见 [cortana README](../crates/cortana/README.md)。
+桌面端使用 [stdio 协议 v2](PROTOCOL.md) 与 `cortana desktop` 通信。它优先使用 `CORTANA_BIN`，打包版默认使用 `Cortana.app/Contents/Resources/bin/cortana`，开发版默认使用仓库里的 `target/desktop/release/cortana`。设置 `CORTANA_CONFIG` 可以指定 TOML 配置，否则后端使用 `~/.cortana/config.toml`。配置示例和 MCP 命令见 [cortana README](../crates/cortana/README.md)。
 
 从 Finder 或 Dock 启动时，桌面端会从登录 shell 补全后端的 PATH、代理等环境。shell 未能在约 5 秒内完成时，使用桌面端原有的环境。
 
-桌面版可以与 `cortana telegram` 同时使用同一个配置和数据目录。两端共用记忆、任务和原始记录，各自处理本会话的工作。桌面应用从不连接 Telegram。「设置」显示 Telegram 是否配置及本机机器人进程的 PID。
+后端启动失败或意外退出后，桌面端从 1 秒开始退避重启，最长等 60 秒。连续连接 5 分钟后恢复初始间隔。「设置」显示下次重试的倒计时，「重启后端」可以立即重启。
+
+## 通道
+
+桌面对话始终开启，`cortana chat` 可在终端单独运行。在「通道」页可以配置并启停 Telegram，查看运行状态、允许的用户数量、代理状态和诊断。保存会修改配置文件中的通道设置。已保存的 token 以「已设置」表示，编辑框留空时保留原有 token。使用外部编辑器修改 Telegram 配置后，可在通道页点击「应用」。
+
+桌面应用和 `cortana telegram` 可以共用配置和数据目录，同一时间由一个进程接收 bot 的消息。如果命令行 bot 已在运行，通道页会显示它的 PID。可在启动该 bot 的终端按 Ctrl-C。命令行 bot 停止后，已启用 Telegram 的桌面后端会自动接管。桌面对话和 Telegram 对话分别接收各自的审批和任务结果。
 
 - 后端日志在 `~/Library/Logs/Cortana/backend.log`，「设置」可查看最近的输出。
-- 外观、通知、全局快捷键、侧边栏与窗口位置保存在 `~/Library/Application Support/Cortana/preferences.json`。
+- 外观、通知、快捷键、登录时启动、退出确认、侧边栏与窗口位置保存在 `~/Library/Application Support/Cortana/preferences.json`。
 - 「记忆」可在应用内阅读及搜索 `memory/` 下的 Markdown 和文本笔记。每份笔记最多 512 KiB。
 - 等待作答的请求在输入框上方的待确认托盘中显示完整卡片，对话里留有一行提示。托盘可独立滚动。请求结束后，托盘移除该卡片，对话里显示最终内容与处理状态。
 
@@ -35,7 +43,7 @@ npm start
 
 | 按键 | 操作 |
 | --- | --- |
-| ⌘1 至 ⌘7 | 依次打开对话、任务、Claude Code、记忆、记录、MCP、设置 |
+| ⌘1 至 ⌘8 | 依次打开对话、任务、Claude Code、记忆、记录、MCP、通道、设置 |
 | ⌘. | 停止当前对话 |
 | Esc | 关闭命令菜单或确认框 |
 | Return / ⇧Return | 发送消息 / 换行 |
@@ -51,15 +59,29 @@ npm run build
 npm run e2e
 ```
 
-`npm run e2e` 使用 `e2e/fake-backend.mjs`，截图写入 `test-results/screenshots/light/` 和 `test-results/screenshots/dark/`。验证真实后端时，在仓库根目录运行：
+`npm run e2e` 使用 `e2e/fake-backend.mjs`，截图写入 `test-results/screenshots/light/` 和 `test-results/screenshots/dark/`。
+
+真实后端测试需要支持协议 v2 的 release 可执行文件。用独立目录构建并打包，可避免覆盖正在运行的应用。以下命令从仓库根目录开始。
 
 ```sh
-CARGO_TARGET_DIR=target/desktop cargo build --release -p cortana
+cortana_test_root=$(mktemp -d)
+CARGO_TARGET_DIR="$cortana_test_root/target" cargo build --release -p cortana
 cd desktop
+export CORTANA_RELEASE_BIN="$cortana_test_root/target/release/cortana"
 npm run test:real
 npm run e2e:real
-npm run package
-npm run e2e:package
+CORTANA_BIN="$CORTANA_RELEASE_BIN" CORTANA_PACKAGE_OUT="$cortana_test_root/release" npm run package
+cortana_bundle_dir=mac
+if [ "$(uname -m)" = arm64 ]; then cortana_bundle_dir=mac-arm64; fi
+CORTANA_PACKAGE_APP="$cortana_test_root/release/$cortana_bundle_dir/Cortana.app" npm run e2e:package
 ```
 
-真实后端测试用临时配置、数据、HOME 和本机随机端口上的模拟模型。`test:real` 直接从 Node 驱动后端。`e2e:real` 通过隐藏的 Electron 窗口测试实际交互，截图写入 `test-results/real/light/` 和 `test-results/real/dark/`。缺少 release 后端时，这两项会提示构建命令并跳过。`e2e:package` 从打包应用启动内置后端。Electron 测试需要能连接 macOS 窗口服务器。
+| 环境变量 | 用途 | 默认路径 |
+| --- | --- | --- |
+| `CORTANA_RELEASE_BIN` | `test:real` 和 `e2e:real` 使用的后端 | 仓库的 `target/desktop/release/cortana` |
+| `CORTANA_PACKAGE_OUT` | `npm run package` 的输出目录 | `desktop/release/` |
+| `CORTANA_PACKAGE_APP` | `e2e:package` 测试的 `.app` | `desktop/release/mac-arm64/Cortana.app`（Intel 上为 `desktop/release/mac/Cortana.app`） |
+
+真实后端测试使用临时配置、数据和 HOME，通过 loopback 上的模拟模型和 Bot API 收发消息。`test:real` 直接从 Node 驱动后端，`e2e:real` 和 `e2e:package` 使用隐藏的 Electron 窗口。真实测试的截图写入 `test-results/real/light/` 和 `test-results/real/dark/`。缺少 release 后端时，`test:real` 和 `e2e:real` 会提示构建命令并跳过。
+
+Electron 测试需要访问 macOS 窗口服务器。Telegram 真实后端用例需要没有其他 `cortana telegram` 进程的隔离环境，以便测试租约交接和自动接管。用例只关闭它自己启动的子进程。

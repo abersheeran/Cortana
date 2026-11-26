@@ -32,7 +32,9 @@ use tokio::{
 
 use crate::{
     app::{App, Conversation},
+    channels::{Channels, RouterOutbox},
     config::{Config, ShellApproval},
+    config_write::{ChannelError, Update},
     mcp_prompts::clip,
 };
 
@@ -72,10 +74,22 @@ impl Desktop {
         self.emit(json!({"event": "message", "kind": "notice", "text": text, "at": now()}))
     }
 
+    /// Emit a channel state change without touching the conversation queue.
+    pub(super) fn channel_event(&self, mut channel: Value) {
+        channel["event"] = json!("channel");
+        let _ = self.emit(channel);
+    }
+
     fn respond(&self, id: u64, result: Result<Value, BoxError>) {
         let _ = self.emit(match result {
             Ok(result) => json!({"id": id, "result": result}),
-            Err(error) => json!({"id": id, "error": error.to_string()}),
+            Err(error) => {
+                let mut response = json!({"id": id, "error": error.to_string()});
+                if let Some(error) = error.downcast_ref::<ChannelError>() {
+                    response["code"] = json!(error.code);
+                }
+                response
+            }
         });
     }
 }
@@ -131,7 +145,7 @@ pub(super) fn status(config_path: &Path, config: &Config) -> Result<Value, BoxEr
         &config.data_dir
     })?;
     Ok(json!({
-        "protocol": 1,
+        "protocol": 2,
         "version": env!("CARGO_PKG_VERSION"),
         "config_path": config_path.display().to_string(),
         "data_dir": data_dir.display().to_string(),
@@ -146,7 +160,6 @@ pub(super) fn status(config_path: &Path, config: &Config) -> Result<Value, BoxEr
                 ShellApproval::Allow => "allow",
             }),
             "mcp": config.mcp.is_some(),
-            "telegram": config.telegram.is_some(),
             "sleep_idle_minutes": config.live.idle.as_secs() / 60,
         }
     }))
@@ -160,6 +173,10 @@ pub(super) struct Server {
     pub claude_code: Option<ClaudeCode>,
     pub mcp: Option<Mcp>,
     pub mcp_configured: usize,
+    /// Routes for task scheduling, delivery and cancellation.
+    pub outbox: Arc<RouterOutbox>,
+    /// Supervisor for the channels this desktop can host.
+    pub channels: Channels,
 }
 
 impl Server {
@@ -170,17 +187,18 @@ impl Server {
         mut frames: Frames,
         shutdown: impl Future<Output = ()>,
     ) -> Result<(), BoxError> {
-        let mut ready = self.status.clone();
+        let mut ready = self.status();
         ready["event"] = json!("ready");
         self.desktop.emit(ready)?;
         let (stop_scheduler, stopped) = oneshot::channel();
         let scheduler = tokio::spawn(self.app.live.clone().run_until(
             self.app.agent.clone(),
-            Arc::new(self.desktop.clone()),
+            self.outbox.clone(),
             async {
                 let _ = stopped.await;
             },
         ));
+        self.channels.start().await;
         let mut writer = pin!(async {
             while let Some(Some(frame)) = frames.recv().await {
                 if let Err(error) = write_line(&mut output, &frame).await {
@@ -207,21 +225,46 @@ impl Server {
             }
             result = self.drive(&mut input, &mut requests, &mut turn) => result,
         };
-        drop(turn);
-        requests.shutdown().await;
-        let _ = stop_scheduler.send(());
-        scheduler.await?;
-        if !output_finished {
-            // Send any responses and prompt closures already queued, even after input EOF.
-            // A GUI that has stopped reading must not keep shutdown waiting.
-            let _ = self.desktop.frames.send(None);
-            if let Ok(written) = time::timeout(Duration::from_millis(250), &mut writer).await {
-                result?;
-                written?;
-                return Ok(());
+        let deadline = time::Instant::now() + Duration::from_secs(12);
+        let drain = Duration::from_millis(250);
+        let mut close = pin!(async {
+            drop(turn);
+            requests.shutdown().await;
+            self.channels.shutdown().await;
+            let _ = stop_scheduler.send(());
+            let stopped = scheduler.await;
+            if let Some(mcp) = &self.mcp {
+                let _ = time::timeout_at(deadline - drain, mcp.shutdown()).await;
             }
-        }
+            stopped
+        });
+        let stopped = if output_finished {
+            close.await
+        } else {
+            tokio::select! {
+                stopped = &mut close => {
+                    // Flush completions even after EOF, without waiting on a stalled UI.
+                    let _ = self.desktop.frames.send(None);
+                    if let Ok(written) = time::timeout_at(deadline.min(time::Instant::now() + drain), &mut writer).await {
+                        written?;
+                    }
+                    stopped
+                }
+                written = &mut writer => {
+                    let stopped = close.await;
+                    written?;
+                    stopped
+                }
+            }
+        };
+        stopped?;
         result
+    }
+
+    fn status(&self) -> Value {
+        let mut status = self.status.clone();
+        status["channels"] = self.channels.summary();
+        status
     }
 
     async fn drive(
@@ -332,7 +375,7 @@ impl Server {
                 state["turn"] = json!(running.as_ref().map(|turn| &turn.id));
                 state
             }),
-            "status" => no_params(params).map(|()| self.status.clone()),
+            "status" => no_params(params).map(|()| self.status()),
             _ => {
                 let server = self.clone();
                 let turn_finished = match (method.as_str(), running.as_ref()) {
@@ -377,16 +420,30 @@ impl Server {
                 }
                 Ok(json!({"summary": self.app.live.sleep().await?}))
             }
+            "channels" => {
+                no_params(params).map_err(|_| ChannelError::invalid("channels 不接受参数。"))?;
+                Ok(self.channels.list().await?)
+            }
+            "channel_update" => {
+                let request = decode::<Update>(params)
+                    .map_err(|_| ChannelError::invalid("channel_update 的参数无效。"))?;
+                Ok(self.channels.update(request).await?)
+            }
+            "channel_restart" => {
+                let request = decode::<ChannelParams>(params)
+                    .map_err(|_| ChannelError::invalid("channel_restart 的参数无效。"))?;
+                Ok(self.channels.restart(&request.name).await?)
+            }
             "tasks" => {
                 no_params(params)?;
-                Ok(json!({"tasks": self.app.live.tasks(&self.desktop).await?}))
+                Ok(json!({"tasks": self.app.live.tasks(&*self.outbox, &self.app.agent).await?}))
             }
             "task_cancel" => {
                 let request = decode::<CancelParams>(params)?;
                 let cancelled = self
                     .app
                     .live
-                    .cancel_task(request.id.get(), Arc::new(self.desktop.clone()))
+                    .cancel_task(request.id.get(), self.outbox.clone())
                     .await?;
                 Ok(json!({"cancelled": cancelled}))
             }
@@ -665,6 +722,12 @@ enum AnswerParams {
 struct HistoryParams {
     before: Option<NonZeroU64>,
     limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChannelParams {
+    name: String,
 }
 
 #[derive(Deserialize)]

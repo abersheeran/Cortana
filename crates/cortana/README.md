@@ -1,10 +1,10 @@
 # cortana
 
-Run `cargo run -p cortana -- --help` for command usage. `chat` reads one turn per line and streams replies to stdout. `telegram` starts the bot. `desktop` serves the [Electron app](../../desktop/README.md) over stdio. `dream` runs one memory consolidation pass and prints its coverage and summary. `mcp-login <server>` logs in to an HTTP MCP server that sets `auth = "oauth"`.
+Run `cargo run -p cortana -- --help` for command usage. `chat` reads one turn per line and streams replies to stdout. `telegram` runs the Telegram bot standalone. `desktop` serves the Electron app over stdio and hosts enabled channels. `dream` runs one memory consolidation pass and prints its coverage and summary. `mcp-login <server>` logs in to an HTTP MCP server that sets `auth = "oauth"`.
 
 Cortana recognizes when the topic changes and summarizes long topics automatically. It can search its notes and transcripts to recall earlier conversations and task results.
 
-The app starts `cortana [--config PATH] desktop` and uses its own conversation. It shares memory, transcripts, tasks, Claude Code sessions, and MCP state with the terminal and Telegram. You can use the same config and data directory as a running Telegram bot because the desktop backend never polls Telegram. Each data directory allows one desktop backend at a time.
+The app starts `cortana [--config PATH] desktop` and uses its own conversation. It shares memory, transcripts, tasks, Claude Code sessions, and MCP state with the terminal and Telegram. Each data directory allows one desktop backend and one host for each enabled channel. [Desktop protocol](../../desktop/PROTOCOL.md)
 
 ## Configuration
 
@@ -58,8 +58,10 @@ api_key = "..."                         # Optional bearer key for the judge.
 context_tokens = 64000                  # Optional positive budget. Defaults to 64000.
 
 [telegram]                              # Required for the telegram command.
-token = "123456:ABC-def_ghi"              # Required when this section is present.
-allowed_users = [123456789]              # Optional. Empty or omitted denies everyone.
+token = "123456:ABC-def_ghi"            # Required when Telegram is enabled.
+allowed_users = [123456789]             # Optional. Empty or omitted denies everyone.
+# enabled = false                       # Optional. Defaults to true when this section exists.
+# api_base = "http://127.0.0.1:8081"     # Optional HTTP(S) Bot API root.
 
 [sleep]                                 # Optional.
 idle_minutes = 30                       # Default 30. Use 0 to disable automatic sleep.
@@ -91,7 +93,17 @@ You can send Cortana more messages while it works. It reads them before its next
 
 When a reply or task run reaches its step limit, Cortana stops calling tools and summarizes its progress, conclusions, and remaining work so you can ask it to continue. Dreaming has its own 200-step limit.
 
-Ask Cortana in conversation to schedule work for a local time, after a delay, or right away in the background. Tasks persist in `tasks.json` and send their replies back to the conversation that created them. After a restart, interrupted tasks pick up where they stopped, and finished replies awaiting delivery are sent. Tasks can repeat at fixed minute intervals. Each process runs the tasks it can deliver.
+Ask Cortana in conversation to schedule work for a local time, after a delay, or right away in the background. Tasks persist in `tasks.json` and send their replies back to the conversation that created them. Restarting a process or re-enabling a channel resumes interrupted tasks and retries saved results awaiting delivery. Failed delivery keeps a result pending and resending adds no second transcript entry. Tasks can repeat at fixed minute intervals. Each process runs the tasks it can deliver.
+
+## Telegram
+
+With `[telegram]` present, Telegram is enabled by default. Set `enabled = false` to disable it or omit the whole section. `api_base` defaults to `https://api.telegram.org`. Both `token` and `api_base` support the environment expansion described below.
+
+`cortana desktop` starts an enabled bot automatically. `cortana telegram` can run it on its own with the same config. Both use the `telegram.lock` lease in the data directory, alongside `desktop.lock`, to give one host responsibility for polling, Telegram tasks and approvals. The CLI exits with status 1 if the section is missing or disabled, a local host already has the lease, or an older Telegram process is detected. The desktop shows the local holder and automatically starts after it exits.
+
+An active webhook or rejected token stops the bot. The CLI exits with status 1 and explains what to check. When another poller repeatedly causes a Bot API 409, the desktop releases its lease and waits for a config change or a retry from the Channels page. The standalone command logs the conflict and keeps retrying.
+
+The Channels page can enable or disable the bot, check a new token with `getMe`, apply hand-edited settings and update the allowlist during polling. Applying a new token or API root restarts the slot. Pending tasks resume when their origin is available again.
 
 With `[claude_code]` enabled, Cortana can delegate local work in an absolute directory to the installed Claude Code CLI. It uses your Claude Code login, settings, and allow rules. Cortana always drives Claude Code from a background task, so it keeps answering messages while the work runs and reports back when it is done. You can set `command` to a path to the executable. Relative paths with a directory component resolve from Cortana's working directory.
 

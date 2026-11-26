@@ -992,3 +992,56 @@ async fn a_failed_reinstall_replaces_the_old_record_with_a_disabled_version() {
     );
     temp.assert_clean();
 }
+
+#[tokio::test]
+async fn independent_skill_managers_serialize_edits_to_the_same_records_file() {
+    let temp = Temp::new();
+    let first_source = temp.source("source-one", "one", "First skill", "Read this.");
+    let second_source = temp.source("source-two", "two", "Second skill", "Read this.");
+    let first = temp.manager(Script::replying([Ok(r#"{"findings":[]}"#)]));
+    let mut other = temp.config();
+    other.dir = temp.0.join("another-skills-root");
+    let second = Skills::open(other, Script::replying([Ok(r#"{"findings":[]}"#)])).unwrap();
+    let path = temp.0.join("skills.json.lock");
+
+    // Independent roots have different staging locks. This lock still fences publication.
+    let held = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .unwrap();
+    held.lock().unwrap();
+    let first_task = {
+        let first = first.clone();
+        tokio::spawn(async move {
+            first
+                .install(first_source.to_str().unwrap(), None, None)
+                .await
+        })
+    };
+    let second_task = {
+        let second = second.clone();
+        tokio::spawn(async move {
+            second
+                .install(second_source.to_str().unwrap(), None, None)
+                .await
+        })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(!first_task.is_finished() && !second_task.is_finished());
+    assert!(!temp.config().records.exists());
+    drop(held);
+
+    first_task.await.unwrap().unwrap();
+    second_task.await.unwrap().unwrap();
+    let list = first.list().await.unwrap();
+    assert_eq!(
+        list.installed
+            .iter()
+            .map(|(record, _)| record.name.as_str())
+            .collect::<Vec<_>>(),
+        ["one", "two"]
+    );
+    assert!(path.exists());
+}

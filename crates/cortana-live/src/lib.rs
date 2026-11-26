@@ -98,6 +98,13 @@ impl Live {
         (self.0.activity.sleeping(), self.0.tasks.running_count())
     }
 
+    /// Recheck the outbox after a change in delivery routes. Wait for any workers
+    /// that lost their route to stop, keeping their saved tasks available for recovery.
+    /// Newly accepted origins recover missed, interrupted and undelivered work.
+    pub async fn reconcile(&self) {
+        self.0.tasks.reconcile().await;
+    }
+
     /// Run the process's task scheduler and idle sleep loop until dropped.
     ///
     /// Run one scheduler per handle and its clones. Dropping it cancels its
@@ -115,17 +122,19 @@ impl Live {
         shutdown: impl Future<Output = ()>,
     ) {
         let mut workers = tokio::task::JoinSet::new();
+        let (registration, updates) = self.0.tasks.register();
         tokio::select! {
             biased;
             () = shutdown => (),
             () = async {
                 tokio::join!(
-                    self.run_tasks(agent, outbox, &mut workers),
+                    self.run_tasks(agent, outbox, &mut workers, updates),
                     self.0.activity.sleep_when_idle(self.0.idle, &*self.0.sleeper),
                 );
             } => (),
         }
         workers.shutdown().await;
+        drop(registration);
     }
 }
 

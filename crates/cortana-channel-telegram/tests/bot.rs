@@ -9,8 +9,8 @@ use std::{
 
 use async_trait::async_trait;
 use cortana_channel_telegram::{
-    Button, Chat, Client, Handler, Incoming, Prompt, Reply as PromptReply, TelegramConfig,
-    escape_html, run,
+    Button, Chat, Client, ConflictPolicy, Handler, Incoming, PollError, PollStatus, Prompt,
+    Reply as PromptReply, TelegramConfig, escape_html, run,
 };
 use serde_json::{Value, json};
 use tokio::{
@@ -167,7 +167,7 @@ impl Drop for Mock {
 
 struct Running {
     stop: oneshot::Sender<()>,
-    task: JoinHandle<Result<(), Box<dyn std::error::Error + Send + Sync>>>,
+    task: JoinHandle<Result<(), PollError>>,
 }
 
 impl Running {
@@ -177,9 +177,15 @@ impl Running {
 
     fn with_client(client: Client, handler: Arc<dyn Handler>) -> Self {
         let (stop, stopped) = oneshot::channel();
-        let task = tokio::spawn(run(client, handler, async {
-            let _ = stopped.await;
-        }));
+        let task = tokio::spawn(run(
+            client,
+            handler,
+            ConflictPolicy::Standalone,
+            |_| async {},
+            async {
+                let _ = stopped.await;
+            },
+        ));
         Self { stop, task }
     }
 
@@ -604,7 +610,7 @@ async fn answers_authorized_unauthorized_and_expired_presses_without_stalling_po
         time::timeout(Duration::from_secs(1), asking.reply())
             .await
             .unwrap(),
-        PromptReply::Button("accepted".into())
+        Some(PromptReply::Button("accepted".into()))
     );
     time::timeout(Duration::from_secs(1), mock.wait_for("getUpdates", 2))
         .await
@@ -846,7 +852,7 @@ async fn intercepts_text_replies_while_the_same_chat_handler_is_busy() {
         time::timeout(Duration::from_secs(3), asking.reply())
             .await
             .unwrap(),
-        PromptReply::Text(ANSWER.into())
+        Some(PromptReply::Text(ANSWER.into()))
     );
     assert!(events.try_recv().is_err());
     assert_eq!(mock.calls("sendMessage").len(), 1);
@@ -894,7 +900,7 @@ async fn polling_recovers_from_conflict_with_backoff() {
 }
 
 #[tokio::test]
-async fn reports_bot_api_description_without_leaking_token_and_bounds_retries() {
+async fn redacts_bot_api_descriptions_and_bounds_identification_retries() {
     let mock = Mock::start(|_, _| {
         reply(
             "429 Too Many Requests",
@@ -907,13 +913,194 @@ async fn reports_bot_api_description_without_leaking_token_and_bounds_retries() 
     let error = run(
         Client::new(&mock.config([])).unwrap(),
         Arc::new(Recorder::default()),
+        ConflictPolicy::Standalone,
+        |_| async {},
         std::future::pending(),
     )
     .await
-    .unwrap_err()
-    .to_string();
-    assert!(
-        error.contains("429") && error.contains("rejected [redacted]") && !error.contains(TOKEN)
-    );
+    .unwrap_err();
+    assert_eq!(error, PollError::Unreachable);
+    assert!(!error.to_string().contains(TOKEN));
     assert_eq!(mock.calls("getMe").len(), 3);
+}
+
+#[tokio::test]
+async fn managed_polling_returns_a_sustained_conflict_with_redacted_progress() {
+    let mock = Mock::start(|call, _| {
+        if call.method == "getUpdates" {
+            reply("409 Conflict", json!({
+                "ok":false, "description":format!("terminated by other getUpdates request {TOKEN} 100000001"),
+            }))
+        } else {
+            normal(call, &[])
+        }
+    }).await;
+    let mut progress = Vec::new();
+    let error = time::timeout(
+        Duration::from_secs(7),
+        run(
+            Client::new(&mock.config([])).unwrap(),
+            Arc::new(Recorder::default()),
+            ConflictPolicy::Managed,
+            |status| {
+                progress.push(status);
+                std::future::ready(())
+            },
+            std::future::pending(),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(error, PollError::Conflict);
+    assert_eq!(mock.calls("getUpdates").len(), 3);
+    assert_eq!(
+        progress[0],
+        PollStatus::Connected {
+            username: "Cortana_Bot".into()
+        }
+    );
+    assert_eq!(progress.len(), 3);
+    for status in &progress[1..] {
+        let PollStatus::Retrying { error, retry_at } = status else {
+            panic!("expected retrying")
+        };
+        assert!(*retry_at > 0 && error.contains("409"));
+        assert!(!error.contains(TOKEN) && !error.contains("100000001"));
+    }
+}
+
+#[tokio::test]
+async fn standalone_polling_keeps_retrying_a_sustained_conflict() {
+    let mock = Mock::start(|call, index| {
+        if call.method == "getUpdates" && index < 3 {
+            reply(
+                "409 Conflict",
+                json!({"ok":false,"description":"terminated by other getUpdates request"}),
+            )
+        } else {
+            normal(call, &[update(1, 1, 1, Some("back online"))])
+        }
+    })
+    .await;
+    let running = Running::start(mock.config([1]), Arc::new(Recorder::default()));
+    mock.wait_for("sendMessage", 1).await;
+    running.stop().await;
+    assert!(mock.calls("getUpdates").len() >= 4);
+}
+
+#[tokio::test]
+async fn rejects_webhook_and_unauthorized_responses_without_retrying() {
+    for (method, status, description, expected) in [
+        (
+            "getUpdates",
+            "409 Conflict",
+            "can't use getUpdates method while webhook is active",
+            PollError::Webhook,
+        ),
+        (
+            "getUpdates",
+            "401 Unauthorized",
+            "bad token",
+            PollError::Unauthorized,
+        ),
+        (
+            "getMe",
+            "404 Not Found",
+            "unknown token",
+            PollError::Unauthorized,
+        ),
+    ] {
+        let mock = Mock::start(move |call, _| {
+            if call.method == method {
+                reply(
+                    status,
+                    json!({"ok":false, "description":format!("{description} {TOKEN}")}),
+                )
+            } else {
+                normal(call, &[])
+            }
+        })
+        .await;
+        for policy in [ConflictPolicy::Managed, ConflictPolicy::Standalone] {
+            let error = time::timeout(
+                Duration::from_secs(2),
+                run(
+                    Client::new(&mock.config([])).unwrap(),
+                    Arc::new(Recorder::default()),
+                    policy,
+                    |_| async {},
+                    std::future::pending(),
+                ),
+            )
+            .await
+            .unwrap()
+            .unwrap_err();
+            assert_eq!(error, expected);
+            assert!(!error.to_string().contains(TOKEN));
+        }
+        assert_eq!(mock.calls(method).len(), 2);
+        assert!(mock.calls("deleteWebhook").is_empty());
+    }
+}
+
+#[tokio::test]
+async fn changing_the_allowlist_is_visible_to_the_running_poller() {
+    let updated = Arc::new(AtomicBool::new(false));
+    let second = updated.clone();
+    let mock = Mock::start(move |call, _| {
+        let offset = call.body["offset"].as_i64().unwrap_or_default();
+        let updates = if offset == 0 {
+            vec![update(1, 100000001, 100000001, Some("first allowed"))]
+        } else if second.load(Ordering::SeqCst) && offset < 4 {
+            vec![
+                update(2, 100000001, 100000001, Some("now denied")),
+                update(3, 100000003, 100000003, Some("now allowed")),
+            ]
+        } else {
+            Vec::new()
+        };
+        if call.method == "getUpdates" {
+            Reply {
+                delay: Duration::from_millis(20),
+                ..ok(json!(updates))
+            }
+        } else {
+            normal(call, &[])
+        }
+    })
+    .await;
+    let client = Client::new(&mock.config([100000001])).unwrap();
+    let recorder = Arc::new(Recorder::default());
+    let running = Running::with_client(client.clone(), recorder.clone());
+    mock.wait_for("sendMessage", 1).await;
+    client.set_allowed_users(HashSet::from([100000003]));
+    updated.store(true, Ordering::SeqCst);
+    mock.wait_for("sendMessage", 3).await;
+    running.stop().await;
+    assert_eq!(mock.calls("getMe").len(), 1);
+    let recorded = recorder.0.lock().unwrap();
+    assert_eq!(
+        recorded
+            .iter()
+            .map(|message| message.text.as_str())
+            .collect::<Vec<_>>(),
+        ["first allowed", "now allowed"]
+    );
+}
+
+#[tokio::test]
+async fn closes_outstanding_approvals_and_rejects_stale_client_handles() {
+    let mock = Mock::start(|call, _| normal(call, &[])).await;
+    let client = Client::new(&mock.config([100000001])).unwrap();
+    let prompt = prompt("Approve", "yes");
+    let mut asking = client.ask(100000001, &prompt).await.unwrap();
+    client.stop_sending();
+    assert!(client.ask(100000001, &prompt).await.is_err());
+    assert!(client.send(100000001, "late").await.is_err());
+    client.close_prompts().await;
+    assert_eq!(asking.reply().await, None);
+    drop(asking);
+    assert_eq!(mock.calls("sendMessage").len(), 1);
+    assert_eq!(mock.calls("editMessageReplyMarkup").len(), 1);
 }

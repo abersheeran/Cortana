@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, hash_map::Entry},
+    collections::{BTreeMap, HashMap, HashSet, hash_map::Entry},
     fs::{self, File, OpenOptions},
     io::{self, BufReader},
     num::NonZeroU64,
@@ -9,13 +9,14 @@ use std::{
 };
 
 use cortana_core::{
-    Agent, AssistantMessage, BoxError, EntryKind, Message, RunContext, RunOptions, Tape, Tool, tool,
+    Agent, AssistantMessage, BoxError, EntryKind, Message, RunContext, RunOptions, Tape, TapeEntry,
+    Tool, tool,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value, json};
 use tokio::{
-    sync::{Mutex as AsyncMutex, Notify},
-    task::{self, AbortHandle, JoinSet},
+    sync::{Mutex as AsyncMutex, Notify, mpsc, oneshot, watch},
+    task::{self, JoinSet},
     time,
 };
 
@@ -30,6 +31,7 @@ const TIME_RANGE: &str = "Task schedule is out of range";
 const TASK_ANCHOR: &str = "task";
 const TASK_REPLY: &str = "task_reply";
 const TASK_DELIVERED: &str = "task_delivered";
+const TASK_DELIVERY_FAILED: &str = "task_delivery_failed";
 
 /// The conversation this run serves. Task runs use the original conversation;
 /// other runs use their own tape name.
@@ -63,11 +65,14 @@ pub(super) struct Tasks {
     edits: Arc<AsyncMutex<()>>,
     changed: Arc<Notify>,
     running: Mutex<HashMap<u64, RunningTask>>,
+    failed_delivery: Mutex<HashSet<u64>>,
+    reconcile: Mutex<Option<mpsc::UnboundedSender<oneshot::Sender<()>>>>,
 }
 
 struct RunningTask {
     origin: String,
-    abort: AbortHandle,
+    stop: watch::Sender<bool>,
+    done: watch::Receiver<()>,
     active: bool,
 }
 
@@ -85,7 +90,52 @@ impl Tasks {
             edits: Arc::default(),
             changed: Arc::default(),
             running: Mutex::default(),
+            failed_delivery: Mutex::default(),
+            reconcile: Mutex::default(),
         })
+    }
+
+    pub(super) fn register(
+        &self,
+    ) -> (
+        Registration<'_>,
+        mpsc::UnboundedReceiver<oneshot::Sender<()>>,
+    ) {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let mut reconcile = self.reconcile.lock().unwrap();
+        assert!(reconcile.is_none(), "Live already has a scheduler");
+        *reconcile = Some(sender);
+        (Registration(self), receiver)
+    }
+
+    pub(super) async fn reconcile(&self) {
+        let (done, stopped) = oneshot::channel();
+        let sent = self
+            .reconcile
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|scheduler| scheduler.send(done).is_ok());
+        if sent {
+            let _ = stopped.await;
+        }
+    }
+
+    async fn stop_unreachable(&self, outbox: &dyn Outbox) {
+        let stopped = {
+            let running = self.running.lock().unwrap();
+            running
+                .values()
+                .filter(|run| !outbox.accepts(&run.origin))
+                .map(|run| {
+                    run.stop.send_replace(true);
+                    run.done.clone()
+                })
+                .collect::<Vec<_>>()
+        };
+        for mut done in stopped {
+            let _ = done.changed().await;
+        }
     }
 
     async fn read(&self) -> Result<TaskFile, BoxError> {
@@ -123,6 +173,14 @@ impl Tasks {
             Ok(result)
         })
         .await?
+    }
+}
+
+pub(super) struct Registration<'a>(&'a Tasks);
+
+impl Drop for Registration<'_> {
+    fn drop(&mut self) {
+        self.0.reconcile.lock().unwrap().take();
     }
 }
 
@@ -213,6 +271,8 @@ pub struct TaskSnapshot {
     pub running: bool,
     /// Whether the supplied outbox accepts the task's origin.
     pub cancellable: bool,
+    /// Whether an occurrence produced a result that still needs delivery.
+    pub pending_delivery: bool,
 }
 
 impl Task {
@@ -417,55 +477,163 @@ fn task_tape(id: u64) -> String {
 enum Occurrence {
     Fresh,
     Finished,
-    Undelivered(Option<String>),
-    Interrupted { has_prompt: bool },
+    Undelivered(PendingReply),
+    Completed(Option<String>),
+    Interrupted {
+        scheduled: Option<i64>,
+        has_prompt: bool,
+    },
 }
 
-impl Occurrence {
-    async fn read(tape: &Tape) -> Result<Self, BoxError> {
+struct PendingReply {
+    id: u64,
+    at: u64,
+    text: Option<String>,
+}
+
+impl PendingReply {
+    fn read(entry: &TapeEntry, data: &Value) -> Result<Self, BoxError> {
+        Ok(Self {
+            id: entry.id,
+            at: entry.at,
+            text: serde_json::from_value(data.clone())?,
+        })
+    }
+}
+
+struct TaskHistory {
+    current: Occurrence,
+    earlier_replies: Vec<PendingReply>,
+}
+
+impl TaskHistory {
+    async fn read(tape: &Tape, task_id: u64, recover: bool) -> Result<Self, BoxError> {
         let entries = tape.entries().await?;
         let Some(anchor) = entries.iter().rposition(
             |entry| matches!(&entry.kind, EntryKind::Anchor { name, .. } if name == TASK_ANCHOR),
         ) else {
-            return Ok(Self::Fresh);
+            return Ok(Self {
+                current: Occurrence::Fresh,
+                earlier_replies: Vec::new(),
+            });
         };
+        let scheduled = entries[anchor]
+            .meta
+            .get("scheduled_at")
+            .and_then(Value::as_i64);
+        let current = Occurrence::read(&entries[anchor + 1..], task_id, scheduled)?;
+        let earlier_replies = if recover {
+            Self::earlier_replies(&entries, anchor)?
+        } else {
+            Vec::new()
+        };
+        Ok(Self {
+            current,
+            earlier_replies,
+        })
+    }
 
-        let mut reply = None;
-        let mut finished = false;
-        let mut has_prompt = false;
-        for entry in &entries[anchor + 1..] {
+    fn earlier_replies(
+        entries: &[TapeEntry],
+        anchor: usize,
+    ) -> Result<Vec<PendingReply>, BoxError> {
+        let mut pending = BTreeMap::new();
+        let mut current = None;
+        for (index, entry) in entries.iter().enumerate() {
             match &entry.kind {
-                EntryKind::Event { name, data } => match name.as_str() {
-                    TASK_DELIVERED => return Ok(Self::Finished),
-                    TASK_REPLY => reply = Some(data),
-                    "run" => finished = true,
-                    _ => (),
-                },
-                EntryKind::Message(Message::User(_)) => has_prompt = true,
+                EntryKind::Anchor { name, .. } if name == TASK_ANCHOR => current = None,
+                EntryKind::Event { name, data } if name == TASK_REPLY && index < anchor => {
+                    pending.insert(entry.id, PendingReply::read(entry, data)?);
+                    current = Some(entry.id);
+                }
+                EntryKind::Event { name, data } if name == TASK_DELIVERED => {
+                    if let Some(id) = data.as_u64().or_else(|| current.take()) {
+                        pending.remove(&id);
+                    }
+                }
                 _ => (),
             }
         }
-        if let Some(data) = reply {
-            return Ok(Self::Undelivered(serde_json::from_value(data.clone())?));
+        Ok(pending.into_values().collect())
+    }
+
+    fn pending_delivery(&self) -> bool {
+        match &self.current {
+            Occurrence::Undelivered(reply) if reply.text.is_some() => true,
+            Occurrence::Completed(Some(_)) => true,
+            _ => self
+                .earlier_replies
+                .iter()
+                .any(|reply| reply.text.is_some()),
         }
-        // A kernel run event alone is the completion record for older tasks.
-        Ok(if finished {
-            Self::Finished
-        } else {
-            Self::Interrupted { has_prompt }
+    }
+}
+
+impl Occurrence {
+    fn read(entries: &[TapeEntry], task_id: u64, scheduled: Option<i64>) -> Result<Self, BoxError> {
+        let mut reply = None;
+        let mut finished = None;
+        let mut last_message = None;
+        let mut has_prompt = false;
+        for entry in entries {
+            match &entry.kind {
+                EntryKind::Event { name, data } => match name.as_str() {
+                    TASK_DELIVERED if data.is_null() => return Ok(Self::Finished),
+                    TASK_REPLY => reply = Some((entry, data)),
+                    "run" => finished = Some(data),
+                    _ => (),
+                },
+                EntryKind::Message(message) => {
+                    has_prompt |= matches!(message, Message::User(_));
+                    last_message = Some(message);
+                }
+                _ => (),
+            }
+        }
+        if let Some((entry, data)) = reply {
+            return Ok(Self::Undelivered(PendingReply::read(entry, data)?));
+        }
+        if scheduled.is_none() && finished.is_some() {
+            // Older anchors predate result recovery from the kernel's run event.
+            return Ok(Self::Finished);
+        }
+        if let Some(error) = finished.and_then(|run| run["error"].as_str()) {
+            return Ok(Self::Completed(Some(failed_reply(task_id, error))));
+        }
+        if scheduled.is_some()
+            && let Some(Message::Assistant(message)) = last_message
+            && message.tool_calls.is_empty()
+        {
+            // The final answer may be durable even if stop arrived before the run event.
+            return Ok(Self::Completed(final_reply(task_id, &message.content)));
+        }
+        Ok(Self::Interrupted {
+            scheduled,
+            has_prompt,
         })
     }
 }
 
 impl Live {
     /// List tasks for all origins, ordered by next run and then ID.
-    pub async fn tasks(&self, outbox: &dyn Outbox) -> Result<Vec<TaskSnapshot>, BoxError> {
+    pub async fn tasks(
+        &self,
+        outbox: &dyn Outbox,
+        agent: &Agent,
+    ) -> Result<Vec<TaskSnapshot>, BoxError> {
         let file = self.0.tasks.read().await?;
-        let running = self.0.tasks.running.lock().unwrap();
-        let mut tasks = file
-            .tasks
-            .into_iter()
-            .map(|task| TaskSnapshot {
+        let mut tasks = Vec::with_capacity(file.tasks.len());
+        for task in file.tasks {
+            let history = TaskHistory::read(&agent.tape(task_tape(task.id)), task.id, true).await?;
+            let running = self
+                .0
+                .tasks
+                .running
+                .lock()
+                .unwrap()
+                .get(&task.id)
+                .is_some_and(|task| task.active);
+            tasks.push(TaskSnapshot {
                 id: task.id,
                 cancellable: outbox.accepts(&task.origin),
                 origin: task.origin,
@@ -478,9 +646,10 @@ impl Live {
                 every_minutes: task.every_minutes,
                 created: task.created,
                 next: task.next,
-                running: running.get(&task.id).is_some_and(|task| task.active),
-            })
-            .collect::<Vec<_>>();
+                running,
+                pending_delivery: history.pending_delivery(),
+            });
+        }
         tasks.sort_by_key(|task| (task.next, task.id));
         Ok(tasks)
     }
@@ -513,9 +682,10 @@ impl Live {
             let mut cancelled = file.remove(id);
             if cancelled {
                 file.write(path)?;
+                live.0.tasks.failed_delivery.lock().unwrap().remove(&id);
             }
             if abort && let Some(run) = run {
-                run.abort.abort();
+                run.stop.send_replace(true);
                 cancelled = true;
             }
             Ok(cancelled)
@@ -527,65 +697,96 @@ impl Live {
         agent: Arc<Agent>,
         outbox: Arc<dyn Outbox>,
         workers: &mut JoinSet<()>,
+        mut updates: mpsc::UnboundedReceiver<oneshot::Sender<()>>,
     ) {
-        let mut startup = true;
+        let mut recover = true;
+        let mut recover_when_idle = HashSet::new();
+        self.0.tasks.failed_delivery.lock().unwrap().clear();
         loop {
             let mut wait = RECHECK;
             match self.0.tasks.read().await {
                 Ok(file) => {
                     let now = now();
                     let mut running = self.0.tasks.running.lock().unwrap();
+                    let failed = self.0.tasks.failed_delivery.lock().unwrap();
                     for task in file.tasks {
-                        if !outbox.accepts(&task.origin) {
+                        if !outbox.accepts(&task.origin) || failed.contains(&task.id) {
+                            recover_when_idle.remove(&task.id);
                             continue;
                         }
+                        let recover_task = recover || recover_when_idle.contains(&task.id);
                         let Entry::Vacant(entry) = running.entry(task.id) else {
+                            if recover_task {
+                                recover_when_idle.insert(task.id);
+                            }
                             continue;
                         };
+                        recover_when_idle.remove(&task.id);
                         let delay = task.next.saturating_sub(now);
                         if delay > 0 {
                             wait = wait.min(Duration::from_millis(delay as u64));
-                            if !startup {
+                            if !recover_task {
                                 continue;
                             }
                         }
                         let id = task.id;
+                        let (stop, mut stopping) = watch::channel(false);
+                        let (finished, done) = watch::channel(());
                         let flight = Flight {
                             live: self.clone(),
                             id,
+                            _finished: finished,
                         };
                         let (agent, outbox) = (agent.clone(), outbox.clone());
                         let origin = task.origin.clone();
-                        let abort = workers.spawn(async move {
+                        workers.spawn(async move {
                             let flight = flight;
-                            if let Err(error) = flight.live.run_task(task, &agent, &outbox).await {
+                            let channel = channel(&task.origin).to_owned();
+                            if flight
+                                .live
+                                .run_task(task, &agent, &*outbox, &mut stopping, recover_task)
+                                .await
+                                .is_err()
+                            {
                                 if let Some(task) =
                                     flight.live.0.tasks.running.lock().unwrap().get_mut(&id)
                                 {
                                     task.active = false;
                                 }
-                                tracing::error!(id, %error, "Could not process scheduled task");
-                                time::sleep(RECHECK).await;
+                                tracing::error!(id, channel, "Could not process scheduled task");
+                                tokio::select! {
+                                    _ = stopping.wait_for(|stop| *stop) => (),
+                                    _ = time::sleep(RECHECK) => (),
+                                }
                             }
                         });
                         entry.insert(RunningTask {
                             origin,
-                            abort,
+                            stop,
+                            done,
                             active: false,
                         });
                     }
-                    startup = false;
+                    recover_when_idle.retain(|id| running.contains_key(id));
+                    recover = false;
                 }
-                Err(error) => tracing::error!(%error, "Could not read scheduled tasks"),
+                Err(_) => tracing::error!("Could not read scheduled tasks"),
             }
             tokio::select! {
+                biased;
+                Some(done) = updates.recv() => {
+                    self.0.tasks.stop_unreachable(&*outbox).await;
+                    self.0.tasks.failed_delivery.lock().unwrap().clear();
+                    recover = true;
+                    let _ = done.send(());
+                }
                 _ = self.0.tasks.changed.notified() => (),
-                _ = time::sleep(wait) => (),
                 Some(result) = workers.join_next() => {
                     if let Err(error) = result && !error.is_cancelled() {
-                        tracing::error!(%error, "Scheduled task worker failed");
+                        tracing::error!("Scheduled task worker failed");
                     }
                 }
+                _ = time::sleep(wait) => (),
             }
         }
     }
@@ -594,106 +795,199 @@ impl Live {
         &self,
         task: Task,
         agent: &Agent,
-        outbox: &Arc<dyn Outbox>,
+        outbox: &dyn Outbox,
+        stopping: &mut watch::Receiver<bool>,
+        recover: bool,
     ) -> Result<(), BoxError> {
         let id = task.id;
         let tape = agent.tape(task_tape(id));
-        let occurrence = Occurrence::read(&tape).await?;
+        let history = TaskHistory::read(&tape, id, recover).await?;
+        let mut occurrence = history.current;
         if matches!(occurrence, Occurrence::Finished) && task.every_minutes.is_none() {
-            // A one-shot can still be in the queue after its delivery was recorded.
-            self.remove_finished_task(id).await;
+            self.remove_finished_task(id, stopping).await;
             return Ok(());
         }
+        if task.every_minutes.is_some()
+            && !recover
+            && matches!(occurrence, Occurrence::Undelivered(_))
+        {
+            // A repeat can run again on schedule while an earlier result waits for reconciliation.
+            occurrence = Occurrence::Finished;
+        }
         let fresh = matches!(occurrence, Occurrence::Fresh | Occurrence::Finished);
+        if fresh && task.next > now() && history.earlier_replies.is_empty() {
+            return Ok(());
+        }
+
+        let Some(task) = self
+            .0
+            .tasks
+            .read()
+            .await?
+            .tasks
+            .into_iter()
+            .find(|task| task.id == id)
+        else {
+            return Ok(());
+        };
+        if *stopping.borrow() || !outbox.accepts(&task.origin) {
+            return Ok(());
+        }
+        if let Some(run) = self.0.tasks.running.lock().unwrap().get_mut(&id) {
+            run.active = true;
+        }
+        for pending in history.earlier_replies {
+            self.deliver(&task, agent, outbox, stopping, pending, false)
+                .await?;
+        }
         if fresh && task.next > now() {
             return Ok(());
         }
 
-        let task_turn = if matches!(occurrence, Occurrence::Undelivered(_)) {
-            None
-        } else {
-            Some(self.0.activity.turn(tape.name(), false).await)
-        };
-        let dest = outbox.clone();
-        let Some(task) = self
-            .0
-            .tasks
-            .edit(move |path, file| {
-                let Some(task) = file
-                    .tasks
-                    .iter_mut()
-                    .find(|task| task.id == id && dest.accepts(&task.origin))
-                else {
-                    return Ok(None);
-                };
-                let selected = task.clone();
-                if fresh {
-                    let now = now();
-                    if task.next > now {
-                        return Ok(None);
-                    }
-                    if let Some(minutes) = task.every_minutes {
-                        let period = minutes_ms(minutes)?;
-                        let elapsed = i128::from(now) - i128::from(task.next);
-                        task.next = after(now, period - (elapsed % i128::from(period)) as i64)?;
-                        file.write(path)?;
-                    }
-                }
-                Ok(Some(selected))
-            })
-            .await?
-        else {
-            return Ok(());
-        };
-
-        if let Some(run) = self.0.tasks.running.lock().unwrap().get_mut(&id) {
-            run.active = true;
-        }
-        let text = match occurrence {
-            Occurrence::Undelivered(text) => text,
+        let reply = match occurrence {
+            Occurrence::Undelivered(reply) => reply,
+            Occurrence::Completed(text) => Self::save_reply(&tape, text).await?,
             occurrence => {
-                let offset = self.0.clock.0;
-                let prompt = if let Occurrence::Interrupted { has_prompt } = occurrence {
-                    task.resume_note(offset, has_prompt)
-                } else {
-                    tape.handoff(TASK_ANCHOR, Value::Null).await?;
-                    task.frame(offset)
+                let _task_turn = tokio::select! {
+                    biased;
+                    _ = stopping.wait_for(|stop| *stop) => return Ok(()),
+                    turn = self.0.activity.turn(tape.name(), false) => turn,
                 };
+                let offset = self.0.clock.0;
+                let (scheduled, prompt) = if let Occurrence::Interrupted {
+                    scheduled,
+                    has_prompt,
+                } = occurrence
+                {
+                    (scheduled, task.resume_note(offset, has_prompt))
+                } else {
+                    // Record the occurrence before advancing the recurring schedule.
+                    tape.append(
+                        EntryKind::Anchor {
+                            name: TASK_ANCHOR.into(),
+                            state: Value::Null,
+                        },
+                        json!({"scheduled_at": task.next}),
+                    )
+                    .await?;
+                    (Some(task.next), task.frame(offset))
+                };
+                if let (Some(minutes), Some(scheduled)) = (task.every_minutes, scheduled) {
+                    self.advance(id, minutes, scheduled).await?;
+                }
                 let options = RunOptions {
                     state: Arc::new(Map::from_iter([(ORIGIN.to_owned(), json!(task.origin))])),
                     ..Default::default()
                 };
-                let text = task_reply(id, agent.run(&tape, &prompt, options).await);
-                tape.event(TASK_REPLY, json!(text)).await?;
-                text
+                let text = tokio::select! {
+                    biased;
+                    _ = stopping.wait_for(|stop| *stop) => return Ok(()),
+                    result = agent.run(&tape, &prompt, options) => task_reply(id, result),
+                };
+                Self::save_reply(&tape, text).await?
             }
         };
-        // Release the task tape before waiting for the origin or a pending manual sleep.
-        drop(task_turn);
-        if let Some(content) = text {
-            let _turn = self.0.activity.turn(&task.origin, false).await;
-            let origin = agent.tape(task.origin.as_str());
-            let message = Message::Assistant(AssistantMessage {
-                content: content.clone(),
-                ..Default::default()
-            });
-            origin
-                .append(EntryKind::Message(message), json!({"source":"task"}))
-                .await?;
-            if let Err(error) = outbox.send(&task.origin, &content).await {
-                tracing::warn!(id, %error, "Scheduled task delivery failed");
-            }
-        }
-        tape.event(TASK_DELIVERED, Value::Null).await?;
-        if task.every_minutes.is_none() {
-            self.remove_finished_task(id).await;
+        let delivered = self
+            .deliver(&task, agent, outbox, stopping, reply, true)
+            .await?;
+        if delivered && task.every_minutes.is_none() {
+            self.remove_finished_task(id, stopping).await;
         }
         Ok(())
     }
 
-    async fn remove_finished_task(&self, id: u64) {
+    async fn save_reply(tape: &Tape, text: Option<String>) -> Result<PendingReply, BoxError> {
+        let entry = tape.event(TASK_REPLY, json!(text)).await?;
+        Ok(PendingReply {
+            id: entry.id,
+            at: entry.at,
+            text,
+        })
+    }
+
+    async fn deliver(
+        &self,
+        task: &Task,
+        agent: &Agent,
+        outbox: &dyn Outbox,
+        stopping: &mut watch::Receiver<bool>,
+        reply: PendingReply,
+        current: bool,
+    ) -> Result<bool, BoxError> {
+        let id = task.id;
+        let tape = agent.tape(task_tape(id));
+        if let Some(content) = reply.text {
+            let _turn = tokio::select! {
+                biased;
+                _ = stopping.wait_for(|stop| *stop) => return Ok(false),
+                turn = self.0.activity.turn(&task.origin, false) => turn,
+            };
+            if !outbox.accepts(&task.origin) {
+                return Ok(false);
+            }
+            let origin = agent.tape(task.origin.as_str());
+            let meta = json!({"source": "task", "task_id": id, "task_reply_id": reply.id});
+            if !origin.entries().await?.iter().any(|entry| {
+                entry.meta == meta ||
+                    (entry.at >= reply.at && entry.meta["source"] == "task" && entry.meta["task_id"].is_null()
+                        && matches!(&entry.kind, EntryKind::Message(Message::Assistant(message)) if message.content == content))
+            }) {
+                let message = Message::Assistant(AssistantMessage {
+                    content: content.clone(),
+                    ..Default::default()
+                });
+                origin.append(EntryKind::Message(message), meta).await?;
+            }
+            let result = tokio::select! {
+                biased;
+                _ = stopping.wait_for(|stop| *stop) => return Ok(false),
+                result = outbox.send(&task.origin, &content) => result,
+            };
+            if result.is_err() {
+                if task.every_minutes.is_none() {
+                    self.0.tasks.failed_delivery.lock().unwrap().insert(id);
+                }
+                tracing::warn!(
+                    id,
+                    channel = channel(&task.origin),
+                    "Scheduled task delivery failed"
+                );
+                tape.event(TASK_DELIVERY_FAILED, json!(reply.id)).await?;
+                return Ok(false);
+            }
+        }
+        let marker = if current {
+            Value::Null
+        } else {
+            json!(reply.id)
+        };
+        tape.event(TASK_DELIVERED, marker).await?;
+        Ok(true)
+    }
+
+    async fn advance(&self, id: u64, minutes: NonZeroU64, scheduled: i64) -> Result<(), BoxError> {
+        self.0
+            .tasks
+            .edit(move |path, file| {
+                if let Some(task) = file
+                    .tasks
+                    .iter_mut()
+                    .find(|task| task.id == id && task.next == scheduled)
+                {
+                    let now = now();
+                    let period = minutes_ms(minutes)?;
+                    let elapsed = i128::from(now) - i128::from(scheduled);
+                    task.next = after(now, period - elapsed.rem_euclid(i128::from(period)) as i64)?;
+                    file.write(path)?;
+                }
+                Ok(())
+            })
+            .await
+    }
+
+    async fn remove_finished_task(&self, id: u64, stopping: &mut watch::Receiver<bool>) {
         // Retry failed cleanup without repeating work or delivery.
-        while let Err(error) = self
+        while self
             .0
             .tasks
             .edit(move |path, file| {
@@ -703,9 +997,13 @@ impl Live {
                 Ok(())
             })
             .await
+            .is_err()
         {
-            tracing::error!(id, %error, "Could not remove completed scheduled task");
-            time::sleep(RECHECK).await;
+            tracing::error!(id, "Could not remove completed scheduled task");
+            tokio::select! {
+                _ = stopping.wait_for(|stop| *stop) => return,
+                _ = time::sleep(RECHECK) => (),
+            }
         }
     }
 }
@@ -715,25 +1013,34 @@ fn task_reply(
     result: Result<cortana_core::RunOutput, cortana_core::Error>,
 ) -> Option<String> {
     match result {
-        Ok(output) if output.text.trim().is_empty() => None,
-        Ok(output) => Some(format!("[Task #{id}] {}", output.text)),
-        Err(error) => {
-            let detail: String = error
-                .to_string()
-                .lines()
-                .next()
-                .unwrap_or_default()
-                .chars()
-                .take(200)
-                .collect();
-            Some(format!("[Task #{id}] failed: {detail}"))
-        }
+        Ok(output) => final_reply(id, &output.text),
+        Err(error) => Some(failed_reply(id, &error.to_string())),
     }
+}
+
+fn final_reply(id: u64, text: &str) -> Option<String> {
+    (!text.trim().is_empty()).then(|| format!("[Task #{id}] {text}"))
+}
+
+fn failed_reply(id: u64, message: &str) -> String {
+    let detail: String = message
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .take(200)
+        .collect();
+    format!("[Task #{id}] failed: {detail}")
+}
+
+fn channel(origin: &str) -> &str {
+    origin.split(':').next().unwrap_or("unknown")
 }
 
 struct Flight {
     live: Live,
     id: u64,
+    _finished: watch::Sender<()>,
 }
 
 impl Drop for Flight {
