@@ -21,7 +21,7 @@ use crate::{Memory, ROOT, SHORT_TERM};
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum WriteScope {
     ShortTerm,
-    AllNotes,
+    LongTerm,
 }
 
 impl Memory {
@@ -31,7 +31,7 @@ impl Memory {
     }
 
     pub(super) fn dream_tool(&self) -> Arc<dyn Tool> {
-        self.note_tool(WriteScope::AllNotes)
+        self.note_tool(WriteScope::LongTerm)
     }
 
     fn note_tool(&self, scope: WriteScope) -> Arc<dyn Tool> {
@@ -40,10 +40,10 @@ impl Memory {
             "memory",
             match scope {
                 WriteScope::ShortTerm => {
-                    "View short-term and long-term notes under /memories. Outside sleep, write only to /memories/SHORT-TERM.md. Prefer insert or str_replace when updating this file to preserve additions from other topics. Use create for new files."
+                    "View short-term and long-term notes under /memories. Outside sleep, write only to /memories/SHORT-TERM.md. Keep entries brief and focused on durable knowledge. Prefer insert or str_replace when updating SHORT-TERM.md to preserve additions from other topics, and use create only when it does not exist."
                 }
-                WriteScope::AllNotes => {
-                    "View or edit short-term and long-term notes under /memories. Prefer insert or str_replace when updating existing notes such as SHORT-TERM.md or MEMORY.md. Use create for new files."
+                WriteScope::LongTerm => {
+                    "View notes and edit long-term notes under /memories. During sleep, do not edit /memories/SHORT-TERM.md. Use str_replace or insert for targeted edits, or create to add a file or rewrite a cluttered page cleanly."
                 }
             },
             json!({
@@ -197,13 +197,25 @@ impl Command {
     }
 
     fn execute(self, root: &Dir, scope: WriteScope) -> io::Result<String> {
-        if scope == WriteScope::ShortTerm {
-            for path in self.write_paths() {
-                if safe_path(path)? != Path::new(SHORT_TERM) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        "Outside sleep, write only to /memories/SHORT-TERM.md.",
-                    ));
+        match scope {
+            WriteScope::ShortTerm => {
+                for path in self.write_paths() {
+                    if safe_path(path)? != Path::new(SHORT_TERM) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "Outside sleep, write only to /memories/SHORT-TERM.md.",
+                        ));
+                    }
+                }
+            }
+            WriteScope::LongTerm => {
+                for path in self.write_paths() {
+                    if safe_path(path)? == Path::new(SHORT_TERM) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "During sleep, do not edit /memories/SHORT-TERM.md; it is cleared automatically after consolidation.",
+                        ));
+                    }
                 }
             }
         }

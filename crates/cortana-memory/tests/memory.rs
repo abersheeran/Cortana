@@ -633,7 +633,7 @@ async fn hook_registers_tape_and_refreshes_the_index_and_short_term_notes_every_
     let requests = model.requests.lock().unwrap();
     assert!(requests[0].system.starts_with("Base persona\n\n## Memory"));
     for phrase in [
-        "across conversations",
+        "durable knowledge across conversations",
         "a prediction",
         "You decide",
         "Quote critical terms verbatim",
@@ -643,10 +643,13 @@ async fn hook_registers_tape_and_refreshes_the_index_and_short_term_notes_every_
         "`transcript_read`",
         "Short-term memory is what you write down during conversations and tasks, in /memories/SHORT-TERM.md.",
         "It stays unverified until you sleep, and outside sleep it is the only note you can edit.",
+        "Keep entries brief and selective:",
+        "not transient runtime details",
         "When it has content, its beginning appears after MEMORY.md below.",
         "Long-term memory is the notes and wiki you consolidate while you sleep.",
         "MEMORY.md below is its index.",
         "View notes with `memory` and search all notes with `memory_search`.",
+        "update an existing SHORT-TERM.md",
         "Your context holds only the current topic",
         "search transcripts and memory before drawing conclusions or asking the owner.",
         "Keep conversation mechanics and internal record references out of replies to the owner.",
@@ -1012,10 +1015,15 @@ async fn dream_edits_notes_and_checkpoints_only_successful_tape_coverage() {
             "Short-term memory in SHORT-TERM.md is unverified",
             "Do not edit SHORT-TERM.md",
             "The note writes listed in this input show which notes changed since the last consolidation.",
-            "Promote stable, important knowledge into MEMORY.md",
+            "Drop and prune what belongs in transcripts, code, docs, or git history instead",
+            "Write current state, not a changelog",
+            "Give each fact one home.",
+            "Markdown relative links",
+            "Promote only stable, high-signal orientation into MEMORY.md",
             "add index pages where useful",
             "Never make a page more detailed than its sources",
-            "Prefer correcting and merging over adding",
+            "Prefer correcting, pruning, and merging over adding",
+            "make no edits and finish",
         ] {
             assert!(requests[0].system.contains(phrase), "missing {phrase}");
         }
@@ -1309,6 +1317,89 @@ async fn dreaming_can_edit_the_index_and_rename_long_term_notes() {
     );
     assert!(!temp.dir().join("wiki/original.md").exists());
     assert!(!temp.dir().join("unused").exists());
+}
+
+#[tokio::test]
+async fn dreaming_cannot_edit_short_term_notes_but_can_view_them_and_edit_long_term_notes() {
+    let temp = Temp::new();
+    let memory = temp.memory();
+    let store = Arc::new(InMemoryTapeStore::default());
+    source_tape(&memory, &store).await;
+    temp.note("SHORT-TERM.md", "pending short-term\n");
+    temp.note("wiki/SHORT-TERM.md", "nested long-term\n");
+    let calls = [
+        (
+            "view-short",
+            json!({"command":"view","path":"SHORT-TERM.md"}),
+        ),
+        (
+            "create-short",
+            json!({"command":"create","path":"/memories/SHORT-TERM.md","file_text":"overwrite"}),
+        ),
+        (
+            "replace-short",
+            json!({"command":"str_replace","path":"SHORT-TERM.md","old_str":"pending","new_str":"edited"}),
+        ),
+        (
+            "insert-short",
+            json!({"command":"insert","path":"SHORT-TERM.md","insert_line":0,"insert_text":"top"}),
+        ),
+        (
+            "delete-short",
+            json!({"command":"delete","path":"SHORT-TERM.md"}),
+        ),
+        (
+            "rename-out",
+            json!({"command":"rename","old_path":"SHORT-TERM.md","new_path":"archive/moved.md"}),
+        ),
+        (
+            "rename-in",
+            json!({"command":"rename","old_path":"wiki/SHORT-TERM.md","new_path":"SHORT-TERM.md"}),
+        ),
+        (
+            "edit-nested",
+            json!({"command":"str_replace","path":"wiki/SHORT-TERM.md","old_str":"nested","new_str":"kept"}),
+        ),
+    ];
+    let replies = calls
+        .into_iter()
+        .map(|(id, args)| tool_reply(id, "memory", args))
+        .chain([answer("Consolidated")]);
+    memory
+        .dream(Script::new(replies), store.clone())
+        .await
+        .unwrap();
+    let entries = store.read("cortana:dream").await.unwrap();
+    let results: BTreeMap<_, _> = tool_results(&entries)
+        .map(|result| (result.call_id.as_str(), result))
+        .collect();
+    for id in [
+        "create-short",
+        "replace-short",
+        "insert-short",
+        "delete-short",
+        "rename-out",
+        "rename-in",
+    ] {
+        let result = results[id];
+        assert!(result.is_error, "{id} should have failed");
+        assert!(
+            result
+                .content
+                .contains("During sleep, do not edit /memories/SHORT-TERM.md"),
+            "{id}: {}",
+            result.content
+        );
+    }
+    assert!(!results["view-short"].is_error);
+    assert_eq!(results["view-short"].content, "1\tpending short-term\n");
+    assert!(!results["edit-nested"].is_error);
+    assert_eq!(
+        fs::read_to_string(temp.dir().join("wiki/SHORT-TERM.md")).unwrap(),
+        "kept long-term\n"
+    );
+    // Automatic cleanup still clears the reviewed SHORT-TERM.md snapshot after the pass succeeds.
+    assert!(!temp.dir().join("SHORT-TERM.md").exists());
 }
 
 fn memory_call(id: &str, arguments: Value) -> ToolCall {

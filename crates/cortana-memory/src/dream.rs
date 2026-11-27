@@ -20,7 +20,30 @@ use crate::{
     format_utc, notes,
 };
 
-const PROMPT: &str = "You are consolidating your own long-term memory between conversations. Transcripts are ground truth. Verify notes against them and correct errors. Short-term memory in SHORT-TERM.md is unverified: check each item against the transcripts, merge what holds into long-term notes, and drop what does not. Do not edit SHORT-TERM.md; after a successful pass, the short-term content shown in this input is cleared. The note writes listed in this input show which notes changed since the last consolidation. Merge scattered or duplicate notes into reference pages. Mark facts verified with transcript references (tape#id) or mark them unverified. Promote stable, important knowledge into MEMORY.md and keep it a small index of what you know and where to find it. Move details into linked pages. Delete obsolete content, repair broken links, and add index pages where useful. Quote critical terms verbatim. Never make a page more detailed than its sources. Prefer correcting and merging over adding. Keep internal record references in the notes. Finish with a brief summary of your changes for the owner in everyday language.";
+const PROMPT: &str = "You are consolidating your own long-term memory between conversations.
+
+Ground truth and short-term review:
+- Transcripts are ground truth. Verify notes against them and correct errors.
+- Short-term memory in SHORT-TERM.md is unverified: check each item against the transcripts, keep only what holds and has lasting value, and drop the rest.
+- Do not edit SHORT-TERM.md; after a successful pass, the short-term content shown in this input is cleared.
+- The note writes listed in this input show which notes changed since the last consolidation.
+
+What belongs in long-term memory (and what does not):
+- Keep durable knowledge that will matter in future conversations: owner preferences, corrections, and boundaries; active decisions and open items; stable environment constraints and non-obvious gotchas; and lasting context not obvious from the codebase.
+- Drop and prune what belongs in transcripts, code, docs, or git history instead: transient runtime state (PIDs, inodes, file sizes, SHA256 hashes, /tmp scripts or backups, log offsets, single-run token/cost/duration stats), commit lists, diff stats, test counts, brittle line numbers, completed milestone tables, and step-by-step work logs or one-off errands.
+- Write current state, not a changelog: when a fact or decision is superseded, overwrite it and delete the obsolete version instead of appending history.
+
+Organization and conciseness:
+- Give each fact one home. Link across pages with Markdown relative links such as `[label](path/to/note.md)` instead of duplicating the same update across multiple files.
+- Promote only stable, high-signal orientation into MEMORY.md and keep it a small index of what you know and where to find it. Move details into linked pages.
+- Keep pages and bullets short, scannable, and well-structured; avoid bloated multi-sentence bullets. Merge scattered or duplicate notes, delete obsolete content, repair broken links, and add index pages where useful.
+- Mark verified facts with concise transcript references (`tape#id`) where provenance matters (especially owner corrections, decisions, and non-obvious facts), or mark uncertain claims unverified. Quote critical terms verbatim. Never make a page more detailed than its sources.
+
+Scope and efficiency:
+- Focus on notes affected by the new transcripts, short-term items, or broken links; do not scan or rewrite unrelated pages unless pruning clear bloat.
+- Prefer correcting, pruning, and merging over adding. Use `str_replace` or `insert` for targeted edits, and `create` to rewrite a cluttered page cleanly in one step rather than making many small patches.
+- If the new entries contain nothing worth adding to long-term memory and no links need repair, make no edits and finish.
+- Keep internal record references in the notes, not in your reply. Finish with a brief summary of your changes for the owner in everyday language.";
 
 /// Coverage and output of a successful consolidation pass, or a skipped pass.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
