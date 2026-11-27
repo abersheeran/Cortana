@@ -152,6 +152,11 @@ pub(super) fn status(config_path: &Path, config: &Config) -> Result<Value, BoxEr
         "tape": DESKTOP_TAPE,
         "features": {
             "claude_code": config.claude_code.is_some(),
+            "files": config.files.as_ref().map(|files| match files.approval {
+                cortana_files::ApprovalMode::Auto => "auto",
+                cortana_files::ApprovalMode::Ask => "ask",
+                cortana_files::ApprovalMode::Allow => "allow",
+            }),
             "shell": config.shell.as_ref().map(|shell| match shell.approval {
                 ShellApproval::Auto(_) => "auto",
                 ShellApproval::Ask => "ask",

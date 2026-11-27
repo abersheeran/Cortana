@@ -199,6 +199,9 @@ impl Gui {
         let claude_code = config
             .claude_code
             .map(|settings| ClaudeCode::open(settings, owner.clone()).unwrap());
+        let files = config
+            .files
+            .map(|settings| cortana_files::Files::new(settings, owner.clone()));
         let mcp = config
             .mcp
             .map(|settings| Mcp::open(settings, owner.clone()).unwrap());
@@ -224,6 +227,7 @@ impl Gui {
                     persona: "Test persona".into(),
                     live: config.live,
                     claude_code: claude_code.clone(),
+                    files,
                     shell,
                     mcp: mcp.clone(),
                     skills,
@@ -361,6 +365,65 @@ fn shell_call(command: &str) -> Step {
     Step::Calls(vec![call("shell", json!({"command": command}))])
 }
 
+#[test]
+fn reports_configured_file_approval_modes_and_disablement() {
+    let temp = Temp::new();
+    let path = temp.0.join("config.toml");
+    for (settings, expected) in [
+        ("approval = \"auto\"", json!("auto")),
+        ("approval = \"ask\"", json!("ask")),
+        ("approval = \"allow\"", json!("allow")),
+        ("enabled = false", Value::Null),
+    ] {
+        let config = Config::parse(
+            &format!("[model]\nname = \"offline\"\n[files]\n{settings}"),
+            &temp.0,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            status(&path, &config).unwrap()["features"]["files"],
+            expected
+        );
+    }
+}
+
+#[tokio::test]
+async fn file_write_uses_the_originating_desktop_prompt_and_waits_to_create_the_file() {
+    let temp = Temp::new();
+    let path = temp.0.join("new-parent/file.txt");
+    let script = Script::new([
+        Step::Calls(vec![call(
+            "file_write",
+            json!({"path": path, "content": "<draft>"}),
+        )]),
+        Step::Reply("Written"),
+    ]);
+    let (mut gui, ready) = Gui::start(&temp, script, false).await;
+    assert_eq!(ready["features"]["files"], "auto");
+    gui.send("write", "Write a note").await;
+    let prompt = gui.event("prompt").await;
+    assert_eq!(prompt["source"], json!({"turn":"write"}));
+    let html = prompt["html"].as_str().unwrap();
+    assert!(html.contains("<b>文件写入请求</b>"));
+    assert!(html.contains(&format!("路径：{}", path.display())));
+    assert!(html.contains("<pre>&lt;draft&gt;</pre>"));
+    assert_eq!(
+        prompt["buttons"],
+        json!([[{"label":"允许","data":"allow"},{"label":"拒绝","data":"deny"}]])
+    );
+    assert!(!path.parent().unwrap().exists());
+    gui.result(
+        "answer",
+        Some(json!({"prompt_id": prompt["prompt_id"], "button":"allow"})),
+    )
+    .await;
+    assert_eq!(gui.event("tool_finished").await["is_error"], false);
+    assert_eq!(gui.event("turn_finished").await["text"], "Written");
+    assert_eq!(fs::read_to_string(path).unwrap(), "<draft>");
+    gui.close().await;
+}
+
 #[tokio::test]
 async fn ready_status_and_request_validation() {
     let temp = Temp::new();
@@ -374,7 +437,7 @@ async fn ready_status_and_request_validation() {
     assert_eq!(
         ready["features"],
         json!({
-            "claude_code": false, "shell": null, "mcp": false, "sleep_idle_minutes": 0,
+            "claude_code": false, "files": "auto", "shell": null, "mcp": false, "sleep_idle_minutes": 0,
         })
     );
     ready.as_object_mut().unwrap().remove("event");
@@ -1708,6 +1771,7 @@ async fn external_lease_holder_releases_to_desktop_without_running_the_same_task
                 persona: "Offline CLI".into(),
                 live: config.live,
                 claude_code: None,
+                files: None,
                 shell: None,
                 mcp: None,
                 skills: Skills::open(

@@ -27,7 +27,7 @@ async function run() {
   const status = {
     protocol: Number(process.env.CORTANA_FAKE_PROTOCOL ?? 4), version: '0.1.0-test', config_path: config, data_dir: data,
     timezone: '+08:00', model: 'cortana-test-model', tape: 'desktop',
-    features: { claude_code: true, shell: 'auto', mcp: true, sleep_idle_minutes: 30 },
+    features: { claude_code: true, files: 'auto', shell: 'auto', mcp: true, sleep_idle_minutes: 30 },
   };
   const desktop = {
     name: 'desktop', label: '桌面', configured: true, enabled: true, state: 'running', detail: '桌面对话可用。',

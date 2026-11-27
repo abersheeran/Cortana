@@ -8,6 +8,7 @@ use std::{
 use cortana_channel_telegram::{DEFAULT_API_BASE, TelegramConfig};
 use cortana_claude_code::ClaudeCodeConfig;
 use cortana_core::BoxError;
+use cortana_files::{ApprovalMode as FilesApprovalMode, FilesConfig};
 use cortana_live::LiveConfig;
 use cortana_mcp::{
     ApprovalDefault, HttpAuth, McpConfig, ServerConfig, ServerName, ServerPolicy, ToolFilter,
@@ -29,6 +30,7 @@ const USAGE: &str = "Usage
 
 The default config file is $HOME/.cortana/config.toml.
 Add [claude_code] to enable local Claude Code sessions and owner prompts.
+File tools are enabled by default. Use [files] to change approval, images, or enablement.
 Add [shell] to let Cortana run shell commands. Low-risk ones run without asking.
 Add [mcp] with [mcp.servers.<name>] tables to use the owner's MCP servers.
 mcp-login logs in to an HTTP MCP server that sets auth = \"oauth\".
@@ -94,6 +96,7 @@ pub(super) struct Config {
     /// Telegram settings, including a configured but disabled section.
     pub telegram: Option<TelegramSetup>,
     pub claude_code: Option<ClaudeCodeConfig>,
+    pub files: Option<FilesConfig>,
     pub shell: Option<ShellSetup>,
     pub persona: String,
     pub live: LiveConfig,
@@ -144,20 +147,21 @@ impl Config {
                 format!("Could not read config file {} ({error})", path.display())
             }
         })?;
-        let config_dir = path.parent().unwrap_or_else(|| Path::new("."));
-        Self::parse(&text, config_dir, telegram)
+        Self::parse_with(&text, path, telegram, &|name| env::var(name).ok())
             .map_err(|error| format!("Invalid config file {} ({error})", path.display()).into())
     }
 
     /// Parse config using the process environment, as at startup.
     pub(super) fn parse(text: &str, config_dir: &Path, telegram: bool) -> Result<Self, BoxError> {
-        Self::parse_with(text, config_dir, telegram, &|name| env::var(name).ok())
+        Self::parse_with(text, &config_dir.join("config.toml"), telegram, &|name| {
+            env::var(name).ok()
+        })
     }
 
-    /// Parses with `lookup` resolving Telegram, shell and MCP settings.
+    /// Parse settings using the given config path and environment lookup.
     fn parse_with(
         text: &str,
-        config_dir: &Path,
+        config_path: &Path,
         telegram: bool,
         lookup: &dyn Fn(&str) -> Option<String>,
     ) -> Result<Self, BoxError> {
@@ -217,6 +221,7 @@ impl Config {
                 Some(_) => (),
             }
         }
+        let config_dir = config_path.parent().unwrap_or_else(|| Path::new("."));
         let data_dir = match file.data_dir {
             Some(dir) if dir.as_os_str().is_empty() => {
                 return Err("data_dir must be a directory path".into());
@@ -255,6 +260,10 @@ impl Config {
             args: settings.args,
             sessions_path: data_dir.join("claude-code-sessions.json"),
         });
+        let files = file
+            .files
+            .unwrap_or_default()
+            .resolve(config_path, &data_dir, lookup)?;
         let shell = file
             .shell
             .map(|settings| settings.resolve(&openai, lookup))
@@ -272,6 +281,7 @@ impl Config {
             max_steps,
             telegram: settings,
             claude_code,
+            files,
             shell,
             persona: file.system_prompt.unwrap_or_else(|| DEFAULT_PERSONA.into()),
             live,
@@ -292,6 +302,7 @@ struct ConfigFile {
     topic: Option<TopicSettings>,
     telegram: Option<TelegramSettings>,
     claude_code: Option<ClaudeCodeSettings>,
+    files: Option<FilesSettings>,
     shell: Option<ShellSettings>,
     sleep: Option<SleepSettings>,
     mcp: Option<McpSettings>,
@@ -317,6 +328,55 @@ struct TopicSettings {
     base_url: Option<String>,
     api_key: Option<String>,
     context_tokens: Option<usize>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FilesSettings {
+    enabled: Option<bool>,
+    approval: Option<FilesApprovalSetting>,
+    max_images: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum FilesApprovalSetting {
+    Auto,
+    Ask,
+    Allow,
+}
+
+impl FilesSettings {
+    fn resolve(
+        self,
+        config_path: &Path,
+        data_dir: &Path,
+        lookup: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<Option<FilesConfig>, BoxError> {
+        if self.enabled == Some(false) {
+            return Ok(None);
+        }
+        let approval = match self.approval {
+            None | Some(FilesApprovalSetting::Auto) => FilesApprovalMode::Auto,
+            Some(FilesApprovalSetting::Ask) => FilesApprovalMode::Ask,
+            Some(FilesApprovalSetting::Allow) => FilesApprovalMode::Allow,
+        };
+        let absolute_data = std::path::absolute(if data_dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            data_dir
+        })?;
+        Ok(Some(FilesConfig {
+            home: lookup("HOME")
+                .map(PathBuf::from)
+                .filter(|home| home.is_absolute()),
+            approval,
+            images_dir: data_dir.join("file-images"),
+            max_images: self.max_images.unwrap_or(FilesConfig::default().max_images),
+            allowed_read_dirs: vec![absolute_data.join("mcp-resources")],
+            protected_paths: vec![std::path::absolute(config_path)?, absolute_data],
+        }))
+    }
 }
 
 #[derive(Deserialize)]

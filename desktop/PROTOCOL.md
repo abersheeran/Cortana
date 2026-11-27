@@ -55,7 +55,7 @@ After the backend loads the config and builds the app, it emits `ready` once. Th
  "timezone": "+08:00",
  "model": "gpt-4.1",
  "tape": "desktop",
- "features": {"claude_code": true, "shell": "auto", "mcp": true, "sleep_idle_minutes": 30},
+ "features": {"claude_code": true, "files": "auto", "shell": "auto", "mcp": true, "sleep_idle_minutes": 30},
  "channels": [
    {"name": "desktop", "label": "桌面", "configured": true, "enabled": true, "state": "running"},
    {"name": "telegram", "label": "Telegram", "configured": true, "enabled": true, "state": "starting"}
@@ -63,6 +63,7 @@ After the backend loads the config and builds the app, it emits `ready` once. Th
 ```
 
 - `model` is the main model name only. No base URL, key, or header appears in any message.
+- `features.files` reports `"auto"` (default), `"ask"`, or `"allow"` for file tools, or `null` when disabled. Clients also treat an omitted field from an older backend as `null`.
 - `features.shell` is `"auto"`, `"ask"`, `"allow"`, or `null` when `[shell]` is absent.
 - `channels` summarizes each slot at startup. Query `channels` for settings and follow the `channel` events for state changes.
 - `features.sleep_idle_minutes` is `0` when automatic sleep is off.
@@ -155,7 +156,7 @@ An ordinary reply may include an optional `trace` object. It appears for multipl
 
 ## Owner prompts
 
-Claude Code permissions and questions, shell and MCP approvals, and the arguments that `/mcp prompt` asks for appear as prompts when the run started in the desktop conversation, including from its background tasks. They work like Telegram's prompt messages: Telegram HTML, rows of buttons, and a free text reply. The owner can answer while a turn is running.
+Claude Code permissions and questions, file, shell, and MCP approvals, and the arguments that `/mcp prompt` asks for appear as prompts when the run started in the desktop conversation, including from its background tasks. They use Telegram HTML, rows of buttons, and a free text reply. The owner can answer while a turn is running.
 
 ```json
 {"event": "prompt", "prompt_id": "p-3", "html": "<b>Shell 命令请求</b>\n来源：后台任务\n…",

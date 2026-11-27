@@ -70,6 +70,11 @@ idle_minutes = 30                       # Default 30. Use 0 to disable automatic
 command = "claude"                      # Optional. Defaults to claude on PATH.
 args = ["--model", "haiku"]              # Optional arguments appended to each turn.
 
+[files]                                 # Optional. File tools are enabled by default.
+enabled = true                          # Set to false to disable file tools.
+approval = "auto"                       # Also accepts "ask" and "allow".
+max_images = 3                          # Set to 0 to disable image storage and attachments.
+
 [shell]                                 # Optional. Omit the section to disable.
 approval = "auto"                       # Default. Routine commands run directly, with a judge for the rest.
 # approval = "ask"                      # Ask before each command outside allow instead.
@@ -122,6 +127,12 @@ Cortana can resume recent sessions after a restart. The data directory holds the
 Permissions and questions arrive in the originating conversation, including when Cortana runs the work in the background. In Telegram and the desktop app, use the prompt's buttons or answer it with text. A text reply to a permission prompt denies it and tells Claude Code what to do instead. In the terminal, the next line answers the displayed prompt. For multiple choices, enter their numbers separated by commas.
 
 Live consolidates memory once you have been idle for the configured time and no task is running. Only conversations restart the idle timer. New messages and due tasks interrupt automatic sleep. `/dream` waits for active work in the current process and consolidates memory on demand while new work in that process waits. Note access is serialized across processes, and each data directory supports one consolidation pass at a time. Ctrl-C stops the running command.
+
+## Local files
+
+`file_read` reads UTF-8 text, lists directories, and views PNG, JPEG, WebP, and GIF images. `file_write` creates or overwrites text files, and `file_edit` makes exact replacements. Use absolute paths or `~/` paths when `HOME` is set.
+
+The default `auto` policy allows ordinary reads and prompts for sensitive paths, writes, and edits. This includes the configuration file and data directory, with a read exception for regular MCP downloads under `mcp-resources/`. Set `approval = "ask"` to prompt for every call or `"allow"` to allow all calls directly. Approvals arrive in the originating conversation, including for background tasks. File tools are available in conversations and tasks. Dreaming uses the memory tools.
 
 ## Shell commands
 
@@ -378,6 +389,8 @@ MCP server 'home': headers.Authorization: conflicts with auth = "oauth", which s
 `mcp-catalog.json` keeps the server directory and definitions. To force discovery again, stop Cortana and remove that cache. Saved approvals live in `mcp-approvals.json`, OAuth logins in `mcp-credentials.json`, and downloaded binary resources under `mcp-resources/`. The three JSON files use format version 1. An unsupported version or malformed JSON is treated as empty.
 
 `mcp-images/` holds MCP tool-result images with owner-only permissions. On save, Cortana removes files older than 24 hours and keeps at most the 100 newest regular files. The transcript stores image metadata and text placeholders.
+
+`file-images/` holds private copies from `file_read` with the same retention limits. The transcript stores a text placeholder and a `file_image` metadata event. The image bytes are attached only when building a model request.
 
 `skills/` holds installed copies. `skills.json` contains versioned installation records, review outcomes, activation state, and content digests. Manage these records through the owner commands.
 

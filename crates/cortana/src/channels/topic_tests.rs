@@ -213,6 +213,7 @@ impl Bot {
                         idle: Duration::ZERO,
                     },
                     claude_code: None,
+                    files: None,
                     shell: None,
                     mcp: None,
                     skills,

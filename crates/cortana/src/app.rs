@@ -12,6 +12,7 @@ use cortana_core::{
 };
 #[cfg(test)]
 use cortana_core::{RunEvent, RunOptions};
+use cortana_files::Files;
 use cortana_live::{Live, LiveConfig, Sleeper, is_task, origin, task_id, thread};
 use cortana_mcp::{Authorization, Mcp, PromptInfo};
 use cortana_memory::{DreamReport, Memory};
@@ -51,6 +52,7 @@ pub(super) struct AppSettings {
     pub persona: String,
     pub live: LiveConfig,
     pub claude_code: Option<ClaudeCode>,
+    pub files: Option<Files>,
     pub shell: Option<Shell>,
     pub mcp: Option<Mcp>,
     pub skills: Skills,
@@ -144,6 +146,9 @@ impl App {
             // memory index and the clock to stay in the cached prompt prefix.
             builder = builder.hook(mcp.hook()).tool_source(mcp.tool_source());
         }
+        if let Some(files) = &settings.files {
+            builder = builder.hook(files.hook());
+        }
         builder = builder
             .hook(settings.skills.hook())
             .tool_source(settings.skills.tool_source())
@@ -164,6 +169,7 @@ impl App {
             .into_iter()
             .chain(live.tools())
             .chain(settings.claude_code.iter().flat_map(ClaudeCode::tools))
+            .chain(settings.files.iter().flat_map(Files::tools))
             .chain(settings.shell.iter().map(Shell::tool))
             .chain(settings.mcp.iter().flat_map(Mcp::tools))
         {

@@ -5,6 +5,7 @@ mod config;
 mod config_write;
 mod desktop;
 mod expand;
+mod file_prompts;
 mod hub;
 mod loop_guard;
 mod mcp_prompts;
@@ -26,6 +27,7 @@ use std::{
 
 use cortana_claude_code::ClaudeCode;
 use cortana_core::{BoxError, Model};
+use cortana_files::Files;
 use cortana_mcp::Mcp;
 use cortana_memory::Memory;
 use cortana_provider_openai::OpenAiModel;
@@ -169,6 +171,9 @@ async fn run_command(
         .claude_code
         .map(|settings| ClaudeCode::open(settings, owners.clone()))
         .transpose()?;
+    let files = config
+        .files
+        .map(|settings| Files::new(settings, owners.clone()));
     let shell = config
         .shell
         .map(|settings| build_shell_config(settings, &model))
@@ -208,6 +213,7 @@ async fn run_command(
                     persona: config.persona,
                     live: config.live,
                     claude_code: claude_code.clone(),
+                    files,
                     shell,
                     mcp: mcp.clone(),
                     skills,

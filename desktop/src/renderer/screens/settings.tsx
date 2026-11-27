@@ -6,6 +6,7 @@ import { errorText, secondsUntil } from '../format';
 
 const loadLogs = () => api.logs();
 const phases = { starting: '正在启动', ready: '已连接', fatal: '启动失败', exited: '已断开', stopping: '正在停止' };
+const fileModes = { auto: '普通读取直接允许', ask: '每次询问', allow: '直接允许' };
 const shellModes = { auto: '自动判断', ask: '每次询问', allow: '直接允许' };
 
 export function SettingsScreen({ backend, prefs, save, restart, restarting, notify, loginItemAvailable, now, actions }: {
@@ -38,6 +39,7 @@ export function SettingsScreen({ backend, prefs, save, restart, restarting, noti
       {status && <Fields rows={[
         ['版本', status.version + ' · 协议 ' + status.protocol], ['模型', status.model], ['时区', 'UTC' + status.timezone],
         ['Claude Code', status.features.claude_code ? '已启用' : '未启用'],
+        ['文件读写', status.features.files ? fileModes[status.features.files] : '未启用'],
         ['Shell', status.features.shell ? shellModes[status.features.shell] : '未启用'],
         ['MCP', status.features.mcp ? '已启用' : '未启用'],
         ['自动整理记忆', status.features.sleep_idle_minutes ? `空闲 ${status.features.sleep_idle_minutes} 分钟后` : '已关闭'],

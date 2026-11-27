@@ -12,6 +12,7 @@ export interface Status {
   tape: string;
   features: {
     claude_code: boolean;
+    files: 'auto' | 'ask' | 'allow' | null;
     shell: 'auto' | 'ask' | 'allow' | null;
     mcp: boolean;
     sleep_idle_minutes: number;
@@ -350,13 +351,16 @@ function timestamp(value: unknown) {
   return typeof value === 'number' && Number.isFinite(value) ? value : null;
 }
 
+function approvalMode(value: unknown) {
+  return value === 'auto' || value === 'ask' || value === 'allow' ? value : null;
+}
+
 export function readStatus(value: unknown): Status {
   const data = record(value);
   if (data?.protocol !== protocolVersion) {
     throw new RpcError(`后端协议版本不兼容，需要版本 ${protocolVersion}。`);
   }
   const features = record(data.features);
-  const shell = features?.shell;
   return {
     protocol: protocolVersion,
     version: asText(data.version) ?? '',
@@ -367,7 +371,8 @@ export function readStatus(value: unknown): Status {
     tape: asText(data.tape) ?? '',
     features: {
       claude_code: features?.claude_code === true,
-      shell: shell === 'auto' || shell === 'ask' || shell === 'allow' ? shell : null,
+      files: approvalMode(features?.files),
+      shell: approvalMode(features?.shell),
       mcp: features?.mcp === true,
       sleep_idle_minutes: timestamp(features?.sleep_idle_minutes) ?? 0,
     },

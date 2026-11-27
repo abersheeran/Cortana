@@ -12,6 +12,7 @@ async-trait = "0.1"
 base64 = "0.23"
 cortana-claude-code = { path = "crates/cortana-claude-code" }
 cortana-core = { path = "crates/cortana-core" }
+cortana-files = { path = "crates/cortana-files" }
 cortana-live = { path = "crates/cortana-live" }
 cortana-mcp = { path = "crates/cortana-mcp" }
 cortana-memory = { path = "crates/cortana-memory" }

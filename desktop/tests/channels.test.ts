@@ -32,6 +32,13 @@ it.each([2, 3, '4', null, undefined])('rejects incompatible status protocol %s',
   expect(() => readEvent({ event: 'ready', protocol, channels: [] }, redactDiagnostic)).toThrow('需要版本 4');
 });
 
+it.each(['auto', 'ask', 'allow', null, undefined, 'unknown'])('decodes file approval mode %s', (files) => {
+  const mode = files === 'auto' || files === 'ask' || files === 'allow' ? files : null;
+  const status = { protocol: 4, features: files === undefined ? {} : { files } };
+  expect(readStatus(status).features.files).toBe(mode);
+  expect(readEvent({ event: 'ready', ...status, channels: [] }, redactDiagnostic)).toMatchObject({ features: { files: mode } });
+});
+
 it('accepts both ready channel shapes, tolerates unknown states and omits raw secrets and unsupported values', () => {
   const obj = readEvent({ event: 'ready', protocol: 4, channels: { ...snapshot, channels: [raw] } }, redactDiagnostic);
   const array = readEvent({ event: 'ready', protocol: 4, channels: [raw] }, redactDiagnostic);

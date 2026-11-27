@@ -1,0 +1,164 @@
+//! File approvals in the conversation where the operation originated.
+
+use std::borrow::Cow;
+
+use async_trait::async_trait;
+use cortana_core::RunContext;
+use cortana_files::{Approval, ApprovalReason, ApprovalRequest, Approver, FileAction};
+use cortana_live::is_task;
+
+use crate::claude_prompts::{
+    ApprovalChoice, ApprovalOptions, Destination, Owners,
+    format::{BODY_LIMIT, Body, Format},
+    html_approval, terminal_approval, unavailable,
+};
+
+const TELEGRAM_HINT: &str = "回复这条消息：拒绝，并告诉 Cortana 应该怎么做。";
+const TERMINAL_HINT: &str = "输入选项编号；或者输入文字，表示拒绝并告诉 Cortana 应该怎么做。";
+const TOO_LONG: &str = "The file path is too long to show in full for approval.";
+
+#[async_trait]
+impl Approver for Owners {
+    async fn approve(&self, run: &RunContext, request: &ApprovalRequest<'_>) -> Approval {
+        let Some(destination) = self.destination(run) else {
+            return Approval::Deny(Some(unavailable(run)));
+        };
+        let format = match destination {
+            Destination::Html(_) => Format::Html,
+            Destination::Terminal(_) => Format::Plain,
+        };
+        let body = match card(format, run, request) {
+            Ok(body) => body,
+            Err(reason) => return Approval::Deny(Some(reason.into())),
+        };
+        let options = ApprovalOptions::Once;
+        let decision = match destination {
+            Destination::Html(surface) => {
+                let context = self.prompt_context(run).await;
+                html_approval(surface, &body, TELEGRAM_HINT, options, &context).await
+            }
+            Destination::Terminal(terminal) => {
+                terminal_approval(terminal, body, TERMINAL_HINT, options).await
+            }
+        };
+        match decision {
+            Ok(decision) => approval(decision),
+            Err(error) => Approval::Deny(Some(format!(
+                "Could not ask the owner for approval ({error})."
+            ))),
+        }
+    }
+}
+
+fn approval(decision: ApprovalChoice<'_>) -> Approval {
+    match decision {
+        ApprovalChoice::Allow => Approval::Allow,
+        ApprovalChoice::Deny(reason) => Approval::Deny(reason),
+        ApprovalChoice::AllowAlways | ApprovalChoice::AllowSite(_) => Approval::Deny(None),
+    }
+}
+
+fn card(
+    format: Format,
+    run: &RunContext,
+    request: &ApprovalRequest<'_>,
+) -> Result<String, &'static str> {
+    if request.has_hidden_path() {
+        return Err(
+            "The file path contains characters that cannot be shown verbatim for approval.",
+        );
+    }
+    let title = match request.action {
+        FileAction::Read { .. } => "文件读取请求",
+        FileAction::Write { .. } => "文件写入请求",
+        FileAction::Edit { .. } => "文件修改请求",
+    };
+    let mut body = Body::start(format, title);
+    if is_task(run) {
+        body.line("来源：后台任务", 80);
+    }
+    let reason = match request.reason {
+        ApprovalReason::SensitivePath => "原因：敏感路径",
+        ApprovalReason::HiddenChars => "原因：路径中有不可见字符",
+        ApprovalReason::Write => "原因：文件写入或修改需要确认",
+        ApprovalReason::Policy => "原因：当前设置为每次询问",
+    };
+    body.line(reason, reason.len());
+    if !body.line_whole(&format!("路径：{}", request.display_path.display()))
+        || (request.display_path != request.resolved_path
+            && !body.line_whole(&format!("实际路径：{}", request.resolved_path.display())))
+    {
+        return Err(TOO_LONG);
+    }
+    match request.action {
+        FileAction::Read { offset, limit } => {
+            if offset != 1 || limit.is_some() {
+                let range = match limit {
+                    Some(limit) => format!("范围：从第 {offset} 行或项开始，最多 {limit} 行或项"),
+                    None => format!("范围：从第 {offset} 行或项开始"),
+                };
+                if !body.line_whole(&range) {
+                    return Err(TOO_LONG);
+                }
+            }
+        }
+        FileAction::Write { content } => {
+            if !body.line_whole(&format!(
+                "写入：{} 字节，{} 行",
+                content.len(),
+                content.lines().count()
+            )) {
+                return Err(TOO_LONG);
+            }
+            let budget = preview_budget(&body, &["正文预览"])?;
+            preview(&mut body, "正文预览", content, budget);
+        }
+        FileAction::Edit {
+            old_text,
+            new_text,
+            replace_all,
+        } => {
+            let line = if replace_all {
+                "替换全部匹配项：是"
+            } else {
+                "替换全部匹配项：否"
+            };
+            if !body.line_whole(line) {
+                return Err(TOO_LONG);
+            }
+            let budget = preview_budget(&body, &["修改前", "修改后"])?;
+            preview(&mut body, "修改前", old_text, budget);
+            preview(&mut body, "修改后", new_text, budget);
+        }
+    }
+    Ok(body.text)
+}
+
+fn preview_budget(body: &Body, labels: &[&str]) -> Result<usize, &'static str> {
+    let overhead = labels
+        .iter()
+        .map(|label| label.len() + 2 + "<pre></pre>".len())
+        .sum::<usize>();
+    let budget = BODY_LIMIT.saturating_sub(body.text.len() + overhead) / labels.len();
+    if budget < "（空）".len() {
+        return Err(TOO_LONG);
+    }
+    Ok(budget)
+}
+
+fn preview(body: &mut Body, label: &str, text: &str, budget: usize) {
+    let excerpt = if text.is_empty() {
+        Cow::Borrowed("（空）")
+    } else if text.len() > budget {
+        let end = text.floor_char_boundary(budget - '…'.len_utf8());
+        Cow::Owned(format!("{}…", &text[..end]))
+    } else {
+        Cow::Borrowed(text)
+    };
+    body.line(label, label.len());
+    body.code(&excerpt, budget);
+}
+
+#[cfg(test)]
+#[path = "file_prompts_tests.rs"]
+mod tests;

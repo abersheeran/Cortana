@@ -46,6 +46,83 @@ fn minimal_config_uses_defaults() {
     assert_eq!(config.context_tokens, 64_000);
     assert!(config.telegram.is_none());
     assert!(config.claude_code.is_none());
+    let files = config.files.unwrap();
+    assert_eq!(files.approval, FilesApprovalMode::Auto);
+    assert_eq!(files.max_images, 3);
+    assert_eq!(files.images_dir, Path::new(CONFIG_DIR).join("file-images"));
+    assert_eq!(
+        files.protected_paths,
+        [Path::new(CONFIG_DIR).join("config.toml"), CONFIG_DIR.into()]
+    );
+    assert_eq!(
+        files.allowed_read_dirs,
+        [Path::new(CONFIG_DIR).join("mcp-resources")]
+    );
+}
+
+#[test]
+fn files_resolves_settings_and_supports_an_unset_home() {
+    let path = Path::new(CONFIG_DIR).join("config.toml");
+    for (setting, approval) in [
+        ("auto", FilesApprovalMode::Auto),
+        ("ask", FilesApprovalMode::Ask),
+        ("allow", FilesApprovalMode::Allow),
+    ] {
+        let text = format!(
+            "data_dir = 'data'\n{MINIMAL}[files]\nenabled = true\napproval = '{setting}'\nmax_images = 0"
+        );
+        let files = Config::parse_with(&text, &path, false, &|name| {
+            (name == "HOME").then(|| "/home/owner".into())
+        })
+        .unwrap()
+        .files
+        .unwrap();
+        let data = Path::new(CONFIG_DIR).join("data");
+        assert_eq!(files.approval, approval);
+        assert_eq!(files.home.as_deref(), Some(Path::new("/home/owner")));
+        assert_eq!(files.max_images, 0);
+        assert_eq!(files.images_dir, data.join("file-images"));
+        assert_eq!(files.allowed_read_dirs, [data.join("mcp-resources")]);
+        assert_eq!(files.protected_paths, [path.clone(), data]);
+    }
+    for home in [None, Some(String::new()), Some("relative/home".into())] {
+        let files = Config::parse_with(MINIMAL, &path, false, &|_| home.clone())
+            .unwrap()
+            .files
+            .unwrap();
+        assert!(files.home.is_none());
+    }
+    assert!(
+        parse(&format!("{MINIMAL}[files]\nenabled = false"), false)
+            .unwrap()
+            .files
+            .is_none()
+    );
+}
+
+#[test]
+fn files_protects_the_actual_custom_config_path() {
+    let temp = crate::test_support::Temp::new();
+    let path = temp.0.join("example-custom.toml");
+    fs::write(&path, format!("data_dir = 'another-directory'\n{MINIMAL}")).unwrap();
+    let files = Config::load(&path, false).unwrap().files.unwrap();
+    assert_eq!(
+        files.protected_paths,
+        [path, temp.0.join("another-directory")]
+    );
+}
+
+#[test]
+fn files_rejects_unknown_fields_and_invalid_values() {
+    for (setting, expected) in [
+        ("unknown = true", "unknown field"),
+        ("approval = 'sometimes'", "unknown variant"),
+        ("max_images = -1", "files.max_images"),
+        ("enabled = 'true'", "files.enabled"),
+    ] {
+        let error = parse_error(&format!("{MINIMAL}[files]\n{setting}"), false);
+        assert!(error.contains(expected), "{error}");
+    }
 }
 
 #[test]
@@ -565,7 +642,7 @@ fn cli_rejects_removed_tape_argument() {
 fn parse_shell(text: &str, lookup: &dyn Fn(&str) -> Option<String>) -> Result<Config, BoxError> {
     Config::parse_with(
         &format!("{MINIMAL}{text}"),
-        Path::new(CONFIG_DIR),
+        &Path::new(CONFIG_DIR).join("config.toml"),
         false,
         lookup,
     )
@@ -702,7 +779,7 @@ fn shell_rejects_unknown_fields_invalid_approval_and_blank_allow_entries() {
 fn auto_shell_judge(settings: &str) -> Option<JudgeConfig> {
     let config = Config::parse_with(
         &format!("{MODEL_WITH_ENDPOINT}[shell]\napproval = 'auto'\n{settings}"),
-        Path::new(CONFIG_DIR),
+        &Path::new(CONFIG_DIR).join("config.toml"),
         false,
         &|key| (key == "HOME").then(|| "/home/owner".into()),
     )
@@ -873,7 +950,7 @@ fn parse_mcp(text: &str) -> Result<Config, BoxError> {
     };
     Config::parse_with(
         &format!("{MINIMAL}{text}"),
-        Path::new(CONFIG_DIR),
+        &Path::new(CONFIG_DIR).join("config.toml"),
         false,
         &lookup,
     )
@@ -1372,11 +1449,16 @@ fn telegram_enabled_token_and_api_base_follow_the_same_startup_rules() {
     assert!(invalid.contains("telegram.enabled"));
 
     let enabled = format!("{MINIMAL}[telegram]\ntoken = '${{BOT}}'\napi_base = '${{BOT_BASE}}'\n");
-    let parsed = Config::parse_with(&enabled, Path::new(CONFIG_DIR), true, &|name| match name {
-        "BOT" => Some(TOKEN.into()),
-        "BOT_BASE" => Some("http://127.0.0.1:8000/bot-api".into()),
-        _ => None,
-    })
+    let parsed = Config::parse_with(
+        &enabled,
+        &Path::new(CONFIG_DIR).join("config.toml"),
+        true,
+        &|name| match name {
+            "BOT" => Some(TOKEN.into()),
+            "BOT_BASE" => Some("http://127.0.0.1:8000/bot-api".into()),
+            _ => None,
+        },
+    )
     .unwrap();
     let settings = parsed.telegram.unwrap();
     assert!(settings.enabled);

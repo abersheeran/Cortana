@@ -18,6 +18,9 @@ use super::*;
 #[path = "long_run_tests.rs"]
 mod long_runs;
 
+#[path = "file_images_tests.rs"]
+mod file_images;
+
 #[path = "mcp_images_tests.rs"]
 mod mcp_images;
 
@@ -68,6 +71,14 @@ impl Temp {
                 persona: "Persona".into(),
                 live: self.live_config(),
                 claude_code: None,
+                files: Some(Files::new(
+                    cortana_files::FilesConfig {
+                        home: Some(self.0.clone()),
+                        images_dir: self.0.join("file-images"),
+                        ..Default::default()
+                    },
+                    Arc::new(crate::Owners::new(None, None)),
+                )),
                 shell: None,
                 mcp: None,
                 skills,
@@ -238,6 +249,9 @@ async fn owner_commands_bypass_the_model_and_support_manual_dreaming() {
                 .map(|tool| tool.name.as_str())
                 .collect::<Vec<_>>(),
             [
+                "file_edit",
+                "file_read",
+                "file_write",
                 "memory",
                 "memory_search",
                 "reply",
@@ -264,6 +278,16 @@ async fn owner_commands_bypass_the_model_and_support_manual_dreaming() {
         report.contains("Consolidated 6 entries across 1 conversation")
             && report.contains("Dreamed")
     );
+    {
+        let requests = model.requests.lock().unwrap();
+        let dream = &requests[2];
+        assert!(
+            dream
+                .tools
+                .iter()
+                .all(|tool| !tool.name.starts_with("file_"))
+        );
+    }
     assert_eq!(
         reply("/dream").await,
         "No new conversations to consolidate."
@@ -292,6 +316,7 @@ async fn respond_returns_and_records_the_wrap_up_at_the_configured_step_limit() 
             persona: "Persona".into(),
             live: dir.live_config(),
             claude_code: None,
+            files: None,
             shell: None,
             mcp: None,
             skills: dir.skills(model.clone()),
@@ -696,6 +721,7 @@ async fn conversations_hand_claude_code_to_background_tasks() {
             persona: "Persona".into(),
             live: dir.live_config(),
             claude_code: Some(claude_code),
+            files: None,
             shell: None,
             mcp: None,
             skills: dir.skills(model.clone()),
@@ -803,6 +829,7 @@ async fn exposes_claude_code_tools_when_enabled() {
             persona: "Persona".into(),
             live: dir.live_config(),
             claude_code: Some(claude_code),
+            files: None,
             shell: None,
             mcp: None,
             skills: dir.skills(model.clone()),
@@ -915,6 +942,7 @@ impl Temp {
                 persona: "Persona".into(),
                 live: self.live_config(),
                 claude_code: None,
+                files: None,
                 shell: None,
                 mcp,
                 skills,
@@ -962,6 +990,7 @@ async fn only_apps_with_shell_settings_offer_the_shell_tool() {
                 persona: "Persona".into(),
                 live: dir.live_config(),
                 claude_code: None,
+                files: None,
                 shell,
                 mcp: None,
                 skills: dir.skills(model.clone()),
@@ -1026,6 +1055,7 @@ async fn auto_shell_uses_the_main_model_when_no_separate_judge_is_configured() {
             persona: "Persona".into(),
             live: dir.live_config(),
             claude_code: None,
+            files: None,
             shell: Some(Shell::new(
                 shell_settings,
                 Arc::new(crate::Owners::new(None, Some(crate::Terminal::default()))),
