@@ -433,6 +433,7 @@ fn empty_request() -> LlmRequest {
     LlmRequest {
         system: String::new(),
         messages: Vec::new(),
+        user_images: Default::default(),
         tools: Vec::new(),
         disable_tool_calls: false,
     }

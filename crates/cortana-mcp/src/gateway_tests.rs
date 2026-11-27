@@ -20,6 +20,7 @@ async fn system(harness: &Harness) -> String {
     let mut request = LlmRequest {
         system: BASE.to_owned(),
         messages: Vec::new(),
+        user_images: Default::default(),
         tools: Vec::new(),
         disable_tool_calls: false,
     };

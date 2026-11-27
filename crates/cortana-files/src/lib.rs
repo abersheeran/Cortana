@@ -77,6 +77,38 @@ pub enum ApprovalReason {
     Policy,
 }
 
+/// A path inspected using the file tools' read policy.
+#[derive(Debug)]
+pub struct CheckedPath {
+    /// Absolute path after expanding `~`, before resolving symbolic links.
+    pub display: PathBuf,
+    /// Target path after resolving symbolic links.
+    pub resolved: PathBuf,
+    /// Why the read needs owner approval under the supplied policy, if any.
+    pub approval: Option<ApprovalReason>,
+}
+
+/// Expand and resolve a file path, then determine whether reading it needs approval.
+///
+/// This does not open the target or require that it exists. Callers should recheck
+/// resolution before opening a target after waiting for approval.
+pub fn check_read_path(config: &FilesConfig, raw: &str) -> Result<CheckedPath, ToolError> {
+    let display = paths::expand(raw, config.home.as_deref())?;
+    let resolved = paths::resolve(&display)
+        .map_err(|error| format!("Could not resolve the file path ({error})."))?;
+    let approval = paths::approval(config, &display, Some(&resolved), true);
+    Ok(CheckedPath {
+        display,
+        resolved,
+        approval,
+    })
+}
+
+/// Format a path for display, escaping hidden characters when necessary.
+pub fn shown_path(path: &Path) -> std::borrow::Cow<'_, str> {
+    paths::shown(path)
+}
+
 /// A validated operation shown to the approver.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FileAction<'a> {

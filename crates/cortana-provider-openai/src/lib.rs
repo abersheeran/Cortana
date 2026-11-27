@@ -5,7 +5,8 @@ use std::{collections::BTreeMap, time::Duration};
 
 use async_trait::async_trait;
 use cortana_core::{
-    AssistantMessage, BoxError, Delta, LlmRequest, LlmResponse, Message, Model, ToolCall, Usage,
+    AssistantMessage, BoxError, Delta, Image, LlmRequest, LlmResponse, Message, Model, ToolCall,
+    Usage,
 };
 use reqwest::{Client, Response, StatusCode, Url, header};
 use serde_json::{Map, Value, json};
@@ -116,12 +117,21 @@ impl OpenAiModel {
         if !request.system.is_empty() {
             messages.push(json!({"role": "system", "content": request.system}));
         }
-        let mut remaining = request.messages.iter().peekable();
+        let mut remaining = request.messages.iter().enumerate().peekable();
         let mut image_parts = Vec::new();
-        while let Some(message) = remaining.next() {
+        while let Some((index, message)) = remaining.next() {
             let encoded = match message {
                 Message::System(text) => json!({"role": "system", "content": text}),
-                Message::User(text) => json!({"role": "user", "content": text}),
+                Message::User(text) => {
+                    let images = user_images(request, index);
+                    if images.is_empty() {
+                        json!({"role": "user", "content": text})
+                    } else {
+                        let mut parts = Vec::new();
+                        append_user_parts(&mut parts, text, images);
+                        json!({"role": "user", "content": parts})
+                    }
+                }
                 Message::Assistant(message) => {
                     let mut value = json!({"role": "assistant", "content": message.content});
                     if !message.tool_calls.is_empty() {
@@ -160,10 +170,7 @@ impl OpenAiModel {
                             "type": "text",
                             "text": format!("Image from tool {} ({}):", result.name, result.call_id),
                         }));
-                        image_parts.push(json!({
-                            "type": "image_url",
-                            "image_url": {"url": format!("data:{};base64,{}", image.mime_type, image.data)},
-                        }));
+                        image_parts.push(image_part(image));
                     }
                     json!({"role": "tool", "tool_call_id": result.call_id, "content": result.content})
                 }
@@ -171,11 +178,11 @@ impl OpenAiModel {
             messages.push(encoded);
             // The whole tool reply block must be contiguous. Chat Completions accepts
             // image parts on a user message, so attach them after the block.
-            if !image_parts.is_empty() && !matches!(remaining.peek(), Some(Message::Tool(_))) {
-                if let Some(Message::User(text)) =
-                    remaining.next_if(|message| matches!(message, Message::User(_)))
+            if !image_parts.is_empty() && !matches!(remaining.peek(), Some((_, Message::Tool(_)))) {
+                if let Some((index, Message::User(text))) =
+                    remaining.next_if(|(_, message)| matches!(message, Message::User(_)))
                 {
-                    image_parts.push(json!({"type": "text", "text": text}));
+                    append_user_parts(&mut image_parts, text, user_images(request, index));
                 }
                 messages.push(json!({"role": "user", "content": std::mem::take(&mut image_parts)}));
             }
@@ -307,6 +314,24 @@ impl OpenAiModel {
         }
         Ok(false)
     }
+}
+
+fn image_part(image: &Image) -> Value {
+    json!({
+        "type": "image_url",
+        "image_url": {"url": format!("data:{};base64,{}", image.mime_type, image.data)},
+    })
+}
+
+fn user_images(request: &LlmRequest, index: usize) -> &[Image] {
+    request.user_images.get(&index).map_or(&[], Vec::as_slice)
+}
+
+fn append_user_parts(parts: &mut Vec<Value>, text: &str, images: &[Image]) {
+    if !text.is_empty() {
+        parts.push(json!({"type": "text", "text": text}));
+    }
+    parts.extend(images.iter().map(image_part));
 }
 
 #[async_trait]
@@ -483,5 +508,108 @@ fn recognizes_only_loopback_endpoint_hosts() {
     ] {
         let url = Url::parse(&format!("http://{host}/v1")).unwrap();
         assert_eq!(is_loopback(&url), expected, "{host}");
+    }
+}
+
+#[cfg(test)]
+mod user_image_tests {
+    use cortana_core::ToolResult;
+
+    use super::*;
+
+    fn encoded(data: &str) -> Value {
+        json!({"type":"image_url", "image_url":{"url":format!("data:image/png;base64,{data}")}})
+    }
+
+    fn png(data: &str) -> Image {
+        Image {
+            mime_type: "image/png".into(),
+            data: data.into(),
+        }
+    }
+
+    fn model() -> OpenAiModel {
+        OpenAiModel::new(OpenAiConfig {
+            model: "test".into(),
+            ..Default::default()
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn encodes_user_images_by_message_index_and_ignores_other_indices() {
+        let request = LlmRequest {
+            system: "persona".into(),
+            messages: vec![
+                Message::User("legacy".into()),
+                Message::System("guidance".into()),
+                Message::User("caption".into()),
+                Message::User("".into()),
+                Message::User("empty image list".into()),
+                Message::User("".into()),
+            ],
+            user_images: BTreeMap::from([
+                (1, vec![png("bad1")]),
+                (2, vec![png("YQ=="), png("Yg==")]),
+                (3, vec![png("Yw==")]),
+                (4, Vec::new()),
+                (50, vec![png("bad2")]),
+            ]),
+            ..Default::default()
+        };
+        assert_eq!(
+            model().body(&request)["messages"],
+            json!([
+                {"role":"system","content":"persona"},
+                {"role":"user","content":"legacy"},
+                {"role":"system","content":"guidance"},
+                {"role":"user","content":[{"type":"text","text":"caption"}, encoded("YQ=="), encoded("Yg==")]},
+                {"role":"user","content":[encoded("Yw==")]},
+                {"role":"user","content":"empty image list"},
+                {"role":"user","content":""},
+            ])
+        );
+    }
+
+    #[test]
+    fn folds_owner_images_after_tool_images_with_optional_caption() {
+        let model = model();
+        for caption in ["", "see this too"] {
+            let request = LlmRequest {
+                messages: vec![
+                    Message::Tool(ToolResult {
+                        call_id: "a".into(),
+                        name: "file_read".into(),
+                        content: "result".into(),
+                        is_error: false,
+                        images: vec![png("YQ==")],
+                    }),
+                    Message::User(caption.into()),
+                    Message::User("following".into()),
+                ],
+                user_images: BTreeMap::from([
+                    (0, vec![png("ignored")]),
+                    (1, vec![png("Yg=="), png("Yw==")]),
+                    (2, vec![png("ZA==")]),
+                ]),
+                ..Default::default()
+            };
+            let mut parts = vec![
+                json!({"type":"text","text":"Image from tool file_read (a):"}),
+                encoded("YQ=="),
+            ];
+            if !caption.is_empty() {
+                parts.push(json!({"type":"text","text":caption}));
+            }
+            parts.extend([encoded("Yg=="), encoded("Yw==")]);
+            assert_eq!(
+                model.body(&request)["messages"],
+                json!([
+                    {"role":"tool","tool_call_id":"a","content":"result"},
+                    {"role":"user","content":parts},
+                    {"role":"user","content":[{"type":"text","text":"following"}, encoded("ZA==")]},
+                ])
+            );
+        }
     }
 }

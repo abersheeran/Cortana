@@ -1,8 +1,9 @@
 import { turnKey } from '../shared/protocol.js';
-import type { Activity, HistoryItem, OwnerMessage, Prompt, ProtocolEvent, Result, StepTrace, StepToolTrace } from '../shared/protocol.js';
+import type { Activity, HistoryItem, OwnerMessage, Prompt, ProtocolEvent, PublicAttachment, Result, StepTrace, StepToolTrace } from '../shared/protocol.js';
 
 export type ChatItem =
-  | { type: 'owner'; key: string; id: string; at: number; text: string; state: 'queued' | 'started' | 'interjected' | 'cancelled' | 'failed'; error?: string }
+  | { type: 'owner'; key: string; id: string; at: number; text: string; attachments?: PublicAttachment[];
+    state: 'queued' | 'started' | 'interjected' | 'cancelled' | 'failed'; error?: string }
   | { type: 'turn'; key: string; id: string; at: number; text: string; textStep?: number; steps: StepTrace[];
       state: 'running' | 'done' | 'cancelled' | 'interrupted' | 'error'; finishedAt?: number; error?: string }
   | { type: 'message'; key: string; at: number; message: OwnerMessage }
@@ -29,7 +30,8 @@ export const initialConversation: Conversation = {
 
 export type ChatAction =
   | { type: 'reset' }
-  | { type: 'enqueue'; id: string; text: string; at: number }
+  | { type: 'enqueue'; id: string; text: string; at: number; attachments?: PublicAttachment[] }
+  | { type: 'attachments_saved'; id: string; attachments: PublicAttachment[] }
   | { type: 'rejected'; id: string; error: string }
   | { type: 'event'; event: ProtocolEvent; sequence: number; at: number }
   | { type: 'history'; items: HistoryItem[]; more: boolean }
@@ -113,9 +115,12 @@ export function conversationReducer(state: Conversation, action: ChatAction): Co
   switch (action.type) {
     case 'reset': return initialConversation;
     case 'enqueue': {
-      const { id, text, at } = action;
-      return { ...state, items: [...state.items, { type: 'owner', key: ownerKey(id), id, text, at, state: 'queued' }] };
+      const { id, text, at, attachments } = action;
+      return { ...state, items: [...state.items, { type: 'owner', key: ownerKey(id), id, text, at, state: 'queued',
+        ...(attachments?.length ? { attachments } : {}) }] };
     }
+    case 'attachments_saved':
+      return { ...state, items: withOwner(state.items, action.id, { attachments: action.attachments }) };
     case 'rejected':
       return { ...state, items: withOwner(state.items, action.id, { state: 'failed', error: action.error }) };
     case 'history': {

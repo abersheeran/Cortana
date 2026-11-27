@@ -9,7 +9,8 @@ use std::{
 
 use cortana_channel_telegram::TelegramConfig;
 use cortana_core::{
-    AssistantMessage, Delta, InMemoryTapeStore, LlmRequest, LlmResponse, Message, Model, ToolCall,
+    AssistantMessage, Delta, EntryKind, InMemoryTapeStore, LlmRequest, LlmResponse, Message, Model,
+    ToolCall,
 };
 use cortana_live::LiveConfig;
 use cortana_memory::Memory;
@@ -29,6 +30,8 @@ use crate::{
 };
 
 const BOT: i64 = USER + 1;
+const PNG: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGM4IScHAAK2AQU0pnWqAAAAAElFTkSuQmCC";
 
 struct Judge;
 
@@ -169,6 +172,7 @@ impl Bot {
         let updates = Arc::new(Mutex::new(Vec::<Value>::new()));
         let feed = updates.clone();
         let next_sent = AtomicI64::new(100);
+        let next_media = AtomicI64::new(1000);
         let api = BotApi::start(move |call| {
             Some(match call.method.as_str() {
                 "getUpdates" => {
@@ -183,6 +187,20 @@ impl Bot {
                     BotReply::ok(json!(updates))
                 }
                 "sendMessage" => BotReply::ok(json!({"message_id":next_sent.fetch_add(1, SeqCst)})),
+                "sendPhoto" | "sendDocument" => {
+                    BotReply::ok(json!({"message_id":next_media.fetch_add(1, SeqCst)}))
+                }
+                "getFile" if call.body["file_id"] == "photo" => {
+                    BotReply::ok(json!({"file_path":"photos/fixture.png","file_size":69}))
+                }
+                "getFile" => BotReply {
+                    status: "404 Not Found",
+                    body: json!({"ok":false}),
+                },
+                "download" => BotReply {
+                    status: "200 OK",
+                    body: json!(PNG),
+                },
                 _ => BotReply::normal(call),
             })
         })
@@ -196,6 +214,7 @@ impl Bot {
             model.clone(),
         )
         .unwrap();
+        let owners = Arc::new(Owners::default());
         let app = Arc::new(
             App::new(
                 model,
@@ -203,6 +222,7 @@ impl Bot {
                 Arc::new(InMemoryTapeStore::default()),
                 Memory::open(temp.0.join("memory")).unwrap(),
                 AppSettings {
+                    data_dir: temp.0.clone(),
                     context_tokens: 64_000,
                     judge_kind: JudgeKind::OpenAi,
                     max_steps: Some(100),
@@ -213,6 +233,14 @@ impl Bot {
                         idle: Duration::ZERO,
                     },
                     claude_code: None,
+                    file_delivery: Some((
+                        owners.clone(),
+                        cortana_files::FilesConfig {
+                            protected_paths: vec![temp.0.clone()],
+                            allowed_read_dirs: vec![temp.0.join("attachments")],
+                            ..Default::default()
+                        },
+                    )),
                     files: None,
                     shell: None,
                     mcp: None,
@@ -228,7 +256,6 @@ impl Bot {
         let client = Client::new(&config).unwrap();
         let identity = client.get_me().await.unwrap();
         let channel = Arc::new(Telegram { client, identity });
-        let owners = Arc::new(Owners::default());
         owners.bind_topics(&app);
         owners.set_telegram(Some(channel.clone()));
         let scheduler = tokio::spawn(
@@ -318,6 +345,226 @@ impl Bot {
         self.scheduler.abort();
         let _ = self.scheduler.await;
     }
+}
+
+struct MediaModel(Mutex<Vec<LlmRequest>>);
+
+#[async_trait]
+impl Model for MediaModel {
+    async fn complete(
+        &self,
+        request: &LlmRequest,
+        _: &mut (dyn FnMut(Delta) + Send),
+    ) -> Result<LlmResponse, BoxError> {
+        self.0.lock().unwrap().push(request.clone());
+        let latest = request
+            .messages
+            .iter()
+            .rev()
+            .find_map(|message| match message {
+                Message::User(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .unwrap();
+        let task = latest.starts_with("[Scheduled task");
+        if matches!(request.messages.last(), Some(Message::Tool(_))) {
+            return Ok(answer(if task {
+                "task file sent"
+            } else {
+                "handled attachment"
+            }));
+        }
+        if latest.contains("[image attached]") {
+            assert!(
+                request
+                    .user_images
+                    .values()
+                    .flatten()
+                    .any(|image| image.data == PNG)
+            );
+        }
+        let path = if task {
+            latest
+                .split_once("fixture-upload ")
+                .map(|(_, path)| path.trim())
+        } else {
+            latest.lines().find_map(|line| {
+                line.split_once(" — ")
+                    .and_then(|(_, item)| item.strip_suffix(" [image attached]"))
+            })
+        };
+        let Some(path) = path else {
+            return Ok(answer("handled failure note"));
+        };
+        assert!(request.tools.iter().any(|tool| tool.name == "send_file"));
+        let mut response = answer("");
+        let (name, arguments) = if latest.starts_with("queue attachment") {
+            (
+                "task_create",
+                json!({"prompt":format!("fixture-upload {path}")}),
+            )
+        } else {
+            (
+                "send_file",
+                json!({"path":path,"caption":"**offline upload**","as_document":task}),
+            )
+        };
+        response.message.tool_calls.push(ToolCall {
+            id: "fixture".into(),
+            name: name.into(),
+            arguments,
+        });
+        Ok(response)
+    }
+}
+
+impl Bot {
+    fn photo(&self, chat: i64, caption: Option<&str>, file_id: &str, quote: Option<i64>) -> i64 {
+        let id = self.next.fetch_add(1, SeqCst);
+        self.updates.lock().unwrap().push(json!({"update_id":id, "message":{
+            "message_id":id, "chat":{"id":chat,"type": if chat > 0 { "private" } else { "group" }},
+            "from":{"id":USER}, "caption":caption,
+            "photo":[{"file_id":file_id, "file_unique_id":file_id,"width":1,"height":1}],
+            "reply_to_message":quote.map(|id| json!({"message_id":id,"from":{"id":BOT, "is_bot":true}})),
+        }}));
+        id
+    }
+}
+
+#[tokio::test]
+async fn telegram_owner_media_and_task_uploads_use_the_origin_and_record_reply_ids() {
+    let model = Arc::new(MediaModel(Mutex::default()));
+    let bot = Bot::start(model.clone()).await;
+    let id = bot.photo(USER, Some("/stop"), "photo", None);
+    bot.api.wait("sendPhoto", |_| true).await;
+    let photo = &bot.api.records("sendPhoto")[0].body;
+    assert_eq!(photo["photo"], PNG);
+    assert_eq!(photo["chat_id"], USER.to_string());
+    assert_eq!(photo["caption"], "<b>offline upload</b>");
+    assert_eq!(photo["parse_mode"], "HTML");
+    bot.sent(|call| call.body["text"] == "handled attachment")
+        .await;
+    let photo_id = 1000;
+    let origin = bot.origin();
+    let topic = bot
+        .app
+        .topics
+        .lookup_external_message(&origin, id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        bot.app
+            .topics
+            .lookup_external_message(&origin, photo_id)
+            .await
+            .unwrap(),
+        Some(topic)
+    );
+    let tape = bot.app.agent.tape(origin.as_str());
+    let entries = tape.entries().await.unwrap();
+    let attachments = entries
+        .iter()
+        .find_map(|entry| match &entry.kind {
+            EntryKind::Event { name, data } if name == "user_attachments" => Some(data),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(attachments["caption"], "/stop");
+    assert_eq!(attachments["message_id"], id.to_string());
+    assert!(attachments["attachments"][0]["image_file"].is_string());
+    let send = entries
+        .iter()
+        .find_map(|entry| match &entry.kind {
+            EntryKind::Event { name, data } if name == "file_send" => Some(data),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(send["basis"], "auto");
+    assert_eq!(send["kind"], "photo");
+    assert_eq!(send["message_id"], photo_id);
+    assert_eq!(send["is_error"], false);
+    assert_eq!(send["interrupted"], false);
+    assert!(!serde_json::to_string(&entries).unwrap().contains(PNG));
+
+    let task_trigger = bot.photo(USER, Some("queue attachment"), "photo", Some(photo_id));
+    bot.api.wait("sendDocument", |_| true).await;
+    let document = &bot.api.records("sendDocument")[0].body;
+    assert_eq!(document["document"], PNG);
+    assert_eq!(document["chat_id"], USER.to_string());
+    assert_eq!(document["reply_parameters"]["message_id"], task_trigger);
+    bot.sent(|call| {
+        call.body["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("task file sent"))
+    })
+    .await;
+
+    bot.app.hub.wait_idle(&origin).await;
+    let requests = model.0.lock().unwrap().len();
+    bot.photo(USER, None, "missing", None);
+    bot.sent(|call| {
+        call.body["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("附件未能处理"))
+    })
+    .await;
+    assert_eq!(model.0.lock().unwrap().len(), requests);
+    bot.close().await;
+}
+
+#[tokio::test]
+async fn telegram_group_attachment_send_requires_owner_approval_and_text_denies() {
+    let bot = Bot::start(Arc::new(MediaModel(Mutex::default()))).await;
+    let group = -27;
+    let id = bot.photo(group, Some("@ExampleBot send attachment"), "photo", None);
+    let (prompt, body) = bot
+        .sent(|call| {
+            call.body["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("文件发送请求"))
+        })
+        .await;
+    let card = body["text"].as_str().unwrap();
+    assert!(card.contains("文件将发送到群聊"));
+    assert!(card.contains("offline upload"));
+    assert!(card.contains("字节"));
+    assert_eq!(body["reply_parameters"]["message_id"], id);
+    assert_eq!(
+        body["reply_markup"]["inline_keyboard"][0][0]["text"],
+        "允许"
+    );
+    assert_eq!(
+        body["reply_markup"]["inline_keyboard"][0][1]["text"],
+        "拒绝"
+    );
+    let update = bot.next.fetch_add(1, SeqCst);
+    bot.updates
+        .lock()
+        .unwrap()
+        .push(json!({"update_id":update,"message":{
+            "message_id":update,"chat":{"id":group,"type":"group"},"from":{"id":USER},
+            "text":"改在私聊发送","reply_to_message":{"message_id":prompt, "from":{"id":BOT}},
+        }}));
+    bot.sent(|call| call.body["text"] == "handled attachment")
+        .await;
+    assert!(bot.api.records("sendPhoto").is_empty());
+    let entries = bot
+        .app
+        .agent
+        .tape(format!("telegram:{group}"))
+        .entries()
+        .await
+        .unwrap();
+    assert!(entries.iter().any(
+        |entry| matches!(&entry.kind, EntryKind::Event { name, data }
+        if name == "file_send" && data["basis"] == "denied" && data["is_error"] == true)
+    ));
+    assert!(entries.iter().any(
+        |entry| matches!(&entry.kind, EntryKind::Message(Message::Tool(result))
+        if result.is_error && result.content.contains("改在私聊发送"))
+    ));
+    bot.close().await;
 }
 
 #[tokio::test]

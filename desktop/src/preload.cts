@@ -1,6 +1,6 @@
 import type { DesktopBridge, DesktopUpdate } from './shared/desktop.js';
 
-const { contextBridge, ipcRenderer }: typeof import('electron') = require('electron');
+const { contextBridge, ipcRenderer, webUtils }: typeof import('electron') = require('electron');
 if (!process.sandboxed || !process.contextIsolated) {
   throw new Error('Cortana’s preload requires a sandboxed, isolated context.');
 }
@@ -17,6 +17,11 @@ const api: DesktopBridge = {
   preferences: (patch) => ipcRenderer.invoke('desktop:preferences', patch),
   memoryList: (query) => ipcRenderer.invoke('desktop:memory-list', query),
   memoryRead: (path) => ipcRenderer.invoke('desktop:memory-read', path),
+  pathForFile: (file) => webUtils.getPathForFile(file),
+  pickFiles: () => ipcRenderer.invoke('desktop:pick-files'),
+  inspectFiles: (paths) => ipcRenderer.invoke('desktop:inspect-files', paths),
+  attachmentPreview: (path) => ipcRenderer.invoke('desktop:attachment-preview', path),
+  revealAttachment: (path) => ipcRenderer.invoke('desktop:reveal-attachment', path),
   reveal: (item) => ipcRenderer.invoke('desktop:reveal', item),
   openConfig: () => ipcRenderer.invoke('desktop:open-config'),
   openExternal: (url) => ipcRenderer.invoke('desktop:open-external', url),

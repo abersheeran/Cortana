@@ -14,7 +14,8 @@ use std::{
 
 use async_trait::async_trait;
 use cortana_channel_telegram::{
-    Client, ConflictPolicy, Identity, PollError, PollStatus, run_identified,
+    Client, ConflictPolicy, Identity, OutboundMedia, PollError, PollStatus, SentMedia,
+    run_identified,
 };
 use cortana_core::BoxError;
 use cortana_live::Outbox;
@@ -59,6 +60,13 @@ pub(super) trait Channel: Send + Sync {
         text: &str,
         reply_to: Option<i64>,
     ) -> Result<Vec<i64>, BoxError>;
+    /// Upload a file to an origin this channel serves.
+    async fn deliver_file(
+        &self,
+        tape: &str,
+        media: &OutboundMedia,
+        reply_to: Option<i64>,
+    ) -> Result<SentMedia, BoxError>;
     /// Poll until stopped or until the transport returns an error.
     async fn run(
         &self,
@@ -105,6 +113,22 @@ impl Channel for Telegram {
             .await
     }
 
+    async fn deliver_file(
+        &self,
+        tape: &str,
+        media: &OutboundMedia,
+        reply_to: Option<i64>,
+    ) -> Result<SentMedia, BoxError> {
+        Ok(self
+            .client
+            .send_media(
+                chat_id(tape).ok_or("Invalid Telegram conversation")?,
+                media,
+                reply_to,
+            )
+            .await?)
+    }
+
     async fn run(
         &self,
         app: Arc<App>,
@@ -132,7 +156,7 @@ impl Channel for Telegram {
 }
 
 /// Telegram's subset of the application's origin names.
-fn chat_id(tape: &str) -> Option<i64> {
+pub(super) fn chat_id(tape: &str) -> Option<i64> {
     tape.strip_prefix("telegram:")?.parse().ok()
 }
 

@@ -137,6 +137,7 @@ fn request() -> LlmRequest {
     LlmRequest {
         system: String::new(),
         messages: vec![Message::User("hello".into())],
+        user_images: Default::default(),
         tools: vec![],
         disable_tool_calls: false,
     }
@@ -282,6 +283,7 @@ async fn maps_chat_history_tools_extra_and_optional_reasoning_echo() {
                 ..Default::default()
             }),
         ],
+        user_images: Default::default(),
         tools: vec![ToolSpec {
             name: "lookup".into(),
             description: "Find it".into(),
@@ -400,6 +402,7 @@ async fn places_tool_images_after_the_block_and_folds_an_adjacent_user_turn() {
         let request = LlmRequest {
             system: String::new(),
             messages,
+            user_images: Default::default(),
             tools: Vec::new(),
             disable_tool_calls: false,
         };

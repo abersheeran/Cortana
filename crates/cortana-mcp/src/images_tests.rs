@@ -101,6 +101,7 @@ async fn attach(mcp: &Mcp, run: &RunContext, messages: Vec<Message>) -> Vec<Vec<
     let mut request = LlmRequest {
         system: String::new(),
         messages,
+        user_images: Default::default(),
         tools: Vec::new(),
         disable_tool_calls: false,
     };

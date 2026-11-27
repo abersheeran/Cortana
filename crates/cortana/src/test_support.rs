@@ -8,7 +8,8 @@ use std::{
     time::Duration,
 };
 
-use serde_json::{Value, json};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use serde_json::{Map, Value, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::TcpListener,
@@ -107,9 +108,14 @@ impl BotApi {
                         return;
                     }
                     let path = line.split_whitespace().nth(1).unwrap();
-                    let (token, method) = path.strip_prefix("/bot").unwrap().split_once('/').unwrap();
+                    let file = path.starts_with("/file/");
+                    let path = path.strip_prefix("/file").unwrap_or(path);
+                    let (token, path) = path.strip_prefix("/bot").unwrap().split_once('/').unwrap();
+                    let method = if file { "download" } else { path };
+                    let file_path = file.then(|| path.to_owned());
                     let (token, method) = (token.to_owned(), method.to_owned());
                     let mut length = 0;
+                    let mut boundary = None;
                     loop {
                         line.clear();
                         input.read_line(&mut line).await.unwrap();
@@ -120,10 +126,20 @@ impl BotApi {
                         if name.eq_ignore_ascii_case("content-length") {
                             length = value.trim().parse().unwrap();
                         }
+                        if name.eq_ignore_ascii_case("content-type") {
+                            boundary = value.trim().strip_prefix("multipart/form-data; boundary=").map(str::to_owned);
+                        }
                     }
                     let mut body = vec![0; length];
                     input.read_exact(&mut body).await.unwrap();
-                    let call = Call { token, method, body: serde_json::from_slice(&body).unwrap() };
+                    let body = if let Some(path) = file_path {
+                        json!({"path":path})
+                    } else if let Some(boundary) = boundary {
+                        test_multipart(&body, &boundary)
+                    } else {
+                        serde_json::from_slice(&body).unwrap()
+                    };
+                    let call = Call { token, method, body };
                     let reply = respond(&call);
                     let polling = call.method == "getUpdates";
                     log.lock().unwrap().push(call);
@@ -131,12 +147,18 @@ impl BotApi {
                         if polling {
                             time::sleep(Duration::from_millis(25)).await;
                         }
-                        let body = reply.body.to_string();
+                        let body = if file && reply.status == "200 OK" {
+                            STANDARD.decode(reply.body.as_str().unwrap()).unwrap()
+                        } else {
+                            reply.body.to_string().into_bytes()
+                        };
                         let bytes = format!(
-                            "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                             reply.status, body.len()
                         );
-                        let _ = stream.write_all(bytes.as_bytes()).await;
+                        if stream.write_all(bytes.as_bytes()).await.is_ok() {
+                            let _ = stream.write_all(&body).await;
+                        }
                     }
                 });
             }
@@ -172,6 +194,45 @@ impl BotApi {
         .await
         .unwrap();
     }
+}
+
+fn test_multipart(body: &[u8], boundary: &str) -> Value {
+    let separator = format!("\r\n--{boundary}");
+    let mut remaining = body
+        .strip_prefix(format!("--{boundary}").as_bytes())
+        .unwrap();
+    let mut fields = Map::new();
+    while let Some(part) = remaining.strip_prefix(b"\r\n") {
+        let end = part
+            .windows(separator.len())
+            .position(|window| window == separator.as_bytes())
+            .unwrap();
+        let field = &part[..end];
+        let header_end = field
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .unwrap();
+        let header = std::str::from_utf8(&field[..header_end]).unwrap();
+        let name = header
+            .split_once("name=\"")
+            .unwrap()
+            .1
+            .split('"')
+            .next()
+            .unwrap();
+        let value = &field[header_end + 4..];
+        let value = if header.contains("filename=") {
+            json!(STANDARD.encode(value))
+        } else if name == "reply_parameters" {
+            serde_json::from_slice(value).unwrap()
+        } else {
+            json!(std::str::from_utf8(value).unwrap())
+        };
+        fields.insert(name.into(), value);
+        remaining = &part[end + separator.len()..];
+    }
+    assert_eq!(remaining, b"--\r\n");
+    Value::Object(fields)
 }
 
 impl Drop for BotApi {

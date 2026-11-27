@@ -5,6 +5,7 @@ use std::{
 };
 
 use async_trait::async_trait;
+use cortana_channel_telegram::{OutboundMedia, SentMedia};
 use cortana_claude_code::ClaudeCode;
 use cortana_core::{
     Agent, BoxError, EntryKind, Error, Hook, LlmRequest, LlmResponse, Message, Model, RunContext,
@@ -12,7 +13,7 @@ use cortana_core::{
 };
 #[cfg(test)]
 use cortana_core::{RunEvent, RunOptions};
-use cortana_files::Files;
+use cortana_files::{Files, FilesConfig};
 use cortana_live::{Live, LiveConfig, Sleeper, is_task, origin, task_id, thread};
 use cortana_mcp::{Authorization, Mcp, PromptInfo};
 use cortana_memory::{DreamReport, Memory};
@@ -23,11 +24,14 @@ use serde_json::{Value, json};
 use tokio::{task::AbortHandle, time};
 
 use crate::{
+    attachments::{self, Attachment, AttachmentStore},
+    claude_prompts::Owners,
     hub::Hub,
     loop_guard::LoopGuard,
     mcp_prompts::{clip, one_line},
     prompt_args,
     prompt_surface::PromptContext,
+    send_file::SendFile,
     skill_commands,
 };
 
@@ -36,6 +40,7 @@ pub(super) struct App {
     pub(super) live: Live,
     pub(super) topics: Topics,
     pub(super) hub: Hub,
+    pub(super) attachments: AttachmentStore,
     conversations: Arc<Conversations>,
     mcp: Option<Mcp>,
     skills: Skills,
@@ -45,6 +50,7 @@ pub(super) struct App {
 }
 
 pub(super) struct AppSettings {
+    pub data_dir: PathBuf,
     pub context_tokens: usize,
     pub judge_kind: JudgeKind,
     /// Optional step limit per conversation reply or task run.
@@ -53,6 +59,7 @@ pub(super) struct AppSettings {
     pub live: LiveConfig,
     pub claude_code: Option<ClaudeCode>,
     pub files: Option<Files>,
+    pub file_delivery: Option<(Arc<Owners>, FilesConfig)>,
     pub shell: Option<Shell>,
     pub mcp: Option<Mcp>,
     pub skills: Skills,
@@ -69,6 +76,16 @@ pub(super) trait Conversation: Send + Sync {
 
     /// Send a message to the owner during the response.
     async fn send(&self, text: &str) -> Result<(), BoxError>;
+
+    /// Send a file to the owner in this conversation, when the channel supports it.
+    async fn send_file(&self, _media: &OutboundMedia) -> Result<SentMedia, BoxError> {
+        Err("File delivery is unavailable in this conversation.".into())
+    }
+
+    /// Record the attachments associated with this turn's initial user entry.
+    async fn record_initial_attachments(&self, _run: &RunContext) -> Result<(), BoxError> {
+        Ok(())
+    }
 
     /// Observe a step after queued interjections have been recorded.
     async fn on_step_start(&self, _run: &RunContext) {}
@@ -103,6 +120,7 @@ impl App {
         memory: Memory,
         settings: AppSettings,
     ) -> Result<Self, BoxError> {
+        let attachments = AttachmentStore::new(&settings.data_dir)?;
         let live = Live::open(
             settings.live,
             Arc::new(MemorySleeper {
@@ -149,6 +167,13 @@ impl App {
         if let Some(files) = &settings.files {
             builder = builder.hook(files.hook());
         }
+        if let Some((owners, config)) = settings.file_delivery {
+            builder = builder.tool_source(Arc::new(SendFile::new(
+                owners,
+                config,
+                conversations.clone(),
+            )));
+        }
         builder = builder
             .hook(settings.skills.hook())
             .tool_source(settings.skills.tool_source())
@@ -160,6 +185,7 @@ impl App {
             }))
             .hook(Compactor::new(model, settings.context_tokens).hook())
             .hook(conversations.clone())
+            .hook(Arc::new(attachments.clone()))
             .hook(LoopGuard::wrap_up().hook());
         if settings.claude_code.is_some() {
             builder = builder.hook(Arc::new(BackgroundClaudeCode));
@@ -180,6 +206,7 @@ impl App {
             live,
             topics,
             hub,
+            attachments,
             conversations,
             mcp: settings.mcp,
             skills: settings.skills,
@@ -190,8 +217,14 @@ impl App {
     }
 
     /// Keep OAuth callbacks and owner commands out of automatic routing.
-    pub(super) fn is_command(&self, conversation: &str, text: &str) -> bool {
-        command(text).is_some() || self.logins.is_callback(conversation, text)
+    pub(super) fn is_command(
+        &self,
+        conversation: &str,
+        text: &str,
+        attachments: &[Attachment],
+    ) -> bool {
+        attachments.is_empty()
+            && (command(text).is_some() || self.logins.is_callback(conversation, text))
     }
 
     /// Execute a recognized owner command, possibly rendering a prompt for a model run.
@@ -200,9 +233,13 @@ impl App {
         conversation: &str,
         tape: &str,
         input: &str,
+        attachments: &[Attachment],
         delivery: Option<&dyn Conversation>,
         context: &PromptContext,
     ) -> Result<CommandReply, BoxError> {
+        if !attachments.is_empty() {
+            return Err("A message with attachments is conversation input.".into());
+        }
         if let Some(reply) = self.logins.finish(conversation, input).await {
             return Ok(CommandReply::Text(reply));
         }
@@ -243,12 +280,13 @@ impl App {
         on_event: Option<&mut (dyn FnMut(RunEvent) + Send)>,
     ) -> Result<String, BoxError> {
         let rendered;
-        let input = if self.is_command(tape, input) {
+        let input = if self.is_command(tape, input, &[]) {
             match self
                 .owner_command(
                     tape,
                     tape,
                     input,
+                    &[],
                     conversation.as_deref(),
                     &PromptContext::default(),
                 )
@@ -620,7 +658,7 @@ impl Logins {
     }
 }
 
-struct Conversations {
+pub(super) struct Conversations {
     active: Mutex<HashMap<String, Arc<dyn Conversation>>>,
     logins: Arc<Logins>,
 }
@@ -641,7 +679,7 @@ impl Conversations {
         }
     }
 
-    fn get(&self, tape: &str) -> Option<Arc<dyn Conversation>> {
+    pub(super) fn get(&self, tape: &str) -> Option<Arc<dyn Conversation>> {
         self.active.lock().unwrap().get(tape).cloned()
     }
 
@@ -684,9 +722,12 @@ impl Drop for RegisteredConversation<'_> {
 
 pub(super) const INTERJECTION_FRAME: &str = "[Sent while you were working. Answer with reply now if it should reach the owner before your final reply. Start independent new work as a background task. Carry on unless this changes or stops your work.]\n";
 
+#[derive(Default)]
 pub(super) struct Interjection {
     pub id: Option<String>,
     pub text: String,
+    pub caption: String,
+    pub attachments: Vec<Attachment>,
 }
 
 #[async_trait]
@@ -695,14 +736,18 @@ impl Hook for Conversations {
         let Some(conversation) = self.get(run.tape.name()) else {
             return Ok(());
         };
+        if run.step == 1 {
+            conversation.record_initial_attachments(run).await?;
+        }
         while let Some(message) = conversation.interjection(&|text| {
             command(text).is_none() && !self.logins.is_callback(origin(run), text)
         }) {
             let mut meta = json!({"run_id": run.run_id});
-            if let Some(id) = message.id {
+            if let Some(id) = &message.id {
                 meta["message_id"] = json!(id);
             }
-            run.tape
+            let entry = run
+                .tape
                 .append(
                     EntryKind::Message(Message::User(format!(
                         "{INTERJECTION_FRAME}{}",
@@ -711,6 +756,16 @@ impl Hook for Conversations {
                     meta,
                 )
                 .await?;
+            if !message.attachments.is_empty() {
+                attachments::record(
+                    run,
+                    entry.id,
+                    message.id.as_deref().unwrap_or_default(),
+                    &message.caption,
+                    &message.attachments,
+                )
+                .await?;
+            }
         }
         conversation.on_step_start(run).await;
         Ok(())

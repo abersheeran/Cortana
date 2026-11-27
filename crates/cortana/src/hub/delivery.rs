@@ -9,7 +9,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use cortana_channel_telegram::Chat;
+use cortana_channel_telegram::{Chat, OutboundMedia, SentMedia};
 use cortana_core::{
     BoxError, EntryKind, Error, LlmResponse, Message, RunContext, RunEvent, RunOptions, RunOutput,
     Tape, Usage,
@@ -22,6 +22,7 @@ use tokio::{task::JoinHandle, time};
 use super::{ConvState, QueuedTurn, State, TURN_STATE_KEY, activity};
 use crate::{
     app::{App, CommandReply, Conversation, Interjection},
+    attachments,
     desktop::{Desktop, REPLY_EVENT, TRACE_ARGUMENT_CHARS, TRACE_OUTPUT_CHARS, now, trace_excerpt},
     mcp_prompts::clip,
     prompt_surface::{PromptContext, PromptSource},
@@ -300,6 +301,7 @@ impl TurnDelivery {
                     &self.name,
                     self.tape.name(),
                     &self.job.text,
+                    &self.job.attachments,
                     Some(&**self),
                     &context,
                 )
@@ -430,6 +432,15 @@ impl TurnDelivery {
 
     async fn telegram_reply(&self, telegram: &TelegramSurface, text: &str) -> Result<(), BoxError> {
         let mut clock = self.conv.reply_lock.lock().await;
+        let ids = telegram
+            .chat
+            .send(text, self.telegram_quote(telegram, &clock))
+            .await?;
+        self.record_telegram_reply(&mut clock, &ids).await;
+        Ok(())
+    }
+
+    fn telegram_quote(&self, telegram: &TelegramSurface, clock: &super::ReplyClock) -> Option<i64> {
         let (epoch, absorbed) = {
             let state = self.conv.state.lock().unwrap();
             state.topics[&self.topic.id]
@@ -442,19 +453,20 @@ impl TurnDelivery {
         let should_quote = !telegram.private
             || self.conv.owner_seq.load(SeqCst) > absorbed
             || clock.interleaved(self.topic.id, epoch, self.conv.reply_seq.load(SeqCst));
-        let reply_to = self.job.tg_message_id.filter(|_| should_quote);
-        let ids = telegram.chat.send(text, reply_to).await?;
+        self.job.tg_message_id.filter(|_| should_quote)
+    }
+
+    async fn record_telegram_reply(&self, clock: &mut super::ReplyClock, ids: &[i64]) {
         if !ids.is_empty() {
             clock.record(&self.conv.reply_seq, self.topic.id);
             if let Err(error) = self
                 .topics
-                .record_reply(&self.name, self.topic.id, &ids, self.job.tg_message_id)
+                .record_reply(&self.name, self.topic.id, ids, self.job.tg_message_id)
                 .await
             {
                 tracing::debug!(%error, "Could not record Telegram reply IDs");
             }
         }
-        Ok(())
     }
 }
 
@@ -467,6 +479,8 @@ impl Conversation for TurnDelivery {
         let interjection = Interjection {
             id: Some(message.id.clone()),
             text: message.text.clone(),
+            caption: message.caption.clone(),
+            attachments: message.attachments.clone(),
         };
         running.absorbed.push(message);
         Some(interjection)
@@ -484,6 +498,45 @@ impl Conversation for TurnDelivery {
             Surface::Telegram(telegram) => self.telegram_reply(telegram, text).await,
             Surface::Terminal => terminal::print_message(text),
         }
+    }
+
+    async fn send_file(&self, media: &OutboundMedia) -> Result<SentMedia, BoxError> {
+        let Surface::Telegram(telegram) = &self.job.surface else {
+            return Err("File delivery is unavailable in this conversation.".into());
+        };
+        let mut clock = self.conv.reply_lock.lock().await;
+        let sent = telegram
+            .chat
+            .send_media(media, self.telegram_quote(telegram, &clock))
+            .await?;
+        self.record_telegram_reply(&mut clock, &[sent.message_id])
+            .await;
+        Ok(sent)
+    }
+
+    async fn record_initial_attachments(&self, run: &RunContext) -> Result<(), BoxError> {
+        if self.job.attachments.is_empty() {
+            return Ok(());
+        }
+        let entry = run
+            .tape
+            .entries()
+            .await?
+            .into_iter()
+            .rev()
+            .find(|entry| {
+                entry.meta["run_id"] == run.run_id
+                    && matches!(entry.kind, EntryKind::Message(Message::User(_)))
+            })
+            .ok_or("Missing user entry for attachments")?;
+        attachments::record(
+            run,
+            entry.id,
+            &self.job.id,
+            &self.job.caption,
+            &self.job.attachments,
+        )
+        .await
     }
 
     async fn on_step_start(&self, run: &RunContext) {
@@ -571,6 +624,19 @@ impl ConvState {
         if !sent.is_empty()
             && let Some(topic) = topic
         {
+            clock.record(&self.reply_seq, topic);
+        }
+        Ok(sent)
+    }
+
+    pub(crate) async fn send_task_file(
+        &self,
+        topic: Option<u64>,
+        send: impl Future<Output = Result<SentMedia, BoxError>>,
+    ) -> Result<SentMedia, BoxError> {
+        let mut clock = self.reply_lock.lock().await;
+        let sent = send.await?;
+        if let Some(topic) = topic {
             clock.record(&self.reply_seq, topic);
         }
         Ok(sent)

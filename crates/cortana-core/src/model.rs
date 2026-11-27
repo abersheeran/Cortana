@@ -1,6 +1,7 @@
 //! The request, completion, and streaming contract for model adapters.
 
 use std::{
+    collections::BTreeMap,
     iter::Sum,
     ops::{Add, AddAssign},
 };
@@ -9,7 +10,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{AssistantMessage, BoxError, Message};
+use crate::{AssistantMessage, BoxError, Image, Message};
 
 /// A tool's model-facing description and argument schema.
 #[derive(Clone, Debug, PartialEq)]
@@ -23,12 +24,14 @@ pub struct ToolSpec {
 }
 
 /// The input for one model call.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct LlmRequest {
     /// System prompt for this step.
     pub system: String,
     /// Conversation context selected from the tape and any hook-supplied tool attachments.
     pub messages: Vec<Message>,
+    /// Transient images keyed by the index of their user message in `messages`.
+    pub user_images: BTreeMap<usize, Vec<Image>>,
     /// Tool definitions sent with this request.
     pub tools: Vec<ToolSpec>,
     /// When true, the model must respond in text without calling tools.

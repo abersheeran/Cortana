@@ -56,7 +56,10 @@ fn minimal_config_uses_defaults() {
     );
     assert_eq!(
         files.allowed_read_dirs,
-        [Path::new(CONFIG_DIR).join("mcp-resources")]
+        [
+            Path::new(CONFIG_DIR).join("mcp-resources"),
+            Path::new(CONFIG_DIR).join("attachments")
+        ]
     );
 }
 
@@ -82,7 +85,10 @@ fn files_resolves_settings_and_supports_an_unset_home() {
         assert_eq!(files.home.as_deref(), Some(Path::new("/home/owner")));
         assert_eq!(files.max_images, 0);
         assert_eq!(files.images_dir, data.join("file-images"));
-        assert_eq!(files.allowed_read_dirs, [data.join("mcp-resources")]);
+        assert_eq!(
+            files.allowed_read_dirs,
+            [data.join("mcp-resources"), data.join("attachments")]
+        );
         assert_eq!(files.protected_paths, [path.clone(), data]);
     }
     for home in [None, Some(String::new()), Some("relative/home".into())] {

@@ -99,6 +99,7 @@ pub(super) async fn decide(
         messages: vec![Message::User(
             json!({"cwd": cwd, "command": command}).to_string(),
         )],
+        user_images: Default::default(),
         tools: Vec::new(),
         disable_tool_calls: false,
     };

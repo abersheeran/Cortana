@@ -3,6 +3,7 @@
 
 mod api;
 mod markdown;
+mod media;
 mod prompts;
 
 use std::{
@@ -16,8 +17,12 @@ use std::{
 use async_trait::async_trait;
 use tokio::{task::JoinSet, time};
 
-use api::{ApiError, Bot, CallbackQuery, Message, User};
+use api::{Bot, CallbackQuery, Message, User};
 
+pub use api::ApiError;
+pub use media::{
+    DownloadedFile, IncomingAttachment, MediaKind, OutboundMedia, SendMediaKind, SentMedia,
+};
 pub use prompts::{Asking, Button, Client, Prompt, Reply, escape_html};
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
@@ -62,7 +67,7 @@ impl TelegramConfig {
     }
 }
 
-/// An authorized and addressed text message.
+/// An authorized and addressed message or media group.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Incoming {
     /// Chat where the message was sent.
@@ -75,8 +80,10 @@ pub struct Incoming {
     pub user_id: i64,
     /// Sender's username, if available.
     pub username: Option<String>,
-    /// Text with bot mentions removed and bot commands normalized.
+    /// Text or caption with bot mentions removed and bot commands normalized.
     pub text: String,
+    /// Attachments in message order.
+    pub attachments: Vec<IncomingAttachment>,
     /// Message quoted by the sender, if Telegram supplied it.
     pub reply_to: Option<Quoted>,
 }
@@ -109,6 +116,24 @@ impl Chat {
     /// Telegram's limit and returning each sent message ID in order.
     pub async fn send(&self, text: &str, reply_to: Option<i64>) -> Result<Vec<i64>, Error> {
         Ok(send_text(self.client.bot(), self.id, reply_to, text).await?)
+    }
+
+    /// Download a Telegram file without exceeding the supplied byte limit.
+    pub async fn download(
+        &self,
+        file_id: &str,
+        max_bytes: usize,
+    ) -> Result<DownloadedFile, ApiError> {
+        self.client.download(file_id, max_bytes).await
+    }
+
+    /// Upload a media file to this chat, optionally quoting an earlier message.
+    pub async fn send_media(
+        &self,
+        media: &OutboundMedia,
+        reply_to: Option<i64>,
+    ) -> Result<SentMedia, ApiError> {
+        self.client.bot().send_media(self.id, reply_to, media).await
     }
 
     /// Set or clear the bot's reaction on one message in this chat.
@@ -271,10 +296,7 @@ pub async fn run_identified<F: Future<Output = ()>>(
     let mut workers = JoinSet::new();
     let mut callbacks = JoinSet::new();
     let mut chats = HashMap::<i64, VecDeque<Work>>::new();
-    let chat = |id| Chat {
-        id,
-        client: client.clone(),
-    };
+    let mut albums = Albums::default();
     let mut poll = Box::pin(bot.poll(offset, Duration::ZERO));
     let result = loop {
         tokio::select! {
@@ -289,11 +311,11 @@ pub async fn run_identified<F: Future<Output = ()>>(
                 let Ok(id) = joined else {
                     break Err(PollError::Worker);
                 };
-                let next = chats.get_mut(&id).expect("worker chat").pop_front();
-                if let Some(job) = next {
-                    workers.spawn(process(chat(id), handler.clone(), job));
-                } else {
-                    chats.remove(&id);
+                advance_chat(&client, &handler, &mut chats, &mut workers, id);
+            }
+            _ = albums.wait() => {
+                for job in albums.ready(false) {
+                    enqueue(&client, &handler, &mut chats, &mut workers, job);
                 }
             }
             result = &mut poll => {
@@ -314,19 +336,15 @@ pub async fn run_identified<F: Future<Output = ()>>(
                             if let Some(query) = update.callback_query {
                                 handle_callback(&client, query, &mut callbacks);
                             }
-                            if let Some(job) = update.message.and_then(|message| {
-                                if deliver_text(&client, &message) {
-                                    None
-                                } else {
-                                    let allowed = message.from.as_ref().is_some_and(|from| client.allows(from.id));
-                                    classify(message, identity.id, identity.username(), allowed)
-                                }
-                            }) {
-                                match chats.entry(job.chat_id) {
-                                    Entry::Occupied(mut entry) => entry.get_mut().push_back(job),
-                                    Entry::Vacant(entry) => {
-                                        entry.insert(VecDeque::new());
-                                        workers.spawn(process(chat(job.chat_id), handler.clone(), job));
+                            if let Some(message) = update.message
+                                && !deliver_text(&client, &message)
+                            {
+                                let allowed = message.from.as_ref().is_some_and(|from| client.allows(from.id));
+                                if let Some((job, album, addressed)) = classify(message, identity.id, identity.username(), allowed) {
+                                    if let Some(album) = album {
+                                        albums.add(album, job, addressed);
+                                    } else {
+                                        enqueue(&client, &handler, &mut chats, &mut workers, job);
                                     }
                                 }
                             }
@@ -372,12 +390,17 @@ pub async fn run_identified<F: Future<Output = ()>>(
         tokio::join!(workers.shutdown(), callbacks.shutdown());
         return result;
     }
-    drop(chats);
+    for queue in chats.values_mut() {
+        queue.clear();
+    }
+    for job in albums.ready(true) {
+        enqueue(&client, &handler, &mut chats, &mut workers, job);
+    }
     match time::timeout(Duration::from_secs(10), async {
         tokio::try_join!(
             async {
                 while let Some(joined) = workers.join_next().await {
-                    joined?;
+                    advance_chat(&client, &handler, &mut chats, &mut workers, joined?);
                 }
                 Ok(())
             },
@@ -398,6 +421,51 @@ pub async fn run_identified<F: Future<Output = ()>>(
         }
     }
     Ok(())
+}
+
+fn enqueue(
+    client: &Client,
+    handler: &Arc<dyn Handler>,
+    chats: &mut HashMap<i64, VecDeque<Work>>,
+    workers: &mut JoinSet<i64>,
+    job: Work,
+) {
+    let id = job.chat_id;
+    match chats.entry(id) {
+        Entry::Occupied(mut entry) => entry.get_mut().push_back(job),
+        Entry::Vacant(entry) => {
+            entry.insert(VecDeque::new());
+            workers.spawn(process(
+                Chat {
+                    id,
+                    client: client.clone(),
+                },
+                handler.clone(),
+                job,
+            ));
+        }
+    }
+}
+
+fn advance_chat(
+    client: &Client,
+    handler: &Arc<dyn Handler>,
+    chats: &mut HashMap<i64, VecDeque<Work>>,
+    workers: &mut JoinSet<i64>,
+    id: i64,
+) {
+    if let Some(job) = chats.get_mut(&id).expect("worker chat").pop_front() {
+        workers.spawn(process(
+            Chat {
+                id,
+                client: client.clone(),
+            },
+            handler.clone(),
+            job,
+        ));
+    } else {
+        chats.remove(&id);
+    }
 }
 
 #[derive(Default)]
@@ -473,7 +541,89 @@ enum Action {
     Reply(String),
 }
 
-fn classify(message: Message, bot_id: i64, bot_name: &str, allowed: bool) -> Option<Work> {
+const ALBUM_IDLE: Duration = Duration::from_millis(600);
+const ALBUM_LIMIT: usize = 10;
+
+#[derive(Default)]
+struct Albums(Vec<Album>);
+
+struct Album {
+    id: String,
+    job: Work,
+    addressed: bool,
+    deadline: time::Instant,
+}
+
+impl Albums {
+    fn add(&mut self, id: String, job: Work, addressed: bool) {
+        let deadline = time::Instant::now() + ALBUM_IDLE;
+        let sender = match &job.action {
+            Action::Handle(incoming) => Some(incoming.user_id),
+            Action::Reply(_) => None,
+        };
+        if let Some(album) = self.0.iter_mut().find(|album| {
+            album.job.chat_id == job.chat_id
+                && album.id == id
+                && match &album.job.action {
+                    Action::Handle(incoming) => Some(incoming.user_id) == sender,
+                    Action::Reply(_) => false,
+                }
+        }) {
+            album.deadline = deadline;
+            album.addressed |= addressed;
+            if let (Action::Handle(first), Action::Handle(next)) =
+                (&mut album.job.action, job.action)
+            {
+                let space = ALBUM_LIMIT.saturating_sub(first.attachments.len());
+                if space > 0 {
+                    first
+                        .attachments
+                        .extend(next.attachments.into_iter().take(space));
+                }
+                if first.reply_to.is_none() {
+                    first.reply_to = next.reply_to;
+                }
+                if !next.text.trim().is_empty() {
+                    if !first.text.trim().is_empty() {
+                        first.text.push_str("\n\n");
+                    }
+                    first.text.push_str(&next.text);
+                }
+            }
+        } else {
+            self.0.push(Album {
+                id,
+                job,
+                addressed,
+                deadline,
+            });
+        }
+    }
+
+    async fn wait(&self) {
+        if let Some(deadline) = self.0.iter().map(|album| album.deadline).min() {
+            time::sleep_until(deadline).await;
+        } else {
+            std::future::pending().await
+        }
+    }
+
+    fn ready(&mut self, flush: bool) -> impl Iterator<Item = Work> + '_ {
+        let now = time::Instant::now();
+        self.0
+            .extract_if(.., move |album| flush || now >= album.deadline)
+            .filter(|album| album.addressed)
+            .map(|album| album.job)
+    }
+}
+
+fn classify(
+    mut message: Message,
+    bot_id: i64,
+    bot_name: &str,
+    allowed: bool,
+) -> Option<(Work, Option<String>, bool)> {
+    let attachment = message.take_attachment();
     let User {
         id: user_id,
         username,
@@ -481,6 +631,8 @@ fn classify(message: Message, bot_id: i64, bot_name: &str, allowed: bool) -> Opt
     } = message.from?;
     let chat_id = message.chat.id;
     let is_private = message.chat.kind == "private";
+    let mut album = None;
+    let mut addressed = is_private;
     let action = if !allowed {
         if !is_private {
             return None;
@@ -494,16 +646,24 @@ fn classify(message: Message, bot_id: i64, bot_name: &str, allowed: bool) -> Opt
             .as_deref()
             .or(message.caption.as_deref())
             .unwrap_or_default();
-        let (text, addressed) = normalize(input, bot_name);
+        let (text, mentioned) = normalize(
+            input,
+            bot_name,
+            message.text.is_some() && attachment.is_none(),
+        );
         let replied_to_bot = message
             .reply_to_message
             .as_ref()
             .and_then(|reply| reply.from.as_ref())
             .is_some_and(|author| author.id == bot_id);
-        if !(is_private || addressed || replied_to_bot) {
+        addressed |= mentioned || replied_to_bot;
+        if attachment.is_some() {
+            album = message.media_group_id;
+        }
+        if !addressed && album.is_none() {
             return None;
         }
-        if message.text.is_some() {
+        if message.text.is_some() || attachment.is_some() {
             Action::Handle(Incoming {
                 chat_id,
                 is_private,
@@ -511,6 +671,7 @@ fn classify(message: Message, bot_id: i64, bot_name: &str, allowed: bool) -> Opt
                 user_id,
                 username,
                 text,
+                attachments: attachment.into_iter().collect(),
                 reply_to: message.reply_to_message.map(|reply| Quoted {
                     message_id: reply.message_id,
                     from_bot: reply
@@ -520,25 +681,30 @@ fn classify(message: Message, bot_id: i64, bot_name: &str, allowed: bool) -> Opt
                 }),
             })
         } else {
-            Action::Reply("Only text messages are supported for now.".into())
+            Action::Reply("Unsupported message type. Send text, photos, or files.".into())
         }
     };
-    Some(Work {
-        chat_id,
-        reply_to: (!is_private).then_some(message.message_id),
-        action,
-    })
+    Some((
+        Work {
+            chat_id,
+            reply_to: (!is_private).then_some(message.message_id),
+            action,
+        },
+        album,
+        addressed,
+    ))
 }
 
 fn username_char(ch: char) -> bool {
     ch.is_ascii_alphanumeric() || ch == '_'
 }
 
-fn normalize(text: &str, bot_name: &str) -> (String, bool) {
+fn normalize(text: &str, bot_name: &str, allow_bare_command: bool) -> (String, bool) {
     let trimmed = text.trim_start();
     let first = trimmed.split_whitespace().next().unwrap_or_default();
     let command = first.strip_prefix('/').filter(|value| !value.is_empty());
-    let mut addressed = command.is_some_and(|value| value.chars().all(username_char));
+    let mut addressed =
+        allow_bare_command && command.is_some_and(|value| value.chars().all(username_char));
     let suffix = command
         .and_then(|value| value.split_once('@'))
         .filter(|(name, target)| {

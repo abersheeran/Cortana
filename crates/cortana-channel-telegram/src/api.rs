@@ -1,18 +1,31 @@
-use std::{fmt, sync::Arc, time::Duration};
+use std::{
+    fmt,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 
 use reqwest::{Client, Url};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use tokio::time;
 
-use crate::{Button, TelegramConfig};
+use crate::{
+    Button, DownloadedFile, IncomingAttachment, MediaKind, OutboundMedia, SendMediaKind, SentMedia,
+    TelegramConfig, markdown, media::File,
+};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+const FILE_TIMEOUT: Duration = Duration::from_secs(120);
+const MIB: usize = 1024 * 1024;
 
 #[derive(Clone)]
 pub(super) struct Bot {
     client: Client,
     base: Url,
+    file_base: Url,
     token: Arc<str>,
     poll_timeout: Duration,
 }
@@ -54,6 +67,59 @@ pub(super) struct Message {
     pub text: Option<String>,
     pub caption: Option<String>,
     pub reply_to_message: Option<RepliedMessage>,
+    pub media_group_id: Option<String>,
+    photo: Option<Vec<File>>,
+    animation: Option<File>,
+    document: Option<File>,
+    video: Option<File>,
+    video_note: Option<File>,
+    audio: Option<File>,
+    voice: Option<File>,
+    sticker: Option<File>,
+}
+
+impl Message {
+    pub(super) fn take_attachment(&mut self) -> Option<IncomingAttachment> {
+        self.photo
+            .take()
+            .and_then(|photos| photos.into_iter().max_by_key(File::photo_rank))
+            .map(|photo| photo.attachment(MediaKind::Photo))
+            .or_else(|| {
+                self.animation
+                    .take()
+                    .map(|file| file.attachment(MediaKind::Animation))
+            })
+            .or_else(|| {
+                self.document
+                    .take()
+                    .map(|file| file.attachment(MediaKind::Document))
+            })
+            .or_else(|| {
+                self.video
+                    .take()
+                    .map(|file| file.attachment(MediaKind::Video))
+            })
+            .or_else(|| {
+                self.video_note
+                    .take()
+                    .map(|file| file.attachment(MediaKind::VideoNote))
+            })
+            .or_else(|| {
+                self.audio
+                    .take()
+                    .map(|file| file.attachment(MediaKind::Audio))
+            })
+            .or_else(|| {
+                self.voice
+                    .take()
+                    .map(|file| file.attachment(MediaKind::Voice))
+            })
+            .or_else(|| {
+                self.sticker
+                    .take()
+                    .map(|file| file.attachment(MediaKind::Sticker))
+            })
+    }
 }
 
 #[derive(Deserialize)]
@@ -84,23 +150,57 @@ struct SentMessage {
     message_id: i64,
 }
 
+#[derive(Deserialize)]
+struct FileInfo {
+    file_size: Option<u64>,
+    file_path: Option<String>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Rejection {
     UpdatesConflict,
     Webhook,
     Formatting,
+    PhotoProcessing,
     Other,
 }
 
+/// A Telegram API, transport, or media validation error with redacted details.
 #[derive(Debug)]
-pub(super) struct ApiError {
+pub struct ApiError {
     pub(super) code: Option<u16>,
     message: String,
     rejection: Rejection,
-    pub retry_after: Option<u64>,
+    pub(super) retry_after: Option<u64>,
 }
 
 impl ApiError {
+    /// HTTP or Bot API status code, if Telegram returned one.
+    pub fn status_code(&self) -> Option<u16> {
+        self.code
+    }
+
+    pub(super) fn local(message: impl Into<String>) -> Self {
+        Self {
+            code: None,
+            message: message.into(),
+            rejection: Rejection::Other,
+            retry_after: None,
+        }
+    }
+
+    fn transport(method: &str, error: reqwest::Error) -> Self {
+        // Even nested transport errors may contain the token-bearing URL.
+        let reason = if error.is_timeout() {
+            "request timed out"
+        } else if error.is_connect() {
+            "connection failed"
+        } else {
+            "request failed"
+        };
+        Self::local(format!("Telegram {method}: {reason}"))
+    }
+
     pub(super) fn transient(&self) -> bool {
         matches!(self.code, None | Some(408 | 409 | 429 | 500..=599))
     }
@@ -133,6 +233,12 @@ impl Bot {
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         validate_token(&config.token)?;
         let mut base = api_base(&config.api_base)?;
+        let mut file_base = base.clone();
+        file_base.set_path(&format!(
+            "{}/file/bot{}/",
+            base.path().trim_end_matches('/'),
+            config.token
+        ));
         base.set_path(&format!(
             "{}/bot{}/",
             base.path().trim_end_matches('/'),
@@ -149,6 +255,7 @@ impl Bot {
         Ok(Self {
             client,
             base,
+            file_base,
             token: Arc::from(config.token.as_str()),
             poll_timeout: config.poll_timeout,
         })
@@ -199,6 +306,151 @@ impl Bot {
         self.call::<SentMessage>("sendMessage", body, REQUEST_TIMEOUT)
             .await
             .map(|sent| sent.message_id)
+    }
+
+    pub(super) async fn download(
+        &self,
+        file_id: &str,
+        max_bytes: usize,
+    ) -> Result<DownloadedFile, ApiError> {
+        let info: FileInfo = self
+            .call("getFile", json!({"file_id": file_id}), REQUEST_TIMEOUT)
+            .await?;
+        let path = info
+            .file_path
+            .as_deref()
+            .filter(|path| {
+                !path.is_empty()
+                    && !path.contains(['\\', '?', '#'])
+                    && !path.chars().any(char::is_control)
+                    && path
+                        .split('/')
+                        .all(|segment| !segment.is_empty() && segment != "." && segment != "..")
+            })
+            .ok_or_else(|| ApiError::local("Telegram returned an invalid file path"))?;
+        let too_large = || {
+            ApiError::local(format!(
+                "Telegram file exceeds the {max_bytes}-byte download limit"
+            ))
+        };
+        if info.file_size.is_some_and(|size| size > max_bytes as u64) {
+            return Err(too_large());
+        }
+        let mut url = self.file_base.clone();
+        url.path_segments_mut()
+            .expect("HTTP URL")
+            .pop_if_empty()
+            .extend(path.split('/'));
+        let error = |error| ApiError::transport("file download", error);
+        let mut response = self
+            .client
+            .get(url)
+            .timeout(FILE_TIMEOUT)
+            .send()
+            .await
+            .map_err(error)?;
+        if !response.status().is_success() {
+            let code = response.status().as_u16();
+            return Err(ApiError {
+                code: Some(code),
+                ..ApiError::local(format!("Telegram file download failed ({code})"))
+            });
+        }
+        if response
+            .content_length()
+            .is_some_and(|size| size > max_bytes as u64)
+        {
+            return Err(too_large());
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(error)? {
+            if chunk.len() > max_bytes - bytes.len() {
+                return Err(too_large());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(DownloadedFile { bytes })
+    }
+
+    pub(super) async fn send_media(
+        &self,
+        chat_id: i64,
+        reply_to: Option<i64>,
+        media: &OutboundMedia,
+    ) -> Result<SentMedia, ApiError> {
+        let size = media.bytes.len();
+        if size == 0 || size > 50 * MIB {
+            return Err(ApiError::local(
+                "Telegram uploads must be between 1 byte and 50 MiB",
+            ));
+        }
+        let mut kind = media.kind;
+        if kind == SendMediaKind::Photo && size > 10 * MIB {
+            if !media.fallback_to_document {
+                return Err(ApiError::local("Telegram photos must be at most 10 MiB"));
+            }
+            kind = SendMediaKind::Document;
+        }
+        let html = media
+            .caption
+            .as_deref()
+            .map(markdown::render)
+            .filter(|text| !text.is_empty());
+        let plain = html.as_deref().map(markdown::plain);
+        if plain
+            .as_ref()
+            .is_some_and(|text| text.encode_utf16().count() > 1024)
+        {
+            return Err(ApiError::local(
+                "Telegram captions must be at most 1,024 visible UTF-16 units",
+            ));
+        }
+        let mut html_mode = html.is_some();
+        loop {
+            let (method, field) = kind.endpoint();
+            let mut fields = vec![("chat_id", chat_id.to_string())];
+            let caption = if html_mode { &html } else { &plain };
+            if let Some(caption) = caption {
+                fields.push(("caption", caption.clone()));
+            }
+            if html_mode {
+                fields.push(("parse_mode", "HTML".into()));
+            }
+            if let Some(message_id) = reply_to {
+                fields.push((
+                    "reply_parameters",
+                    json!({"message_id": message_id, "allow_sending_without_reply": true})
+                        .to_string(),
+                ));
+            }
+            let (boundary, body) = multipart(&fields, field, media);
+            let request = self
+                .client
+                .post(self.base.join(method).expect("fixed Bot API method"))
+                .header(
+                    reqwest::header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(body)
+                .timeout(FILE_TIMEOUT);
+            match self.request::<SentMessage>(method, request).await {
+                Ok(sent) => {
+                    return Ok(SentMedia {
+                        message_id: sent.message_id,
+                        kind,
+                    });
+                }
+                Err(error) if html_mode && error.unparsable() => html_mode = false,
+                Err(error)
+                    if kind == SendMediaKind::Photo
+                        && media.fallback_to_document
+                        && error.rejection == Rejection::PhotoProcessing =>
+                {
+                    kind = SendMediaKind::Document
+                }
+                Err(error) => return Err(error),
+            }
+        }
     }
 
     pub(super) async fn set_reaction(
@@ -297,18 +549,20 @@ impl Bot {
         timeout: Duration,
     ) -> Result<T, ApiError> {
         let url = self.base.join(method).expect("fixed Bot API method");
-        let transport_error = |error: reqwest::Error| ApiError {
-            code: None,
-            message: format!("Telegram {method}: {}", error.without_url()),
-            rejection: Rejection::Other,
-            retry_after: None,
-        };
+        self.request(method, self.client.post(url).json(&body).timeout(timeout))
+            .await
+    }
+
+    async fn request<T: DeserializeOwned>(
+        &self,
+        method: &'static str,
+        request: reqwest::RequestBuilder,
+    ) -> Result<T, ApiError> {
+        let transport_error = |error| ApiError::transport(method, error);
         for attempt in 0..=2 {
-            let response = self
-                .client
-                .post(url.clone())
-                .json(&body)
-                .timeout(timeout)
+            let response = request
+                .try_clone()
+                .expect("Bot API request has a reusable body")
                 .send()
                 .await
                 .map_err(transport_error)?;
@@ -354,6 +608,17 @@ impl Bot {
                         Rejection::UpdatesConflict
                     }
                     400 if detail.contains("parse entities") => Rejection::Formatting,
+                    400 if [
+                        "photo_invalid_dimensions",
+                        "image_process_failed",
+                        "photo_ext_invalid",
+                        "photo_save_file_invalid",
+                    ]
+                    .iter()
+                    .any(|reason| detail.contains(reason)) =>
+                    {
+                        Rejection::PhotoProcessing
+                    }
                     _ => Rejection::Other,
                 };
                 let message = if code == 400 && detail.ends_with("chat not found") {
@@ -371,6 +636,76 @@ impl Bot {
         }
         unreachable!("the final attempt returns a response or error")
     }
+}
+
+fn multipart(
+    fields: &[(&str, String)],
+    file_field: &str,
+    media: &OutboundMedia,
+) -> (String, Vec<u8>) {
+    use std::io::Write;
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let boundary = loop {
+        let candidate = format!("CortanaForm{:016x}", NEXT.fetch_add(1, Ordering::Relaxed));
+        let delimiter = format!("--{candidate}");
+        let contains_delimiter = |bytes: &[u8]| {
+            bytes
+                .windows(delimiter.len())
+                .any(|window| window == delimiter.as_bytes())
+        };
+        if !contains_delimiter(&media.bytes)
+            && !fields
+                .iter()
+                .any(|(_, text)| contains_delimiter(text.as_bytes()))
+        {
+            break candidate;
+        }
+    };
+    let mut body = Vec::with_capacity(
+        media.bytes.len() + fields.iter().map(|(_, value)| value.len()).sum::<usize>() + 1024,
+    );
+    for (name, value) in fields {
+        write!(
+            body,
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
+        )
+        .expect("writing to a vector");
+    }
+    let mut file_name = String::new();
+    for ch in media.file_name.chars().filter(|ch| !ch.is_control()) {
+        if matches!(ch, '"' | '\\') {
+            file_name.push('\\');
+        }
+        file_name.push(ch);
+    }
+    if file_name.trim().is_empty() {
+        file_name = "file".into();
+    }
+    let mime_type: String = media
+        .mime_type
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .collect();
+    let mime_token = |part: &str| {
+        !part.is_empty()
+            && part
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte))
+    };
+    let mime_type = if mime_type
+        .split_once('/')
+        .is_some_and(|(kind, subtype)| mime_token(kind) && mime_token(subtype))
+    {
+        mime_type.as_str()
+    } else {
+        "application/octet-stream"
+    };
+    write!(body, "--{boundary}\r\nContent-Disposition: form-data; name=\"{file_field}\"; filename=\"{file_name}\"\r\nContent-Type: {mime_type}\r\n\r\n")
+        .expect("writing to a vector");
+    body.extend_from_slice(&media.bytes);
+    write!(body, "\r\n--{boundary}--\r\n").expect("writing to a vector");
+    (boundary, body)
 }
 
 pub(super) fn validate_token(token: &str) -> Result<(), &'static str> {

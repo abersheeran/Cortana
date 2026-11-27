@@ -30,6 +30,9 @@ export const turns = {
   replyProgress: '先回复进展再查记忆',
   replyEarly: '正在核对银杏笔记，马上给出结论。',
   replyFinal: '银杏笔记已核对完毕。',
+  mediaReply: '收到附件。',
+  mediaHold: '等待补充附件',
+  mediaHoldDelta: '正在等补充。',
 };
 const topicTitle = '银杏记录';
 
@@ -57,7 +60,12 @@ function shellReply(result) {
 
 const shellCheckpoint = 'Shell result for the reply: ';
 
-async function complete(request, response, plain, requests) {
+function textOf(content) {
+  if (typeof content === 'string') return content;
+  return Array.isArray(content) ? content.filter(({ type }) => type === 'text').map(({ text }) => text).join('\n') : '';
+}
+
+async function complete(request, response, plain, mediaHold, requests, attachmentInputs) {
   if (request.method !== 'POST' || request.url !== '/v1/chat/completions') {
     response.writeHead(404).end();
     return;
@@ -65,12 +73,12 @@ async function complete(request, response, plain, requests) {
   request.setEncoding('utf8');
   let body = '';
   for await (const part of request) body += part;
-  const { messages, stream } = JSON.parse(body);
+  const { messages, stream, tools } = JSON.parse(body);
   if (stream !== true || !Array.isArray(messages)) throw new Error('Expected streaming chat completions');
   response.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' });
 
   const system = messages[0]?.role === 'system' ? messages[0].content : '';
-  const newInput = messages.at(-1)?.content.split('New message:\n').at(-1)?.trim();
+  const newInput = textOf(messages.at(-1)?.content).split('New message:\n').at(-1)?.trim();
   const independent = [turns.parallel, turns.third, turns.waiting].includes(newInput);
   if (system.startsWith("Decide whether the owner's new message")) {
     requests.push('topic');
@@ -109,7 +117,24 @@ async function complete(request, response, plain, requests) {
 
   requests.push('conversation');
   const owner = messages.findLastIndex(({ role }) => role === 'user');
-  const input = messages[owner]?.content ?? '';
+  const content = messages[owner]?.content;
+  const input = textOf(content);
+  if (input.includes('[Attached files]')) {
+    const images = Array.isArray(content) ? content.filter((part) => part.type === 'image_url').map((part) => part.image_url.url) : [];
+    attachmentInputs.push({ text: input, images, tools: tools?.map(({ function: spec }) => spec.name) ?? [] });
+    return reply(response, turns.mediaReply);
+  }
+  if (input === turns.mediaHold) {
+    chunk(response, { content: turns.mediaHoldDelta });
+    await mediaHold;
+    if (!response.destroyed) {
+      chunk(response, { tool_calls: [{
+        index: 0, id: 'attachment-step', type: 'function', function: { name: 'task_list', arguments: '{}' },
+      }] });
+      finish(response, 'tool_calls');
+    }
+    return;
+  }
   if (input.startsWith('[handoff: compact]\n')) {
     const summary = JSON.parse(input.slice(input.indexOf('\n') + 1));
     if (summary.startsWith(shellCheckpoint)) return reply(response, summary.slice(shellCheckpoint.length),
@@ -161,10 +186,12 @@ async function complete(request, response, plain, requests) {
 
 export async function startMockOpenAi() {
   const plain = Promise.withResolvers();
+  const mediaHold = Promise.withResolvers();
   /** @type {string[]} */
   const requests = [];
+  const attachmentInputs = [];
   const server = createServer((request, response) => {
-    void complete(request, response, plain.promise, requests).catch(() => {
+    void complete(request, response, plain.promise, mediaHold.promise, requests, attachmentInputs).catch(() => {
       requests.push('invalid');
       if (!response.headersSent) response.writeHead(400);
       response.end();
@@ -177,12 +204,15 @@ export async function startMockOpenAi() {
   return {
     baseUrl: `http://127.0.0.1:${address.port}/v1`,
     requests,
+    attachmentInputs,
+    releaseMediaHold: () => mediaHold.resolve(undefined),
     releasePlain: () => plain.resolve(undefined),
     async close() {
       const closed = once(server, 'close');
       server.close();
       server.closeAllConnections();
       plain.resolve(undefined);
+      mediaHold.resolve(undefined);
       await closed;
     },
   };

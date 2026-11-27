@@ -1,4 +1,8 @@
 export const protocolVersion = 4;
+export const maxAttachments = 10;
+export const maxInlineBytes = 20 * 1024 * 1024;
+export const maxImageBytes = 10 * 1024 * 1024;
+export const maxRequestBytes = maxAttachments * Math.ceil(maxInlineBytes / 3) * 4 + 1024 * 1024;
 
 export const turnKey = (turn: string) => 'turn:' + turn;
 
@@ -127,10 +131,25 @@ export interface HistoryItem {
   at: number;
   role: 'owner' | 'cortana';
   text: string;
+  attachments?: PublicAttachment[];
   tools?: { name: string; is_error: boolean }[];
   source?: 'reply' | 'task';
   trace?: TurnTrace;
 }
+
+export interface PublicAttachment {
+  name: string;
+  kind: string;
+  mime_type: string;
+  size?: number;
+  path?: string;
+  is_image: boolean;
+  note?: string;
+}
+
+export type AttachmentInput =
+  | { path: string }
+  | { name?: string; mime_type?: string; data_base64: string };
 
 type Buttons = { label: string; data: string }[][];
 
@@ -280,7 +299,7 @@ export interface TranscriptPage {
 }
 
 type Methods = {
-  send: [{ message_id: string; text: string }, Record<string, never>];
+  send: [{ message_id: string; text?: string; attachments?: AttachmentInput[] }, { attachments?: PublicAttachment[] }];
   stop: [StopTarget | undefined, { stopped: string[] }];
   history: [{ before?: number; limit?: number } | undefined, { items: HistoryItem[]; more: boolean }];
   answer: [{ prompt_id: string } & Answer, Record<string, never>];

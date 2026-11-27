@@ -6,6 +6,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { DesktopUpdate } from '../src/shared/desktop';
 import type { HistoryItem, ProtocolEvent } from '../src/shared/protocol';
+import { maxInlineBytes } from '../src/shared/protocol';
 import { conversationReducer, initialConversation, type Conversation } from '../src/renderer/conversation';
 import { ChatScreen } from '../src/renderer/screens/chat';
 import { McpScreen } from '../src/renderer/screens/mcp';
@@ -13,7 +14,10 @@ import { RecordsScreen } from '../src/renderer/screens/records';
 import { TasksScreen } from '../src/renderer/screens/work';
 import { useDesktop } from '../src/renderer/use-desktop';
 
-const bridge = vi.hoisted(() => ({ request: vi.fn(), subscribe: vi.fn(), snapshot: vi.fn(), copy: vi.fn() }));
+const bridge = vi.hoisted(() => ({
+  request: vi.fn(), subscribe: vi.fn(), snapshot: vi.fn(), copy: vi.fn(),
+  pathForFile: vi.fn(), inspectFiles: vi.fn(), pickFiles: vi.fn(), attachmentPreview: vi.fn(), revealAttachment: vi.fn(),
+}));
 vi.mock('../src/renderer/api', () => ({ api: bridge }));
 
 const prompt = {
@@ -105,6 +109,7 @@ beforeEach(() => {
 afterEach(async () => {
   await act(async () => root.unmount());
   container.remove();
+  vi.unstubAllGlobals();
 });
 
 const emit = (...events: ProtocolEvent[]) => act(async () => {
@@ -335,6 +340,105 @@ it('submits ordinary messages unchanged and keeps the command menu keyboard and 
     await submit(text);
     expect(bridge.request).toHaveBeenLastCalledWith('send', { message_id: expect.any(String), text });
   }
+});
+
+function fileEvent(type: 'paste' | 'dragenter' | 'drop', files: File[], plain = '') {
+  const event = new Event(type, { bubbles: true, cancelable: true });
+  const data = { files, items: [], types: ['Files'], getData: () => plain };
+  Object.defineProperty(event, type === 'paste' ? 'clipboardData' : 'dataTransfer', { value: data });
+  return event;
+}
+
+it('adds Finder files without pasting filenames and sends a slash caption as a normal attachment message', async () => {
+  const info = { path: '/tmp/budget.txt', name: 'budget.txt', size: 3000, kind: 'file', is_image: false, mime_type: 'text/plain' };
+  bridge.pathForFile.mockReturnValue(info.path);
+  bridge.inspectFiles.mockResolvedValue({ files: [{ ...info, thumbnail: null }], errors: [] });
+  bridge.revealAttachment.mockResolvedValue(undefined);
+  const request = bridge.request.getMockImplementation()!;
+  bridge.request.mockImplementation((method, params) => method === 'send' ? Promise.resolve({ attachments: [info] })
+    : request(method, params));
+  await act(async () => root.render(createElement(DesktopChat)));
+  const input = await draft('/stop');
+  const event = fileEvent('paste', [new File(['notes'], 'budget.txt')], 'budget.txt');
+  await act(async () => { input.dispatchEvent(event); });
+  expect(event.defaultPrevented).toBe(true);
+  expect(input.value).toBe('/stop');
+  expect(bridge.inspectFiles).toHaveBeenCalledWith([info.path]);
+  expect(container.querySelector('.attachment-draft')?.textContent).toContain('2.9 KiB');
+  await key(input, 'Enter');
+  expect(bridge.request).toHaveBeenLastCalledWith('send', {
+    message_id: expect.any(String), text: '/stop', attachments: [{ path: info.path }],
+  });
+  expect(bridge.request).not.toHaveBeenCalledWith('stop');
+  expect(container.querySelector('.composer-attachments')).toBeNull();
+  const live = container.querySelector<HTMLButtonElement>('.owner-attachments button')!;
+  expect(live.getAttribute('aria-label')).toBe('在访达中显示 budget.txt');
+  await act(async () => live.click());
+  expect(bridge.revealAttachment).toHaveBeenCalledWith(info.path);
+});
+
+it('handles screenshot paste, object URL cleanup and the inline size limit', async () => {
+  const createObjectURL = vi.fn(() => 'blob:fixture');
+  const revokeObjectURL = vi.fn();
+  vi.stubGlobal('URL', Object.assign(class extends URL {}, { createObjectURL, revokeObjectURL }));
+  bridge.pathForFile.mockReturnValue('');
+  bridge.attachmentPreview.mockResolvedValue('data:image/png;base64,AQID');
+  const request = bridge.request.getMockImplementation()!;
+  bridge.request.mockImplementation((method, params) => method === 'send' ? Promise.resolve({ attachments: [
+    { path: '/tmp/clipboard.png', name: 'clipboard.png', kind: 'file', size: 3, is_image: true, mime_type: 'image/png' },
+  ] }) : request(method, params));
+  await act(async () => root.render(createElement(DesktopChat)));
+  const input = container.querySelector('textarea')!;
+  const image = new File([new Uint8Array([1, 2, 3])], 'clipboard.png', { type: 'image/png' });
+  const plainPaste = fileEvent('paste', [image], 'real text');
+  await act(async () => { input.dispatchEvent(plainPaste); });
+  expect(plainPaste.defaultPrevented).toBe(false);
+  expect(createObjectURL).not.toHaveBeenCalled();
+
+  const oversized = new File(['large'], 'large.png', { type: 'image/png' });
+  Object.defineProperty(oversized, 'size', { value: maxInlineBytes + 1 });
+  await act(async () => { input.dispatchEvent(fileEvent('paste', [oversized])); });
+  expect(container.querySelector('.composer .error-line')?.textContent).toContain('20 MiB');
+  await act(async () => { input.dispatchEvent(fileEvent('paste', [image])); });
+  expect(container.querySelector('.composer img')?.getAttribute('src')).toBe('blob:fixture');
+  const remove = container.querySelector<HTMLButtonElement>('button[aria-label="移除附件 clipboard.png"]')!;
+  await act(async () => remove.click());
+  expect(revokeObjectURL).toHaveBeenCalledWith('blob:fixture');
+  await act(async () => { input.dispatchEvent(fileEvent('paste', [image])); });
+  await key(input, 'Enter');
+  await act(async () => {
+    await vi.waitFor(() => expect(bridge.request).toHaveBeenLastCalledWith('send', {
+      message_id: expect.any(String), text: '', attachments: [
+        { name: 'clipboard.png', mime_type: 'image/png', data_base64: 'AQID' },
+      ],
+    }));
+  });
+  expect(revokeObjectURL).toHaveBeenCalledTimes(2);
+  expect(bridge.attachmentPreview).toHaveBeenCalledWith('/tmp/clipboard.png');
+  expect(container.querySelector('.owner-attachments img')?.getAttribute('src')).toMatch(/^data:image\/png/);
+});
+
+it('shows the drop zone, caps a dropped batch, and renders caption-free history attachments', async () => {
+  const file = { path: '/tmp/history.txt', name: 'history.txt', size: 56, kind: 'file', mime_type: 'text/plain', is_image: false };
+  const saved: HistoryItem[] = [{ id: 123, at, role: 'owner', text: '', attachments: [file] }];
+  bridge.request.mockImplementation(async (method) => method === 'history' ? { items: saved, more: false }
+    : method === 'state' ? initialConversation.activity : method === 'prompts' ? { prompts: [] } : {});
+  bridge.pathForFile.mockImplementation((file: File) => '/tmp/' + file.name);
+  bridge.inspectFiles.mockImplementation(async (paths: string[]) => ({
+    files: paths.map((path) => ({ ...file, path, name: path.slice(5), thumbnail: null })), errors: ['测试读取错误'],
+  }));
+  await act(async () => root.render(createElement(DesktopChat)));
+  expect(container.querySelector('[id="history:123"] .owner-text')).toBeNull();
+  expect(container.querySelector('[id="history:123"] .attachment-card')?.textContent).toContain('history.txt');
+  const surface = container.querySelector('.chat-scroll')!;
+  const dropped = Array.from({ length: 11 }, (_, index) => new File(['a'], `note-${index}.txt`));
+  await act(async () => { surface.dispatchEvent(fileEvent('dragenter', dropped)); });
+  expect(container.querySelector('.attachment-drop')).not.toBeNull();
+  await act(async () => { surface.dispatchEvent(fileEvent('drop', dropped)); });
+  expect(container.querySelector('.attachment-drop')).toBeNull();
+  expect(container.querySelectorAll('.attachment-draft')).toHaveLength(10);
+  expect(container.querySelector('.composer .error-line')?.textContent).toContain('最多可添加 10 个附件');
+  expect(container.querySelector('.composer .error-line')?.textContent).toContain('测试读取错误');
 });
 
 it('shows task origin, repeat interval, and running status', async () => {

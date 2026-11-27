@@ -70,8 +70,9 @@ export class Backend {
     this.#child = child;
     const stdout = new Lines((line) => {
       if (line && !this.#rpc.receive(line)) this.log.add('后端发送了一条无效的 NDJSON 记录');
-    });
-    const stderr = new Lines((line) => this.log.add(this.#redact(line)));
+    }, () => this.#fatal('后端发送的记录超过桌面连接的大小上限。'));
+    const stderr = new Lines((line) => this.log.add(this.#redact(line)),
+      () => this.log.add('后端发送了一条超长的日志记录'), 128 * 1024);
     process.stdout.on('data', (chunk: Buffer) => stdout.push(chunk));
     process.stderr.on('data', (chunk: Buffer) => stderr.push(chunk));
     // A closed pipe is handled by the write callback or the process close below.

@@ -189,6 +189,7 @@ async fn attached(test: &Fixture, messages: Vec<Message>) -> Vec<Vec<Image>> {
     let mut request = LlmRequest {
         system: String::new(),
         messages,
+        user_images: Default::default(),
         tools: Vec::new(),
         disable_tool_calls: false,
     };

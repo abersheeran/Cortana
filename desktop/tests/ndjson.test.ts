@@ -12,6 +12,18 @@ describe('NDJSON', () => {
     expect(result).toEqual(['{"text":"你好🌿"}', '{"id":1}', '{"id":2}']);
   });
 
+  it('discards oversized lines and resumes framing at the next newline', () => {
+    const read = vi.fn();
+    const overflow = vi.fn();
+    const lines = new Lines(read, overflow, 6);
+    lines.push(Buffer.from('你'));
+    lines.push(Buffer.from('好!'));
+    lines.push(Buffer.from('discard\nok\r\n'));
+    lines.finish();
+    expect(overflow).toHaveBeenCalledTimes(1);
+    expect(read.mock.calls).toEqual([['ok']]);
+  });
+
   it('correlates out-of-order replies independently of unsolicited events', async () => {
     const sent: string[] = [];
     const event = vi.fn();

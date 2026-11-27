@@ -19,6 +19,8 @@ const iconPaths = {
   send: <path d="M12 19V5m-5 5 5-5 5 5"/>,
   stop: <rect x="7" y="7" width="10" height="10" rx="2"/>,
   slash: <path d="m8 19 8-14"/>,
+  paperclip: <path d="m9 13 5.8-5.8a2 2 0 0 1 2.8 2.8l-7.1 7.1a3.5 3.5 0 1 1-5-5l7.8-7.8a4.5 4.5 0 0 1 6.4 6.4l-7.8 7.8"/>,
+  close: <path d="m7 7 10 10M17 7 7 17"/>,
   copy: <><rect x="8.5" y="8.5" width="11" height="11" rx="2"/><path d="M15.5 5.5c0-.8-.5-1.5-1.5-1.5H6a2 2 0 0 0-2 2v8c0 1 .7 1.5 1.5 1.5"/></>,
   folder: <path d="M3.5 8v9.5a2 2 0 0 0 2 2h13a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2H12l-2-2H5.5a2 2 0 0 0-2 2Z"/>,
   file: <path d="M7 3.5h6l4 4v11A2 2 0 0 1 15 20.5H7a2 2 0 0 1-2-2v-13a2 2 0 0 1 2-2Zm6 0v4h4M8.5 12h5m-5 3.5h5"/>,

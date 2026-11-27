@@ -12,7 +12,10 @@ use tokio::{
     time,
 };
 
-use crate::{Error, Identity, PollError, TelegramConfig, api::Bot, send_text, username_char};
+use crate::{
+    ApiError, DownloadedFile, Error, Identity, OutboundMedia, PollError, SentMedia, TelegramConfig,
+    api::Bot, send_text, username_char,
+};
 
 type MessageKey = (i64, i64);
 
@@ -172,6 +175,30 @@ impl Client {
             biased;
             _ = sending.wait_for(|active| !active) => Err("Telegram delivery is unavailable".into()),
             result = send_text(self.bot(), chat_id, reply_to, text) => Ok(result?),
+        }
+    }
+
+    /// Download a Telegram file without exceeding the supplied byte limit.
+    pub async fn download(
+        &self,
+        file_id: &str,
+        max_bytes: usize,
+    ) -> Result<DownloadedFile, ApiError> {
+        self.bot().download(file_id, max_bytes).await
+    }
+
+    /// Upload a media file to a chat while outbound delivery is available.
+    pub async fn send_media(
+        &self,
+        chat_id: i64,
+        media: &OutboundMedia,
+        reply_to: Option<i64>,
+    ) -> Result<SentMedia, ApiError> {
+        let mut sending = self.0.sending.subscribe();
+        tokio::select! {
+            biased;
+            _ = sending.wait_for(|active| !active) => Err(ApiError::local("Telegram delivery is unavailable")),
+            result = self.bot().send_media(chat_id, reply_to, media) => result,
         }
     }
 

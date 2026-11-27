@@ -254,6 +254,7 @@ impl Agent {
             let request = LlmRequest {
                 system,
                 messages: self.context.messages(&entries),
+                user_images: Default::default(),
                 tools: self
                     .tools
                     .values()

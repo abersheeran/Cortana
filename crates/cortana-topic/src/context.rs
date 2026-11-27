@@ -236,6 +236,7 @@ pub(super) async fn complete(
     let request = LlmRequest {
         system: system.into(),
         messages: vec![Message::User(input)],
+        user_images: Default::default(),
         tools: Vec::new(),
         disable_tool_calls: true,
     };

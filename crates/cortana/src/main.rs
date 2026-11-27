@@ -1,4 +1,5 @@
 mod app;
+mod attachments;
 mod channels;
 mod claude_prompts;
 mod config;
@@ -11,6 +12,7 @@ mod loop_guard;
 mod mcp_prompts;
 mod prompt_args;
 mod prompt_surface;
+mod send_file;
 mod shell_prompts;
 mod skill_commands;
 mod terminal;
@@ -171,6 +173,17 @@ async fn run_command(
         .claude_code
         .map(|settings| ClaudeCode::open(settings, owners.clone()))
         .transpose()?;
+    let home = env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from);
+    let file_delivery = config
+        .files
+        .clone()
+        .unwrap_or_else(|| cortana_files::FilesConfig {
+            home: home.clone(),
+            approval: cortana_files::ApprovalMode::Ask,
+            ..Default::default()
+        });
     let files = config
         .files
         .map(|settings| Files::new(settings, owners.clone()));
@@ -191,9 +204,6 @@ async fn run_command(
         },
         model.clone(),
     )?;
-    let home = env::var_os("HOME")
-        .filter(|home| !home.is_empty())
-        .map(PathBuf::from);
     let mut desktop_served = false;
     let result = async {
         let assemble = async {
@@ -207,6 +217,7 @@ async fn run_command(
                 store.clone(),
                 memory,
                 AppSettings {
+                    data_dir: config.data_dir.clone(),
                     context_tokens: config.context_tokens,
                     judge_kind,
                     max_steps: config.max_steps,
@@ -214,6 +225,7 @@ async fn run_command(
                     live: config.live,
                     claude_code: claude_code.clone(),
                     files,
+                    file_delivery: Some((owners.clone(), file_delivery)),
                     shell,
                     mcp: mcp.clone(),
                     skills,

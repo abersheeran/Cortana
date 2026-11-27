@@ -239,6 +239,7 @@ fn cli_app(dir: &Path) -> Arc<App> {
             store,
             Memory::open(dir.join("memory")).unwrap(),
             AppSettings {
+                data_dir: dir.to_owned(),
                 context_tokens: 64_000,
                 judge_kind: cortana_topic::JudgeKind::OpenAi,
                 max_steps: None,
@@ -249,6 +250,7 @@ fn cli_app(dir: &Path) -> Arc<App> {
                     idle: Duration::ZERO,
                 },
                 claude_code: None,
+                file_delivery: None,
                 files: None,
                 shell: None,
                 mcp: None,
@@ -416,6 +418,7 @@ async fn shutdown_closes_pending_telegram_approval_before_draining_turns() {
             Arc::new(InMemoryTapeStore::default()),
             Memory::open(temp.0.join("memory")).unwrap(),
             AppSettings {
+                data_dir: temp.0.clone(),
                 context_tokens: 64_000,
                 judge_kind: cortana_topic::JudgeKind::OpenAi,
                 max_steps: Some(8),
@@ -426,6 +429,7 @@ async fn shutdown_closes_pending_telegram_approval_before_draining_turns() {
                     idle: Duration::ZERO,
                 },
                 claude_code: None,
+                file_delivery: None,
                 files: None,
                 shell: Some(shell),
                 mcp: None,

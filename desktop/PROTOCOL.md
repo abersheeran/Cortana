@@ -75,9 +75,11 @@ When startup fails, the backend emits `{"event": "fatal", "error": "..."}`, writ
 
 ### `send`
 
-Supply nonblank strings `message_id` and `text`. Choose a fresh ID for each submission. The backend routes the text automatically and returns `{}` when it accepts the submission. Resending a recorded message ID returns `{}` without creating another turn.
+Supply a nonblank `message_id` and either nonblank `text` or at least one attachment. Choose a fresh ID for each submission. The optional `text` defaults to an empty caption, and the optional `attachments` list defaults to empty. An attachment is either `{"path": "/absolute/path/to/file"}` for an existing regular file or `{"name": "screenshot.png", "mime_type": "image/png", "data_base64": "..."}` for inline bytes. Only `data_base64` is required in the inline form. A submission may contain up to 10 attachments, with up to 20 MiB of decoded bytes per inline file. The client and server cap a request line at 280,668,856 UTF-8 bytes, including its newline.
 
-A reply can absorb a related message as an interjection before the next step. Independent replies can run concurrently up to the limit of three. App commands such as `/dream` and `/mcp …` use their own turns. The composer maps `/stop` to the parameterless `stop` method.
+The backend routes the submission automatically. The result is `{}` for text alone or `{"attachments": [...]}` for a submission with files. Each attachment has `name`, `kind`, `mime_type`, and `is_image` fields, with `size` in bytes and `path` when available. An optional `note` describes an unavailable attachment or vision copy. A path for an inline file points to its saved local copy. Attachment results carry metadata only. Resending a recorded message ID does not create another turn.
+
+A reply can absorb a related message as an interjection before the next step. Independent replies can run concurrently up to the limit of three. Text-only app commands such as `/dream` and `/mcp …` use their own turns. The composer maps a text-only `/stop` to the parameterless `stop` method. An attachment caption is always conversation input.
 
 Version 4 removed the `topics` and `retopic` methods, the `routed` and `topic` events, and topic fields on outgoing frames and incoming request parameters.
 
@@ -125,6 +127,7 @@ The result is `{"items": [...], "more": bool}` with items from the entire deskto
 
 - `role` is `owner` or `cortana`. Each ordinary reply appears once. Text on a tool step followed by another model response is stored in the step's `note`. A final recorded text with no later model response can still appear when the run ends early.
 - An owner message read as an interjection appears without the app's interjection frame.
+- An owner message with attachments has an `attachments` array in the same shape as the `send` result. Its `text` holds the original caption, which can be empty.
 - `tools` lists the tool calls Cortana made before an ordinary reply in the same run, in order. It is omitted when empty and on `reply` / `task` items.
 - `source` is `reply` for the `reply` tool, `task` for a delivered task result, and omitted for a normal reply.
 

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useReducer, useRef, useState } from 'react';
 import type { BackendState, Preferences } from '../shared/desktop.js';
 import type { Answer, StopTarget } from '../shared/protocol.js';
+import { encodeAttachment, type DraftAttachment } from './attachments';
 import { api } from './api';
 import { channelReducer } from './channels';
 import { conversationReducer, initialConversation } from './conversation';
@@ -125,13 +126,21 @@ export function useDesktop() {
   const loadOlder = () => history?.more && history.items.length
     ? loadPage(history.items[0].id) : Promise.resolve(false);
 
-  const send = useCallback(async (text: string) => {
-    if (!text.trim() || current.current?.phase !== 'ready' || !historyReady.current) return false;
+  const send = useCallback(async (text: string, drafts: DraftAttachment[] = []) => {
+    if ((!text.trim() && !drafts.length) || current.current?.phase !== 'ready' || !historyReady.current) return false;
     const session = current.current.generation;
     const id = 'm-' + crypto.randomUUID();
-    dispatch({ type: 'enqueue', id, text, at: Date.now() });
+    dispatch({ type: 'enqueue', id, text, at: Date.now(), attachments: drafts.map(({ info }) => info) });
     try {
-      await api.request('send', { message_id: id, text });
+      const attachments = [];
+      for (const draft of drafts) attachments.push(await encodeAttachment(draft));
+      if (current.current?.generation !== session) return false;
+      const result = await api.request('send', {
+        message_id: id, text, ...(attachments.length ? { attachments } : {}),
+      });
+      if (result.attachments?.length && current.current?.generation === session) {
+        dispatch({ type: 'attachments_saved', id, attachments: result.attachments });
+      }
       return true;
     } catch (error) {
       if (current.current?.generation === session) dispatch({ type: 'rejected', id, error: errorText(error) });

@@ -12,7 +12,7 @@ use std::{
 };
 
 use cortana_channel_telegram::Quoted;
-use cortana_core::BoxError;
+use cortana_core::{BoxError, EntryKind};
 use cortana_topic::{RouteHint, TopicInfo};
 use serde_json::{Value, json};
 use tokio::{
@@ -21,7 +21,11 @@ use tokio::{
     time,
 };
 
-use crate::{CLI_TAPE, app::App};
+use crate::{
+    CLI_TAPE,
+    app::App,
+    attachments::{self, Attachment, PublicAttachment},
+};
 
 pub(super) use delivery::{Surface, task_reply_id};
 
@@ -88,7 +92,8 @@ impl RunningTurn {
 
 pub(super) struct Submission {
     pub id: String,
-    pub text: String,
+    pub caption: String,
+    pub attachments: Vec<Attachment>,
     pub hint: RouteHint,
     pub external: Option<External>,
 }
@@ -100,10 +105,11 @@ pub(super) struct External {
 }
 
 impl Submission {
-    pub(super) fn new(id: String, text: String, hint: RouteHint) -> Self {
+    pub(super) fn new(id: String, caption: String, hint: RouteHint) -> Self {
         Self {
             id,
-            text,
+            caption,
+            attachments: Vec::new(),
             hint,
             external: None,
         }
@@ -113,6 +119,8 @@ impl Submission {
 struct QueuedTurn {
     id: String,
     text: String,
+    caption: String,
+    attachments: Vec<Attachment>,
     topic: TopicInfo,
     tg_message_id: Option<i64>,
     trigger_seq: u64,
@@ -150,6 +158,45 @@ impl Hub {
         state.accepting = true;
     }
 
+    /// Recover the attachment result for a retried Desktop submission.
+    pub(super) async fn submitted_attachments(
+        &self,
+        app: &App,
+        name: &str,
+        id: &str,
+    ) -> Result<Option<Vec<PublicAttachment>>, BoxError> {
+        if let Some(job) = self.conversation(name).find_turn(id) {
+            return Ok(Some(
+                job.attachments
+                    .iter()
+                    .map(|file| file.info.clone())
+                    .collect(),
+            ));
+        }
+        let Some(route) = app.topics.lookup_routed_message(name, id).await? else {
+            return Ok(None);
+        };
+        let topic = app
+            .topics
+            .get(name, route.topic_id)
+            .await?
+            .ok_or("Routed topic is missing")?;
+        let entries = app.agent.tape(topic.tape).entries().await?;
+        let files = entries
+            .iter()
+            .rev()
+            .find_map(|entry| match &entry.kind {
+                EntryKind::Event { name, data }
+                    if name == attachments::EVENT && data["message_id"] == id =>
+                {
+                    Some(attachments::public_items(data))
+                }
+                _ => None,
+            })
+            .unwrap_or_default();
+        Ok(Some(files))
+    }
+
     pub(super) async fn submit(
         &self,
         app: &Arc<App>,
@@ -161,7 +208,8 @@ impl Hub {
         let surface = conv.surface()?;
         let Submission {
             id,
-            text,
+            caption,
+            attachments,
             hint,
             external,
         } = submission;
@@ -169,8 +217,9 @@ impl Hub {
         let trigger_seq = external.as_ref().map_or(0, |external| external.owner_seq);
         let arrival_reply_epoch = conv.reply_seq.load(SeqCst);
 
-        let command = app.is_command(name, &text);
-        if conv.has_turn(&id)
+        let command = app.is_command(name, &caption, &attachments);
+        let text = attachments::model_text(&caption, &attachments);
+        if conv.find_turn(&id).is_some()
             || (!command && app.topics.lookup_routed_message(name, &id).await?.is_some())
         {
             // A retried send with an already recorded ID needs no second run.
@@ -215,6 +264,8 @@ impl Hub {
             Arc::new(QueuedTurn {
                 id,
                 text,
+                caption,
+                attachments,
                 topic,
                 tg_message_id,
                 trigger_seq,
@@ -589,17 +640,19 @@ impl ConvState {
         self.owner_seq.fetch_add(1, SeqCst) + 1
     }
 
-    fn has_turn(&self, id: &str) -> bool {
-        self.state.lock().unwrap().topics.values().any(|slot| {
-            slot.inbox.iter().any(|job| job.id == id)
-                || slot.running.as_ref().is_some_and(|turn| {
-                    turn.trigger.id == id
-                        || turn
-                            .pending
-                            .iter()
-                            .chain(&turn.absorbed)
-                            .any(|job| job.id == id)
+    fn find_turn(&self, id: &str) -> Option<Arc<QueuedTurn>> {
+        self.state.lock().unwrap().topics.values().find_map(|slot| {
+            slot.inbox
+                .iter()
+                .find(|job| job.id == id)
+                .or_else(|| {
+                    let turn = slot.running.as_ref()?;
+                    std::iter::once(&turn.trigger)
+                        .chain(&turn.pending)
+                        .chain(&turn.absorbed)
+                        .find(|job| job.id == id)
                 })
+                .cloned()
         })
     }
 

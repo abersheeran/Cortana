@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
-import { access } from 'node:fs/promises';
-import { join } from 'node:path';
+import { access, readFile, readdir, stat, writeFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Backend } from '../dist/main/backend.js';
@@ -216,4 +216,102 @@ test('real backend speaks NDJSON through Backend and shuts down cleanly', {
   const replay = await backend.request('history', { limit: 50 });
   assert.deepEqual(replay.items.find(({ id }) => id === plainReply.id)?.trace, plainReply.trace);
   assert.deepEqual(replay.items.find(({ id }) => id === shell.id)?.trace, shell.trace);
+});
+
+test('real backend accepts Desktop files, hydrates images, and replays attachment history', {
+  skip: !existsSync(releaseBinary) && releaseMissing,
+  timeout: 45_000,
+}, async (t) => {
+  const fixture = await createRealFixture();
+  const events = [];
+  const backend = new Backend(fixture.config, new DiagnosticLog(join(fixture.root, 'backend.log')), (update) => {
+    if (update.type === 'event') events.push(update.event);
+  });
+  t.after(async () => {
+    try { await backend.stop(); } finally { await fixture.close(); }
+  });
+  const start = async () => {
+    backend.start(releaseBinary, fixture.config, fixture.root, fixture.env);
+    const state = await waitFor('backend', () => backend.state.phase !== 'starting' && backend.state);
+    assert.equal(state.phase, 'ready', state.error ?? undefined);
+  };
+  const finished = async (id) => {
+    const end = await waitFor(id, () => events.find(({ event, turn }) => event === 'turn_finished' && turn === id));
+    assert.equal(end.error, null);
+    assert.equal(end.text, turns.mediaReply);
+  };
+  const send = (message_id, attachments, text) => backend.request('send', { message_id, attachments, text });
+  const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGM4IScHAAK2AQU0pnWqAAAAAElFTkSuQmCC';
+  const bytes = Buffer.from(png, 'base64');
+  const local = join(fixture.root, 'local.png');
+  await writeFile(local, bytes);
+  await start();
+  await assert.rejects(send('empty', []), /send text or attach a file/);
+  await assert.rejects(send('too-many', Array.from({ length: 11 }, () => ({ path: local }))), /10/);
+  for (const path of ['relative.txt', fixture.root, join(fixture.root, 'missing.png')]) {
+    await assert.rejects(send('bad-path', [{ path }]), /绝对路径|无法读取附件/);
+  }
+  await assert.rejects(send('bad-base64', [{ data_base64: '%%' }]), /Base64/);
+
+  // The caption still reaches the model when it spells an application command.
+  const { attachments } = await send('images', [
+    { path: local }, { name: '../截图.png', mime_type: 'image/png', data_base64: png },
+  ], '/dream');
+  await finished('images');
+  assert.deepEqual(attachments.map(({ name, is_image }) => [name, is_image]), [['local.png', true], ['截图.png', true]]);
+  assert.equal(attachments[0].path, local);
+  const stored = attachments[1].path;
+  assert.equal(dirname(stored), join(fixture.data, 'attachments'));
+  assert.deepEqual(await readFile(stored), bytes);
+  assert.equal((await stat(stored)).mode & 0o777, 0o600);
+  assert.equal((await stat(dirname(stored))).mode & 0o777, 0o700);
+  const vision = fixture.mock.attachmentInputs.find(({ text }) => text.startsWith('/dream'));
+  assert.match(vision.text, /\[Attached files\][\s\S]*\[image attached\]/);
+  assert.deepEqual(vision.images, [`data:image/png;base64,${png}`, `data:image/png;base64,${png}`]);
+  assert.ok(!vision.tools.includes('send_file'));
+  const visionDir = join(fixture.data, 'message-images');
+  assert.equal((await stat(visionDir)).mode & 0o777, 0o700);
+  assert.equal((await readdir(visionDir)).length, 2);
+  assert.deepEqual(await send('images', [{ data_base64: png }], '/dream'), { attachments });
+  assert.equal((await readdir(visionDir)).length, 2);
+
+  // The actual Node-to-Rust NDJSON pipe carries a maximum-size inline file in one frame.
+  const limit = 20 * 1024 * 1024;
+  const large = Buffer.alloc(limit + 1, 0x61);
+  const largeInput = (size) => ({ name: 'large.txt', data_base64: large.subarray(0, size).toString('base64') });
+  await assert.rejects(send('oversized', [largeInput(limit + 1)]), /20 MiB/);
+  const fileOnly = (await send('at-limit', [largeInput(limit)])).attachments;
+  assert.equal(fileOnly[0].size, limit);
+  assert.equal(fileOnly[0].is_image, false);
+  await finished('at-limit');
+
+  await backend.request('send', { message_id: 'hold-for-attachment', text: turns.mediaHold });
+  await waitFor('first step to start', () => events.find(({ event, turn, delta }) =>
+    event === 'text' && turn === 'hold-for-attachment' && delta === turns.mediaHoldDelta));
+  const extraCaption = '补充这张截图';
+  const extra = (await send('extra-image', [{ path: local }], extraCaption)).attachments;
+  await waitFor('attachment interjection', () => events.find(({ event, turn, message_id }) =>
+    event === 'interjected' && turn === 'hold-for-attachment' && message_id === 'extra-image'));
+  fixture.mock.releaseMediaHold();
+  await finished('hold-for-attachment');
+  const interjection = fixture.mock.attachmentInputs.find(({ text }) => text.includes(extraCaption));
+  assert.match(interjection.text, /^\[Sent while you were working/);
+  assert.deepEqual(interjection.images, [`data:image/png;base64,${png}`]);
+
+  const { items } = await backend.request('history');
+  const images = items.find(({ role, text }) => role === 'owner' && text === '/dream');
+  const noCaption = items.find(({ attachments }) => attachments?.[0]?.name === 'large.txt');
+  assert.deepEqual(images.attachments, attachments);
+  assert.equal(noCaption.text, '');
+  assert.deepEqual(noCaption.attachments, fileOnly);
+  assert.deepEqual(items.find(({ role, text }) => role === 'owner' && text === extraCaption).attachments, extra);
+  assert.doesNotMatch(JSON.stringify(items), /image_file|data_base64|\[Attached files\]/);
+
+  await backend.stop();
+  const sqlite = await readFile(join(fixture.data, 'transcripts.db'));
+  assert.equal(sqlite.includes(png), false);
+  await start();
+  const replay = await backend.request('history');
+  assert.deepEqual(replay.items.find(({ id }) => id === images.id)?.attachments, attachments);
+  assert.deepEqual(replay.items.find(({ id }) => id === noCaption.id)?.attachments, fileOnly);
 });

@@ -24,7 +24,7 @@ use cortana_topic::RouteHint;
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use tokio::{
-    io::{self, AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt},
+    io::{self, AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     sync::{mpsc, oneshot},
     task::JoinSet,
     time,
@@ -32,6 +32,9 @@ use tokio::{
 
 use crate::{
     app::App,
+    attachments::{
+        DesktopAttachmentInput, MAX_ATTACHMENTS_PER_MESSAGE, MAX_INLINE_BASE64, PublicAttachment,
+    },
     channels::{Channels, RouterOutbox},
     config::{Config, ShellApproval},
     config_write::{ChannelError, Update},
@@ -47,6 +50,8 @@ pub(super) const DESKTOP_TAPE: &str = "desktop";
 pub(super) const TRACE_ARGUMENT_CHARS: usize = 4_000;
 pub(super) const TRACE_OUTPUT_CHARS: usize = 8_000;
 const PROTOCOL: u8 = 4;
+// Ten maximum-sized inline files, plus room for captions and JSON metadata.
+const MAX_FRAME_BYTES: usize = MAX_ATTACHMENTS_PER_MESSAGE * MAX_INLINE_BASE64 + 1024 * 1024;
 
 type Frames = mpsc::UnboundedReceiver<Option<Value>>;
 type Commands = mpsc::UnboundedSender<(String, Value, PendingResponse)>;
@@ -295,14 +300,18 @@ impl Server {
         let mut previous = Value::Null;
         loop {
             tokio::select! {
-                bytes = input.read_until(b'\n', &mut line) => {
+                bytes = read_frame(input, &mut line) => {
                     if bytes? == 0 {
                         return Ok(());
                     }
                     if let Some(request) = Request::read(&line, &self.desktop) {
                         self.request(request, &commands, requests);
                     }
-                    line.clear();
+                    if line.capacity() > 1024 * 1024 {
+                        line = Vec::new();
+                    } else {
+                        line.clear();
+                    }
                 }
                 _ = tick.tick() => {
                     let mut activity = self.app.hub.activity(&self.app, DESKTOP_TAPE);
@@ -364,22 +373,40 @@ impl Server {
     async fn data_request(&self, method: &str, params: Value) -> Result<Value, BoxError> {
         match method {
             "send" => {
-                let SendParams { message_id, text } = decode(params)?;
-                if text.trim().is_empty() {
-                    return Err("Invalid params: text must not be blank".into());
+                let SendParams {
+                    message_id,
+                    text,
+                    attachments,
+                } = decode(params)?;
+                if text.trim().is_empty() && attachments.is_empty() {
+                    return Err("Invalid params: send text or attach a file".into());
                 }
                 if message_id.trim().is_empty() {
                     return Err("Invalid params: message_id must not be blank".into());
                 }
+                if !attachments.is_empty()
+                    && let Some(files) = self
+                        .app
+                        .hub
+                        .submitted_attachments(&self.app, DESKTOP_TAPE, &message_id)
+                        .await?
+                {
+                    return Ok(attachment_result(files));
+                }
+                let mut submission = Submission::new(message_id, text, RouteHint::Auto);
+                submission.attachments = self.app.attachments.desktop(attachments).await?;
+                let response = attachment_result(
+                    submission
+                        .attachments
+                        .iter()
+                        .map(|attachment| attachment.info.clone())
+                        .collect(),
+                );
                 self.app
                     .hub
-                    .submit(
-                        &self.app,
-                        DESKTOP_TAPE,
-                        Submission::new(message_id, text, RouteHint::Auto),
-                    )
+                    .submit(&self.app, DESKTOP_TAPE, submission)
                     .await?;
-                Ok(json!({}))
+                Ok(response)
             }
             "stop" => {
                 let StopParams { turn } = decode(params)?;
@@ -670,7 +697,18 @@ fn page_limit(limit: Option<usize>) -> Result<usize, BoxError> {
 #[serde(deny_unknown_fields)]
 struct SendParams {
     message_id: String,
+    #[serde(default)]
     text: String,
+    #[serde(default)]
+    attachments: Vec<DesktopAttachmentInput>,
+}
+
+fn attachment_result(files: Vec<PublicAttachment>) -> Value {
+    if files.is_empty() {
+        json!({})
+    } else {
+        json!({"attachments": files})
+    }
 }
 
 #[derive(Deserialize)]
@@ -733,6 +771,23 @@ struct ReadParams {
     from: Option<NonZeroU64>,
     before: Option<NonZeroU64>,
     limit: Option<usize>,
+}
+
+async fn read_frame(
+    input: &mut (impl AsyncBufRead + Unpin),
+    line: &mut Vec<u8>,
+) -> io::Result<usize> {
+    // read_until retains bytes across cancellation by select. Recompute the allowance
+    // from the retained prefix each time to keep the bound across activity ticks.
+    let remaining = MAX_FRAME_BYTES + 1 - line.len();
+    input.take(remaining as u64).read_until(b'\n', line).await?;
+    if line.len() > MAX_FRAME_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Desktop request exceeded the protocol line limit",
+        ));
+    }
+    Ok(line.len())
 }
 
 async fn write_line(output: &mut (impl AsyncWrite + Unpin), frame: &Value) -> io::Result<()> {

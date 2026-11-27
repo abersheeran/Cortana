@@ -14,7 +14,7 @@ pub struct ToolCall {
     pub arguments: Value,
 }
 
-/// A base64-encoded image attached to a tool result for multimodal models.
+/// A base64-encoded image for a multimodal model request.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Image {
     /// MIME type, such as `image/jpeg` or `image/png`.

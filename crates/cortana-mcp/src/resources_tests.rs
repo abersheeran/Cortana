@@ -705,6 +705,7 @@ async fn the_catalog_marks_servers_with_resources() {
     let mut request = LlmRequest {
         system: String::new(),
         messages: Vec::new(),
+        user_images: Default::default(),
         tools: Vec::new(),
         disable_tool_calls: false,
     };

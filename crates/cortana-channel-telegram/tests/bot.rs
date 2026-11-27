@@ -9,8 +9,8 @@ use std::{
 
 use async_trait::async_trait;
 use cortana_channel_telegram::{
-    Button, Chat, Client, ConflictPolicy, Handler, Incoming, PollError, PollStatus, Prompt,
-    Reply as PromptReply, TelegramConfig, escape_html, run,
+    Button, Chat, Client, ConflictPolicy, Handler, Incoming, MediaKind, PollError, PollStatus,
+    Prompt, Reply as PromptReply, TelegramConfig, escape_html, run,
 };
 use serde_json::{Value, json};
 use tokio::{
@@ -269,6 +269,7 @@ async fn advances_offset_and_applies_allowlist_and_private_notice() {
             user_id: 1,
             username: Some("owner".into()),
             text: "accepted".into(),
+            attachments: Vec::new(),
             reply_to: None
         }]
     );
@@ -286,6 +287,195 @@ async fn empty_allowlist_denies_every_user() {
         "Not authorized. Your Telegram user ID is 1."
     );
     assert!(handler.0.lock().unwrap().is_empty());
+}
+
+fn media(id: i64, chat: i64, field: &str, data: Value, caption: Option<&str>) -> Value {
+    let mut update = update(id, chat, 1, None);
+    update["message"][field] = data;
+    update["message"]["caption"] = json!(caption);
+    update
+}
+
+fn file(id: &str) -> Value {
+    json!({"file_id": id, "file_unique_id": format!("unique-{id}")})
+}
+
+#[tokio::test]
+async fn accepts_all_media_and_picks_one_photo_or_animation() {
+    let mock = Mock::start(|call, _| {
+        let mut album_photo = media(1, 1, "photo", json!([
+            {"file_id":"large","file_unique_id":"p1","width":200,"height":200,"file_size":1000},
+            {"file_id":"large-best","file_unique_id":"p2","width":200,"height":200,"file_size":1500},
+            {"file_id":"small","file_unique_id":"p3","width":20,"height":25,"file_size":2000},
+        ]), None);
+        album_photo["message"]["document"] = file("duplicate");
+        let mut animation = media(2, 1, "animation", file("animation"), Some("GIF"));
+        animation["message"]["document"] = file("animation-as-document");
+        let mut update = vec![album_photo, animation];
+        for (index, kind) in ["document", "video", "video_note", "audio", "voice", "sticker"].into_iter().enumerate() {
+            let mut data = file(kind);
+            data["file_size"] = json!(1200);
+            match kind {
+                "document" => {
+                    data["file_name"] = json!("notes.txt");
+                    data["mime_type"] = json!("text/plain");
+                }
+                "video_note" => {
+                    data["length"] = json!(256);
+                    data["duration"] = json!(9);
+                }
+                "sticker" => data["emoji"] = json!("❤️"),
+                _ => (),
+            }
+            update.push(media(index as i64 + 3, 1, kind, data, None));
+        }
+        update.push(media(9, 1, "photo", json!([file("first"), file("last")]), None));
+        normal(call, &update)
+    }).await;
+    let handler = Arc::new(Recorder::default());
+    let running = Running::start(mock.config([1]), handler.clone());
+    mock.wait_for("sendMessage", 9).await;
+    running.stop().await;
+    let received = handler.0.lock().unwrap();
+    assert_eq!(
+        received
+            .iter()
+            .map(|msg| {
+                assert_eq!(msg.attachments.len(), 1);
+                msg.attachments[0].kind
+            })
+            .collect::<Vec<_>>(),
+        [
+            MediaKind::Photo,
+            MediaKind::Animation,
+            MediaKind::Document,
+            MediaKind::Video,
+            MediaKind::VideoNote,
+            MediaKind::Audio,
+            MediaKind::Voice,
+            MediaKind::Sticker,
+            MediaKind::Photo,
+        ]
+    );
+    assert_eq!(received[0].attachments[0].file_id, "large-best");
+    assert_eq!(received[0].attachments[0].file_unique_id, "p2");
+    assert_eq!(received[0].attachments[0].file_size, Some(1500));
+    assert_eq!(received[0].text, "");
+    assert_eq!(received[1].text, "GIF");
+    assert_eq!(received[1].attachments[0].file_id, "animation");
+    assert_eq!(
+        received[2].attachments[0].file_name.as_deref(),
+        Some("notes.txt")
+    );
+    assert_eq!(
+        received[2].attachments[0].mime_type.as_deref(),
+        Some("text/plain")
+    );
+    let video_note = &received[4].attachments[0];
+    assert_eq!(
+        (video_note.width, video_note.height, video_note.duration),
+        (Some(256), Some(256), Some(9))
+    );
+    assert_eq!(received[7].attachments[0].emoji.as_deref(), Some("❤️"));
+    assert_eq!(received[8].attachments[0].file_id, "last");
+}
+
+fn album(id: i64, chat: i64, group: &str, caption: Option<&str>) -> Value {
+    let mut incoming = media(id, chat, "document", file(&format!("file-{id}")), caption);
+    incoming["message"]["media_group_id"] = json!(group);
+    incoming
+}
+
+#[tokio::test]
+async fn aggregates_private_and_addressed_group_albums_across_polls() {
+    let mock = Mock::start(
+        |call, _| match (call.method.as_str(), call.body["offset"].as_i64()) {
+            ("getUpdates", Some(0)) => ok(json!([
+                album(1, 1, "album", Some("first caption")),
+                album(2, -2, "album", Some("group first")),
+                album(3, -2, "ignored", None),
+                media(4, -2, "document", file("ignored"), Some("/bare")),
+                update(5, 1, 1, Some("immediate")),
+            ])),
+            ("getUpdates", Some(6)) => Reply {
+                delay: Duration::from_millis(80),
+                ..ok(json!([
+                    album(6, 1, "album", Some("second caption")),
+                    album(7, -2, "album", Some("@Cortana_Bot group second")),
+                    album(8, -2, "ignored", None),
+                ]))
+            },
+            _ => normal(call, &[]),
+        },
+    )
+    .await;
+    let handler = Arc::new(Recorder::default());
+    let running = Running::start(mock.config([1]), handler.clone());
+    let sent = mock.wait_for("sendMessage", 3).await;
+    running.stop().await;
+    assert_eq!(sent[0].body["text"], "echo immediate");
+    assert!(sent[1].at.duration_since(sent[0].at) >= Duration::from_millis(500));
+    let received = handler.0.lock().unwrap();
+    assert_eq!(received.len(), 3);
+    for (chat, id, text, files) in [
+        (
+            1,
+            101,
+            "first caption\n\nsecond caption",
+            ["file-1", "file-6"],
+        ),
+        (-2, 102, "group first\n\ngroup second", ["file-2", "file-7"]),
+    ] {
+        let message = received
+            .iter()
+            .find(|message| message.message_id == id)
+            .unwrap();
+        assert_eq!(message.chat_id, chat);
+        assert_eq!(message.text, text);
+        assert_eq!(
+            message
+                .attachments
+                .iter()
+                .map(|item| item.file_id.as_str())
+                .collect::<Vec<_>>(),
+            files
+        );
+    }
+    assert_eq!(
+        sent.iter()
+            .find(|call| call.body["chat_id"] == -2)
+            .unwrap()
+            .body["reply_parameters"]["message_id"],
+        102
+    );
+}
+
+#[tokio::test]
+async fn flushes_pending_albums_on_shutdown_and_caps_an_album_at_ten() {
+    let mock = Mock::start(|call, _| {
+        let mut updates = (1..=11)
+            .map(|id| album(id, -2, "album", None))
+            .collect::<Vec<_>>();
+        updates[4]["message"]["reply_to_message"] = json!({"message_id":99,"from":{"id":BOT_ID}});
+        normal(call, &updates)
+    })
+    .await;
+    let handler = Arc::new(Recorder::default());
+    let running = Running::start(mock.config([1]), handler.clone());
+    mock.wait_for("getUpdates", 2).await;
+    running.stop().await;
+    let received = handler.0.lock().unwrap();
+    assert_eq!(received.len(), 1);
+    assert_eq!(received[0].message_id, 101);
+    assert_eq!(
+        received[0]
+            .reply_to
+            .as_ref()
+            .map(|quoted| (quoted.message_id, quoted.from_bot)),
+        Some((99, true))
+    );
+    assert_eq!(received[0].attachments.len(), 10);
+    assert_eq!(received[0].attachments[9].file_id, "file-10");
 }
 
 #[tokio::test]
@@ -350,7 +540,8 @@ async fn sends_notice_for_addressed_non_text_only() {
     assert_eq!(mock.calls("sendMessage").len(), 3);
     assert!(
         sent.iter()
-            .all(|call| call.body["text"] == "Only text messages are supported for now.")
+            .all(|call| call.body["text"]
+                == "Unsupported message type. Send text, photos, or files.")
     );
     let group = sent.iter().find(|call| call.body["chat_id"] == -1).unwrap();
     assert_eq!(group.body["reply_parameters"]["message_id"], 103);

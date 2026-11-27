@@ -142,6 +142,7 @@ fn request() -> LlmRequest {
     LlmRequest {
         system: String::new(),
         messages: vec![Message::User("New question".into())],
+        user_images: Default::default(),
         tools: vec![],
         disable_tool_calls: false,
     }
@@ -241,6 +242,7 @@ async fn joins_messages_in_order_and_omits_blank_instructions() {
                 images: Vec::new(),
             }),
         ],
+        user_images: Default::default(),
         tools: vec![],
         disable_tool_calls: false,
     };

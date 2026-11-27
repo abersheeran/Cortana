@@ -194,6 +194,7 @@ async fn review_batch(model: &dyn Model, input: String) -> Result<Vec<Finding>, 
     let mut request = LlmRequest {
         system: PROMPT.into(),
         messages: vec![Message::User(input)],
+        user_images: Default::default(),
         tools: Vec::new(),
         disable_tool_calls: false,
     };

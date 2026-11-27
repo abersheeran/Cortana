@@ -1,12 +1,18 @@
 import { StringDecoder } from 'node:string_decoder';
-import { RpcError } from '../shared/protocol.js';
+import { maxRequestBytes, RpcError } from '../shared/protocol.js';
 import { redactDiagnostic } from './system.js';
 
 export class Lines {
   #decoder = new StringDecoder('utf8');
-  #remainder = '';
+  #parts: string[] = [];
+  #size = 0;
+  #discard = false;
 
-  constructor(private readonly onLine: (line: string) => void) {}
+  constructor(
+    private readonly onLine: (line: string) => void,
+    private readonly onOverflow = () => {},
+    private readonly limit = maxRequestBytes,
+  ) {}
 
   push(chunk: Buffer<ArrayBufferLike>) {
     this.#consume(this.#decoder.write(chunk));
@@ -14,14 +20,36 @@ export class Lines {
 
   finish() {
     this.#consume(this.#decoder.end());
-    if (this.#remainder) this.onLine(this.#remainder.replace(/\r$/, ''));
-    this.#remainder = '';
+    if (this.#size || this.#discard) this.#flush();
   }
 
   #consume(text: string) {
-    const lines = (this.#remainder + text).split('\n');
-    this.#remainder = lines.pop() ?? '';
-    for (const line of lines) this.onLine(line.replace(/\r$/, ''));
+    let start = 0;
+    for (let newline = text.indexOf('\n'); newline >= 0; newline = text.indexOf('\n', start)) {
+      this.#append(text.slice(start, newline));
+      this.#flush();
+      start = newline + 1;
+    }
+    this.#append(text.slice(start));
+  }
+
+  #append(part: string) {
+    if (!part || this.#discard) return;
+    this.#size += Buffer.byteLength(part);
+    if (this.#size > this.limit) {
+      this.#parts = [];
+      this.#discard = true;
+      this.onOverflow();
+    } else {
+      this.#parts.push(part);
+    }
+  }
+
+  #flush() {
+    if (!this.#discard) this.onLine(this.#parts.join('').replace(/\r$/, ''));
+    this.#parts = [];
+    this.#size = 0;
+    this.#discard = false;
   }
 }
 
@@ -48,7 +76,9 @@ export class Rpc {
       };
       this.#pending.set(id, { method, resolve, reject });
       try {
-        this.write(JSON.stringify({ id, method, params }) + '\n', failed);
+        const line = JSON.stringify({ id, method, params }) + '\n';
+        if (Buffer.byteLength(line) > maxRequestBytes) throw new RpcError('消息超过桌面连接的大小上限。');
+        this.write(line, failed);
       } catch (error) {
         failed(error as Error);
       }

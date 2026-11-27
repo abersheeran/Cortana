@@ -314,6 +314,7 @@ async fn a_new_run_on_the_same_tape_does_not_inherit_the_cancelled_runs_cooldown
     let mut request = LlmRequest {
         system: "Persona".into(),
         messages: Vec::new(),
+        user_images: Default::default(),
         tools: Vec::new(),
         disable_tool_calls: false,
     };

@@ -1,14 +1,16 @@
-import { app, BrowserWindow, clipboard, dialog, globalShortcut, ipcMain, nativeTheme, Notification, powerMonitor, screen, shell } from 'electron';
+import { app, BrowserWindow, clipboard, dialog, globalShortcut, ipcMain, nativeImage, nativeTheme, Notification, powerMonitor, screen, shell } from 'electron';
 import type { MessageBoxOptions, Rectangle } from 'electron';
 import { mkdirSync } from 'node:fs';
+import { stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Backend } from './main/backend.js';
+import { attachmentPreview, inspectFiles, isAttachmentPath } from './main/attachments.js';
 import { MemoryNotes } from './main/memory.js';
 import { PreferenceStore } from './main/preferences.js';
 import { backendEnvironment, DiagnosticLog } from './main/system.js';
-import { externalUrl, isActiveChannel, shouldConfirmQuit, type DesktopUpdate, type Preferences, type RevealItem } from './shared/desktop.js';
+import { externalUrl, isActiveChannel, shouldConfirmQuit, type DesktopUpdate, type InspectedFiles, type Preferences, type RevealItem } from './shared/desktop.js';
 import { rpcFailure, turnKey, type Result } from './shared/protocol.js';
 
 const testMode = process.env.CORTANA_DESKTOP_E2E === '1';
@@ -36,6 +38,7 @@ let skipQuitConfirmation = false;
 let quitDialog: AbortController | null = null;
 let saveTimer: ReturnType<typeof setTimeout> | undefined;
 const notifications = new Set<Notification>();
+const knownAttachmentPaths = new Set<string>();
 
 app.setName('Cortana');
 if (testMode && (!userData || !configOverride || (!app.isPackaged && !binOverride))) {
@@ -299,6 +302,33 @@ async function reveal(value: RevealItem) {
   if (!testMode) shell.showItemInFolder(path);
 }
 
+async function thumbnail(bytes: Buffer, path: string) {
+  const edge = 144;
+  let image = nativeImage.createFromBuffer(bytes);
+  if (image.isEmpty() && process.platform === 'darwin') {
+    image = await nativeImage.createThumbnailFromPath(path, { width: edge, height: edge }).catch(() => image);
+  }
+  if (image.isEmpty()) return null;
+  const { width, height } = image.getSize();
+  if (Math.max(width, height) > edge) {
+    image = image.resize(width >= height ? { width: edge } : { height: edge });
+  }
+  return image.toDataURL();
+}
+
+function rememberAttachmentFiles(files: unknown) {
+  if (!Array.isArray(files)) return;
+  for (const file of files) {
+    if (isAttachmentPath(file?.path)) knownAttachmentPaths.add(file.path);
+  }
+}
+
+async function inspectAttachmentFiles(paths: unknown): Promise<InspectedFiles> {
+  const result = await inspectFiles(paths, thumbnail);
+  rememberAttachmentFiles(result.files);
+  return result;
+}
+
 function configureIpc() {
   function handle<Args extends unknown[]>(channel: string, fn: (...args: Args) => unknown) {
     ipcMain.handle('desktop:' + channel, (event, ...args) => {
@@ -318,7 +348,15 @@ function configureIpc() {
   // Errors thrown by ipcMain.handle lose their properties in the renderer.
   handle('request', async (method: unknown, params: unknown) => {
     try {
-      return { ok: true, result: await backend.request(method, params) };
+      const result = await backend.request(method, params);
+      if (method === 'send') rememberAttachmentFiles((result as Result<'send'>)?.attachments);
+      if (method === 'history') {
+        const items = (result as Result<'history'>)?.items;
+        if (Array.isArray(items)) {
+          for (const item of items) rememberAttachmentFiles(item?.attachments);
+        }
+      }
+      return { ok: true, result };
     } catch (error) {
       return rpcFailure(error);
     }
@@ -348,6 +386,21 @@ function configureIpc() {
     const memory = await notes();
     if (!memory) throw new Error('没有找到记忆目录');
     return memory.read(path);
+  });
+  handle('pick-files', async () => {
+    const options = { properties: ['openFile', 'multiSelections'] } satisfies Electron.OpenDialogOptions;
+    const result = window ? await dialog.showOpenDialog(window, options) : await dialog.showOpenDialog(options);
+    return inspectAttachmentFiles(result.canceled ? [] : result.filePaths);
+  });
+  handle('inspect-files', inspectAttachmentFiles);
+  handle('attachment-preview', (path: unknown) =>
+    isAttachmentPath(path) && knownAttachmentPaths.has(path) ? attachmentPreview(path, thumbnail) : null);
+  handle('reveal-attachment', async (path: unknown) => {
+    if (!isAttachmentPath(path) || !knownAttachmentPaths.has(path)
+      || !await stat(path).then((info) => info.isFile(), () => false)) {
+      throw new Error('无法在访达中找到此附件。');
+    }
+    if (!testMode) shell.showItemInFolder(path);
   });
   handle('reveal', reveal);
   handle('open-config', async () => {

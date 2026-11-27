@@ -1,7 +1,7 @@
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { constants, existsSync } from 'node:fs';
-import { access, readFile } from 'node:fs/promises';
+import { access, readFile, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
@@ -114,6 +114,55 @@ async function readyInSettings(page: Page, fixture: Fixture) {
   await expect(pid).toBeVisible();
   return Number((await pid.textContent())!.slice(4));
 }
+
+test('renders and sends attachments through the Electron composer', async ({ launch }, info) => {
+  test.skip(!existsSync(releaseBinary), releaseMissing);
+  const { app, page, fixture } = await launch();
+  const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGM4IScHAAK2AQU0pnWqAAAAAElFTkSuQmCC';
+  const path = join(fixture.root, 'picked.png');
+  await writeFile(path, Buffer.from(png, 'base64'));
+  expect(await page.evaluate((path) => window.cortana.attachmentPreview(path), path)).toBeNull();
+  await expect(page.evaluate((path) => window.cortana.revealAttachment(path), path)).rejects.toThrow();
+  await app.evaluate(({ dialog }, path) => {
+    dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [path], bookmarks: [] });
+  }, path);
+  await page.getByRole('button', { name: '添加附件' }).click();
+  const strip = page.getByRole('list', { name: '待发送的附件' });
+  await expect(strip.locator('img')).toHaveAttribute('src', /^data:image\/png;base64,/);
+  await expect(strip.getByText('picked.png')).toBeVisible();
+
+  await page.evaluate((png) => {
+    const bytes = Uint8Array.from(atob(png), (ch) => ch.charCodeAt(0));
+    const transfer = new DataTransfer();
+    transfer.items.add(new File([bytes], 'pasted.png', { type: 'image/png' }));
+    const textarea = document.querySelector('textarea[aria-label="消息"]')!;
+    textarea.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: transfer }));
+  }, png);
+  await expect(strip.locator('img[src^="blob:"]')).toHaveCount(1);
+  for (const width of [1120, 760]) {
+    await app.evaluate(({ BrowserWindow }, width) => BrowserWindow.getAllWindows()[0].setSize(width, 700), width);
+    await page.evaluate(async () => { await document.fonts.ready; });
+    const controls = await page.locator('.composer-actions .icon-button, .send-button').evaluateAll((elements) =>
+      elements.map((element) => {
+        const { y, height } = element.getBoundingClientRect();
+        return y + height / 2;
+      }));
+    expect(Math.max(...controls) - Math.min(...controls)).toBeLessThanOrEqual(0.5);
+  }
+  await page.screenshot({ path: info.outputPath('attachments.png') });
+
+  await composer(page).fill('/stop');
+  await composer(page).press('Enter');
+  await expect(page.getByText(turns.mediaReply, { exact: true })).toBeVisible();
+  await expect(strip).toHaveCount(0);
+  const live = page.locator('.message.owner').filter({ hasText: '/stop' });
+  await expect(live.getByRole('button', { name: '在访达中显示 picked.png' })).toBeVisible();
+  await expect(live.getByRole('button', { name: '在访达中显示 pasted.png' })).toBeVisible();
+  await page.reload();
+  const restored = page.locator('.message.owner[id^="history:"]').filter({ hasText: '/stop' });
+  await expect(restored.getByRole('button', { name: '在访达中显示 pasted.png' })).toBeVisible();
+  await expect(restored.locator('img')).toHaveCount(2);
+});
 
 async function send(page: Page, text: string) {
   await composer(page).fill(text);

@@ -373,7 +373,10 @@ impl FilesSettings {
             approval,
             images_dir: data_dir.join("file-images"),
             max_images: self.max_images.unwrap_or(FilesConfig::default().max_images),
-            allowed_read_dirs: vec![absolute_data.join("mcp-resources")],
+            allowed_read_dirs: vec![
+                absolute_data.join("mcp-resources"),
+                absolute_data.join(crate::attachments::FILES_DIR),
+            ],
             protected_paths: vec![std::path::absolute(config_path)?, absolute_data],
         }))
     }

@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use super::{TRACE_ARGUMENT_CHARS, TRACE_OUTPUT_CHARS, trace_excerpt};
 use crate::{
     app::INTERJECTION_FRAME,
+    attachments::{EVENT as ATTACHMENT_EVENT, public_items},
     hub::{MOVE_IGNORE_FRAME, task_reply_id},
     mcp_prompts::clip,
 };
@@ -265,6 +266,16 @@ fn tape_history(
 ) -> VecDeque<(u64, Value)> {
     let mut items = VecDeque::new();
     let mut progress = Progress::default();
+    // Attachment events may follow the last visible page item.
+    let attachments: HashMap<_, _> = entries
+        .iter()
+        .filter_map(|row| match &row.entry.kind {
+            EntryKind::Event { name, data } if name == ATTACHMENT_EVENT => {
+                Some((data["user_entry_id"].as_u64()?, data))
+            }
+            _ => None,
+        })
+        .collect();
     let first_hidden =
         entries.partition_point(|entry| before.is_none_or(|before| entry.seq < before));
     for (index, row) in entries[..first_hidden].iter().enumerate() {
@@ -307,7 +318,17 @@ fn tape_history(
                     };
                     text
                 };
-                Some(item("owner", text))
+                let mut visible = item("owner", text);
+                if let Some(data) = attachments.get(&entry.id)
+                    && let Some(caption) = data["caption"].as_str()
+                {
+                    let files = public_items(data);
+                    if !files.is_empty() {
+                        visible["text"] = json!(caption);
+                        visible["attachments"] = json!(files);
+                    }
+                }
+                Some(visible)
             }
             EntryKind::Message(Message::Assistant(message)) if is_task(entry, message) => {
                 (!message.content.trim().is_empty()).then(|| {

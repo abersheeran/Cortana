@@ -129,6 +129,7 @@ async fn single_step_answers_with_the_supplied_system_prompt() {
         [LlmRequest {
             system: "Be concise".into(),
             messages: vec![Message::User("Greet me".into())],
+            user_images: Default::default(),
             tools: vec![],
             disable_tool_calls: false,
         }]

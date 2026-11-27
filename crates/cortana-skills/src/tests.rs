@@ -744,6 +744,7 @@ async fn catalog_picks_up_other_instances_and_preserves_the_empty_request() {
         LlmRequest {
             system: "Persona".into(),
             messages: vec![Message::User("Read skills".into())],
+            user_images: Default::default(),
             tools: Vec::new(),
             disable_tool_calls: false,
         }

@@ -5,6 +5,7 @@ export default defineConfig({
   workers: 1,
   retries: 0,
   timeout: 60_000,
+  use: { headless: true },
   expect: { timeout: 7000 },
   outputDir: 'test-results/artifacts',
   reporter: 'list',

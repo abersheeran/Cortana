@@ -65,12 +65,14 @@ impl Temp {
             store,
             Memory::open(&self.0).unwrap(),
             AppSettings {
+                data_dir: self.0.clone(),
                 context_tokens,
                 judge_kind: cortana_topic::JudgeKind::OpenAi,
                 max_steps: None,
                 persona: "Persona".into(),
                 live: self.live_config(),
                 claude_code: None,
+                file_delivery: None,
                 files: Some(Files::new(
                     cortana_files::FilesConfig {
                         home: Some(self.0.clone()),
@@ -193,8 +195,10 @@ impl TestConversation {
 #[async_trait]
 impl Conversation for TestConversation {
     fn interjection(&self, accept: &dyn Fn(&str) -> bool) -> Option<Interjection> {
-        self.next_if(accept)
-            .map(|text| Interjection { id: None, text })
+        self.next_if(accept).map(|text| Interjection {
+            text,
+            ..Default::default()
+        })
     }
 
     async fn send(&self, text: &str) -> Result<(), BoxError> {
@@ -310,12 +314,14 @@ async fn respond_returns_and_records_the_wrap_up_at_the_configured_step_limit() 
         store.clone(),
         Memory::open(&dir.0).unwrap(),
         AppSettings {
+            data_dir: dir.0.clone(),
             context_tokens: 64_000,
             judge_kind: cortana_topic::JudgeKind::OpenAi,
             max_steps: Some(2),
             persona: "Persona".into(),
             live: dir.live_config(),
             claude_code: None,
+            file_delivery: None,
             files: None,
             shell: None,
             mcp: None,
@@ -715,12 +721,14 @@ async fn conversations_hand_claude_code_to_background_tasks() {
         store.clone(),
         Memory::open(&dir.0).unwrap(),
         AppSettings {
+            data_dir: dir.0.clone(),
             context_tokens: 64_000,
             judge_kind: cortana_topic::JudgeKind::OpenAi,
             max_steps: None,
             persona: "Persona".into(),
             live: dir.live_config(),
             claude_code: Some(claude_code),
+            file_delivery: None,
             files: None,
             shell: None,
             mcp: None,
@@ -823,12 +831,14 @@ async fn exposes_claude_code_tools_when_enabled() {
         Arc::new(InMemoryTapeStore::default()),
         Memory::open(&dir.0).unwrap(),
         AppSettings {
+            data_dir: dir.0.clone(),
             context_tokens: 64_000,
             judge_kind: cortana_topic::JudgeKind::OpenAi,
             max_steps: None,
             persona: "Persona".into(),
             live: dir.live_config(),
             claude_code: Some(claude_code),
+            file_delivery: None,
             files: None,
             shell: None,
             mcp: None,
@@ -936,12 +946,14 @@ impl Temp {
             store,
             Memory::open(&self.0).unwrap(),
             AppSettings {
+                data_dir: self.0.clone(),
                 context_tokens: 64_000,
                 judge_kind: cortana_topic::JudgeKind::OpenAi,
                 max_steps: None,
                 persona: "Persona".into(),
                 live: self.live_config(),
                 claude_code: None,
+                file_delivery: None,
                 files: None,
                 shell: None,
                 mcp,
@@ -984,12 +996,14 @@ async fn only_apps_with_shell_settings_offer_the_shell_tool() {
             Arc::new(InMemoryTapeStore::default()),
             Memory::open(&dir.0).unwrap(),
             AppSettings {
+                data_dir: dir.0.clone(),
                 context_tokens: 64_000,
                 judge_kind: cortana_topic::JudgeKind::OpenAi,
                 max_steps: None,
                 persona: "Persona".into(),
                 live: dir.live_config(),
                 claude_code: None,
+                file_delivery: None,
                 files: None,
                 shell,
                 mcp: None,
@@ -1049,12 +1063,14 @@ async fn auto_shell_uses_the_main_model_when_no_separate_judge_is_configured() {
         Arc::new(InMemoryTapeStore::default()),
         Memory::open(&dir.0).unwrap(),
         AppSettings {
+            data_dir: dir.0.clone(),
             context_tokens: 64_000,
             judge_kind: cortana_topic::JudgeKind::OpenAi,
             max_steps: None,
             persona: "Persona".into(),
             live: dir.live_config(),
             claude_code: None,
+            file_delivery: None,
             files: None,
             shell: Some(Shell::new(
                 shell_settings,
