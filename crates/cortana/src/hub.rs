@@ -12,9 +12,8 @@ use std::{
 };
 
 use cortana_channel_telegram::Quoted;
-use cortana_core::{BoxError, EntryKind, Message, Tape};
-use cortana_topic::{RouteHint, RouteHow, TopicInfo};
-use serde::Serialize;
+use cortana_core::BoxError;
+use cortana_topic::{RouteHint, TopicInfo};
 use serde_json::{Value, json};
 use tokio::{
     sync::{Mutex as AsyncMutex, Notify, Semaphore, oneshot, watch},
@@ -27,7 +26,7 @@ use crate::{CLI_TAPE, app::App};
 pub(super) use delivery::{Surface, task_reply_id};
 
 pub(super) const TURN_STATE_KEY: &str = "cortana.turn";
-pub(super) const MOVE_IGNORE_FRAME: &str = "[主人把上一条移到了别的话题，请忽略]";
+pub(super) use cortana_store_sqlite::MOVE_IGNORE_FRAME;
 pub(super) const CONVERSATION_CONCURRENCY: usize = 3;
 pub(super) const CLI_CONCURRENCY: usize = 1;
 const CLEANUP_GRACE: Duration = Duration::from_millis(750);
@@ -49,7 +48,6 @@ pub(super) struct ConvState {
 struct State {
     surface: Option<Surface>,
     topics: HashMap<u64, TopicSlot>,
-    next_is_new: bool,
     accepting: bool,
 }
 
@@ -65,7 +63,6 @@ struct TopicSlot {
     running: Option<RunningTurn>,
     inbox: VecDeque<Arc<QueuedTurn>>,
     worker_running: bool,
-    paused: bool,
     generating_title: bool,
 }
 
@@ -78,7 +75,7 @@ struct RunningTurn {
     abort_handle: AbortHandle,
     cancel_notify: watch::Receiver<()>,
     accepting: bool,
-    preserve_pending: bool,
+    cancelled: bool,
 }
 
 impl RunningTurn {
@@ -94,7 +91,6 @@ pub(super) struct Submission {
     pub text: String,
     pub hint: RouteHint,
     pub external: Option<External>,
-    pub allow_commands: bool,
 }
 
 pub(super) struct External {
@@ -110,7 +106,6 @@ impl Submission {
             text,
             hint,
             external: None,
-            allow_commands: true,
         }
     }
 }
@@ -119,8 +114,6 @@ struct QueuedTurn {
     id: String,
     text: String,
     topic: TopicInfo,
-    how: RouteHow,
-    uncertain: bool,
     tg_message_id: Option<i64>,
     trigger_seq: u64,
     arrival_reply_epoch: u64,
@@ -140,27 +133,6 @@ pub(super) enum StopTarget {
     Topic(u64),
 }
 
-pub(super) enum RetopicTarget {
-    Topic(u64),
-    New,
-}
-
-#[derive(Serialize)]
-pub(super) struct TopicStatus {
-    pub id: u64,
-    pub title: String,
-    pub state: &'static str,
-    pub last_at: u64,
-    pub queued: usize,
-    pub turn: Option<String>,
-}
-
-#[derive(Serialize)]
-struct ActiveTurn {
-    turn: String,
-    topic: u64,
-}
-
 impl Hub {
     pub(super) fn conversation(&self, name: &str) -> Arc<ConvState> {
         self.0
@@ -178,10 +150,6 @@ impl Hub {
         state.accepting = true;
     }
 
-    pub(super) fn new_on_next_message(&self, name: &str) {
-        self.conversation(name).state.lock().unwrap().next_is_new = true;
-    }
-
     pub(super) async fn submit(
         &self,
         app: &Arc<App>,
@@ -196,15 +164,12 @@ impl Hub {
             text,
             hint,
             external,
-            allow_commands,
         } = submission;
         let tg_message_id = external.as_ref().map(|external| external.message_id);
         let trigger_seq = external.as_ref().map_or(0, |external| external.owner_seq);
         let arrival_reply_epoch = conv.reply_seq.load(SeqCst);
 
-        // An OAuth callback is always handled as a conversation command.
-        let command =
-            (allow_commands && app.is_command(name, &text)) || app.is_login_callback(name, &text);
+        let command = app.is_command(name, &text);
         if conv.has_turn(&id)
             || (!command && app.topics.lookup_routed_message(name, &id).await?.is_some())
         {
@@ -212,22 +177,15 @@ impl Hub {
             return Ok(());
         }
         let mut eyes = None;
-        let (topic, how, uncertain) = if command {
-            (
-                Self::command_topic(app, name, hint).await?,
-                RouteHow::Explicit,
-                false,
-            )
+        let topic = if command {
+            Self::command_topic(app, name, hint).await?
         } else {
             if let Some(id) = tg_message_id {
                 eyes = Some(delivery::Receipt::new(surface.clone(), id));
                 let _ =
                     time::timeout(Duration::from_secs(1), surface.reaction(id, Some("👀"))).await;
             }
-            let pending_new = conv.state.lock().unwrap().next_is_new;
-            let hint = if pending_new {
-                RouteHint::New
-            } else if matches!(hint, RouteHint::Auto)
+            let hint = if matches!(hint, RouteHint::Auto)
                 && let Some(quoted) = external.and_then(|external| external.quoted)
             {
                 match app
@@ -245,15 +203,10 @@ impl Hub {
                 .topics
                 .route_with_activity(name, &id, &text, hint, &conv.active_prompts())
                 .await?;
-            if pending_new {
-                conv.state.lock().unwrap().next_is_new = false;
-            }
-            let topic = app
-                .topics
+            app.topics
                 .get(name, decision.topic_id)
                 .await?
-                .ok_or("Routed topic is missing")?;
-            (topic, decision.how, decision.uncertain)
+                .ok_or("Routed topic is missing")?
         };
         Self::enqueue(
             app,
@@ -263,8 +216,6 @@ impl Hub {
                 id,
                 text,
                 topic,
-                how,
-                uncertain,
                 tg_message_id,
                 trigger_seq,
                 arrival_reply_epoch,
@@ -295,7 +246,7 @@ impl Hub {
             .unwrap_or_else(|| TopicInfo {
                 id: 1,
                 tape: name.to_owned(),
-                title: "新话题".into(),
+                title: String::new(),
                 has_generated_title: false,
                 created_at: 0,
                 last_at: 0,
@@ -306,7 +257,6 @@ impl Hub {
     fn enqueue(app: &Arc<App>, name: &str, conv: &Arc<ConvState>, job: Arc<QueuedTurn>) {
         let topic_id = job.topic_id();
         let mut state = conv.state.lock().unwrap();
-        job.surface.routed(&job);
         let slot = state.topics.entry(topic_id).or_default();
         if !job.command
             && slot.inbox.is_empty()
@@ -325,14 +275,12 @@ impl Hub {
                 ));
             }
         }
-        job.surface.topic(topic_status(&job.topic, Some(slot)));
         job.surface.activity(&state, app);
         conv.changed.notify_waiters();
     }
 
     async fn worker(app: Arc<App>, name: String, conv: Arc<ConvState>, topic_id: u64) {
         while let Some(job) = conv.front(topic_id) {
-            conv.ready(topic_id).await;
             let permit = tokio::select! {
                 biased;
                 () = conv.front_changed(topic_id, &job) => continue,
@@ -393,7 +341,7 @@ impl Hub {
                     abort_handle: work.abort_handle(),
                     cancel_notify: cancelled,
                     accepting: !job.command,
-                    preserve_pending: false,
+                    cancelled: false,
                 };
                 job.surface.started(&job);
                 while running.accepting
@@ -402,13 +350,12 @@ impl Hub {
                     running.receive(slot.inbox.pop_front().expect("queued message"));
                 }
                 slot.running = Some(running);
-                job.surface.topic(topic_status(&display_topic, Some(slot)));
                 job.surface.activity(&state, &app);
                 let _ = start.send(());
                 work
             };
 
-            let outcome = match work.await {
+            let mut outcome = match work.await {
                 Ok(result) => Some(result),
                 Err(error) if error.is_cancelled() => None,
                 Err(error) => Some(Err(BoxError::from(error))),
@@ -421,7 +368,10 @@ impl Hub {
                     .expect("worker owns topic slot");
                 let running = slot.running.take().expect("worker has an active turn");
                 let mut cleanup = running.absorbed;
-                if outcome.is_some() || running.preserve_pending {
+                if running.cancelled {
+                    outcome = None;
+                }
+                if outcome.is_some() {
                     for message in running.pending.into_iter().rev() {
                         slot.inbox.push_front(message);
                     }
@@ -447,7 +397,7 @@ impl Hub {
                 Self::schedule_title(&app, &name, &conv, &job, text);
             }
 
-            Self::emit_topic(&app, &name, &conv, &job).await;
+            job.surface.activity(&conv.state.lock().unwrap(), &app);
             cleanup.push(job);
             clear_reactions(&cleanup).await;
             drop(complete);
@@ -481,13 +431,6 @@ impl Hub {
             let result = topics
                 .generate_title(&name, topic_id, &job.text, &reply)
                 .await;
-            if matches!(result, Ok(Some(_)))
-                && let Ok(Some(topic)) = topics.get(&name, topic_id).await
-            {
-                let state = conv.state.lock().unwrap();
-                job.surface
-                    .topic(topic_status(&topic, state.topics.get(&topic_id)));
-            }
             if let Err(error) = result {
                 tracing::debug!(%error, "Topic title generation failed");
             }
@@ -495,16 +438,6 @@ impl Hub {
                 slot.generating_title = false;
             }
         });
-    }
-
-    async fn emit_topic(app: &App, name: &str, conv: &ConvState, job: &QueuedTurn) {
-        let topic = app.topics.get(name, job.topic_id()).await.ok().flatten();
-        let state = conv.state.lock().unwrap();
-        job.surface.topic(topic_status(
-            topic.as_ref().unwrap_or(&job.topic),
-            state.topics.get(&job.topic_id()),
-        ));
-        job.surface.activity(&state, app);
     }
 
     pub(super) fn statuses(&self, name: &str) -> HashMap<u64, &'static str> {
@@ -525,32 +458,6 @@ impl Hub {
             .collect()
     }
 
-    pub(super) async fn topics(
-        &self,
-        app: &App,
-        name: &str,
-        include_dormant: bool,
-    ) -> Result<Vec<TopicStatus>, BoxError> {
-        let mut topics = app.topics.list(name, true).await?;
-        let conv = self.conversation(name);
-        let state = conv.state.lock().unwrap();
-        if topics.is_empty()
-            && let Some(slot) = state.topics.get(&1)
-            && let Some(job) = slot
-                .running
-                .as_ref()
-                .map(|turn| &turn.trigger)
-                .or(slot.inbox.front())
-        {
-            topics.push(job.topic.clone());
-        }
-        Ok(topics
-            .iter()
-            .map(|topic| topic_status(topic, state.topics.get(&topic.id)))
-            .filter(|topic| include_dormant || topic.state != "dormant")
-            .collect())
-    }
-
     pub(super) fn activity(&self, app: &App, name: &str) -> Value {
         let conv = self.conversation(name);
         activity(&conv.state.lock().unwrap(), app)
@@ -561,15 +468,15 @@ impl Hub {
         let _intake = conv.route_lock.lock().await;
         let cancelled = conv.cancel(target);
         let ids = cancelled.ids.clone();
-        Self::finish_cancelled(app, name, &conv, cancelled).await;
+        Self::finish_cancelled(app, &conv, cancelled).await;
         ids
     }
 
-    async fn finish_cancelled(app: &App, name: &str, conv: &ConvState, mut cancelled: Cancelled) {
+    async fn finish_cancelled(app: &App, conv: &ConvState, mut cancelled: Cancelled) {
         for job in &cancelled.queued {
             job.surface
                 .finished(job, None, &delivery::Stream::default());
-            Self::emit_topic(app, name, conv, job).await;
+            job.surface.activity(&conv.state.lock().unwrap(), app);
         }
         let _ = time::timeout(CLEANUP_GRACE, async {
             tokio::join!(clear_reactions(&cancelled.queued), async {
@@ -579,89 +486,6 @@ impl Hub {
             });
         })
         .await;
-    }
-
-    pub(super) async fn retopic(
-        &self,
-        app: &Arc<App>,
-        name: &str,
-        message_id: &str,
-        target: RetopicTarget,
-    ) -> Result<TopicInfo, BoxError> {
-        let conv = self.conversation(name);
-        let _intake = conv.route_lock.lock().await;
-        let surface = conv.surface()?;
-        let original = app
-            .topics
-            .lookup_routed_message(name, message_id)
-            .await?
-            .ok_or("Unknown routed message")?;
-        if let RetopicTarget::Topic(id) = target {
-            let topic = app
-                .topics
-                .get(name, id)
-                .await?
-                .ok_or_else(|| format!("Unknown topic {id}"))?;
-            if id == original.topic_id {
-                return Ok(topic);
-            }
-        }
-        let source = app
-            .topics
-            .get(name, original.topic_id)
-            .await?
-            .ok_or("Original topic is missing")?;
-        let (_pause, queued, done) = conv.prepare_move(source.id, message_id);
-        if let Some(mut done) = done {
-            let _ = time::timeout(CLEANUP_GRACE, done.changed()).await;
-        }
-        let tape = app.agent.tape(source.tape.as_str());
-        if !queued && was_recorded(&tape, message_id).await? {
-            let _turn = app.live.turn(tape.name()).await;
-            tape.append(
-                EntryKind::Message(Message::User(MOVE_IGNORE_FRAME.into())),
-                json!({"source": "retopic", "message_id": message_id}),
-            )
-            .await?;
-        }
-        let topic = match target {
-            RetopicTarget::Topic(id) => {
-                app.topics
-                    .record_move(name, message_id, id, &original.text)
-                    .await?
-            }
-            RetopicTarget::New => {
-                app.topics
-                    .move_to_new(name, message_id, &original.text)
-                    .await?
-            }
-        };
-        let tg_message_id = surface.telegram_id(message_id);
-        if let Some(id) = tg_message_id {
-            let _ = time::timeout(Duration::from_secs(1), surface.reaction(id, Some("👀"))).await;
-        }
-        {
-            let state = conv.state.lock().unwrap();
-            surface.topic(topic_status(&source, state.topics.get(&source.id)));
-        }
-        Self::enqueue(
-            app,
-            name,
-            &conv,
-            Arc::new(QueuedTurn {
-                id: message_id.into(),
-                text: original.text,
-                topic: topic.clone(),
-                how: RouteHow::Moved,
-                uncertain: false,
-                tg_message_id,
-                trigger_seq: conv.owner_seq.load(SeqCst),
-                arrival_reply_epoch: conv.reply_seq.load(SeqCst),
-                surface,
-                command: false,
-            }),
-        );
-        Ok(topic)
     }
 
     pub(super) async fn cancel_conversation(&self, app: &App, name: &str) {
@@ -697,11 +521,11 @@ impl Hub {
         .is_err()
         {
             let mut cleanups = JoinSet::new();
-            for (name, conv) in conversations {
+            for (_, conv) in conversations {
                 let cancelled = conv.cancel(StopTarget::All);
                 let app = app.clone();
                 cleanups.spawn(async move {
-                    Self::finish_cancelled(&app, &name, &conv, cancelled).await;
+                    Self::finish_cancelled(&app, &conv, cancelled).await;
                 });
             }
             while cleanups.join_next().await.is_some() {}
@@ -713,15 +537,10 @@ fn activity(state: &State, app: &App) -> Value {
     let (sleeping, tasks_running) = app.live.activity();
     let mut turns: Vec<_> = state
         .topics
-        .iter()
-        .filter_map(|(&topic, slot)| {
-            Some(ActiveTurn {
-                topic,
-                turn: slot.running.as_ref()?.trigger.id.clone(),
-            })
-        })
+        .values()
+        .filter_map(|slot| Some(&slot.running.as_ref()?.trigger.id))
         .collect();
-    turns.sort_unstable_by_key(|turn| turn.topic);
+    turns.sort_unstable();
     let queued = state
         .topics
         .values()
@@ -729,30 +548,6 @@ fn activity(state: &State, app: &App) -> Value {
         .sum::<usize>();
     json!({"busy": !turns.is_empty(), "queued": queued, "sleeping": sleeping,
         "tasks_running": tasks_running, "turns": turns})
-}
-
-fn topic_status(info: &TopicInfo, slot: Option<&TopicSlot>) -> TopicStatus {
-    let queued = slot.map_or(0, |slot| slot.inbox.len());
-    let turn = slot
-        .and_then(|slot| slot.running.as_ref())
-        .map(|turn| turn.trigger.id.clone());
-    let state = if turn.is_some() {
-        "running"
-    } else if queued > 0 {
-        "queued"
-    } else if info.dormant {
-        "dormant"
-    } else {
-        "idle"
-    };
-    TopicStatus {
-        id: info.id,
-        title: info.title.clone(),
-        state,
-        last_at: info.last_at,
-        queued,
-        turn,
-    }
 }
 
 impl ConvState {
@@ -767,7 +562,6 @@ impl ConvState {
             state: Mutex::new(State {
                 surface: None,
                 topics: HashMap::new(),
-                next_is_new: false,
                 accepting: true,
             }),
             changed: Notify::new(),
@@ -875,6 +669,7 @@ impl ConvState {
                 .filter(|running| matches(&running.trigger))
             {
                 running.accepting = false;
+                running.cancelled = true;
                 running.abort_handle.abort();
                 cancelled.ids.push(running.trigger.id.clone());
                 cancelled.running.push(running.cancel_notify.clone());
@@ -892,61 +687,12 @@ impl ConvState {
         self.changed.notify_waiters();
         cancelled
     }
-
-    fn prepare_move(
-        self: &Arc<Self>,
-        topic: u64,
-        message: &str,
-    ) -> (PausedTopic, bool, Option<watch::Receiver<()>>) {
-        let mut state = self.state.lock().unwrap();
-        let slot = state.topics.entry(topic).or_default();
-        slot.paused = true;
-        let before = slot.inbox.len();
-        slot.inbox.retain(|job| job.id != message);
-        let queued = slot.inbox.len() < before;
-        let mut done = None;
-        if let Some(running) = slot.running.as_mut()
-            && (running.trigger.id == message
-                || running
-                    .pending
-                    .iter()
-                    .chain(&running.absorbed)
-                    .any(|job| job.id == message))
-        {
-            running.pending.retain(|job| job.id != message);
-            running.accepting = false;
-            running.preserve_pending = true;
-            running.abort_handle.abort();
-            done = Some(running.cancel_notify.clone());
-        }
-        self.changed.notify_waiters();
-        (
-            PausedTopic {
-                conv: self.clone(),
-                topic,
-            },
-            queued,
-            done,
-        )
-    }
-
-    async fn ready(&self, topic: u64) {
-        loop {
-            let changed = self.changed.notified();
-            if !self.state.lock().unwrap().topics[&topic].paused {
-                return;
-            }
-            changed.await;
-        }
-    }
 }
 
 fn is_front(slot: &TopicSlot, job: &Arc<QueuedTurn>) -> bool {
-    !slot.paused
-        && slot
-            .inbox
-            .front()
-            .is_some_and(|front| Arc::ptr_eq(front, job))
+    slot.inbox
+        .front()
+        .is_some_and(|front| Arc::ptr_eq(front, job))
 }
 
 #[derive(Default)]
@@ -954,25 +700,6 @@ struct Cancelled {
     ids: Vec<String>,
     queued: Vec<Arc<QueuedTurn>>,
     running: Vec<watch::Receiver<()>>,
-}
-
-struct PausedTopic {
-    conv: Arc<ConvState>,
-    topic: u64,
-}
-
-impl Drop for PausedTopic {
-    fn drop(&mut self) {
-        self.conv
-            .state
-            .lock()
-            .unwrap()
-            .topics
-            .get_mut(&self.topic)
-            .expect("paused topic")
-            .paused = false;
-        self.conv.changed.notify_waiters();
-    }
 }
 
 async fn clear_reactions(jobs: &[Arc<QueuedTurn>]) {
@@ -989,36 +716,4 @@ async fn clear_reactions(jobs: &[Arc<QueuedTurn>]) {
         while reactions.join_next().await.is_some() {}
     })
     .await;
-}
-
-async fn was_recorded(tape: &Tape, message_id: &str) -> Result<bool, BoxError> {
-    let entries = tape.entries().await?;
-    let mut run = None;
-    for entry in &entries {
-        match &entry.kind {
-            EntryKind::Event { name, data }
-                if name == "topic_input" && data["message_id"] == message_id =>
-            {
-                run = data["run_id"].as_str().map(str::to_owned);
-            }
-            EntryKind::Message(Message::User(_))
-                if entry.meta["source"] == "retopic" && entry.meta["message_id"] == message_id =>
-            {
-                run = None;
-            }
-            _ => (),
-        }
-    }
-    // A run-start event alone does not prove that the kernel recorded the input.
-    Ok(entries
-        .iter()
-        .rev()
-        .take_while(|entry| {
-            entry.meta["source"] != "retopic" || entry.meta["message_id"] != message_id
-        })
-        .any(|entry| {
-            matches!(&entry.kind, EntryKind::Message(Message::User(_)))
-                && (entry.meta["message_id"] == message_id
-                    || run.as_deref().is_some_and(|id| entry.meta["run_id"] == id))
-        }))
 }

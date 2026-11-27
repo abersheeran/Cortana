@@ -13,7 +13,7 @@ use cortana_core::{
     AssistantMessage, EntryKind, JsonlTapeStore, Message, Tape, TapeEntry, TapeStore, ToolCall,
     ToolResult,
 };
-use cortana_store_sqlite::{ImportReport, SqliteTapeStore};
+use cortana_store_sqlite::{ImportReport, MOVE_IGNORE_FRAME, SqliteTapeStore};
 use rusqlite::{Connection, config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE};
 use serde_json::{Value, json};
 
@@ -746,4 +746,87 @@ async fn selected_tapes_share_one_append_sequence() {
             .unwrap(),
         1
     );
+}
+
+#[tokio::test]
+async fn transcript_tapes_excludes_internal_frames_and_empty_tapes() {
+    let scratch = ScratchDir::new();
+    let store = scratch.store();
+    store
+        .append("chat", user("moved earlier"), json!({"source": "retopic"}))
+        .await
+        .unwrap();
+    let first = store
+        .append("chat", user("visible first"), Value::Null)
+        .await
+        .unwrap();
+    store
+        .append("chat", user(MOVE_IGNORE_FRAME), Value::Null)
+        .await
+        .unwrap();
+    let second = store
+        .append(
+            "chat",
+            EntryKind::Event {
+                name: "record".into(),
+                data: json!({"ok": true}),
+            },
+            Value::Null,
+        )
+        .await
+        .unwrap();
+    store
+        .append(
+            "chat",
+            EntryKind::Event {
+                name: "topic_input".into(),
+                data: json!({"message_id": "m-1"}),
+            },
+            Value::Null,
+        )
+        .await
+        .unwrap();
+    store
+        .append("legacy_only", user("hidden"), json!({"source": "retopic"}))
+        .await
+        .unwrap();
+    store
+        .append("legacy_only", user(MOVE_IGNORE_FRAME), Value::Null)
+        .await
+        .unwrap();
+    store
+        .append(
+            "legacy_only",
+            EntryKind::Event {
+                name: "topic_input".into(),
+                data: json!({"message_id": "m-2"}),
+            },
+            Value::Null,
+        )
+        .await
+        .unwrap();
+
+    // Give each row a distinct timestamp so hidden bounds would skew min/max if included.
+    let db = Connection::open(scratch.database()).unwrap();
+    db.execute("UPDATE entries SET at = seq * 100", []).unwrap();
+    drop(db);
+
+    let raw = store.tapes().await.unwrap();
+    assert_eq!(raw.len(), 2);
+    let raw_chat = raw.iter().find(|tape| tape.name == "chat").unwrap();
+    assert_eq!(raw_chat.entries, 5);
+    assert_eq!((raw_chat.first_at, raw_chat.last_at), (100, 500));
+
+    let visible = store.transcript_tapes().await.unwrap();
+    assert_eq!(visible.len(), 1);
+    assert_eq!(visible[0].name, "chat");
+    assert_eq!(visible[0].entries, 2);
+    assert_eq!(visible[0].first_at, first.id * 100);
+    assert_eq!(visible[0].last_at, second.id * 100);
+
+    let page = store
+        .transcript_page_for_tapes(&["chat".into()], None, None, 50)
+        .await
+        .unwrap();
+    assert_eq!(page.entries.len() as u64, visible[0].entries);
 }

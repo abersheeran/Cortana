@@ -1,17 +1,10 @@
 export function tapeLabel(name: string): string {
-  const topic = /^(.+)~t(\d+)$/.exec(name);
-  if (topic) return `${tapeLabel(topic[1])} · ${topicLabel(Number(topic[2]))}`;
-  if (name.endsWith('~topics')) return `${tapeLabel(name.slice(0, -7))} · 话题索引`;
   if (name === 'desktop') return '桌面';
   if (name === 'cli') return '终端';
   if (name.startsWith('telegram:')) return 'Telegram 会话';
   if (name === 'cortana:dream') return '记忆整理';
   const task = /^cortana:task:(\d+)$/.exec(name);
   return task ? `任务 #${task[1]}` : name;
-}
-
-export function topicLabel(topic: number, title?: string | null) {
-  return title?.trim() || `话题 ${topic}`;
 }
 
 export function originLabel(origin: string): string {
@@ -99,4 +92,11 @@ export function noteLink(current: string, href: string): NoteLocation | null {
 
 export function secondsUntil(at: number, now: number) {
   return Math.max(0, Math.ceil((at - now) / 1000));
+}
+
+export function highlightPattern(query: string) {
+  const words = [...new Set(query.trim().split(/\s+/).filter(Boolean))].sort((a, b) => b.length - a.length);
+  if (!words.length) return null;
+  const escaped = words.map((word) => word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  return new RegExp('(' + escaped.join('|') + ')', 'giu');
 }

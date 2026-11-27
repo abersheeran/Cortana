@@ -23,12 +23,11 @@ use tokio::sync::oneshot;
 
 use crate::{
     CLI_TAPE, app::App, claude_prompts::Owners, desktop::DESKTOP_TAPE, hub::task_reply_id,
-    prompt_surface::HtmlSurface, prompt_surface::topic_label, terminal,
+    prompt_surface::HtmlSurface, terminal,
 };
 
 pub(super) use supervisor::Channels;
 use telegram_handler::TelegramHandler;
-pub(super) use telegram_handler::topic_list;
 
 /// Who owns a channel lease, including older pollers discovered by process listing.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -161,34 +160,23 @@ impl Outbox for RouterOutbox {
     }
 
     async fn send(&self, origin: &str, thread: &str, text: &str) -> Result<(), BoxError> {
-        let services = self.0.topic_services();
-        let topic = match services {
-            Some((topics, _)) => topics.find_by_tape(origin, thread).await?,
-            None => None,
-        };
-        let id = topic.as_ref().map(|topic| topic.id);
         let task_id = task_reply_id(text);
         match origin {
             DESKTOP_TAPE if let Some(desktop) = &self.0.desktop => {
-                desktop.task_message(text, id, task_id)
+                desktop.task_message(text, task_id)
             }
-            CLI_TAPE if self.0.terminal.is_some() => {
-                let tagged = topic
-                    .as_ref()
-                    .map(|topic| topic_label(&topic.title, " ", text));
-                terminal::print_message(tagged.as_deref().unwrap_or(text))
-            }
+            CLI_TAPE if self.0.terminal.is_some() => terminal::print_message(text),
             _ => {
                 let channel = self
                     .0
                     .telegram()
                     .filter(|channel| channel.owns(origin))
                     .ok_or("The origin channel is unavailable")?;
-                let tagged = topic
-                    .as_ref()
-                    .map(|topic| topic_label(&topic.title, "\n", text));
-                let text = tagged.as_deref().unwrap_or(text);
-                if let Some((topics, hub)) = services {
+                if let Some((topics, hub)) = self.0.topic_services() {
+                    let id = topics
+                        .find_by_tape(origin, thread)
+                        .await?
+                        .map(|topic| topic.id);
                     let trigger = match id {
                         Some(id) => {
                             topics

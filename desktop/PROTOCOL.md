@@ -1,11 +1,11 @@
-# Desktop protocol
+# Desktop Protocol v4
 
 `cortana [--config PATH] desktop` serves the Electron app's desktop conversation and hosts its enabled channels in the same process. The app starts it as a child process and talks to it over stdio.
 
 - Every line on stdin and stdout is one JSON object in UTF-8. Lines never contain raw newlines. Nothing else is written to stdout.
 - Logs go to stderr. They never contain API keys, tokens, or other credentials.
 - The process exits when stdin closes, on SIGTERM, or on Ctrl-C. It removes channel routes, pauses their tasks, stops polling, closes pending approvals, and releases channel leases. Active Telegram message handlers have up to 10 seconds to finish. The backend also shuts down the scheduler and MCP connections within an approximately 12-second exit budget.
-- The desktop conversation has its own topics and can run up to three topics at once. It shares the config file and data directory with `chat` and `telegram`. The backend holds the channel's lease while it polls Telegram.
+- The desktop conversation can run up to three replies at once and automatically routes each submission within the conversation. It shares the config file and data directory with `chat` and `telegram`. The backend holds the channel's lease while it polls Telegram.
 - Only one `desktop` process can use a data directory at a time. A second one emits `fatal` and exits with a nonzero code.
 
 Times are milliseconds since the Unix epoch. The app shows them in the owner's fixed offset from `ready.timezone`.
@@ -15,10 +15,10 @@ Times are milliseconds since the Unix epoch. The app shows them in the owner's f
 The app sends requests. Each `id` is a positive integer that the app does not reuse.
 
 ```json
-{"id": 7, "method": "send", "params": {"message_id": "m-1700000000000-1", "text": "hello", "topic": "auto"}}
+{"id": 7, "method": "send", "params": {"message_id": "m-1700000000000-1", "text": "hello"}}
 ```
 
-The backend answers each request exactly once, possibly out of order. It handles `send`, `stop`, and `retopic` in receive order. Read requests and answers to prompts can proceed while these methods run.
+The backend answers each request exactly once, possibly out of order. It handles `send` and `stop` in receive order. Read requests and answers to prompts can proceed while these methods run.
 
 ```json
 {"id": 7, "result": {}}
@@ -26,7 +26,7 @@ The backend answers each request exactly once, possibly out of order. It handles
 {"id": 9, "error": "配置文件已更改，请重新加载后再保存。", "code": "revision_conflict"}
 ```
 
-The top-level `event` field identifies an event frame. The `id` on a `topic` event is a topic ID. Response frames use the request's `id` with `result` or `error`.
+The top-level `event` field identifies an event frame. Response frames use the request's `id` with `result` or `error`.
 
 ```json
 {"event": "text", "turn": "m-1700000000000-1", "delta": "Hi"}
@@ -46,10 +46,10 @@ Operation and storage failures also return an `error` string. Channel methods ca
 
 ## Startup
 
-After the backend loads the config and builds the app, it emits `ready` once.
+After the backend loads the config and builds the app, it emits `ready` once. The desktop client requires version 4.
 
 ```json
-{"event": "ready", "protocol": 3, "version": "0.1.0",
+{"event": "ready", "protocol": 4, "version": "0.1.0",
  "config_path": "/path/to/config.toml",
  "data_dir": "/path/to/data",
  "timezone": "+08:00",
@@ -66,7 +66,7 @@ After the backend loads the config and builds the app, it emits `ready` once.
 - `features.shell` is `"auto"`, `"ask"`, `"allow"`, or `null` when `[shell]` is absent.
 - `channels` summarizes each slot at startup. Query `channels` for settings and follow the `channel` events for state changes.
 - `features.sleep_idle_minutes` is `0` when automatic sleep is off.
-- `tape` is the stable desktop conversation key `desktop`. Topic identity comes from `topic` fields.
+- `tape` is the stable desktop conversation key `desktop`.
 
 When startup fails, the backend emits `{"event": "fatal", "error": "..."}`, writes the same error to stderr, and exits with a nonzero code. The error follows the CLI's wording for config errors, which never quotes credentials.
 
@@ -74,64 +74,49 @@ When startup fails, the backend emits `{"event": "fatal", "error": "..."}`, writ
 
 ### `send`
 
-Supply nonblank strings `message_id` and `text`. Choose a fresh ID for each submission. Optional `topic` is `"auto"` (the default), `"new"`, or a numeric topic ID. A numeric ID explicitly selects an existing topic and can wake it. An unknown ID returns `Unknown topic N`. The result is `{}` when the backend accepts the submission. Resending a recorded message ID also returns `{}` without creating a second turn.
+Supply nonblank strings `message_id` and `text`. Choose a fresh ID for each submission. The backend routes the text automatically and returns `{}` when it accepts the submission. Resending a recorded message ID returns `{}` without creating another turn.
 
-Each topic runs one turn at a time and handles its own queue in arrival order. A running turn can read same-topic messages as interjections before its next step. A different topic can start while that turn runs, subject to the conversation's three-turn limit. App commands such as `/dream`, `/mcp …` and OAuth callback addresses use their own turn. They use the latest topic unless an existing topic ID is supplied. The Electron composer handles `/new`, `/stop`, and `/topics` through the corresponding v3 methods.
+A reply can absorb a related message as an interjection before the next step. Independent replies can run concurrently up to the limit of three. App commands such as `/dream` and `/mcp …` use their own turns. The composer maps `/stop` to the parameterless `stop` method.
 
-### `topics`
-
-Optional `include_dormant` defaults to `false`. The result is `{"topics": [...]}` in recency order. Each item has the same fields as the `topic` event.
-
-```json
-{"id": 2, "title": "Backup check", "state": "running", "last_at": 1700000000000, "queued": 0, "turn": "m-1"}
-```
-
-`state` is `running`, `queued`, `idle`, or `dormant`. `last_at` is the topic's latest activity time. `queued` counts waiting submissions in that topic. `turn` is its running message ID or `null`.
-
-### `retopic`
-
-Supply `message_id` and `topic` (a numeric topic ID or `"new"`). The result is `{"topic": 2, "title": "Backup check"}` for the destination. Moving to the same topic returns its current ID and title. Moving elsewhere cancels the originating turn if it is running and contains the message, then re-enqueues the input with the same ID and emits `routed` with `how: "moved"`. Prior history remains recorded. An unknown routed message or destination returns an error. `"auto"` returns `Invalid params: supply a topic ID or new`.
+Version 4 removed the `topics` and `retopic` methods, the `routed` and `topic` events, and topic fields on outgoing frames and incoming request parameters.
 
 ### Turn events
 
 | Event | Fields | Meaning |
 | --- | --- | --- |
-| `routed` | `message_id`, `topic`, `title`, `how` | The chosen topic. `how` is `auto`, `explicit`, `fallback`, `moved`, or `command`. |
-| `topic` | `id`, `title`, `state`, `last_at`, `queued`, `turn` | The topic state, including asynchronous title changes. |
-| `turn_started` | `turn`, `topic` | The queued message started a turn. `turn` is its `message_id`. |
-| `interjected` | `turn`, `message_id`, `topic` | The message was read into this topic's running turn. |
+| `turn_started` | `turn` | The queued message started a turn. `turn` is its `message_id`. |
+| `interjected` | `turn`, `message_id` | The message was accepted as an interjection into a running turn. |
 | `text` | `turn`, `delta` | Visible text from the model. |
 | `reasoning` | `turn`, `delta` | Model reasoning. |
 | `tool_started` | `turn`, `call_id`, `name`, `arguments` | A tool call. `arguments` is the compact JSON text, cut to 500 characters with `…`. |
 | `tool_finished` | `turn`, `call_id`, `name`, `is_error`, `output` | Its result. `output` is cut to 500 characters with `…`. |
-| `turn_finished` | `turn`, `topic`, `text`, `error`, `cancelled` | The turn ended. `text` is the final reply or command reply, or `null`. `error` is a message or `null`. `cancelled` marks a stopped or moved turn. |
+| `turn_finished` | `turn`, `text`, `error`, `cancelled` | The turn ended. `text` is the final reply or command reply, or `null`. `error` is a message or `null`. `cancelled` marks a stopped turn. |
 
-Incremental events can interleave across topics. Associate them with the active turn for the supplied `turn` ID. A move reuses the ID, so keep the old and new turn records distinct by `(turn, topic)`.
+Incremental events can interleave across replies. Associate each event with the reply identified by `turn`. Tool call IDs are scoped to their turn.
 
 ### `stop`
 
-Supply optional `turn` (a message ID) or `topic` (a numeric topic ID). Omit both to stop all topics in the desktop conversation. Specifying both returns `Invalid params: supply turn or topic`. Matching active and queued turns are cancelled, emit `turn_finished` with `cancelled: true`, and are returned as sorted IDs in `{"stopped": ["m-1", "m-2"]}`. With no matches, the list is empty. Work outside the selection can continue.
+Supply an optional `turn` (a message ID) to stop that turn, including if it has yet to start. Omit params or send `{}` to stop all running and queued replies in the desktop conversation. Each cancelled turn emits `turn_finished` with `cancelled: true`. The result is `{"stopped": ["m-1", "m-2"]}` with sorted IDs, or an empty list if nothing matched.
 
 ### `message` event
 
 Messages that reach the owner outside a turn's final reply.
 
 ```json
-{"event": "message", "kind": "reply", "turn": "m-1", "text": "Still checking…", "at": 1700000000000, "topic": 2}
+{"event": "message", "kind": "reply", "turn": "m-1", "text": "Still checking…", "at": 1700000000000}
 ```
 
 - `reply`: the `reply` tool during a turn. It has `turn`.
 - `task`: a task result delivered to this conversation. `task` contains the task ID or `null` when unavailable.
 - `notice`: an MCP notice for this conversation.
-- `topic` is a numeric topic ID or `null` when the message has no topic.
 
 ### `history`
 
-Supply optional `topic` to read a single topic. Omit it for the mixed history. An unknown ID returns `Unknown topic N`. Optional `before` is a positive global SQLite sequence, exclusive across all topics. `limit` defaults to 50 and accepts 1 to 200. The result is `{"items": [...], "more": bool}` with items in ascending sequence order. `more` says whether older items exist for that scope.
+The result is `{"items": [...], "more": bool}` with items from the entire desktop conversation in ascending global SQLite sequence order. Supply `before` as a positive exclusive sequence to fetch older items. `limit` defaults to 50 and accepts 1 to 200. `more` says whether older items exist.
 
 ```json
-{"id": 12, "at": 1700000000000, "role": "owner", "text": "hello", "topic": 2}
-{"id": 15, "at": 1700000001000, "role": "cortana", "text": "Hi.", "topic": 2, "tools": [{"name": "memory", "is_error": false}], "source": "reply"}
+{"id": 12, "at": 1700000000000, "role": "owner", "text": "hello"}
+{"id": 15, "at": 1700000001000, "role": "cortana", "text": "Hi.", "tools": [{"name": "memory", "is_error": false}], "source": "reply"}
 ```
 
 - `role` is `owner` or `cortana`. Only owner messages and Cortana's visible text appear. Tool messages, anchors, and events do not.
@@ -146,12 +131,12 @@ Claude Code permissions and questions, shell and MCP approvals, and the argument
 ```json
 {"event": "prompt", "prompt_id": "p-3", "html": "<b>Shell 命令请求</b>\n来源：后台任务\n…",
  "buttons": [[{"label": "允许", "data": "allow"}, {"label": "拒绝", "data": "deny"}]],
- "hint": "输入文字答复", "topic": 2, "topic_title": "Backup check", "source": {"task": 4}}
+ "hint": "输入文字答复", "source": {"task": 4}}
 ```
 
 - `html` uses only Telegram's HTML subset: `b`, `strong`, `i`, `em`, `u`, `ins`, `s`, `strike`, `del`, `code`, `pre`, `a href`, `blockquote`, `tg-spoiler`, and `span class="tg-spoiler"`. Text is escaped. The app still sanitizes it and opens links in the browser.
 - `buttons` can be empty. `hint` explains what a text reply does.
-- `topic` and `topic_title` identify the topic, or are `null` when unavailable. `source` is `{"turn":"…"}`, `{"task":4}`, or `null`.
+- `source` is `{"turn":"…"}`, `{"task":4}`, or `null`.
 - `prompt_updated` has `prompt_id`, `html`, and `buttons`, for example after a multiple-choice toggle.
 - `prompt_closed` has `prompt_id` and `html`. `html` is the final card with the outcome, or `null` when the asker gave up, for example after `stop` or a cancelled task. A closed prompt has no buttons and takes no answers.
 
@@ -171,14 +156,14 @@ The backend emits `activity` with the current conversation and task state. The p
 
 ```json
 {"event": "activity", "busy": true, "queued": 1, "sleeping": false, "tasks_running": 0,
- "turns": [{"turn": "m-1", "topic": 2}]}
+ "turns": ["m-1"]}
 ```
 
 - `busy`: a turn is running.
 - `queued`: messages waiting for their own turn.
 - `sleeping`: this process is consolidating memory, automatically or after `/dream` or `sleep`.
 - `tasks_running`: task runs in progress in this process.
-- `turns`: running desktop turns as pairs of message ID and numeric topic ID, ordered by topic ID. Empty when no turn is running.
+- `turns` holds the sorted message IDs for running desktop turns. An idle conversation returns `[]`.
 
 ### `status`
 
@@ -265,14 +250,14 @@ Params: none. Result: `{"tasks": [...]}` with every task in the shared task file
 ```json
 {"id": 4, "origin": "desktop", "prompt": "Check the backup", "start": "at", "every_minutes": null,
  "created": 1700000000000, "next": 1700003600000, "running": false, "cancellable": true,
- "pending_delivery": false, "thread": "desktop~t2", "topic": 2, "topic_title": "Backup check"}
+ "pending_delivery": false}
 ```
 
 - `start` is `now` (background), `at` (a local time), or `delay` (after some minutes).
 - `running` says whether this process is running it now.
 - `cancellable` is `true` when this backend can deliver to the origin, including Telegram while it runs under the desktop lease.
 - `pending_delivery` marks a saved result awaiting delivery. Reconciliation can resend it without rerunning the task.
-- `origin` is the source conversation. `thread` is the topic's storage key, or `null` for a legacy task. The nullable `topic` and `topic_title` identify the destination topic when it can be resolved.
+- `origin` is the source conversation.
 
 ### `task_cancel`
 
@@ -296,7 +281,7 @@ Params: none. Result: `{"enabled": bool, "sessions": [...]}` with the most recen
 
 ### `mcp_status`
 
-Optional `topic` selects the desktop topic whose mounts are returned. The backend defaults to the latest topic. An unknown topic ID returns `Unknown topic N`. The result is `{"enabled": false}` without MCP. Otherwise the result has this shape.
+This method accepts no parameters. The result is `{"enabled": false}` without MCP. Otherwise the result has this shape.
 
 ```json
 {"enabled": true, "configured": 1, "enabled_servers": 1,
@@ -307,7 +292,7 @@ Optional `topic` selects the desktop topic whose mounts are returned. The backen
  "mounted": ["edge__browser_snapshot"], "approvals": ["github__add_issue_comment"], "sites": ["edge/x.com"]}
 ```
 
-`mounted` is scoped to the requested or latest topic. Server state and saved approvals are shared. `description` is the owner's one-line description or `null`.
+`mounted` combines the tools loaded in recent desktop contexts and any contexts with a running or queued reply. Names are unique and sorted. Server state and saved approvals are shared. `description` is the owner's one-line description or `null`.
 
 ### `mcp_revoke`
 
@@ -319,28 +304,37 @@ Params: optional `server`. Result: `{"prompts": [{"server", "name", "title", "de
 
 ## Transcripts
 
-These read the shared `transcripts.db` without writing.
+These methods read the shared `transcripts.db`. A logical conversation such as `desktop`, `cli`, or `telegram:<chat-id>` combines the base tape and its numeric shards. Each task and memory consolidation tape is its own source. Internal ledgers and legacy move frames are hidden. Pass a logical source name to `transcript_search` or `transcript_read`. Internal ledger and shard names are rejected as filters.
 
 ### `tapes`
 
-Params: none. Result: `{"tapes": [{"name", "entries", "first_at", "last_at"}]}` with the most recent activity first.
+This method accepts no parameters. It returns logical sources in descending order of `last_at`. For each source, `entries` sums the underlying counts, `first_at` is the earliest timestamp, and `last_at` is the latest timestamp.
+
+```json
+{"tapes": [{"name": "desktop", "entries": 42, "first_at": 1700000000000, "last_at": 1700003600000}]}
+```
 
 ### `transcript_search`
 
-Params: `query`, optional `tape`, optional `limit` (default 50, maximum 200). Result: `{"hits": [{"tape", "id", "at", "role", "name", "text"}]}`, newest first. An entry matches when it contains every whitespace-separated word, ignoring case. `text` is an excerpt of at most 300 characters around the first match.
+Supply `query`, an optional `tape` to select one logical source, and optional `limit` (default 50, 1 to 200). Omitting `tape` searches all visible sources. Hits are ordered by descending timestamp and sequence. A record matches when its text contains every whitespace-separated term, ignoring case. `text` is an excerpt of at most 300 characters near the first match. Each hit returns a logical `tape` and a global sequence `id`. Pass them to `transcript_read` as `tape` and `from` to jump to the match.
+
+```json
+{"hits": [{"tape": "desktop", "id": 137, "at": 1700000000000, "role": "assistant", "name": null,
+  "text": "The backup is complete."}]}
+```
 
 ### `transcript_read`
 
-Params: `tape`, optional `from` (first entry ID, default the latest page), optional `limit` (default 50, maximum 200). Result:
+Supply `tape` and optional `from`, `before`, and `limit` (default 50, 1 to 200). Both cursors accept positive global sequence numbers. The result uses those sequence numbers as entry IDs, in ascending order.
 
 ```json
-{"entries": [{"id": 3, "at": 1700000000000, "kind": "message", "role": "assistant", "name": null,
+{"entries": [{"id": 137, "at": 1700000000000, "kind": "message", "role": "assistant", "name": null,
   "text": "…", "is_error": false}],
  "more_before": true, "more_after": false}
 ```
 
-- `kind` is `message`, `anchor`, or `event`.
-- `role` is `user`, `assistant`, or `tool` for messages, otherwise `null`.
-- `name` is the tool name for tool calls and results, the anchor name, or the event name.
-- `text` is the message text, or compact JSON for tool calls, anchor state, and event data, cut to 4,000 characters with `…`.
-- Without `from`, the result is the latest `limit` entries.
+- `before` returns up to `limit` entries with smaller IDs, picking the newest first before putting them in ascending order. It takes precedence over `from`.
+- With `from`, read forward from that ID inclusive. With neither cursor, return the latest page.
+- `more_before` and `more_after` indicate earlier and later visible records in the requested source. An empty page reports whether records exist on either side of the cursor.
+- `kind` is `message`, `anchor`, or `event`. `role` is `user`, `assistant`, or `tool` for the corresponding messages, otherwise `null`.
+- `name` is a tool, event, or anchor name. Legacy context boundaries are named `context`, and consolidation anchors are named `compact`. `text` is message text or compact JSON up to 4,000 characters, ending in `…` if cut.

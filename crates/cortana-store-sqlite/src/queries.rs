@@ -1,8 +1,29 @@
+use std::borrow::Cow;
+
 use cortana_core::{BoxError, EntryKind, Message, TapeEntry};
-use rusqlite::params;
+use rusqlite::{Row, Rows, params};
 use serde::Serialize;
 
 use crate::{SqliteTapeStore, decode_entry, validate_name};
+
+/// Ignore frame written when an older version moved an input between contexts.
+pub const MOVE_IGNORE_FRAME: &str = "[主人把上一条移到了别的话题，请忽略]";
+
+/// Render a saved command reply with the current MCP status label.
+pub fn conversation_reply_text(text: &str) -> Cow<'_, str> {
+    const LEGACY_LABEL: &str = "\n本话题已挂载：";
+    if text.contains(LEGACY_LABEL) {
+        text.replace(LEGACY_LABEL, "\n当前已加载：").into()
+    } else {
+        text.into()
+    }
+}
+
+const RECORD_FILTER: &str = "
+    json_extract(meta, '$.source') IS NOT 'retopic'
+    AND NOT (kind = 'message' AND json_extract(payload, '$.role') = 'user'
+             AND json_extract(payload, '$.data') = ?1)
+    AND NOT (kind = 'event' AND json_extract(payload, '$.name') = 'topic_input')";
 
 /// A tape record with its database-wide append position.
 #[derive(Clone, Debug, PartialEq)]
@@ -33,16 +54,16 @@ pub struct TapeSummary {
 pub struct TranscriptPage {
     /// Records in ascending entry ID order.
     pub entries: Vec<TranscriptEntry>,
-    /// Whether there are earlier records on the tape.
+    /// Whether there are earlier records in the selected scope.
     pub more_before: bool,
-    /// Whether there are later records on the tape.
+    /// Whether there are later records in the selected scope.
     pub more_after: bool,
 }
 
 /// The text and metadata of a record in a transcript.
 #[derive(Debug, Serialize)]
 pub struct TranscriptEntry {
-    /// Entry ID within the tape.
+    /// Entry ID within the tape, or the global sequence for a multi-tape query.
     pub id: u64,
     /// Time recorded, in Unix milliseconds.
     pub at: u64,
@@ -63,7 +84,7 @@ pub struct TranscriptEntry {
 pub struct TranscriptHit {
     /// Tape containing the record.
     pub tape: String,
-    /// Entry ID within the tape.
+    /// Entry ID within the tape, or the global sequence for a multi-tape query.
     pub id: u64,
     /// Time recorded, in Unix milliseconds.
     pub at: u64,
@@ -115,16 +136,24 @@ impl SqliteTapeStore {
                  GROUP BY tape ORDER BY max(at) DESC, max(seq) DESC",
             )?;
             let mut rows = statement.query([])?;
-            let mut tapes = Vec::new();
-            while let Some(row) = rows.next()? {
-                tapes.push(TapeSummary {
-                    name: row.get(0)?,
-                    entries: row.get::<_, i64>(1)?.try_into()?,
-                    first_at: row.get::<_, i64>(2)?.try_into()?,
-                    last_at: row.get::<_, i64>(3)?.try_into()?,
-                });
-            }
-            Ok(tapes)
+            collect_tapes(&mut rows)
+        })
+        .await
+    }
+
+    /// List tapes with visible transcript entries, newest activity first.
+    ///
+    /// Internal legacy frames hidden by [Self::transcript_page_for_tapes] are excluded from each
+    /// tape's entry count and timestamps, and tapes containing only hidden frames are omitted.
+    pub async fn transcript_tapes(&self) -> Result<Vec<TapeSummary>, BoxError> {
+        self.with_connection(|connection| {
+            let mut statement = connection.prepare_cached(&format!(
+                "SELECT tape, count(*), min(at), max(at) FROM entries
+                 WHERE {RECORD_FILTER}
+                 GROUP BY tape ORDER BY max(at) DESC, max(seq) DESC"
+            ))?;
+            let mut rows = statement.query([MOVE_IGNORE_FRAME])?;
+            collect_tapes(&mut rows)
         })
         .await
     }
@@ -180,6 +209,70 @@ impl SqliteTapeStore {
         .await
     }
 
+    /// Read a merged page in ascending global sequence order, with sequence numbers as IDs.
+    ///
+    /// `before` selects the latest records strictly below its sequence and takes precedence
+    /// over `from`. Otherwise `from` selects forward from its sequence inclusive, or the
+    /// latest page is returned if neither cursor is present. Internal legacy frames are hidden.
+    pub async fn transcript_page_for_tapes(
+        &self,
+        tapes: &[String],
+        from: Option<u64>,
+        before: Option<u64>,
+        limit: usize,
+    ) -> Result<TranscriptPage, BoxError> {
+        let tapes = encode_tapes(tapes)?;
+        let cursor = before.or(from).map(i64::try_from).transpose()?;
+        let forward = before.is_none() && from.is_some();
+        let fetch = i64::try_from(limit.saturating_add(1))?;
+        self.with_connection(move |connection| {
+            let transaction = connection.transaction()?;
+            let scope = format!("tape IN (SELECT value FROM json_each(?2)) AND {RECORD_FILTER}");
+            let selection = match (cursor, forward) {
+                (Some(_), true) => "AND seq >= ?3 ORDER BY seq",
+                (Some(_), false) => "AND seq < ?3 ORDER BY seq DESC",
+                (None, _) => "ORDER BY seq DESC",
+            };
+            let mut statement = transaction.prepare_cached(&format!(
+                "SELECT id, at, kind, meta, payload, tape, seq FROM entries
+                 WHERE {scope} {selection} LIMIT ?4"
+            ))?;
+            let mut rows = statement.query(params![MOVE_IGNORE_FRAME, tapes, cursor, fetch])?;
+            let mut entries = Vec::new();
+            while let Some(row) = rows.next()? {
+                let mut entry = describe_record(row)?;
+                clip(&mut entry.text, 4_000);
+                entries.push(entry);
+            }
+            let extra = entries.len() > limit;
+            entries.truncate(limit);
+            if !forward {
+                entries.reverse();
+            }
+            let other_side = if cursor.is_some() {
+                let range = if forward { "seq < ?3" } else { "seq >= ?3" };
+                transaction.query_row(
+                    &format!("SELECT EXISTS(SELECT 1 FROM entries WHERE {scope} AND {range})"),
+                    params![MOVE_IGNORE_FRAME, tapes, cursor],
+                    |row| row.get::<_, bool>(0),
+                )?
+            } else {
+                false
+            };
+            let (more_before, more_after) = if forward {
+                (other_side, extra)
+            } else {
+                (extra, other_side)
+            };
+            Ok(TranscriptPage {
+                entries,
+                more_before,
+                more_after,
+            })
+        })
+        .await
+    }
+
     /// Search rendered entry text for every whitespace-separated term, ignoring case.
     ///
     /// An empty query matches every entry. Results are newest first, across all tapes
@@ -208,26 +301,107 @@ impl SqliteTapeStore {
                 Some(tape) => statement.query([tape])?,
                 None => statement.query([])?,
             };
-            let mut hits = Vec::new();
-            while hits.len() < limit
-                && let Some(row) = rows.next()?
-            {
-                let entry = describe(decode_entry(row)?);
-                if let Some(text) = excerpt(&entry.text, &terms) {
-                    hits.push(TranscriptHit {
-                        tape: row.get(5)?,
-                        id: entry.id,
-                        at: entry.at,
-                        role: entry.role,
-                        name: entry.name,
-                        text,
-                    });
-                }
-            }
-            Ok(hits)
+            collect_hits(&mut rows, &terms, limit, |row| {
+                Ok(describe(decode_entry(row)?))
+            })
         })
         .await
     }
+
+    /// Search the selected tapes, or all tapes when no selection is given.
+    ///
+    /// Any tape whose name ends in `exclude_suffix` is skipped, along with internal legacy
+    /// frames. Matches follow the same text and sort rules as [Self::search_transcripts].
+    /// Each hit carries its original tape name and global sequence number as its ID.
+    pub async fn search_transcripts_for_tapes(
+        &self,
+        query: &str,
+        tapes: Option<&[String]>,
+        exclude_suffix: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<TranscriptHit>, BoxError> {
+        let tapes = tapes.map(encode_tapes).transpose()?;
+        let exclude_suffix = exclude_suffix
+            .filter(|suffix| !suffix.is_empty())
+            .map(str::to_owned);
+        let query = query.to_lowercase();
+        self.with_connection(move |connection| {
+            let terms = query.split_whitespace().collect::<Vec<_>>();
+            let mut statement = connection.prepare_cached(&format!(
+                "SELECT id, at, kind, meta, payload, tape, seq FROM entries
+                 WHERE (?2 IS NULL OR tape IN (SELECT value FROM json_each(?2)))
+                   AND (?3 IS NULL OR substr(tape, -length(?3)) <> ?3)
+                   AND {RECORD_FILTER}
+                 ORDER BY at DESC, seq DESC"
+            ))?;
+            let mut rows = statement.query(params![MOVE_IGNORE_FRAME, tapes, exclude_suffix])?;
+            collect_hits(&mut rows, &terms, limit, describe_record)
+        })
+        .await
+    }
+}
+
+fn collect_tapes(rows: &mut Rows<'_>) -> Result<Vec<TapeSummary>, BoxError> {
+    let mut tapes = Vec::new();
+    while let Some(row) = rows.next()? {
+        tapes.push(TapeSummary {
+            name: row.get(0)?,
+            entries: row.get::<_, i64>(1)?.try_into()?,
+            first_at: row.get::<_, i64>(2)?.try_into()?,
+            last_at: row.get::<_, i64>(3)?.try_into()?,
+        });
+    }
+    Ok(tapes)
+}
+
+fn encode_tapes(tapes: &[String]) -> Result<String, BoxError> {
+    for tape in tapes {
+        validate_name(tape)?;
+    }
+    Ok(serde_json::to_string(tapes)?)
+}
+
+fn collect_hits(
+    rows: &mut Rows<'_>,
+    terms: &[&str],
+    limit: usize,
+    describe: impl Fn(&Row<'_>) -> Result<TranscriptEntry, BoxError>,
+) -> Result<Vec<TranscriptHit>, BoxError> {
+    let mut hits = Vec::new();
+    while hits.len() < limit
+        && let Some(row) = rows.next()?
+    {
+        let entry = describe(row)?;
+        if let Some(text) = excerpt(&entry.text, terms) {
+            hits.push(TranscriptHit {
+                tape: row.get(5)?,
+                id: entry.id,
+                at: entry.at,
+                role: entry.role,
+                name: entry.name,
+                text,
+            });
+        }
+    }
+    Ok(hits)
+}
+
+fn describe_record(row: &Row<'_>) -> Result<TranscriptEntry, BoxError> {
+    let mut saved = decode_entry(row)?;
+    if let EntryKind::Event { name, data } = &mut saved.kind
+        && name == "desktop_reply"
+        && let Some(text) = data.as_str()
+        && let Cow::Owned(updated) = conversation_reply_text(text)
+    {
+        *data = updated.into();
+    }
+    let mut entry = describe(saved);
+    entry.id = row.get::<_, i64>(6)?.try_into()?;
+    if entry.kind == "anchor" && entry.name.as_deref() == Some("topic") {
+        entry.name = Some("context".into());
+        entry.text.clear();
+    }
+    Ok(entry)
 }
 
 fn collect(

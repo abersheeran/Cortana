@@ -64,7 +64,6 @@ export class Rpc {
     }
     if (!data || typeof data !== 'object' || Array.isArray(data)) return false;
     const value = data as Record<string, unknown>;
-    // The topic event uses "id" for the topic, independently of RPC IDs.
     if (typeof value.event === 'string') {
       this.onEvent(value);
       return true;

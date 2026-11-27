@@ -32,13 +32,13 @@ impl Owner for Owners {
         let context = self.prompt_context(run).await;
         let decision = match self.destination(run) {
             Some(Destination::Html(surface)) => {
-                let body = card(Format::Html, &context, request);
+                let body = card(Format::Html, request);
                 html_approval(surface, &body, TELEGRAM_HINT, options, &context).await
             }
             Some(Destination::Terminal(terminal)) => {
                 terminal_approval(
                     terminal,
-                    card(Format::Plain, &context, request),
+                    card(Format::Plain, request),
                     TERMINAL_HINT,
                     options,
                 )
@@ -57,9 +57,7 @@ impl Owner for Owners {
     /// Sends `text` to the origin conversation. The MCP crate logs a failure.
     async fn notify(&self, run: &RunContext, text: &str) -> Result<(), BoxError> {
         match self.destination(run) {
-            Some(Destination::Html(surface)) => {
-                surface.notice(text, &self.prompt_context(run).await).await
-            }
+            Some(Destination::Html(surface)) => surface.notice(text).await,
             Some(Destination::Terminal(_)) => terminal::print_message(text),
             None => Err(unavailable(run).into()),
         }
@@ -76,11 +74,7 @@ impl Ask for Owners {
     ) -> Result<Option<String>, BoxError> {
         match self.reach(tape) {
             Some(Destination::Html(surface)) => {
-                let mut text = question.to_owned();
-                if let Some(title) = &context.topic_title {
-                    text.push_str(&format!("\n话题：{title}"));
-                }
-                let body = Format::Html.excerpt(&text, BODY_LIMIT);
+                let body = Format::Html.excerpt(question, BODY_LIMIT);
                 let prompt = Prompt {
                     html: body.clone(),
                     buttons: vec![vec![button("取消", "cancel")]],
@@ -127,12 +121,11 @@ fn approval(decision: ApprovalChoice<'_>) -> Approval {
 
 /// The approval card for a tool call or resource read. Every server-supplied string is
 /// escaped for HTML.
-fn card(format: Format, context: &PromptContext, request: &ApprovalRequest<'_>) -> String {
+fn card(format: Format, request: &ApprovalRequest<'_>) -> String {
     if let Some(resource) = &request.target.resource {
-        return resource_card(format, context, request, resource);
+        return resource_card(format, request, resource);
     }
     let mut body = Body::start(format, "MCP 工具请求");
-    body.topic(context);
     body.line(&server_line(request), 400);
     let target = &request.target;
     let description = one_line(target.description);
@@ -169,12 +162,10 @@ fn card(format: Format, context: &PromptContext, request: &ApprovalRequest<'_>) 
 /// declared size with a warning when the text will likely be truncated.
 fn resource_card(
     format: Format,
-    context: &PromptContext,
     request: &ApprovalRequest<'_>,
     resource: &ResourceTarget<'_>,
 ) -> String {
     let mut body = Body::start(format, "MCP 资源读取请求");
-    body.topic(context);
     body.line(&server_line(request), 400);
     body.line(&format!("资源：{}", resource.uri), 1_200);
     if let Some(template) = resource.template {

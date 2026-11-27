@@ -22,7 +22,14 @@ describe('Telegram prompt sanitization', () => {
     const note = renderMarkdown(text, true);
     expect(note).toContain('href="./foo.md"');
     expect(note).toContain('data-copy-code');
+    expect(note).toContain('<span class="code-language">sh</span>');
     expect(note).not.toContain('href="javascript:');
     expect(renderMarkdown(text, false)).not.toContain('href="./foo.md"');
+  });
+
+  it('highlights only rendered text, leaving link targets and copy labels intact', () => {
+    const note = renderMarkdown('[needle](./needle.md) and **Needle**', true, 'needle');
+    expect(note).toContain('href="./needle.md"><mark>needle</mark>');
+    expect(note).toContain('<strong><mark>Needle</mark></strong>');
   });
 });

@@ -269,3 +269,14 @@ async fn routes_direct_and_task_prompts_only_to_the_matching_channel() {
         assert_eq!(owner.answer(&run, &session(), &question(false)).await, None);
     }
 }
+
+#[test]
+fn background_cards_show_the_source_and_session() {
+    let context = PromptContext {
+        source: Some(crate::prompt_surface::PromptSource::Task(4)),
+        reply_to: Some(17),
+    };
+    let body = format::question(Format::Plain, &session(), &question(false), &context);
+    assert!(body.contains("来源：后台任务\n会话：Fix <feature>"));
+    assert!(!body.contains("话题："));
+}

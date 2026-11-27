@@ -173,7 +173,7 @@ async fn keeps_recent_images_from_gateway_mounted_and_always_loaded_calls() {
     });
     let gateway_text = capture(&harness, "gateway").await.unwrap();
     assert!(gateway_text.starts_with("First capture\n[image image/gif, 1 KB — not shown]"));
-    assert!(gateway_text.contains("Mounted for this topic: camera__capture"));
+    assert!(gateway_text.contains("Loaded for the current context: camera__capture"));
     assert!(!gateway_text.contains("duplicate"));
     assert_eq!(gateway_text.matches("sha256 ").count(), 3);
 

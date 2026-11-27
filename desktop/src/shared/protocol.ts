@@ -1,6 +1,6 @@
-export const protocolVersion = 3;
+export const protocolVersion = 4;
 
-export const turnKey = (turn: string, topic: number) => `turn:${turn}:${topic}`;
+export const turnKey = (turn: string) => 'turn:' + turn;
 
 export interface Status {
   protocol: typeof protocolVersion;
@@ -75,27 +75,16 @@ export interface Activity {
   queued: number;
   sleeping: boolean;
   tasks_running: number;
-  turns: { turn: string; topic: number }[];
+  turns: string[];
 }
 
-export type TopicTarget = 'auto' | 'new' | number;
-export type StopTarget = { turn?: string; topic?: never } | { topic?: number; turn?: never };
-
-export interface TopicStatus {
-  id: number;
-  title: string;
-  state: 'running' | 'queued' | 'idle' | 'dormant';
-  last_at: number;
-  queued: number;
-  turn: string | null;
-}
+export type StopTarget = { turn?: string };
 
 export interface HistoryItem {
   id: number;
   at: number;
   role: 'owner' | 'cortana';
   text: string;
-  topic: number;
   tools?: { name: string; is_error: boolean }[];
   source?: 'reply' | 'task';
 }
@@ -107,8 +96,6 @@ export interface Prompt {
   html: string;
   buttons: Buttons;
   hint: string;
-  topic: number | null;
-  topic_title: string | null;
   source: { turn: string } | { task: number } | null;
 }
 
@@ -119,7 +106,6 @@ export type OwnerMessage = {
   kind: 'reply' | 'task' | 'notice';
   at: number;
   text: string;
-  topic: number | null;
   turn?: string;
   task?: number | null;
 };
@@ -131,21 +117,19 @@ export type ProtocolEvent =
   | { event: 'fatal'; error: string }
   | ({ event: 'channel' } & Channel)
   | ({ event: 'activity' } & Activity)
-  | { event: 'routed'; message_id: string; topic: number; title: string; how: 'auto' | 'explicit' | 'fallback' | 'moved' | 'command' }
-  | ({ event: 'topic' } & TopicStatus)
-  | { event: 'turn_started'; turn: string; topic: number }
-  | { event: 'interjected'; turn: string; message_id: string; topic: number }
+  | { event: 'turn_started'; turn: string }
+  | { event: 'interjected'; turn: string; message_id: string }
   | { event: 'text' | 'reasoning'; turn: string; delta: string }
   | { event: 'tool_started'; turn: string; call_id: string; name: string; arguments: string }
   | { event: 'tool_finished'; turn: string; call_id: string; name: string; is_error: boolean; output: string }
-  | { event: 'turn_finished'; turn: string; topic: number; text: string | null; error: string | null; cancelled: boolean }
+  | { event: 'turn_finished'; turn: string; text: string | null; error: string | null; cancelled: boolean }
   | OwnerMessage
   | PromptEvent
   | { event: 'prompt_updated'; prompt_id: string; html: string; buttons: Buttons }
   | { event: 'prompt_closed'; prompt_id: string; html: string | null };
 
 export const eventNames = new Set<string>([
-  'ready', 'fatal', 'channel', 'activity', 'routed', 'topic', 'turn_started', 'interjected', 'text', 'reasoning',
+  'ready', 'fatal', 'channel', 'activity', 'turn_started', 'interjected', 'text', 'reasoning',
   'tool_started', 'tool_finished', 'turn_finished', 'message', 'prompt',
   'prompt_updated', 'prompt_closed',
 ] satisfies ProtocolEvent['event'][]);
@@ -153,9 +137,6 @@ export const eventNames = new Set<string>([
 export interface Task {
   id: number;
   origin: string;
-  thread: string | null;
-  topic: number | null;
-  topic_title: string | null;
   prompt: string;
   start: 'at' | 'delay' | 'now';
   every_minutes: number | null;
@@ -251,11 +232,9 @@ export interface TranscriptPage {
 }
 
 type Methods = {
-  send: [{ message_id: string; text: string; topic?: TopicTarget }, Record<string, never>];
+  send: [{ message_id: string; text: string }, Record<string, never>];
   stop: [StopTarget | undefined, { stopped: string[] }];
-  topics: [{ include_dormant?: boolean } | undefined, { topics: TopicStatus[] }];
-  retopic: [{ message_id: string; topic: number | 'new' }, { topic: number; title: string }];
-  history: [{ before?: number; limit?: number; topic?: number } | undefined, { items: HistoryItem[]; more: boolean }];
+  history: [{ before?: number; limit?: number } | undefined, { items: HistoryItem[]; more: boolean }];
   answer: [{ prompt_id: string } & Answer, Record<string, never>];
   prompts: [undefined, { prompts: PromptEvent[] }];
   state: [undefined, Activity];
@@ -267,12 +246,12 @@ type Methods = {
   tasks: [undefined, { tasks: Task[] }];
   task_cancel: [{ id: number }, { cancelled: boolean }];
   claude_sessions: [undefined, { enabled: boolean; sessions: ClaudeSession[] }];
-  mcp_status: [{ topic?: number } | undefined, McpStatus];
+  mcp_status: [undefined, McpStatus];
   mcp_revoke: [{ key: string; all?: never } | { all: true; key?: never }, { removed: string[] }];
   mcp_prompts: [{ server?: string }, { prompts: McpPrompt[] }];
   tapes: [undefined, { tapes: Tape[] }];
   transcript_search: [{ query: string; tape?: string; limit?: number }, { hits: TranscriptHit[] }];
-  transcript_read: [{ tape: string; from?: number; limit?: number }, TranscriptPage];
+  transcript_read: [{ tape: string; from?: number; before?: number; limit?: number }, TranscriptPage];
 };
 
 export type Method = keyof Methods;
@@ -282,7 +261,7 @@ export type RequestArgs<M extends Method> = Params<M> extends undefined ? []
   : undefined extends Params<M> ? [params?: Params<M>] : [params: Params<M>];
 
 export const methods = {
-  send: true, stop: true, topics: true, retopic: true, history: true, answer: true, prompts: true, state: true,
+  send: true, stop: true, history: true, answer: true, prompts: true, state: true,
   status: true, channels: true, channel_update: true, channel_restart: true,
   sleep: true, tasks: true, task_cancel: true, claude_sessions: true,
   mcp_status: true, mcp_revoke: true, mcp_prompts: true, tapes: true,

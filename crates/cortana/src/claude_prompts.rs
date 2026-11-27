@@ -80,16 +80,12 @@ impl Owners {
             ..PromptContext::default()
         };
         if let Some(topic) = run_topic(run) {
-            context.topic = Some(topic.id);
-            context.topic_title = Some(topic.title);
             context.reply_to = topic.reply_to;
         } else if is_task(run)
             && let Some((topics, _)) = self.topics.get()
         {
             match topics.find_by_tape(origin(run), thread(run)).await {
                 Ok(Some(topic)) => {
-                    context.topic = Some(topic.id);
-                    context.topic_title = Some(topic.title);
                     if let Some(task) = task_id(run) {
                         context.reply_to = topics
                             .lookup_task_trigger(origin(run), task, topic.id)

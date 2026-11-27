@@ -6,7 +6,7 @@ import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { _electron, expect, test as base, type ElectronApplication, type Page } from '@playwright/test';
-import { modelName, topicTitle, turns } from './mock-openai.mjs';
+import { modelName, turns } from './mock-openai.mjs';
 import { botUsername, ownerId } from './mock-telegram.mjs';
 import { createRealFixture, memoryTitle, releaseBinary, releaseMissing, running, taskId, taskPrompt } from './real-fixture.mjs';
 
@@ -124,13 +124,13 @@ async function appearance(page: Page, theme: Theme) {
   await expect(page.locator('html')).toHaveAttribute('data-theme', theme);
 }
 
-async function screenshot(page: Page, theme: Theme, view: string) {
+async function screenshot(page: Page, fixture: Fixture, theme: Theme, view: string) {
   await expect(page.locator('html')).toHaveAttribute('data-theme', theme);
   await page.evaluate(async () => {
     await document.fonts.ready;
     if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
   });
-  await page.screenshot({ path: join(desktop, 'test-results/real', theme, `${view}.png`), animations: 'disabled' });
+  await page.screenshot({ path: join(fixture.root, 'screenshots', theme, `${view}.png`), animations: 'disabled' });
 }
 
 async function readTranscript(page: Page) {
@@ -141,7 +141,9 @@ async function readTranscript(page: Page) {
   const results = page.getByRole('region', { name: '搜索结果' });
   await expect(results.locator('mark').first()).toHaveText(turns.keyword);
   await results.getByRole('button').filter({ hasText: plaintextReply }).click();
-  await expect(page.getByRole('region', { name: '记录内容' }).locator('.highlight-entry')).toContainText(plaintextReply);
+  const record = page.getByRole('region', { name: '记录内容' }).locator('.highlight-entry');
+  await expect(record).toContainText(plaintextReply);
+  await expect(record.locator('mark')).toHaveText(turns.keyword);
 }
 
 test('uses the real release backend from conversation through restart', async ({ launch }) => {
@@ -157,15 +159,13 @@ test('uses the real release backend from conversation through restart', async ({
   await appearance(page, 'light');
   await nav(page, '对话').click();
   const stop = page.getByRole('button', { name: '停止', exact: true });
-  const bar = page.getByRole('navigation', { name: '话题' });
-  expect(await page.evaluate(async () => (await window.cortana.snapshot()).backend.status?.protocol)).toBe(3);
+  expect(await page.evaluate(async () => (await window.cortana.snapshot()).backend.status?.protocol)).toBe(4);
 
   await send(page, turns.plain);
   await expect(inline(page).getByText(turns.firstDelta, { exact: true })).toBeVisible();
   await expect(stop).toBeVisible();
   fixture.mock.releasePlain();
   await expect(inline(page).getByText(plaintextReply, { exact: true })).toBeVisible();
-  await expect(bar.getByRole('button', { name: topicTitle, exact: true })).toBeVisible();
   await expect(stop).toHaveCount(0);
   await page.getByText('思考过程', { exact: true }).click();
   await expect(page.getByText(turns.reasoning, { exact: true })).toBeVisible();
@@ -177,10 +177,11 @@ test('uses the real release backend from conversation through restart', async ({
   await expect(inline(page).getByText('Shell 命令请求', { exact: true })).toHaveCount(0);
   await expect(page.getByRole('button', { name: '允许', exact: true })).toHaveCount(1);
   await expect(nav(page, '对话').locator('.nav-badge')).toHaveText('1');
-  await screenshot(page, 'light', 'chat-prompt');
+  await screenshot(page, fixture, 'light', 'chat-prompt');
   await tray(page).getByRole('button', { name: '允许', exact: true }).click();
   await expect(tray(page)).toHaveCount(0);
   await expect(inline(page).getByText('已处理', { exact: true })).toBeVisible();
+  await inline(page).getByText('已处理', { exact: true }).click();
   await expect(inline(page).getByText('已允许', { exact: true })).toBeVisible();
   await expect(inline(page).getByText(`命令输出：${turns.commandOutput}`, { exact: true })).toBeVisible();
   await expect(stop).toHaveCount(0);
@@ -194,7 +195,7 @@ test('uses the real release backend from conversation through restart', async ({
   await expect(inline(page).getByText('等待确认 · 见下方', { exact: true })).toBeVisible();
   const answer = tray(page).getByRole('textbox');
   await expect(answer).toHaveCount(1);
-  await screenshot(page, 'dark', 'chat-prompt');
+  await screenshot(page, fixture, 'dark', 'chat-prompt');
   await answer.fill(turns.denial);
   await answer.dispatchEvent('compositionstart');
   await answer.press('Enter');
@@ -202,28 +203,23 @@ test('uses the real release backend from conversation through restart', async ({
   await answer.dispatchEvent('compositionend');
   await answer.press('Enter');
   await expect(tray(page)).toHaveCount(0);
+  await inline(page).getByText('已处理', { exact: true }).click();
   await expect(inline(page).getByText(`已拒绝：${turns.denial}`, { exact: true })).toBeVisible();
   await expect(inline(page).getByText(`命令未执行：${turns.denial}`, { exact: true })).toBeVisible();
   await expect(stop).toHaveCount(0);
 
-  await send(page, turns.slow);
-  await expect(inline(page).getByText(turns.slowDelta, { exact: true })).toBeVisible();
-  await send(page, '/new ' + turns.parallel);
-  await expect(inline(page).getByText(turns.parallelDelta, { exact: true })).toBeVisible();
+  for (const [input, delta] of [[turns.slow, turns.slowDelta], [turns.parallel, turns.parallelDelta], [turns.third, turns.thirdDelta]]) {
+    await send(page, input);
+    await expect(inline(page).getByText(delta, { exact: true })).toBeVisible();
+  }
   const activity = await page.evaluate(() => window.cortana.request('state'));
-  expect(activity.ok && activity.result.turns).toMatchObject([{ topic: 1 }, { topic: 2 }]);
-  await bar.getByRole('button', { name: '停止 ' + turns.parallel, exact: true }).click();
-  await expect(inline(page).getByText('已停止', { exact: true })).toHaveCount(1);
-  const owner = inline(page).locator('article.owner', {
-    has: page.locator('.owner-text').getByText(turns.slow, { exact: true }),
-  });
-  await owner.getByRole('button', { name: '移到话题', exact: true }).click();
-  await owner.getByRole('button', { name: '作为新话题', exact: true }).click();
-  await expect(owner).toHaveCount(1);
-  await expect(owner.locator('.topic-tag')).toHaveText(turns.slow);
-  await expect(inline(page).getByText(turns.slowDelta, { exact: true })).toHaveCount(2);
-  await stop.click();
-  await expect(inline(page).getByText('已停止', { exact: true })).toHaveCount(3);
+  expect(activity.ok && activity.result.turns).toEqual([expect.any(String), expect.any(String), expect.any(String)]);
+  await send(page, turns.waiting);
+  await expect(inline(page).locator('.owner').filter({ hasText: turns.waiting })).toContainText('排队中');
+  await page.keyboard.press('Meta+.');
+  await expect(inline(page).getByText('已停止', { exact: true })).toHaveCount(4);
+  await expect(stop).toHaveCount(0);
+  await expect(inline(page)).not.toContainText(/话题|〔/);
   await send(page, turns.queued);
   await expect(inline(page).getByText(turns.queuedReply, { exact: true })).toBeVisible();
   await expect(stop).toHaveCount(0);
@@ -248,11 +244,10 @@ test('uses the real release backend from conversation through restart', async ({
       else await expect(page.getByText(sample, { exact: id !== 'claude' && id !== 'mcp' }).first()).toBeVisible();
       if (id === 'tasks') {
         const card = page.getByRole('article').filter({ has: page.getByRole('heading', { name: `任务 #${taskId}`, exact: true }) });
-        await expect(card.getByText('终端', { exact: true })).toBeVisible();
-        await expect(card.getByText('每天', { exact: true })).toBeVisible();
+        await expect(card.getByText('终端 · 定时 · 每天', { exact: true })).toBeVisible();
         await expect(card.getByRole('button', { name: '取消任务', exact: true })).toHaveCount(0);
       }
-      await screenshot(page, theme, id);
+      await screenshot(page, fixture, theme, id);
     }
   }
 
@@ -293,6 +288,7 @@ test('manages Telegram polling, source-specific approvals, lease handoff and Bot
   await expect.poll(() => !!sent(turns.telegramCommand)).toBe(true);
   const telegramPrompt = sent(turns.telegramCommand)!;
   expect(telegramPrompt.body.text).toContain('Shell 命令请求');
+  expect(telegramPrompt.body.text).not.toMatch(/话题|〔/);
   const keyboard: { text: string; callback_data: string }[][] = telegramPrompt.body.reply_markup.inline_keyboard;
   const allow = keyboard.flat().find(({ text }) => text === '允许');
   expect(allow?.callback_data).toEqual(expect.any(String));

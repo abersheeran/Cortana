@@ -27,15 +27,15 @@ const raw = {
 const snapshot = readChannels({ revision: 'sha256:test', config_error: null, channels: [raw] }, redactDiagnostic);
 const channel = snapshot.channels[0];
 
-it.each([2, 4, '3', null, undefined])('rejects incompatible status protocol %s', (protocol) => {
-  expect(() => readStatus({ protocol })).toThrow('需要版本 3');
-  expect(() => readEvent({ event: 'ready', protocol, channels: [] }, redactDiagnostic)).toThrow('需要版本 3');
+it.each([2, 3, '4', null, undefined])('rejects incompatible status protocol %s', (protocol) => {
+  expect(() => readStatus({ protocol })).toThrow('需要版本 4');
+  expect(() => readEvent({ event: 'ready', protocol, channels: [] }, redactDiagnostic)).toThrow('需要版本 4');
 });
 
 it('accepts both ready channel shapes, tolerates unknown states and omits raw secrets and unsupported values', () => {
-  const obj = readEvent({ event: 'ready', protocol: 3, channels: { ...snapshot, channels: [raw] } }, redactDiagnostic);
-  const array = readEvent({ event: 'ready', protocol: 3, channels: [raw] }, redactDiagnostic);
-  expect(obj).toMatchObject({ event: 'ready', protocol: 3, channels: snapshot });
+  const obj = readEvent({ event: 'ready', protocol: 4, channels: { ...snapshot, channels: [raw] } }, redactDiagnostic);
+  const array = readEvent({ event: 'ready', protocol: 4, channels: [raw] }, redactDiagnostic);
+  expect(obj).toMatchObject({ event: 'ready', protocol: 4, channels: snapshot });
   expect(array).toMatchObject({ event: 'ready', channels: { ...snapshot, revision: null } });
   expect(channel.settings).not.toHaveProperty('token');
   expect(channel.settings).not.toHaveProperty('future');

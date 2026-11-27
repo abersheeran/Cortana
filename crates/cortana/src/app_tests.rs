@@ -2063,20 +2063,20 @@ async fn mcp_tools_mount_for_the_topic_only_on_servers_that_set_mount() {
             assert_eq!(tables[2], tables[1], "unchanged without a new mount");
             assert_eq!(
                 results[0].content,
-                "found a\nMounted for this topic: notes__lookup. From the next step, call it \
+                "found a\nLoaded for the current context: notes__lookup. From the next step, call it \
                  directly."
             );
             assert_eq!(
                 (results[1].content.as_str(), results[1].is_error),
                 ("found b", false)
             );
-            assert!(status.contains("\n本话题已挂载：notes__lookup"), "{status}");
+            assert!(status.contains("\n当前已加载：notes__lookup"), "{status}");
         } else {
             assert!(tables.iter().all(|table| *table == tables[0]));
             assert!(tables[0].iter().all(|spec| spec.name != "notes__lookup"));
             assert_eq!(results[0].content, "found a");
             assert_eq!(results[1].content, "unknown tool 'notes__lookup'");
-            assert!(!status.contains("本话题已挂载"), "{status}");
+            assert!(!status.contains("当前已加载"), "{status}");
         }
     }
 }
@@ -2109,10 +2109,7 @@ async fn cli_topics_route_to_distinct_tapes_with_one_permit() {
                 .unwrap();
         }
     }
-    assert_eq!(
-        app.hub.activity(&app, "cli")["turns"],
-        json!([{"turn":"first","topic":1}])
-    );
+    assert_eq!(app.hub.activity(&app, "cli")["turns"], json!(["first"]));
     assert_eq!(app.hub.activity(&app, "cli")["queued"], 1);
     assert!(app.agent.tape("cli~t2").entries().await.unwrap().is_empty());
     model.release.notify_one();

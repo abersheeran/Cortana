@@ -1,15 +1,15 @@
 import { useCallback } from 'react';
 import type { BackendState, Preferences } from '../../shared/desktop.js';
 import { api } from '../api';
-import { Badge, CopyButton, ErrorLine, Fields, Icon, useResource, type Notify } from '../components';
+import { Badge, CopyButton, ErrorLine, Fields, HeaderActions, Icon, useResource, type Notify } from '../components';
 import { errorText, secondsUntil } from '../format';
 
 const loadLogs = () => api.logs();
 const phases = { starting: '正在启动', ready: '已连接', fatal: '启动失败', exited: '已断开', stopping: '正在停止' };
 const shellModes = { auto: '自动判断', ask: '每次询问', allow: '直接允许' };
 
-export function SettingsScreen({ backend, prefs, save, restart, restarting, notify, loginItemAvailable, now }: {
-  backend: BackendState; prefs: Preferences; loginItemAvailable: boolean; now: number;
+export function SettingsScreen({ backend, prefs, save, restart, restarting, notify, loginItemAvailable, now, actions }: {
+  backend: BackendState; prefs: Preferences; loginItemAvailable: boolean; now: number; actions: HTMLElement | null;
   save: (preferences: Partial<Preferences>) => Promise<void>;
   restart: () => void; restarting: boolean; notify: Notify;
 }) {
@@ -22,16 +22,18 @@ export function SettingsScreen({ backend, prefs, save, restart, restarting, noti
   const phase = backend.retryAt === null ? phases[backend.phase]
     : `已断开 · ${secondsUntil(backend.retryAt, now)} 秒后重试`;
 
-  return <div className="pane-scroll"><div className="pane settings-pane">
+  return <section className="pane-scroll settings-pane" aria-label="应用设置">
+    <HeaderActions target={actions}>
+      <button className="button" disabled={restarting || backend.phase === 'stopping'} onClick={restart}>
+        <Icon name="refresh" />{restarting ? '正在重启…' : '重启后端'}
+      </button>
+    </HeaderActions>
     <section className="surface settings-group">
-      <div className="row-heading wrap">
+      <header className="row-heading card-header">
         <span className="item-icon"><Icon name="settings" /></span>
         <div className="grow"><h2>Cortana 后端</h2><p className="meta">{backend.pid ? `PID ${backend.pid}` : '后端进程未运行'}</p></div>
         <Badge tone={backend.phase === 'ready' ? 'accent' : backend.phase === 'fatal' ? 'danger' : ''}>{phase}</Badge>
-        <button className="button" disabled={restarting || backend.phase === 'stopping'} onClick={restart}>
-          <Icon name="refresh" /> {restarting ? '正在重启…' : '重启后端'}
-        </button>
-      </div>
+      </header>
       <ErrorLine>{backend.error || reported.error}</ErrorLine>
       {status && <Fields rows={[
         ['版本', status.version + ' · 协议 ' + status.protocol], ['模型', status.model], ['时区', 'UTC' + status.timezone],
@@ -51,7 +53,7 @@ export function SettingsScreen({ backend, prefs, save, restart, restarting, noti
           </div>
         </div>
         {status && <div className="path-section"><h3>数据目录</h3><p className="path">{status.data_dir}</p>
-          <button className="button quiet" onClick={() => action(api.reveal({ kind: 'data' }))}>在访达中显示</button>
+          <button className="button" onClick={() => action(api.reveal({ kind: 'data' }))}>在访达中显示</button>
         </div>}
       </section>
       <section className="surface settings-group">
@@ -83,5 +85,5 @@ export function SettingsScreen({ backend, prefs, save, restart, restarting, noti
       <ErrorLine>{logs.error}</ErrorLine>
       <pre className="log-tail">{logs.data?.lines.join('\n') || '暂无日志'}</pre>
     </section>
-  </div></div>;
+  </section>;
 }

@@ -2,15 +2,14 @@ use std::{
     collections::HashMap,
     sync::{
         Mutex,
-        atomic::{AtomicI64, AtomicUsize, Ordering::SeqCst},
+        atomic::{AtomicI64, Ordering::SeqCst},
     },
     time::Duration,
 };
 
 use cortana_channel_telegram::TelegramConfig;
 use cortana_core::{
-    AssistantMessage, Delta, EntryKind, InMemoryTapeStore, LlmRequest, LlmResponse, Message, Model,
-    ToolCall,
+    AssistantMessage, Delta, InMemoryTapeStore, LlmRequest, LlmResponse, Message, Model, ToolCall,
 };
 use cortana_live::LiveConfig;
 use cortana_memory::Memory;
@@ -26,7 +25,6 @@ use tokio::{
 use super::*;
 use crate::{
     app::{AppSettings, INTERJECTION_FRAME},
-    hub::MOVE_IGNORE_FRAME,
     test_support::{BotApi, BotReply, Call, TOKEN, Temp, USER},
 };
 
@@ -41,8 +39,20 @@ impl Model for Judge {
         request: &LlmRequest,
         _: &mut (dyn FnMut(Delta) + Send),
     ) -> Result<LlmResponse, BoxError> {
+        let input = request
+            .messages
+            .last()
+            .and_then(|message| match message {
+                Message::User(text) => text
+                    .rsplit_once("New message:\n")
+                    .map(|(_, text)| text.trim()),
+                _ => None,
+            })
+            .unwrap_or_default();
         let output = if request.system.starts_with("Give this topic a title") {
-            "已识别话题"
+            "Internal title"
+        } else if matches!(input, "beta" | "gamma" | "schedule") || input.starts_with("wait ") {
+            "new"
         } else if request.system.contains("numbered candidate") {
             "invalid choice"
         } else {
@@ -66,7 +76,6 @@ fn answer(text: &str) -> LlmResponse {
 struct ModelScript {
     gates: HashMap<&'static str, Arc<Notify>>,
     started: Mutex<Vec<String>>,
-    moves: AtomicUsize,
 }
 
 impl ModelScript {
@@ -118,8 +127,7 @@ impl Model for ModelScript {
             }
             _ => None,
         };
-        let moved = latest == "move me" && self.moves.fetch_add(1, SeqCst) > 0;
-        if !moved && let Some(gate) = self.gates.get(latest) {
+        if let Some(gate) = self.gates.get(latest) {
             delta(Delta::Reasoning("tool planning".into()));
             gate.notified().await;
         }
@@ -269,18 +277,6 @@ impl Bot {
         id
     }
 
-    fn click(&self, message_id: i64, data: &str) {
-        let id = self.next.fetch_add(1, SeqCst);
-        self.updates
-            .lock()
-            .unwrap()
-            .push(json!({"update_id":id, "callback_query":{
-                "id":id.to_string(), "from":{"id":USER},"data":data, "message":{
-                    "message_id":message_id,"chat":{"id":USER,"type":"private"}
-                }
-            }}));
-    }
-
     async fn sent(&self, predicate: impl Fn(&Call) -> bool) -> (i64, Value) {
         self.api.wait("sendMessage", &predicate).await;
         let (index, call) = self
@@ -364,12 +360,9 @@ async fn telegram_routes_quotes_tracks_reactions_and_only_types_on_text() {
         Some(1)
     );
 
-    bot.message("/new", None);
-    bot.sent(|call| call.body["text"] == "好的，下一条消息会开启新话题。")
-        .await;
-    let beta = bot.message("beta", Some((alpha_reply, true)));
+    let beta = bot.message("beta", None);
     model.saw("beta").await;
-    let gamma = bot.message("/new gamma", None);
+    let gamma = bot.message("gamma", None);
     model.saw("gamma").await;
     assert_eq!(
         bot.app.hub.activity(&bot.app, &bot.origin())["turns"]
@@ -426,7 +419,7 @@ async fn telegram_routes_quotes_tracks_reactions_and_only_types_on_text() {
                 .is_some_and(|text| text.ends_with("reply uncertain"))
         })
         .await;
-    assert!(reply["text"].as_str().unwrap().starts_with('〔'));
+    assert_eq!(reply["text"], "reply uncertain");
     bot.eyes(uncertain, false).await;
     bot.close().await;
 }
@@ -437,7 +430,7 @@ async fn telegram_task_result_quotes_its_topic_trigger_and_maps_every_reply() {
     let bot = Bot::start(model.clone()).await;
     let busy = bot.message("busy", None);
     model.saw("busy").await;
-    let schedule = bot.message("/new schedule", None);
+    let schedule = bot.message("schedule", None);
     let (reply, result) = bot
         .sent(|call| {
             call.body["text"]
@@ -445,7 +438,7 @@ async fn telegram_task_result_quotes_its_topic_trigger_and_maps_every_reply() {
                 .is_some_and(|text| text.contains("[Task #1] task complete"))
         })
         .await;
-    assert!(result["text"].as_str().unwrap().starts_with('〔'));
+    assert_eq!(result["text"], "[Task #1] task complete");
     assert_eq!(result["reply_parameters"]["message_id"], schedule);
     time::timeout(Duration::from_secs(5), async {
         loop {
@@ -475,8 +468,8 @@ async fn telegram_task_result_quotes_its_topic_trigger_and_maps_every_reply() {
             .all(|entry| entry.meta["source"] != "task")
     );
     assert_eq!(
-        bot.app.hub.activity(&bot.app, &bot.origin())["turns"][0]["turn"],
-        busy.to_string()
+        bot.app.hub.activity(&bot.app, &bot.origin())["turns"],
+        json!([busy.to_string()])
     );
     model.gates["busy"].notify_one();
     bot.eyes(busy, false).await;
@@ -484,90 +477,75 @@ async fn telegram_task_result_quotes_its_topic_trigger_and_maps_every_reply() {
 }
 
 #[tokio::test]
-async fn telegram_cards_move_and_stop_topics_without_blocking_the_chat_handler() {
-    let model = ModelScript::new(&["move me", "wait A", "wait B"]);
+async fn telegram_stop_targets_the_quoted_message_or_all_running_and_queued_replies() {
+    let model = ModelScript::new(&["wait A", "wait B", "wait C", "wait D", "wait E"]);
     let bot = Bot::start(model.clone()).await;
-    bot.message("/move", None);
-    bot.sent(|call| call.body["text"] == "请回复要移动的那条消息再发送 /move。")
-        .await;
-    let original = bot.message("move me", None);
-    model.saw("move me").await;
-
-    let move_command = bot.message("/move", Some((original, false)));
-    let (card, body) = bot
-        .sent(|call| call.body["text"] == "要把这条消息移到哪个话题？")
-        .await;
-    assert_eq!(body["reply_parameters"]["message_id"], move_command);
-    bot.click(card, "new");
-    let (_, moved_reply) = bot.sent(|call| call.body["text"] == "reply move me").await;
-    assert_eq!(moved_reply["reply_parameters"]["message_id"], original);
-    let old = bot.app.agent.tape(bot.origin()).entries().await.unwrap();
-    assert!(old.iter().any(|entry| matches!(&entry.kind, EntryKind::Message(Message::User(text)) if text == MOVE_IGNORE_FRAME)));
-    assert_eq!(model.moves.load(SeqCst), 2);
-    assert_eq!(
-        bot.app
-            .topics
-            .lookup_external_message(&bot.origin(), original)
-            .await
-            .unwrap(),
-        Some(2)
-    );
-
-    let a = bot.message("/new wait A", None);
+    let a = bot.message("wait A", None);
     model.saw("wait A").await;
-    let b = bot.message("/new wait B", None);
+    let b = bot.message("wait B", None);
     model.saw("wait B").await;
-    bot.message("/topics", None);
-    let (card, body) = bot
-        .sent(|call| {
-            call.body["text"]
-                .as_str()
-                .is_some_and(|text| text.starts_with("当前话题"))
-        })
-        .await;
-    assert!(body["text"].as_str().unwrap().contains("运行中"));
-    assert_eq!(
-        body["reply_markup"]["inline_keyboard"]
-            .as_array()
-            .unwrap()
-            .len(),
-        3
-    );
-    bot.click(card, "cancel");
-    bot.api
-        .wait("editMessageText", |call| call.body["message_id"] == card)
-        .await;
-    bot.message("/stop", None);
-    let (card, body) = bot
-        .sent(|call| call.body["text"] == "要停止哪个话题？")
-        .await;
-    let buttons = body["reply_markup"]["inline_keyboard"].as_array().unwrap();
-    assert_eq!(buttons.last().unwrap()[0]["text"], "全部停止");
-    bot.click(card, "all");
+    let c = bot.message("wait C", None);
+    model.saw("wait C").await;
+
+    bot.message("/stop", Some((a, false)));
     bot.eyes(a, false).await;
-    bot.eyes(b, false).await;
-    bot.api
-        .wait("editMessageText", |call| {
-            call.body["message_id"] == card
-                && call.body["text"]
-                    .as_str()
-                    .unwrap()
-                    .contains("已停止全部话题")
-        })
+    let (_, stopped) = bot
+        .sent(|call| call.body["text"] == "已停止当前回复。")
+        .await;
+    assert!(stopped.get("reply_markup").is_none());
+    assert_eq!(
+        bot.app.hub.activity(&bot.app, &bot.origin())["turns"],
+        json!([b.to_string(), c.to_string()])
+    );
+    bot.message("/stop", Some((a, false)));
+    bot.sent(|call| call.body["text"] == "这条消息已经处理完了。")
         .await;
 
-    let quoted = bot.message("/new wait A", None);
-    bot.eyes(quoted, true).await;
-    bot.message("/stop", Some((quoted, false)));
-    bot.eyes(quoted, false).await;
-    bot.sent(|call| {
-        call.body["text"]
-            .as_str()
-            .is_some_and(|text| text.starts_with("已停止〔"))
+    let d = bot.message("wait D", None);
+    model.saw("wait D").await;
+    let queued = bot.message("wait E", None);
+    bot.eyes(queued, true).await;
+    time::timeout(Duration::from_secs(5), async {
+        while bot.app.hub.activity(&bot.app, &bot.origin())["queued"] != 1 {
+            time::sleep(Duration::from_millis(5)).await;
+        }
     })
-    .await;
+    .await
+    .unwrap();
+
     bot.message("/stop", None);
-    bot.sent(|call| call.body["text"] == "当前没有在运行的话题。")
+    for id in [b, c, d, queued] {
+        bot.eyes(id, false).await;
+    }
+    bot.app.hub.wait_idle(&bot.origin()).await;
+    assert!(
+        !model
+            .started
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|text| text == "wait E")
+    );
+    bot.message("/stop", None);
+    bot.sent(|call| call.body["text"] == "当前没有在进行的回复。")
         .await;
+    assert_eq!(
+        bot.api.matching("sendMessage", |call| call.body["text"]
+            == "已停止当前回复。"
+            && call.body.get("reply_markup").is_none()),
+        2
+    );
+    bot.close().await;
+}
+
+#[tokio::test]
+async fn telegram_removed_commands_arrive_as_normal_messages() {
+    let bot = Bot::start(ModelScript::new(&[])).await;
+    for input in ["/new", "/new keep this text", "/topics", "/move"] {
+        let message = bot.message(input, None);
+        bot.sent(|call| call.body["text"] == format!("reply {input}"))
+            .await;
+        bot.eyes(message, false).await;
+    }
     bot.close().await;
 }

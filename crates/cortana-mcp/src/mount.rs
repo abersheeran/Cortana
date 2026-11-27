@@ -75,7 +75,7 @@ pub(crate) async fn record(inner: &Inner, ctx: &ToolContext, id: &str) -> Option
     }
     if mounted.len() >= inner.max_mounted {
         return Some(format!(
-            "Not mounted: this topic already has {} mounted tools, the limit. Keep calling {id} \
+            "The current context already has the maximum of {} loaded tools. Keep calling {id} \
              with mcp_call.",
             inner.max_mounted
         ));
@@ -86,7 +86,7 @@ pub(crate) async fn record(inner: &Inner, ctx: &ToolContext, id: &str) -> Option
     }
     tracing::info!(tool = id, "mounted an MCP tool for the topic");
     Some(format!(
-        "Mounted for this topic: {id}. From the next step, call it directly."
+        "Loaded for the current context: {id}. From the next step, call it directly."
     ))
 }
 

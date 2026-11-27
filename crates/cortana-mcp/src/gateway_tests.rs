@@ -300,7 +300,7 @@ fn render_shows_each_state() {
          - broken  stdio  连接失败 · 工具 3（刚刚缓存） · 错误：did not start within 30 s · 7 秒后重试\n\
          - big     stdio  连接中 · 工具 100/250（缓存于 3 天前） · 警告：超出 max_tools，另有 150 个工具未列出\n\
          - busy    stdio  已连接 · 工具 1 · 调用中\n\
-         本话题已挂载：github__create_issue、github__list_issues\n\
+         当前已加载：github__create_issue、github__list_issues\n\
          始终允许：github__add_issue_comment、notes@notes://weekly/{week}\n\
          撤销：/mcp revoke <名字>，或 /mcp revoke --all"
     );

@@ -76,7 +76,6 @@ impl Body {
 
     fn new(format: Format, session: &SessionInfo, heading: &str, context: &PromptContext) -> Self {
         let mut body = Self::start(format, heading);
-        body.topic(context);
         if context.background() {
             body.line("来源：后台任务", 80);
         }
@@ -86,13 +85,6 @@ impl Body {
         body
     }
 
-    pub(crate) fn topic(&mut self, context: &PromptContext) {
-        if let Some(title) = &context.topic_title {
-            self.line(&format!("话题：{title}"), 210);
-        }
-    }
-
-    /// Adds a line of literal text cut to `limit` bytes and to the room left.
     pub(crate) fn line(&mut self, text: &str, limit: usize) {
         self.add(text, limit, ("", ""));
     }

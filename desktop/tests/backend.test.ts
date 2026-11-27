@@ -6,6 +6,7 @@ import { expect, it } from 'vitest';
 import { Backend } from '../src/main/backend';
 import { backendEnvironment, DiagnosticLog } from '../src/main/system';
 import type { DesktopUpdate } from '../src/shared/desktop';
+import type { Result } from '../src/shared/protocol';
 
 const fake = fileURLToPath(new URL('../e2e/fake-backend.mjs', import.meta.url));
 
@@ -34,7 +35,7 @@ it('runs a long request alongside other requests and stops the owned process gro
     const pid = backend.state.pid!;
     worker = Number(await readFile(join(root, 'fake-worker.pid'), 'utf8'));
     expect(present(pid) && present(worker)).toBe(true);
-    await expect(backend.request('status')).resolves.toMatchObject({ data_dir: root, protocol: 3, channels: [{ name: 'desktop' }, { name: 'telegram' }] });
+    await expect(backend.request('status')).resolves.toMatchObject({ data_dir: root, protocol: 4, channels: [{ name: 'desktop' }, { name: 'telegram' }] });
     await expect(backend.request('channels')).resolves.toMatchObject({
       revision: 'sha256:fixture-1', channels: [{ name: 'desktop' }, { name: 'telegram' }],
     });
@@ -43,10 +44,10 @@ it('runs a long request alongside other requests and stops the owned process gro
     await backend.request('send', { message_id: 'm-test', text: '需要确认' });
     await expect.poll(() => updates.some((item) => item.type === 'event' && item.event.event === 'prompt')).toBe(true);
     await expect(backend.request('prompts')).resolves.toMatchObject({
-      prompts: [{ event: 'prompt', prompt_id: 'p-1', topic: 1, topic_title: '日常记录', source: { turn: 'm-test' } }],
+      prompts: [{ event: 'prompt', prompt_id: 'p-1', source: { turn: 'm-test' } }],
     });
     const sleep = backend.request('sleep');
-    await expect(backend.request('state')).resolves.toMatchObject({ turns: [{ turn: 'm-test', topic: 1 }] });
+    await expect(backend.request('state')).resolves.toMatchObject({ turns: ['m-test'] });
     await backend.request('answer', { prompt_id: 'p-1', button: 'allow' });
     await expect(sleep).resolves.toMatchObject({ summary: expect.stringContaining('已整理记忆') });
     await backend.stop();
@@ -62,7 +63,7 @@ it('runs a long request alongside other requests and stops the owned process gro
   }
 });
 
-it('forwards protocol v3 topic IDs, scoped history and control requests', async () => {
+it('forwards v4 turn IDs, merged history, stop requests and record cursors', async () => {
   const root = await mkdtemp(join(tmpdir(), 'cortana-backend-test-'));
   const config = join(root, 'config.toml');
   const events: Extract<DesktopUpdate, { type: 'event' }>['event'][] = [];
@@ -75,23 +76,26 @@ it('forwards protocol v3 topic IDs, scoped history and control requests', async 
       HOME: root, PATH: dirname(process.execPath) + ':/usr/bin:/bin', CORTANA_FAKE_DATA: root,
     });
     await expect.poll(() => backend.state.phase).toBe('ready');
-    await backend.request('send', { message_id: 'first', text: '并行 甲', topic: 1 });
-    await backend.request('send', { message_id: 'second', text: '并行 乙', topic: 'new' });
-    expect(events).toContainEqual(expect.objectContaining({ event: 'topic', id: 1, state: 'running', turn: 'first' }));
+    for (const [message_id, text] of [['first', '并行 甲'], ['second', '并行 乙'], ['third', '并行 丙'], ['fourth', '并行 丁']]) {
+      await backend.request('send', { message_id, text });
+    }
+    expect(events).toContainEqual({ event: 'turn_started', turn: 'first' });
     await expect(backend.request('state')).resolves.toMatchObject({
-      busy: true, turns: [{ turn: 'first', topic: 1 }, { turn: 'second', topic: 3 }],
+      busy: true, turns: ['first', 'second', 'third'], queued: 1,
     });
-    await expect(backend.request('stop', { topic: 1 })).resolves.toEqual({ stopped: ['first'] });
-    await expect(backend.request('retopic', { message_id: 'second', topic: 2 })).resolves.toEqual({ topic: 2, title: '备份检查' });
-    expect(events).toContainEqual({ event: 'routed', how: 'moved', message_id: 'second', topic: 2, title: '备份检查' });
-    await expect(backend.request('topics', { include_dormant: false })).resolves.toMatchObject({
-      topics: expect.arrayContaining([expect.objectContaining({ id: 2, state: 'running', turn: 'second' })]),
+    await expect(backend.request('stop', { turn: 'fourth' })).resolves.toEqual({ stopped: ['fourth'] });
+    await expect(backend.request('history', { limit: 2 })).resolves.toMatchObject({
+      items: [{ text: '并行 乙' }, { text: '并行 丙' }], more: true,
     });
-    await expect(backend.request('history', { topic: 2, limit: 1 })).resolves.toMatchObject({
-      items: [{ topic: 2, text: '并行 乙' }], more: true,
-    });
-    await expect(backend.request('mcp_status', { topic: 2 })).resolves.toMatchObject({ mounted: ['notes__backup_status'] });
-    await expect(backend.request('stop')).resolves.toEqual({ stopped: ['second'] });
+    await expect(backend.request('mcp_status')).resolves.toMatchObject({ mounted: ['notes__backup_status', 'notes__find_note'] });
+    const { hits } = await backend.request('transcript_search', { query: '备份', tape: 'desktop' }) as Result<'transcript_search'>;
+    const hit = hits[0];
+    expect(hit.tape).toBe('desktop');
+    await expect(backend.request('transcript_read', { tape: hit.tape, from: hit.id, limit: 1 }))
+      .resolves.toMatchObject({ entries: [{ id: hit.id }], more_before: true });
+    await expect(backend.request('transcript_read', { tape: hit.tape, before: hit.id, limit: 1 }))
+      .resolves.toMatchObject({ entries: [{ id: expect.any(Number) }], more_before: true, more_after: true });
+    await expect(backend.request('stop')).resolves.toEqual({ stopped: ['first', 'second', 'third'] });
     await expect(backend.request('stop')).resolves.toEqual({ stopped: [] });
   } finally {
     await backend.stop();
@@ -169,6 +173,23 @@ it('reads the NUL-delimited login environment and ignores startup banners', asyn
   } finally {
     if (previous === undefined) delete process.env.SHELL;
     else process.env.SHELL = previous;
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it('rejects a v3 backend before accepting any conversation frames', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'cortana-protocol-test-'));
+  const config = join(root, 'config.toml');
+  const backend = new Backend(config, new DiagnosticLog(join(root, 'backend.log')), () => {});
+  try {
+    await writeFile(config, '# isolated test config\n');
+    backend.start(fake, config, root, {
+      HOME: root, PATH: dirname(process.execPath) + ':/usr/bin:/bin', CORTANA_FAKE_DATA: root, CORTANA_FAKE_PROTOCOL: '3',
+    });
+    await expect.poll(() => backend.state.phase).toBe('fatal');
+    expect(backend.state.error).toContain('需要版本 4');
+  } finally {
+    await backend.stop();
     await rm(root, { recursive: true, force: true });
   }
 });

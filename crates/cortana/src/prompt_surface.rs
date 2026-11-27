@@ -12,11 +12,9 @@ pub(super) enum PromptSource {
     Task(u64),
 }
 
-/// Topic and channel metadata that follows a prompt through its entire lifetime.
+/// Delivery metadata for an owner prompt.
 #[derive(Clone, Default, Debug)]
 pub(super) struct PromptContext {
-    pub topic: Option<u64>,
-    pub topic_title: Option<String>,
     pub source: Option<PromptSource>,
     pub reply_to: Option<i64>,
 }
@@ -25,10 +23,6 @@ impl PromptContext {
     pub(super) fn background(&self) -> bool {
         matches!(self.source, Some(PromptSource::Task(_)))
     }
-}
-
-pub(super) fn topic_label(title: &str, separator: &str, text: &str) -> String {
-    format!("〔{title}〕{separator}{text}")
 }
 
 /// A conversation that can display HTML cards and accept button or text replies.
@@ -59,19 +53,13 @@ impl HtmlSurface<'_> {
         })
     }
 
-    pub(super) async fn notice(self, text: &str, context: &PromptContext) -> Result<(), BoxError> {
+    pub(super) async fn notice(self, text: &str) -> Result<(), BoxError> {
         match self {
             Self::Telegram(client, chat_id) => {
-                let tagged = context
-                    .topic_title
-                    .as_ref()
-                    .map(|title| topic_label(title, " ", text));
-                client
-                    .send(chat_id, tagged.as_deref().unwrap_or(text), None)
-                    .await?;
+                client.send(chat_id, text, None).await?;
                 Ok(())
             }
-            Self::Desktop(desktop) => desktop.notice(text, context.topic),
+            Self::Desktop(desktop) => desktop.notice(text),
         }
     }
 }

@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { api } from '../api';
-import { Badge, Empty, ErrorLine, Icon, Markdown, useResource, type Notify } from '../components';
+import { Badge, Empty, ErrorLine, HeaderActions, Icon, Markdown, useResource, type Notify } from '../components';
 import { errorText, noteLink, type NoteLocation } from '../format';
 
 type Note = { path: string; bytes: number };
@@ -27,14 +27,20 @@ function fileTree(notes: Note[]) {
   return root;
 }
 
-function Tree({ items, selected, onSelect }: { items: TreeItem[]; selected?: string; onSelect: (path: string) => void }) {
-  return <ul className="file-tree">{items.map((item) => <li key={item.path}>
-    {item.children ? <><div className="folder-label"><Icon name="folder" /> {item.name}</div>
-      <Tree items={item.children} selected={selected} onSelect={onSelect} /></> :
-      <button className="file-link" aria-current={selected === item.path ? 'true' : undefined} title={item.path}
-        onClick={() => onSelect(item.path)}><Icon name="file" /><span>{item.name}</span>
-        {item.path === 'SHORT-TERM.md' && <Badge tone="warning">未核实</Badge>}</button>}
-  </li>)}</ul>;
+function treeRows(items: TreeItem[], selected: string | undefined, onSelect: (path: string) => void, depth = 0): ReactNode[] {
+  return items.flatMap((item) => {
+    const style = { paddingInlineStart: 8 + Math.min(depth, 5) * 10 };
+    if (item.children) {
+      return [<li className="folder-label" style={style} key={item.path}><Icon name="folder" />{item.name}</li>,
+        ...treeRows(item.children, selected, onSelect, depth + 1)];
+    }
+    return <li key={item.path}>
+      <button className="file-link" style={style} aria-current={selected === item.path ? 'true' : undefined}
+        title={item.path} onClick={() => onSelect(item.path)}><Icon name="file" /><span>{item.name}</span>
+        {item.path === 'SHORT-TERM.md' && <Badge tone="warning">未核实</Badge>}
+      </button>
+    </li>;
+  });
 }
 
 export interface SleepControl {
@@ -44,7 +50,7 @@ export interface SleepControl {
   run: () => void;
 }
 
-export function MemoryScreen({ sleeping, sleep, notify }: { sleeping: boolean; sleep: SleepControl; notify: Notify }) {
+export function MemoryScreen({ sleeping, sleep, notify, actions }: { sleeping: boolean; sleep: SleepControl; notify: Notify; actions: HTMLElement | null }) {
   const [draft, setDraft] = useState('');
   const [query, setQuery] = useState('');
   const [location, setLocation] = useState<NoteLocation | null>(null);
@@ -85,15 +91,15 @@ export function MemoryScreen({ sleeping, sleep, notify }: { sleeping: boolean; s
     } else setLinkError('此链接指向记忆目录之外。');
   }, [path]);
 
-  return <div className="pane-scroll"><div className="pane memory-pane">
+  return <section className="pane-scroll reader-pane" aria-label="记忆浏览">
+    <HeaderActions target={actions}>
+      <button className="button primary" disabled={working} onClick={sleep.run}>{working ? '正在整理…' : '立即整理记忆'}</button>
+    </HeaderActions>
     <div className="list-toolbar">
       <label className="search-input"><Icon name="search" /><input aria-label="搜索记忆"
         placeholder="搜索笔记名称或内容" value={draft} onChange={(event) => setDraft(event.target.value)} /></label>
-      <div className="actions">
-        <button className="button" onClick={() => void api.reveal({ kind: 'memory', path })
-          .catch((error) => notify(errorText(error), true))}><Icon name="folder" /> 在访达中显示</button>
-        <button className="button primary" disabled={working} onClick={sleep.run}>{working ? '正在整理…' : '立即整理记忆'}</button>
-      </div>
+      <button className="button" onClick={() => void api.reveal({ kind: 'memory', path })
+        .catch((error) => notify(errorText(error), true))}><Icon name="folder" />在访达中显示</button>
     </div>
     <ErrorLine>{sleep.error}</ErrorLine>
     {sleep.summary !== null && <details className="surface sleep-summary" open>
@@ -105,10 +111,10 @@ export function MemoryScreen({ sleeping, sleep, notify }: { sleeping: boolean; s
         <ErrorLine>{list.error}</ErrorLine>
         {list.loading && !list.data && <Empty>载入笔记…</Empty>}
         {list.data && !list.data.length && <Empty>{query ? '没有匹配的笔记。' : '记忆目录中还没有笔记。'}</Empty>}
-        {list.data && <Tree items={fileTree(list.data)} selected={path} onSelect={(path) => {
+        {list.data && <ul className="file-tree">{treeRows(fileTree(list.data), path, (path) => {
           setLinkError('');
           setLocation({ path });
-        }} />}
+        })}</ul>}
       </aside>
       <section className="split-reader note-reader" ref={reader} aria-label="笔记内容">
         {path && <header className="reader-title"><span className="path">{path}</span>
@@ -119,5 +125,5 @@ export function MemoryScreen({ sleeping, sleep, notify }: { sleeping: boolean; s
         {!path && !list.loading && <Empty>选择一份笔记阅读。</Empty>}
       </section>
     </div>
-  </div></div>;
+  </section>;
 }

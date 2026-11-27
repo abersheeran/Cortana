@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use super::Desktop;
-use crate::prompt_surface::PromptContext;
+use crate::prompt_surface::{PromptContext, PromptSource};
 
 #[derive(Default)]
 pub(super) struct Prompts {
@@ -17,7 +17,7 @@ pub(super) struct Prompts {
 struct OpenPrompt {
     prompt: Prompt,
     hint: String,
-    context: PromptContext,
+    source: Option<PromptSource>,
     replies: mpsc::UnboundedSender<Reply>,
 }
 
@@ -26,7 +26,7 @@ impl OpenPrompt {
         json!({
             "event": "prompt", "prompt_id": format!("p-{id}"),
             "html": self.prompt.html, "buttons": buttons(&self.prompt.buttons), "hint": self.hint,
-            "topic": self.context.topic, "topic_title": self.context.topic_title, "source": self.context.source,
+            "source": self.source,
         })
     }
 }
@@ -54,7 +54,7 @@ impl Desktop {
                 buttons: prompt.buttons.clone(),
             },
             hint: hint.into(),
-            context: context.clone(),
+            source: context.source.clone(),
             replies: sender,
         };
         self.emit(open.frame(id))?;

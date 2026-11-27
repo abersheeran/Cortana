@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from 'react';
+import { useEffect, useId, useMemo, useRef, useState, type MouseEvent, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
 import { externalUrl } from '../shared/desktop.js';
 import { api } from './api';
-import { errorText, topicLabel } from './format';
+import { errorText } from './format';
 import { renderMarkdown, sanitizePrompt } from './sanitize';
 
 const iconPaths = {
@@ -37,17 +38,21 @@ export function Icon({ name }: { name: IconName }) {
 }
 
 export function PresenceMark({ state = 'idle', small = false }: { state?: string; small?: boolean }) {
-  return <span className={`presence-mark ${small ? 'small' : ''}`} data-state={state} aria-hidden="true"><i /></span>;
+  return <span className={`presence-mark${small ? ' small' : ''}`} data-state={state} aria-hidden="true">
+    <svg viewBox="0 0 32 32" fill="none" aria-hidden="true">
+      <path d="M23.7 8.3a10.9 10.9 0 1 0 0 15.4" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" />
+      <path d="M20.4 11.3a6.4 6.4 0 1 0 0 9.4" stroke="currentColor" strokeOpacity=".44" strokeWidth="1.25" strokeLinecap="round" />
+      <circle cx="25" cy="16" r="1.9" fill="currentColor" />
+    </svg>
+  </span>;
+}
+
+export function HeaderActions({ target, children }: { target: HTMLElement | null; children: ReactNode }) {
+  return target && createPortal(children, target);
 }
 
 export function Badge({ children, tone = '' }: { children: ReactNode; tone?: 'accent' | 'warning' | 'danger' | '' }) {
   return <span className={`badge ${tone}`}>{children}</span>;
-}
-
-export function TopicTag({ topic, title }: { topic?: number | null; title?: string | null }) {
-  const label = topic == null ? title : topicLabel(topic, title);
-  if (!label) return null;
-  return <span className={`badge topic-tag${topic == null ? '' : ' topic-color-' + topic % 6}`} title={label}>{label}</span>;
 }
 
 export function Empty({ children }: { children: ReactNode }) {
@@ -107,23 +112,40 @@ function openLinkClick(event: MouseEvent<HTMLDivElement>) {
   openLink(event);
 }
 
-export function Markdown({ text, onRelative, fragment }: {
-  text: string; onRelative?: (href: string) => void; fragment?: string;
+export function Markdown({ text, onRelative, fragment, highlight }: {
+  text: string; onRelative?: (href: string) => void; fragment?: string; highlight?: string;
 }) {
-  const safe = useMemo(() => renderMarkdown(text, !!onRelative), [text, onRelative]);
+  const relative = !!onRelative;
+  const safe = useMemo(() => renderMarkdown(text, relative, highlight), [text, relative, highlight]);
   const node = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (!fragment) return;
-    [...(node.current?.querySelectorAll<HTMLElement>('[data-heading]') ?? [])]
-      .find((heading) => heading.dataset.heading === fragment)?.scrollIntoView({ block: 'start' });
+    const heading = [...(node.current?.querySelectorAll<HTMLElement>('[data-heading]') ?? [])]
+      .find((heading) => heading.dataset.heading === fragment);
+    if (!heading) return;
+    heading.classList.add('heading-target');
+    heading.scrollIntoView({ block: 'start' });
+    return () => heading.classList.remove('heading-target');
   }, [fragment, safe]);
+  const copyTimers = useRef<number[]>([]);
+  useEffect(() => () => {
+    for (const timer of copyTimers.current) window.clearTimeout(timer);
+    copyTimers.current = [];
+  }, []);
   const click = (event: MouseEvent<HTMLDivElement>) => {
     if (!openLink(event, onRelative)) {
       const button = (event.target as Element).closest<HTMLButtonElement>('[data-copy-code]');
       if (!button || event.button !== 0) return;
       const value = button.parentElement?.querySelector('code')?.textContent ?? '';
-      void api.copy(value).then(() => { button.textContent = '已复制'; })
-        .catch(() => { button.textContent = '复制失败'; });
+      const reset = (label: string) => {
+        button.textContent = label;
+        const timer = window.setTimeout(() => {
+          button.textContent = '复制代码';
+          copyTimers.current = copyTimers.current.filter((id) => id !== timer);
+        }, 1700);
+        copyTimers.current.push(timer);
+      };
+      void api.copy(value).then(() => reset('已复制')).catch(() => reset('复制失败'));
     }
   };
   return <div className="prose markdown" ref={node} onClick={click} onAuxClick={click}
@@ -134,12 +156,13 @@ export function Confirm({ title, children, action, cancelLabel = '返回', onCan
   title: string; children: ReactNode; action: string; cancelLabel?: string; onCancel: () => void; onConfirm: () => void;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
+  const heading = useId();
   useEffect(() => { ref.current?.showModal(); }, []);
-  return <dialog className="confirm" ref={ref} aria-labelledby="confirmation-title" onCancel={(event) => {
+  return <dialog className="confirm" ref={ref} aria-labelledby={heading} onCancel={(event) => {
     event.preventDefault();
     onCancel();
   }}>
-    <h2 id="confirmation-title">{title}</h2>
+    <h2 id={heading}>{title}</h2>
     <p>{children}</p>
     <div className="actions end">
       <button className="button" autoFocus onClick={onCancel}>{cancelLabel}</button>

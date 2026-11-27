@@ -1,7 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 
 use cortana_core::{EntryKind, Message};
-use cortana_store_sqlite::SequencedEntry;
+use cortana_store_sqlite::{SequencedEntry, conversation_reply_text};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -18,21 +18,14 @@ struct Tool<'a> {
     is_error: bool,
 }
 
-pub(super) fn history(
-    topics: &[(u64, String)],
-    entries: &[SequencedEntry],
-    before: Option<u64>,
-    limit: usize,
-) -> Value {
+pub(super) fn history(entries: &[SequencedEntry], before: Option<u64>, limit: usize) -> Value {
     let mut tapes: HashMap<_, Vec<_>> = HashMap::new();
     for entry in entries {
         tapes.entry(entry.tape.as_str()).or_default().push(entry);
     }
     let mut items = Vec::new();
-    for (topic, tape) in topics {
-        if let Some(entries) = tapes.remove(tape.as_str()) {
-            items.extend(tape_history(*topic, &entries, before, limit));
-        }
+    for entries in tapes.values() {
+        items.extend(tape_history(entries, before, limit));
     }
     items.sort_unstable_by_key(|(seq, _)| *seq);
     let more = items.len() > limit;
@@ -42,7 +35,6 @@ pub(super) fn history(
 }
 
 fn tape_history(
-    topic: u64,
     entries: &[&SequencedEntry],
     before: Option<u64>,
     limit: usize,
@@ -54,6 +46,9 @@ fn tape_history(
         entries.partition_point(|entry| before.is_none_or(|before| entry.seq < before));
     for (index, row) in entries[..first_hidden].iter().enumerate() {
         let entry = &row.entry;
+        if entry.meta["source"] == "retopic" {
+            continue;
+        }
         let entry_run = entry.meta["run_id"].as_str();
         let same_run = entry_run.is_some() && entry_run == run;
         if let Some(id) = entry_run
@@ -62,7 +57,8 @@ fn tape_history(
             run = Some(id);
             tools.clear();
         }
-        let item = |role, text: &str| json!({"id": row.seq, "at": entry.at, "role": role, "text": text, "topic": topic});
+        let item =
+            |role, text: &str| json!({"id": row.seq, "at": entry.at, "role": role, "text": text});
         let assistant = |text: &str, tools: &[Tool<'_>]| {
             let mut item = item("cortana", text);
             if !tools.is_empty() {
@@ -106,7 +102,7 @@ fn tape_history(
                 visible
             }
             EntryKind::Event { name, data } if name == REPLY_EVENT => data.as_str().map(|text| {
-                let mut visible = assistant(text, &tools);
+                let mut visible = assistant(&conversation_reply_text(text), &tools);
                 visible["source"] = json!("reply");
                 visible
             }),
@@ -220,7 +216,7 @@ mod tests {
                 }
             })
             .collect();
-            let page = history(&[(1, "desktop".into())], &entries, None, 10);
+            let page = history(&entries, None, 10);
             assert_eq!(page["items"][1]["text"], "The work is done");
             assert_eq!(page["items"][1]["tools"], expected);
         }

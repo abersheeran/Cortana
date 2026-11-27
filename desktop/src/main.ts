@@ -172,7 +172,7 @@ function createWindow() {
     titleBarStyle: 'hiddenInset',
     vibrancy: 'sidebar',
     visualEffectState: 'followWindow',
-    backgroundColor: nativeTheme.shouldUseDarkColors ? '#202524' : '#f5f7f5',
+    backgroundColor: nativeTheme.shouldUseDarkColors ? '#131716' : '#fbfaf7',
     webPreferences: {
       preload: join(dist, 'preload.cjs'),
       contextIsolation: true,
@@ -250,7 +250,7 @@ function publish(update: DesktopUpdate) {
     item = { body: '收到后台任务结果', key: 'event:' + sequence };
   }
   if (event.event === 'turn_finished' && event.text && !event.cancelled) {
-    item = { body: '收到 Cortana 的回复', key: turnKey(event.turn, event.topic) };
+    item = { body: '收到 Cortana 的回复', key: turnKey(event.turn) };
   }
   if (!item) return;
   const key = item.key;

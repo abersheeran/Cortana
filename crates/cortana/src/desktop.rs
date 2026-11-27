@@ -5,6 +5,8 @@ mod prompts;
 mod stdio;
 
 use std::{
+    cmp::Reverse,
+    collections::HashMap,
     fs::{self, File, OpenOptions, TryLockError},
     num::NonZeroU64,
     path::Path,
@@ -17,7 +19,7 @@ use cortana_channel_telegram::Reply;
 use cortana_claude_code::ClaudeCode;
 use cortana_core::BoxError;
 use cortana_mcp::Mcp;
-use cortana_store_sqlite::SqliteTapeStore;
+use cortana_store_sqlite::{SqliteTapeStore, TapeSummary};
 use cortana_topic::RouteHint;
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -33,7 +35,7 @@ use crate::{
     channels::{Channels, RouterOutbox},
     config::{Config, ShellApproval},
     config_write::{ChannelError, Update},
-    hub::{RetopicTarget, StopTarget, Submission, Surface},
+    hub::{StopTarget, Submission, Surface},
 };
 
 pub(super) use history::REPLY_EVENT;
@@ -41,7 +43,7 @@ pub(super) use prompts::DesktopPrompt;
 pub(super) use stdio::{Stdin, Stdout};
 
 pub(super) const DESKTOP_TAPE: &str = "desktop";
-const PROTOCOL: u8 = 3;
+const PROTOCOL: u8 = 4;
 
 type Frames = mpsc::UnboundedReceiver<Option<Value>>;
 type Commands = mpsc::UnboundedSender<(String, Value, PendingResponse)>;
@@ -70,19 +72,14 @@ impl Desktop {
             .map_err(|_| "Desktop output closed".into())
     }
 
-    pub(super) fn notice(&self, text: &str, topic: Option<u64>) -> Result<(), BoxError> {
-        self.emit(json!({"event": "message", "kind": "notice", "text": text, "at": now(), "topic": topic}))
+    pub(super) fn notice(&self, text: &str) -> Result<(), BoxError> {
+        self.emit(json!({"event": "message", "kind": "notice", "text": text, "at": now()}))
     }
 
-    pub(super) fn task_message(
-        &self,
-        text: &str,
-        topic: Option<u64>,
-        task: Option<u64>,
-    ) -> Result<(), BoxError> {
+    pub(super) fn task_message(&self, text: &str, task: Option<u64>) -> Result<(), BoxError> {
         self.emit(
             json!({"event": "message", "kind": "task", "text": text, "at": now(),
-            "topic": topic, "task": task}),
+            "task": task}),
         )
     }
 
@@ -275,7 +272,7 @@ impl Server {
         input: &mut (impl AsyncBufRead + Unpin),
         requests: &mut JoinSet<()>,
     ) -> Result<(), BoxError> {
-        // Keep send, stop and retopic in receive order while answers and read RPCs
+        // Keep send and stop in receive order while answers and read RPCs
         // remain available during a slow route decision.
         let (commands, mut inbox) = mpsc::unbounded_channel::<(String, Value, PendingResponse)>();
         let server = self.clone();
@@ -342,7 +339,7 @@ impl Server {
                     id: Some(id),
                     desktop: self.desktop.clone(),
                 };
-                if matches!(method.as_str(), "send" | "stop" | "retopic") {
+                if matches!(method.as_str(), "send" | "stop") {
                     let _ = commands.send((method, params, response));
                 } else {
                     let server = self.clone();
@@ -359,90 +356,35 @@ impl Server {
     async fn data_request(&self, method: &str, params: Value) -> Result<Value, BoxError> {
         match method {
             "send" => {
-                let SendParams {
-                    message_id,
-                    text,
-                    topic,
-                } = decode(params)?;
+                let SendParams { message_id, text } = decode(params)?;
                 if text.trim().is_empty() {
                     return Err("Invalid params: text must not be blank".into());
                 }
                 if message_id.trim().is_empty() {
                     return Err("Invalid params: message_id must not be blank".into());
                 }
-                let hint = match topic {
-                    None | Some(TopicParam::Name(TopicName::Auto)) => RouteHint::Auto,
-                    Some(TopicParam::Name(TopicName::New)) => RouteHint::New,
-                    Some(TopicParam::Id(id)) => RouteHint::Topic(id),
-                };
                 self.app
                     .hub
                     .submit(
                         &self.app,
                         DESKTOP_TAPE,
-                        Submission::new(message_id, text, hint),
+                        Submission::new(message_id, text, RouteHint::Auto),
                     )
                     .await?;
                 Ok(json!({}))
             }
             "stop" => {
-                let StopParams { turn, topic } = decode(params)?;
-                let target = match (turn, topic) {
-                    (Some(_), Some(_)) => return Err("Invalid params: supply turn or topic".into()),
-                    (Some(turn), None) => StopTarget::Turn(turn),
-                    (None, Some(topic)) => StopTarget::Topic(topic),
-                    (None, None) => StopTarget::All,
-                };
+                let StopParams { turn } = decode(params)?;
+                let target = turn.map_or(StopTarget::All, StopTarget::Turn);
                 let stopped = self.app.hub.stop(&self.app, DESKTOP_TAPE, target).await;
                 Ok(json!({"stopped": stopped}))
-            }
-            "topics" => {
-                let TopicsParams { include_dormant } = decode(params)?;
-                let topics = self
-                    .app
-                    .hub
-                    .topics(&self.app, DESKTOP_TAPE, include_dormant)
-                    .await?;
-                Ok(json!({"topics": topics}))
-            }
-            "retopic" => {
-                let RetopicParams { message_id, topic } = decode(params)?;
-                let target = match topic {
-                    TopicParam::Id(id) => RetopicTarget::Topic(id),
-                    TopicParam::Name(TopicName::New) => RetopicTarget::New,
-                    TopicParam::Name(TopicName::Auto) => {
-                        return Err("Invalid params: supply a topic ID or new".into());
-                    }
-                };
-                let topic = self
-                    .app
-                    .hub
-                    .retopic(&self.app, DESKTOP_TAPE, &message_id, target)
-                    .await?;
-                Ok(json!({"topic": topic.id, "title": topic.title}))
             }
             "history" => {
                 let request = decode::<HistoryParams>(params)?;
                 let limit = page_limit(request.limit)?;
-                let topics = match request.topic {
-                    Some(id) => {
-                        let info = self
-                            .app
-                            .topics
-                            .get(DESKTOP_TAPE, id)
-                            .await?
-                            .ok_or_else(|| format!("Unknown topic {id}"))?;
-                        vec![(id, info.tape)]
-                    }
-                    None => self.app.topics.all_topic_tapes(DESKTOP_TAPE).await?,
-                };
-                let tapes = topics
-                    .iter()
-                    .map(|(_, tape)| tape.clone())
-                    .collect::<Vec<_>>();
+                let tapes = self.conversation_tapes(DESKTOP_TAPE).await?;
                 let entries = self.store.entries_for_tapes(&tapes).await?;
                 Ok(history::history(
-                    &topics,
                     &entries,
                     request.before.map(NonZeroU64::get),
                     limit,
@@ -469,18 +411,12 @@ impl Server {
             "tasks" => {
                 no_params(params)?;
                 let tasks = self.app.live.tasks(&*self.outbox, &self.app.agent).await?;
-                let mut items = Vec::with_capacity(tasks.len());
-                for task in tasks {
-                    let topic = self
-                        .app
-                        .topics
-                        .find_by_tape(&task.origin, task.thread.as_deref().unwrap_or(&task.origin))
-                        .await?;
-                    let mut item = serde_json::to_value(task)?;
-                    item["topic"] = json!(topic.as_ref().map(|info| info.id));
-                    item["topic_title"] = json!(topic.map(|info| info.title));
-                    items.push(item);
-                }
+                let items = tasks.into_iter().map(|task| json!({
+                    "id": task.id, "origin": task.origin, "prompt": task.prompt,
+                    "start": task.start, "every_minutes": task.every_minutes, "created": task.created,
+                    "next": task.next, "running": task.running, "cancellable": task.cancellable,
+                    "pending_delivery": task.pending_delivery,
+                })).collect::<Vec<_>>();
                 Ok(json!({"tasks": items}))
             }
             "task_cancel" => {
@@ -501,26 +437,8 @@ impl Server {
                 Ok(json!({"enabled": self.claude_code.is_some(), "sessions": sessions}))
             }
             "mcp_status" => {
-                let TopicParams { topic } = decode(params)?;
-                let tape = match topic {
-                    Some(id) => {
-                        self.app
-                            .topics
-                            .get(DESKTOP_TAPE, id)
-                            .await?
-                            .ok_or_else(|| format!("Unknown topic {id}"))?
-                            .tape
-                    }
-                    None => self
-                        .app
-                        .topics
-                        .list(DESKTOP_TAPE, true)
-                        .await?
-                        .into_iter()
-                        .next()
-                        .map_or_else(|| DESKTOP_TAPE.to_owned(), |topic| topic.tape),
-                };
-                Ok(self.mcp_status(&tape).await)
+                no_params(params)?;
+                self.mcp_status().await
             }
             "mcp_revoke" => {
                 let request = decode::<RevokeParams>(params)?;
@@ -542,28 +460,43 @@ impl Server {
             }
             "tapes" => {
                 no_params(params)?;
-                Ok(json!({"tapes": self.store.tapes().await?}))
+                Ok(json!({"tapes": logical_tapes(self.store.transcript_tapes().await?)}))
             }
             "transcript_search" => {
                 let request = decode::<SearchParams>(params)?;
-                let hits = self
+                let limit = page_limit(request.limit)?;
+                let tapes = match &request.tape {
+                    Some(tape) => Some(self.conversation_tapes(tape).await?),
+                    None => None,
+                };
+                let mut hits = self
                     .store
-                    .search_transcripts(
+                    .search_transcripts_for_tapes(
                         &request.query,
-                        request.tape.as_deref(),
-                        page_limit(request.limit)?,
+                        tapes.as_deref(),
+                        Some(LEDGER_SUFFIX),
+                        limit,
                     )
                     .await?;
+                for hit in &mut hits {
+                    let Some(name) = logical_tape(&hit.tape) else {
+                        continue;
+                    };
+                    hit.tape.truncate(name.len());
+                }
                 Ok(json!({"hits": hits}))
             }
             "transcript_read" => {
                 let request = decode::<ReadParams>(params)?;
+                let limit = page_limit(request.limit)?;
+                let tapes = self.conversation_tapes(&request.tape).await?;
                 let page = self
                     .store
-                    .transcript_page(
-                        &request.tape,
+                    .transcript_page_for_tapes(
+                        &tapes,
                         request.from.map(NonZeroU64::get),
-                        page_limit(request.limit)?,
+                        request.before.map(NonZeroU64::get),
+                        limit,
                     )
                     .await?;
                 Ok(json!(page))
@@ -572,12 +505,26 @@ impl Server {
         }
     }
 
-    async fn mcp_status(&self, tape: &str) -> Value {
+    async fn conversation_tapes(&self, name: &str) -> Result<Vec<String>, BoxError> {
+        if logical_tape(name) != Some(name) {
+            return Err("Invalid params: expected a conversation name".into());
+        }
+        Ok(self
+            .store
+            .tapes()
+            .await?
+            .into_iter()
+            .map(|tape| tape.name)
+            .filter(|tape| logical_tape(tape) == Some(name))
+            .collect())
+    }
+
+    async fn mcp_status(&self) -> Result<Value, BoxError> {
         let Some(mcp) = &self.mcp else {
-            return json!({"enabled": false});
+            return Ok(json!({"enabled": false}));
         };
         let status = mcp.status();
-        let mounted = mcp.mounted(&self.app.agent.tape(tape)).await;
+        let mounted = self.app.conversation_mounts(mcp, DESKTOP_TAPE).await?;
         let servers = status.servers.into_iter().map(|server| json!({
             "name": server.name,
             "description": mcp.server_description(&server.name).map(crate::mcp_prompts::one_line),
@@ -590,11 +537,51 @@ impl Server {
             "denied": server.denied, "retry_in_ms": server.retry_in.map(|d| d.as_millis() as u64),
             "idle_ms": server.idle.map(|d| d.as_millis() as u64),
         })).collect::<Vec<_>>();
-        json!({
+        Ok(json!({
             "enabled": true, "configured": self.mcp_configured, "enabled_servers": status.enabled,
             "servers": servers, "mounted": mounted, "approvals": status.approvals, "sites": status.sites,
-        })
+        }))
     }
+}
+
+const LEDGER_SUFFIX: &str = "~topics";
+
+fn logical_tape(name: &str) -> Option<&str> {
+    if name.is_empty() || name.ends_with(LEDGER_SUFFIX) {
+        return None;
+    }
+    match name.rsplit_once("~t") {
+        Some((root, id))
+            if !root.is_empty()
+                && !id.is_empty()
+                && id.bytes().all(|byte| byte.is_ascii_digit()) =>
+        {
+            Some(root)
+        }
+        _ => Some(name),
+    }
+}
+
+fn logical_tapes(tapes: Vec<TapeSummary>) -> Vec<TapeSummary> {
+    let mut conversations: HashMap<String, TapeSummary> = HashMap::new();
+    for mut tape in tapes {
+        let Some(name) = logical_tape(&tape.name) else {
+            continue;
+        };
+        tape.name.truncate(name.len());
+        conversations
+            .entry(tape.name.clone())
+            .and_modify(|conversation| {
+                conversation.entries += tape.entries;
+                conversation.first_at = conversation.first_at.min(tape.first_at);
+                conversation.last_at = conversation.last_at.max(tape.last_at);
+            })
+            .or_insert(tape);
+    }
+    let mut conversations = conversations.into_values().collect::<Vec<_>>();
+    conversations
+        .sort_unstable_by(|a, b| (Reverse(a.last_at), &a.name).cmp(&(Reverse(b.last_at), &b.name)));
+    conversations
 }
 
 struct Request {
@@ -676,48 +663,12 @@ fn page_limit(limit: Option<usize>) -> Result<usize, BoxError> {
 struct SendParams {
     message_id: String,
     text: String,
-    topic: Option<TopicParam>,
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum TopicParam {
-    Id(u64),
-    Name(TopicName),
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum TopicName {
-    Auto,
-    New,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RetopicParams {
-    message_id: String,
-    topic: TopicParam,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StopParams {
     turn: Option<String>,
-    topic: Option<u64>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct TopicsParams {
-    #[serde(default)]
-    include_dormant: bool,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct TopicParams {
-    topic: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -732,7 +683,6 @@ enum AnswerParams {
 struct HistoryParams {
     before: Option<NonZeroU64>,
     limit: Option<usize>,
-    topic: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -773,6 +723,7 @@ struct SearchParams {
 struct ReadParams {
     tape: String,
     from: Option<NonZeroU64>,
+    before: Option<NonZeroU64>,
     limit: Option<usize>,
 }
 

@@ -2,9 +2,9 @@
 
 Run `cargo run -p cortana -- --help` for command usage. `chat` reads messages from stdin and streams replies to stdout. `telegram` runs the Telegram bot standalone. `desktop` serves the Electron app over stdio and hosts enabled channels. `dream` runs one memory consolidation pass and prints its coverage and summary. `mcp-login <server>` logs in to an HTTP MCP server that sets `auth = "oauth"`.
 
-Cortana routes each message to an existing or new topic, generates short topic titles, and summarizes long topics. It can search its notes and transcripts to recall earlier conversations and task results. The model's `transcript_search` tool accepts a `conversation` filter to search all topics in one conversation.
+Cortana automatically routes related messages, runs independent work in parallel, and summarizes long contexts. It can search notes and transcripts across conversations and tasks. The model's `transcript_search` tool accepts a `conversation` filter.
 
-The app starts `cortana [--config PATH] desktop` and uses Protocol v3 for its own conversation. It shares memory, transcripts, tasks, Claude Code sessions, and MCP state with the terminal and Telegram. Each data directory allows one desktop backend and one host for each enabled channel. [Desktop protocol](../../desktop/PROTOCOL.md)
+The app starts `cortana [--config PATH] desktop` and uses Desktop Protocol v4 for its own conversation. It shares memory, transcripts, tasks, Claude Code sessions, and MCP state with the terminal and Telegram. Each data directory allows one desktop backend and one host for each enabled channel. [Desktop protocol](../../desktop/PROTOCOL.md)
 
 ## Configuration
 
@@ -91,9 +91,9 @@ Set `RUST_LOG` to change the log filter from its default of `info`.
 
 ## Conversations and tasks
 
-Desktop and Telegram can run three topics at a time per conversation. The terminal uses the same routing with one foreground turn at a time. Messages routed to a running topic can be read before its next step, and Cortana can send updates before its final reply. Messages that arrive too late for the last step run after the reply. `/dream`, `/start`, `/mcp`, and `/skill` wait in their topic's queue along with the messages behind them.
+Desktop and Telegram can handle three simultaneous replies per conversation. The terminal uses the same routing with one foreground reply at a time. Cortana can read follow-up messages as interjections before the next step and respond before finishing its work. Messages received after the final step begins wait for the next reply. Commands such as `/dream` and `/mcp` are queued.
 
-Use `/new` for the next message, `/new <text>` to send immediately to a new topic, `/topics` to see active topics, and `/stop` to stop work. The desktop app opens a mixed timeline with topic labels. Filter by topic or pick a destination in the composer. The topic bar can stop running and queued work for a single topic. The mixed timeline's Stop button stops all topics in that conversation. Use the menu on a routed message to move it to another topic or start a new one.
+The desktop app presents one timeline with live replies, approvals, task results, and notices. Use Stop, ⌘., or `/stop` to cancel its running and queued replies. In the terminal, `/stop` cancels all active and queued replies in that terminal conversation.
 
 Conversation replies, scheduled and background tasks, and dreaming can run for as many steps as the work takes. When their context exceeds the budget and enough new material has accumulated, Cortana summarizes the work in progress and continues from that checkpoint. Full records remain available.
 
@@ -101,7 +101,7 @@ When tool steps repeat without progress, Cortana first tries to change approach.
 
 Set `max_steps` to an integer of at least 2 to give conversation replies and tasks a hard cap. The final permitted step asks for a text wrap-up. If the model still requests tools, the run ends with a step-limit error.
 
-Ask Cortana in conversation to schedule work for a local time, after a delay, or right away in the background. Tasks persist in `tasks.json` with their source conversation and topic. Results are recorded in that topic and delivered through its channel. Subtasks inherit the same destination. Legacy tasks without a topic still deliver to their source conversation. Restarting a process or re-enabling a channel resumes interrupted tasks and retries saved results awaiting delivery. Failed delivery keeps a result pending and resending adds no second transcript entry. Tasks can repeat at fixed minute intervals. Each process runs the tasks it can deliver. Claude Code runs through tasks, including when requested from a foreground conversation.
+Ask Cortana in conversation to schedule work for a local time, after a delay, or right away in the background. Tasks persist in `tasks.json` with their source conversation and internal context. Cortana adds results to the original conversation and delivers them through its channel. Subtasks inherit the same destination. Legacy tasks use their original conversation. Restarting a process or re-enabling a channel resumes interrupted tasks and retries saved results awaiting delivery. Failed delivery keeps a result pending and resending adds no second transcript entry. Tasks can repeat at fixed minute intervals. Each process runs the tasks it can deliver. Claude Code runs through tasks, including when requested from a foreground conversation.
 
 ## Telegram
 
@@ -109,7 +109,7 @@ With `[telegram]` present, Telegram is enabled by default. Set `enabled = false`
 
 `cortana desktop` starts an enabled bot automatically. `cortana telegram` can run it on its own with the same config. Both use the `telegram.lock` lease in the data directory, alongside `desktop.lock`, to give one host responsibility for polling, Telegram tasks and approvals. The CLI exits with status 1 if the section is missing or disabled, a local host already has the lease, or an older Telegram process is detected. The desktop shows the local holder and automatically starts after it exits.
 
-Reply to a message to continue its topic, or reply with `/move` to choose a different topic for the original input. Reply with `/stop` to stop the quoted topic. Without a quote, `/stop` stops the only running topic or offers a choice when several are running. Cortana acknowledges inputs with 👀 and clears it when the work ends. It uses the typing indicator during visible text output and quotes replies when messages interleave. Task replies quote their trigger when available. Uncertain replies, task results, approvals, and notices show the topic title when it is known.
+Quote a message to continue where it left off. Send `/stop` as a quoted reply to cancel the work associated with that message. Send `/stop` on its own to cancel all running and queued replies in the conversation. Cortana acknowledges inputs with 👀 and clears it when work ends. It shows the typing indicator during visible text output, quotes ordinary replies when they interleave, and quotes the triggering message when delivering task results if available.
 
 An active webhook or rejected token stops the bot. The CLI exits with status 1 and explains what to check. When another poller repeatedly causes a Bot API 409, the desktop releases its lease and waits for a config change or a retry from the Channels page. The standalone command logs the conflict and keeps retrying.
 
@@ -168,7 +168,7 @@ Read the install report before sending `/skill enable`. Cortana checks installed
 
 The data directory holds the raw records of conversations, tasks, and dreaming in `transcripts.db`. SQLite can keep `transcripts.db-wal` and `transcripts.db-shm` beside it while the database is open. Use a local filesystem for the data directory.
 
-The first topic uses the existing conversation key. Further topics use `{conv}~t{n}`, and `{conv}~topics` holds the topic ledger. Cortana discovers legacy Topic 1 when first reading the conversation. The ledger periodically checkpoints its state and retains message and task associations for 30 days.
+The desktop Records view combines the storage for each conversation and uses global sequence numbers for search and paging. Tasks and memory consolidation each retain their own source. The first internal context uses the existing conversation key. Further topics use `{conv}~t{n}`, and `{conv}~topics` holds the topic ledger. Cortana discovers legacy Topic 1 when first reading the conversation. The ledger periodically checkpoints its state and retains message and task associations for 30 days.
 
 When `chat`, `telegram`, `desktop`, or `dream` starts and finds a legacy `tapes/` directory, Cortana imports it before running. After a successful import, Cortana renames the directory to `tapes.imported/`, adding a timestamp suffix when that name is taken. If import fails, Cortana reports the reason and exits with the old files in place. Stop older Cortana processes before upgrading. The JSONL and SQLite versions cannot share a data directory while running.
 
@@ -234,7 +234,7 @@ done
 
 Use `[mcp]` or add a server under `[mcp.servers.<name>]` to enable MCP in the terminal, Telegram, and desktop app. A server table creates its parent table automatically. An empty `[mcp]` enables the three MCP meta-tools with an empty server list. Omit the table and all its subtables to disable MCP.
 
-Tool mounts are scoped to a topic. Server connections and remote state may be shared by concurrent calls across topics. The desktop MCP view can show mounts for a selected active topic.
+Tool loading is tracked within each internal context. Server connections and remote state are shared by concurrent calls. The desktop MCP view and `/mcp` show a deduplicated list of loaded tools for the current conversation.
 
 ```toml
 [mcp]
@@ -387,7 +387,7 @@ These commands work in all three conversation channels.
 
 | Command | What it does |
 | --- | --- |
-| `/mcp` | Show enabled servers, discovery and login status, the topic's mounts, and saved approvals. The command works from saved and local state. |
+| `/mcp` | Show enabled servers, discovery and login status, the tools loaded for the conversation, and saved approvals. The command works from saved and local state. |
 | `/mcp login <server>` | Start the OAuth login described below. |
 | `/mcp revoke <key>` | Remove one saved tool, resource, or site approval. Use the key shown by `/mcp`, such as `github__add_issue_comment`, `notes@notes://weekly/{week}`, or `edge/x.com`. Other approval rules still apply. |
 | `/mcp revoke --all` | Remove all saved approvals. |

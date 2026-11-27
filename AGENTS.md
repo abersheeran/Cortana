@@ -13,7 +13,7 @@ Read [docs/PRD.md](docs/PRD.md) before planning or changing behavior. Update it 
 - `crates/cortana-channel-telegram` is an agent-agnostic Bot API transport with no dependency on core. It reports polling health, accepts a live allowlist, and exposes quotes, reactions, typing, and prompts to its host.
 - `crates/cortana-store-sqlite` stores tapes in SQLite through core's `TapeStore`, imports legacy JSONL tapes, and reads entries across topic tapes in global sequence order. It depends only on core.
 - `crates/cortana` reads configuration, assembles the application, and supervises channels. It runs topics concurrently per conversation and delivers tasks and approvals to their origin and topic. Desktop and standalone Telegram share the same channel lease. Extensions take explicit settings from their callers.
-- `desktop/` is the Electron app. It uses Desktop Protocol v3 over stdio for concurrent topics, topic-scoped history and controls, and hosted channel management.
+- `desktop/` is the Electron app. It uses Desktop Protocol v4 over stdio for one conversation timeline, concurrent turn updates, and hosted channel management.
 - Rebuild model context from the tape each step. Record tool failures as results. Callers serialize runs on the same tape.
 - Use Rust 2024 with Rust 1.100 or newer. Prefer small types and direct control flow. Document every public item and keep tests offline.
 

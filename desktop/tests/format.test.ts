@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { localTime, mcpPromptCommand, noteLink, originLabel, repeatInterval, shellQuote, tapeLabel } from '../src/renderer/format';
+import { highlightPattern, localTime, mcpPromptCommand, noteLink, originLabel, repeatInterval, shellQuote, tapeLabel } from '../src/renderer/format';
 
 describe('desktop formatting', () => {
   it('quotes MCP values as documented, including whitespace, quotes, backslash and empty strings', () => {
@@ -13,6 +13,11 @@ describe('desktop formatting', () => {
     expect(['desktop', 'cli', 'telegram:sample', 'cortana:task:12', 'cortana:dream', 'other'].map(tapeLabel))
       .toEqual(['桌面', '终端', 'Telegram 会话', '任务 #12', '记忆整理', 'other']);
     expect(originLabel('telegram:sample')).toBe('Telegram');
+  });
+
+  it('treats punctuation as literal when highlighting record search terms', () => {
+    expect('A[1] and A1 and C++'.match(highlightPattern('a[1] c++')!)).toEqual(['A[1]', 'C++']);
+    expect(highlightPattern('   ')).toBeNull();
   });
 
   it('uses the fixed owner offset and honors day boundaries', () => {

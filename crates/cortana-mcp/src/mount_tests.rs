@@ -21,7 +21,7 @@ use crate::{
 const NOTE: &str = "From the next step, call it directly.";
 
 fn mounted_note(id: &str) -> String {
-    format!("Mounted for this topic: {id}. {NOTE}")
+    format!("Loaded for the current context: {id}. {NOTE}")
 }
 
 /// A `github` server whose calls run without asking, offering `tools`, with `mount` set.
@@ -335,7 +335,7 @@ async fn parallel_calls_mount_each_tool_once_within_the_limit() {
     let notes = [results.0, results.1, results.2, results.3]
         .into_iter()
         .map(Result::unwrap)
-        .filter(|text| text.contains("Mounted for this topic"))
+        .filter(|text| text.contains("Loaded for the current context"))
         .count();
     assert_eq!(notes, 2);
     let mut tools = mounts(&harness)
@@ -357,7 +357,7 @@ async fn a_full_topic_keeps_calls_on_mcp_call() {
     assert_eq!(
         text,
         Ok(
-            "called c\nNot mounted: this topic already has 2 mounted tools, the limit. Keep \
+            "called c\nThe current context already has the maximum of 2 loaded tools. Keep \
             calling github__c with mcp_call."
                 .to_owned()
         )

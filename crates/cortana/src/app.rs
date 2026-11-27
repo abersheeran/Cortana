@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 use tokio::{task::AbortHandle, time};
 
 use crate::{
-    hub::{Hub, TURN_STATE_KEY},
+    hub::Hub,
     loop_guard::LoopGuard,
     mcp_prompts::{clip, one_line},
     prompt_args,
@@ -176,10 +176,6 @@ impl App {
         command(text).is_some() || self.logins.is_callback(conversation, text)
     }
 
-    pub(super) fn is_login_callback(&self, conversation: &str, text: &str) -> bool {
-        self.logins.is_callback(conversation, text)
-    }
-
     /// Execute a recognized owner command, possibly rendering a prompt for a model run.
     pub(super) async fn owner_command(
         &self,
@@ -204,7 +200,7 @@ impl App {
                 )
                 .await,
             ),
-            Some(ChatCommand::Mcp) => self.mcp_command(conversation, tape, input, context).await,
+            Some(ChatCommand::Mcp) => self.mcp_command(conversation, input, context).await?,
             Some(ChatCommand::Start) => {
                 CommandReply::Text("Hi, I'm Cortana. Send me a message to get started.".into())
             }
@@ -265,54 +261,76 @@ impl App {
         Ok(result.text)
     }
 
+    /// Read loaded MCP tools from recent contexts and any still processing replies.
+    pub(super) async fn conversation_mounts(
+        &self,
+        mcp: &Mcp,
+        conversation: &str,
+    ) -> Result<Vec<String>, BoxError> {
+        let contexts = self.topics.list(conversation, true).await?;
+        let active = self.hub.statuses(conversation);
+        let mut mounted = Vec::new();
+        for context in contexts {
+            if !context.dormant || active.contains_key(&context.id) {
+                mounted.extend(mcp.mounted(&self.agent.tape(context.tape)).await);
+            }
+        }
+        mounted.sort_unstable();
+        mounted.dedup();
+        Ok(mounted)
+    }
+
     /// Answers `/mcp`, `/mcp login <server>`, `/mcp revoke <key>`, `/mcp revoke --all`, and
     /// `/mcp prompts [server]`, and renders `/mcp prompt <server> <name> [key=value …]` for a
     /// run; anything else gets usage.
     async fn mcp_command(
         &self,
         conversation: &str,
-        tape: &str,
         input: &str,
         context: &PromptContext,
-    ) -> CommandReply {
+    ) -> Result<CommandReply, BoxError> {
         let Some(mcp) = &self.mcp else {
-            return CommandReply::Text(MCP_UNCONFIGURED.into());
+            return Ok(CommandReply::Text(MCP_UNCONFIGURED.into()));
         };
         let key = match input.split_whitespace().skip(1).collect::<Vec<_>>()[..] {
             [] => {
                 let mut status = mcp.status();
-                status.mounted = mcp.mounted(&self.agent.tape(tape)).await;
-                return CommandReply::Text(status.render());
+                status.mounted = self.conversation_mounts(mcp, conversation).await?;
+                return Ok(CommandReply::Text(status.render()));
             }
             ["login", server] => {
-                return CommandReply::Text(self.logins.start(mcp, conversation, server).await);
+                return Ok(CommandReply::Text(
+                    self.logins.start(mcp, conversation, server).await,
+                ));
             }
             ["revoke", "--all"] => None,
             ["revoke", key] => Some(key),
-            ["prompts"] => return CommandReply::Text(list_prompts(mcp, None).await),
+            ["prompts"] => return Ok(CommandReply::Text(list_prompts(mcp, None).await)),
             ["prompts", server] => {
-                return CommandReply::Text(list_prompts(mcp, Some(server)).await);
+                return Ok(CommandReply::Text(list_prompts(mcp, Some(server)).await));
             }
             ["prompt", server, name, ..] => {
                 let words = skip_words(input, 4);
-                return match self
-                    .prompt(mcp, conversation, server, name, words, context)
-                    .await
-                {
-                    Ok(text) => CommandReply::Run(text),
-                    Err(text) => CommandReply::Text(text),
-                };
+                return Ok(
+                    match self
+                        .prompt(mcp, conversation, server, name, words, context)
+                        .await
+                    {
+                        Ok(text) => CommandReply::Run(text),
+                        Err(text) => CommandReply::Text(text),
+                    },
+                );
             }
-            _ => return CommandReply::Text(MCP_USAGE.into()),
+            _ => return Ok(CommandReply::Text(MCP_USAGE.into())),
         };
-        CommandReply::Text(match mcp.revoke(key).await {
+        Ok(CommandReply::Text(match mcp.revoke(key).await {
             Ok(removed) if removed.is_empty() => match key {
                 Some(key) => format!("没有找到 {key} 的授权记录。"),
                 None => "没有已保存的授权记录。".into(),
             },
             Ok(removed) => format!("已撤销授权：\n- {}", removed.join("\n- ")),
             Err(error) => format!("撤销失败：{error}"),
-        })
+        }))
     }
 
     /// Renders the prompt `name` of `server` with the inline arguments in `words`, asking
@@ -655,18 +673,6 @@ pub(super) struct Interjection {
 
 #[async_trait]
 impl Hook for Conversations {
-    async fn on_run_start(&self, run: &RunContext, _: &str) -> Result<(), BoxError> {
-        if let Some(id) = run.state.get(TURN_STATE_KEY).and_then(Value::as_str) {
-            run.tape
-                .event(
-                    "topic_input",
-                    json!({"message_id": id, "run_id": run.run_id}),
-                )
-                .await?;
-        }
-        Ok(())
-    }
-
     async fn on_step_start(&self, run: &RunContext) -> Result<(), BoxError> {
         let Some(conversation) = self.get(run.tape.name()) else {
             return Ok(());

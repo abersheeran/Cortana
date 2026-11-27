@@ -32,17 +32,11 @@ fn a_task_card_contains_the_complete_escaped_command_and_working_directory() {
     };
     let task = run("cortana:task:1", Some("cli"));
     assert_eq!(
-        card(Format::Html, &PromptContext::default(), &task, &request).unwrap(),
+        card(Format::Html, &task, &request).unwrap(),
         "<b>Shell 命令请求</b>\n来源：后台任务\n目录：/path/&lt;directory&gt;&amp;\n超时：90 秒\n<pre>  printf &#39;%s&#39; &#39;&lt;tag&gt;&amp;&quot;&#39;\n  exit 0  </pre>"
     );
     assert_eq!(
-        card(
-            Format::Plain,
-            &PromptContext::default(),
-            &run("cli", None),
-            &request
-        )
-        .unwrap(),
+        card(Format::Plain, &run("cli", None), &request).unwrap(),
         format!("Shell 命令请求\n目录：/path/<directory>&\n超时：90 秒\n{command}")
     );
 }
@@ -64,11 +58,11 @@ fn auto_approval_cards_explain_escalation_after_the_heading_or_task_origin() {
     ] {
         request.escalation = Some(escalation);
         assert_eq!(
-            card(Format::Plain, &PromptContext::default(), &chat, &request).unwrap(),
+            card(Format::Plain, &chat, &request).unwrap(),
             format!("Shell 命令请求\n{line}\n目录：/path/to/dir\n超时：60 秒\npwd")
         );
         assert_eq!(
-            card(Format::Html, &PromptContext::default(), &task, &request).unwrap(),
+            card(Format::Html, &task, &request).unwrap(),
             format!(
                 "<b>Shell 命令请求</b>\n来源：后台任务\n{line}\n目录：/path/to/dir\n超时：60 秒\n<pre>pwd</pre>"
             )
@@ -95,12 +89,12 @@ async fn the_owner_is_not_asked_if_the_full_command_does_not_fit() {
     let escaped = "&".repeat(700);
     request.command = &escaped;
     assert!(
-        card(Format::Plain, &PromptContext::default(), &run, &request)
+        card(Format::Plain, &run, &request)
             .unwrap()
             .ends_with(&escaped)
     );
     assert!(
-        card(Format::Html, &PromptContext::default(), &run, &request)
+        card(Format::Html, &run, &request)
             .unwrap_err()
             .contains("(700 bytes)")
     );

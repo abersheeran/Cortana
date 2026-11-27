@@ -20,10 +20,13 @@ export const turns = {
   slowDelta: '正在慢慢回复。',
   parallel: '并行的慢速回复',
   parallelDelta: '另一条回复仍在运行。',
+  third: '第三条校对请求',
+  thirdDelta: '第三条回复正在校对。',
+  waiting: '暂未运行的请求',
   queued: '排队测试',
   queuedReply: '排队消息已处理。',
 };
-export const topicTitle = '银杏记录';
+const topicTitle = '银杏记录';
 
 function chunk(response, delta, finishReason = null) {
   const choices = [{ index: 0, delta, finish_reason: finishReason }];
@@ -53,19 +56,22 @@ async function complete(request, response, plain, requests) {
   response.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' });
 
   const system = messages[0]?.role === 'system' ? messages[0].content : '';
+  const newInput = messages.at(-1)?.content.split('New message:\n').at(-1)?.trim();
+  const independent = [turns.parallel, turns.third, turns.waiting].includes(newInput);
   if (system.startsWith("Decide whether the owner's new message")) {
     requests.push('topic');
-    return reply(response, 'continue');
+    return reply(response, independent ? 'new' : 'continue');
   }
   if (system.startsWith("Route the owner's new message")) {
     requests.push('topic-multiple');
+    if (independent) return reply(response, 'new');
     const candidates = messages.at(-1).content.split(/\nCandidate (\d+)\n/);
     const match = candidates.findIndex((part, index) => index % 2 === 0 && part.startsWith('Title: ' + topicTitle + '\n'));
     return reply(response, match > 0 ? candidates[match - 1] : '1');
   }
   if (system.startsWith('Give this topic a title')) {
     requests.push('title');
-    return reply(response, messages.at(-1).content.includes(turns.plain) ? topicTitle : '测试话题');
+    return reply(response, messages.at(-1).content.includes(turns.plain) ? topicTitle : 'Separate context');
   }
   if (system.startsWith('Summarize the current topic')) {
     requests.push('compact');
@@ -99,8 +105,9 @@ async function complete(request, response, plain, requests) {
     }] });
     return finish(response, 'tool_calls');
   }
-  if (input === turns.slow || input === turns.parallel) {
-    chunk(response, { content: input === turns.slow ? turns.slowDelta : turns.parallelDelta });
+  const held = { [turns.slow]: turns.slowDelta, [turns.parallel]: turns.parallelDelta, [turns.third]: turns.thirdDelta }[input];
+  if (held) {
+    chunk(response, { content: held });
     const timer = setTimeout(() => reply(response, '慢速回复完成。'), 30_000);
     response.once('close', () => clearTimeout(timer));
     return;

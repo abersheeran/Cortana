@@ -11,11 +11,11 @@ use async_trait::async_trait;
 use cortana_channel_telegram::Chat;
 use cortana_core::{BoxError, RunEvent, RunOptions, Tape};
 use cortana_live::{ORIGIN, THREAD, Turn};
-use cortana_topic::{RouteHow, TOPIC_STATE_KEY, TopicInfo, TopicState, Topics};
+use cortana_topic::{TOPIC_STATE_KEY, TopicInfo, TopicState, Topics};
 use serde_json::json;
 use tokio::{task::JoinHandle, time};
 
-use super::{ConvState, QueuedTurn, State, TURN_STATE_KEY, TopicStatus, activity};
+use super::{ConvState, QueuedTurn, State, TURN_STATE_KEY, activity};
 use crate::{
     app::{App, CommandReply, Conversation, Interjection},
     desktop::{Desktop, REPLY_EVENT},
@@ -42,37 +42,11 @@ impl Surface {
         Self::Telegram(TelegramSurface { chat, private })
     }
 
-    pub(super) fn telegram_id(&self, id: &str) -> Option<i64> {
-        matches!(self, Self::Telegram(_))
-            .then(|| id.parse().ok())
-            .flatten()
-    }
-
     pub(super) async fn reaction(&self, id: i64, emoji: Option<&str>) {
         if let Self::Telegram(telegram) = self
             && let Err(error) = telegram.chat.react(id, emoji).await
         {
             tracing::debug!(%error, "Telegram reaction failed");
-        }
-    }
-
-    pub(super) fn routed(&self, job: &QueuedTurn) {
-        if let Self::Desktop(desktop) = self {
-            let how = if job.command {
-                json!("command")
-            } else {
-                json!(job.how)
-            };
-            let _ = desktop.emit(json!({"event": "routed", "message_id": job.id,
-                "topic": job.topic_id(), "title": job.topic.title, "how": how}));
-        }
-    }
-
-    pub(super) fn topic(&self, status: TopicStatus) {
-        if let Self::Desktop(desktop) = self {
-            let mut event = json!(status);
-            event["event"] = json!("topic");
-            let _ = desktop.emit(event);
         }
     }
 
@@ -85,23 +59,15 @@ impl Surface {
     }
 
     pub(super) fn started(&self, job: &QueuedTurn) {
-        match self {
-            Self::Desktop(desktop) => {
-                let _ = desktop.emit(
-                    json!({"event": "turn_started", "turn": job.id, "topic": job.topic_id()}),
-                );
-            }
-            Self::Terminal => (),
-            Self::Telegram(_) => (),
+        if let Self::Desktop(desktop) = self {
+            let _ = desktop.emit(json!({"event": "turn_started", "turn": job.id}));
         }
     }
 
     pub(super) fn interjected(&self, turn: &str, job: &QueuedTurn) {
         if let Self::Desktop(desktop) = self {
-            let _ = desktop.emit(
-                json!({"event": "interjected", "turn": turn, "message_id": job.id,
-                "topic": job.topic_id()}),
-            );
+            let _ =
+                desktop.emit(json!({"event": "interjected", "turn": turn, "message_id": job.id}));
         }
     }
 
@@ -119,7 +85,7 @@ impl Surface {
                     None => (None, None),
                 };
                 let _ = desktop.emit(json!({"event": "turn_finished", "turn": job.id,
-                    "topic": job.topic_id(), "text": text, "error": error, "cancelled": result.is_none()}));
+                    "text": text, "error": error, "cancelled": result.is_none()}));
             }
             Self::Terminal => {
                 stream.finish_terminal(result);
@@ -255,8 +221,6 @@ impl TurnDelivery {
         let rendered;
         let input = if self.job.command {
             let context = PromptContext {
-                topic: Some(self.topic.id),
-                topic_title: Some(self.topic.title.clone()),
                 source: Some(PromptSource::Turn(self.job.id.clone())),
                 reply_to: self.job.tg_message_id,
             };
@@ -359,17 +323,9 @@ impl TurnDelivery {
                 })
         };
         let should_quote = !telegram.private
-            || self.job.how == RouteHow::Moved
             || self.conv.owner_seq.load(SeqCst) > absorbed
             || clock.interleaved(self.topic.id, epoch, self.conv.reply_seq.load(SeqCst));
         let reply_to = self.job.tg_message_id.filter(|_| should_quote);
-        let tagged;
-        let text = if self.job.uncertain {
-            tagged = format!("〔{}〕\n{text}", self.topic.title);
-            &tagged
-        } else {
-            text
-        };
         let ids = telegram.chat.send(text, reply_to).await?;
         if !ids.is_empty() {
             clock.record(&self.conv.reply_seq, self.topic.id);
@@ -405,7 +361,7 @@ impl Conversation for TurnDelivery {
                 let entry = self.tape.event(REPLY_EVENT, json!(text)).await?;
                 desktop.emit(
                     json!({"event": "message", "kind": "reply", "turn": self.job.id,
-                    "text": text, "at": entry.at, "topic": self.topic.id}),
+                    "text": text, "at": entry.at}),
                 )
             }
             Surface::Telegram(telegram) => self.telegram_reply(telegram, text).await,

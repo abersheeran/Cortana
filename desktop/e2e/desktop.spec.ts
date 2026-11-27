@@ -127,112 +127,67 @@ test('loads a hidden, sandboxed window and streams turns with IME-safe sending',
   await page.locator('details.tool summary').click();
   await expect(page.getByText('找到一份备份笔记')).toBeVisible();
   await expect(page.getByRole('button', { name: '复制代码' })).toBeVisible();
-  await expect(page.getByText('任务 #4 的结果')).toBeVisible();
-  await expect(page.getByText('Cortana · 中途回复')).toBeVisible();
+  await expect(page.getByText('后台任务 · #4', { exact: true })).toBeVisible();
+  await expect(page.getByText('我找到了相关记录。', { exact: true })).toBeVisible();
   await expect(page.getByText('笔记服务器的目录缓存已刷新。')).toBeVisible();
 
   await page.locator('.chat-scroll').evaluate((node) => { node.scrollTop = 0; });
   await expect(page.getByText('最早的测试消息')).toBeAttached();
-  await page.getByRole('button', { name: '回到最新消息' }).click();
+  await page.getByRole('button', { name: '回到底部' }).click();
   await composer(page).fill('/');
-  await expect(page.locator('.command-menu').getByText('/mcp login', { exact: true })).toBeVisible();
-  for (const command of ['/new', '/stop', '/topics']) {
-    await expect(page.locator('.command-menu').getByText(command, { exact: true })).toBeVisible();
-  }
+  const menu = page.getByRole('listbox', { name: '应用命令' });
+  await expect(menu.locator('code')).toHaveText(['/dream', '/mcp', '/mcp prompts', '/skill', '/stop']);
+  await composer(page).press('ArrowDown');
+  await composer(page).press('Tab');
+  await expect(composer(page)).toHaveValue('/dream');
+  await composer(page).fill('/');
   await composer(page).press('Escape');
-  await expect(page.locator('.command-menu')).toHaveCount(0);
+  await expect(menu).toHaveCount(0);
 });
 
-test('streams concurrent topics, filters history, stops a topic and moves a live message', async ({ launch }) => {
+test('streams three replies, queues a fourth, and stops all from the header, keyboard and composer', async ({ launch }) => {
   const { page } = await launch();
-  const bar = page.getByRole('navigation', { name: '话题' });
   const timeline = page.getByLabel('对话消息');
-  const target = page.getByRole('combobox', { name: '目标话题' });
-  const stopAll = page.getByRole('button', { name: '停止', exact: true });
+  const stop = page.getByRole('button', { name: '停止', exact: true });
   await expect(composer(page)).toBeEnabled();
-  await expect(bar.getByRole('button', { name: '全部', exact: true })).toHaveAttribute('aria-pressed', 'true');
-  await expect(target).toHaveValue('auto');
-  await send(page, '并行 第一条');
-  await expect(timeline.getByText('正在处理：第一条（日常记录），可以停止。')).toBeVisible();
-  await target.selectOption({ label: '备份检查' });
-  await send(page, '并行 第二条');
-  const second = timeline.locator('article.assistant').filter({ hasText: '正在处理：第二条（备份检查）' });
-  await expect(second).toContainText('可以停止。');
-  await expect(bar.getByRole('button', { name: '停止 日常记录' })).toBeVisible();
-  await expect(bar.getByRole('button', { name: '停止 备份检查' })).toBeVisible();
-  const alignment = await bar.evaluate(async (node) => {
-    await document.fonts.ready;
-    const all = node.querySelector('.topic-pill')!.getBoundingClientRect();
-    const composer = node.closest('.chat-screen')!.querySelector('.composer')!.getBoundingClientRect();
-    const group = node.querySelector('.topic-pill-group:has(.topic-stop)')!;
-    const pill = group.querySelector('.topic-pill')!.getBoundingClientRect();
-    const stop = group.querySelector('.topic-stop')!.getBoundingClientRect();
-    return { left: Math.abs(all.left - composer.left), center: Math.abs(pill.top + pill.height / 2 - stop.top - stop.height / 2) };
-  });
-  expect(Math.max(alignment.left, alignment.center)).toBeLessThanOrEqual(0.5);
+  for (const name of ['第一条', '第二条', '第三条']) {
+    await send(page, '并行 ' + name);
+    await expect(timeline.getByText('正在处理：' + name + '，可以停止。')).toBeVisible();
+  }
+  await send(page, '并行 第四条');
+  await expect(timeline.locator('.owner').filter({ hasText: '并行 第四条' })).toContainText('排队中');
+  await expect(timeline.locator('.stream-cursor')).toHaveCount(3);
+  await expect(timeline.getByText('正在处理：第四条', { exact: false })).toHaveCount(0);
+  await stop.click();
+  await expect(timeline.getByText('已停止', { exact: true })).toHaveCount(4);
+  await expect(stop).toHaveCount(0);
+  await expect(timeline).not.toContainText(/话题|〔/);
 
-  await bar.getByRole('button', { name: '日常记录', exact: true }).click();
-  await expect(target).toHaveValue('1');
-  await expect(timeline.getByText('帮我回顾一下今天的记录。')).toBeVisible();
-  await expect(second).toHaveCount(0);
-  await expect(timeline.getByText('已完成本周备份检查。所有文件都已同步。')).toHaveCount(0);
-  await bar.getByRole('button', { name: '停止 日常记录' }).click();
-  await expect(timeline.getByText('已停止', { exact: true })).toBeVisible();
-  await expect(bar.getByRole('button', { name: '停止 备份检查' })).toBeVisible();
-  await expect(stopAll).toBeVisible();
-
-  await bar.getByRole('button', { name: '全部', exact: true }).click();
-  const owner = timeline.locator('article.owner').filter({ hasText: '并行 第二条' });
-  await owner.getByRole('button', { name: '移到话题', exact: true }).click();
-  await owner.getByRole('button', { name: '日常记录', exact: true }).click();
-  await expect(owner).toHaveCount(1);
-  await expect(owner.locator('.topic-tag')).toHaveText('日常记录');
-  await expect(second.getByText('已停止', { exact: true })).toBeVisible();
-  const moved = timeline.locator('article.assistant').filter({ hasText: '正在处理：第二条（日常记录）' });
-  await expect(moved).toContainText('可以停止。');
-  expect(await second.getAttribute('id')).toMatch(/^turn:.+:2$/);
-  expect(await moved.getAttribute('id')).toBe((await second.getAttribute('id'))?.replace(/:2$/, ':1'));
-
-  await send(page, '/new');
-  await expect(target).toHaveValue('new');
-  await send(page, '/new 每周阅读记录');
-  await expect(target).toHaveValue('auto');
-  const newTopic = bar.getByRole('button', { name: '每周阅读记录', exact: true });
-  await expect(newTopic).toBeVisible();
-  const newOwner = timeline.locator('article.owner').filter({ hasText: '每周阅读记录' });
-  await expect(newOwner.locator('.owner-text')).toHaveText('每周阅读记录');
-  await expect(newOwner.locator('.topic-tag')).toHaveText('每周阅读记录');
-
+  await send(page, '并行 快捷键');
+  await expect(stop).toBeVisible();
+  await page.keyboard.press('Meta+.');
+  await expect(stop).toHaveCount(0);
+  await send(page, '并行 停止指令');
+  await expect(stop).toBeVisible();
   await send(page, '/stop');
-  await expect(moved.getByText('已停止', { exact: true })).toBeVisible();
-  await expect(stopAll).toHaveCount(0);
-  const backup = bar.getByRole('button', { name: '备份检查', exact: true });
-  await backup.click();
-  await expect(owner).toHaveCount(0);
-  await backup.click();
-  await expect(owner).toHaveCount(1);
-  await send(page, '/topics');
-  await expect(newTopic).toBeVisible();
-
-  await nav(page, 'MCP').click();
-  await page.getByRole('combobox', { name: 'MCP 话题' }).selectOption({ label: '备份检查' });
-  await expect(page.getByText('notes__backup_status', { exact: true })).toBeVisible();
+  await expect(stop).toHaveCount(0);
+  await expect(timeline.getByText('/stop', { exact: true })).toHaveCount(0);
 });
 
 test('restores open prompts after reload, applies updates, and stops a turn', async ({ launch }) => {
   const { app, page } = await launch();
   const inline = page.locator('.chat-scroll');
   await expect(composer(page)).toBeEnabled();
-  await send(page, '需要确认（长内容）');
+  await send(page, '后台任务需要确认（长内容）');
   await expect(tray(page).getByText('归档前需要确认')).toBeVisible();
-  await expect(tray(page).locator('.topic-tag')).toHaveText('日常记录');
+  await expect(tray(page).getByText('任务 #4', { exact: true })).toBeVisible();
   await expect(page.getByRole('button', { name: '允许', exact: true })).toHaveCount(1);
   await expect(inline.getByText('等待确认 · 见下方', { exact: true })).toBeVisible();
   await expect(inline.getByText('归档前需要确认')).toHaveCount(0);
   await expect(nav(page, '对话').locator('.nav-badge')).toHaveText('1');
   const checkTray = async () => {
     const size = await tray(page).evaluate((node) => {
-      const chat = node.closest('.chat-screen')!;
+      const chat = node.closest('.workspace')!;
       const box = node.getBoundingClientRect();
       const input = chat.querySelector('.composer')!.getBoundingClientRect();
       return { chat: chat.clientHeight, conversation: chat.querySelector('.chat-scroll')!.clientHeight,
@@ -246,9 +201,11 @@ test('restores open prompts after reload, applies updates, and stops a turn', as
     expect(size.gap).toBeGreaterThan(0);
   };
   await checkTray();
+  await expect(page.locator('.jump-latest')).toHaveCount(0);
   await app.evaluate(({ BrowserWindow }) => { BrowserWindow.getAllWindows()[0].setSize(760, 540); });
   await expect.poll(() => page.evaluate(() => innerWidth)).toBe(760);
   await checkTray();
+  await expect(page.locator('.jump-latest')).toHaveCount(0);
   await page.reload();
   await expect(page.getByRole('button', { name: '允许', exact: true })).toHaveCount(1);
   await expect(inline.getByText('等待确认 · 见下方', { exact: true })).toBeVisible();
@@ -256,6 +213,7 @@ test('restores open prompts after reload, applies updates, and stops a turn', as
   await expect(tray(page)).toHaveCount(0);
   await expect(nav(page, '对话').locator('.nav-badge')).toHaveCount(0);
   await expect(inline.getByText('已处理', { exact: true })).toBeVisible();
+  await inline.getByText('已处理', { exact: true }).click();
   await expect(inline.getByText('已允许归档')).toBeVisible();
   await expect(page.getByText('已按你的选择完成归档。')).toBeVisible();
 
@@ -282,18 +240,20 @@ test('restores open prompts after reload, applies updates, and stops a turn', as
   await expect(page.getByRole('alert')).toHaveText('测试回复失败。');
 });
 
-test('shows every view and captures both appearances', async ({ launch }) => {
-  const { page } = await launch();
+test('fits all eight views in both themes at both window sizes and remembers the collapsed sidebar', async ({ launch }, info) => {
+  test.setTimeout(90_000);
+  const { app, page } = await launch();
   await expect(composer(page)).toBeEnabled();
   await send(page, '帮我检查备份状态');
   await expect(page.getByText('一切正常', { exact: true })).toBeVisible();
 
   const examples = [
+    ['chat', '对话', '一切正常'],
     ['tasks', '任务', '任务 #4'],
     ['claude', 'Claude Code', '整理读书笔记索引'],
     ['memory', '记忆', '记忆索引'],
     ['records', '记录', 'Telegram 会话'],
-    ['mcp', 'MCP', '当前话题挂载的工具'],
+    ['mcp', 'MCP', '当前对话已加载的工具'],
     ['channels', '通道', '始终开启'],
     ['settings', '设置', 'cortana-test-model'],
   ] as const;
@@ -301,47 +261,48 @@ test('shows every view and captures both appearances', async ({ launch }) => {
     await nav(page, '设置').click();
     await page.getByRole('combobox', { name: '外观' }).selectOption(theme);
     await expect(page.locator('html')).toHaveAttribute('data-theme', theme);
-    const capture = async (id: string) => {
-      await page.evaluate(async () => {
-        await document.fonts.ready;
-        if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
-      });
-      const dimensions = await page.locator('.workspace').evaluate((node) => {
-        const box = node.getBoundingClientRect();
-        const body = node.querySelector('.pane-scroll, .chat-screen')!.getBoundingClientRect();
-        return { client: node.clientWidth, scroll: node.scrollWidth, top: box.top, bottom: body.bottom, viewport: innerHeight };
-      });
-      expect(dimensions.scroll).toBeLessThanOrEqual(dimensions.client + 1);
-      expect(dimensions.top).toBe(0);
-      expect(dimensions.bottom).toBeLessThanOrEqual(dimensions.viewport + 1);
-      await page.screenshot({ path: `test-results/screenshots/${theme}/${id}.png`, animations: 'disabled' });
-    };
-    await nav(page, '对话').click();
-    await expect(page.getByText('一切正常', { exact: true })).toBeVisible();
-    await capture('chat');
-    await send(page, '需要确认');
-    await expect(tray(page).getByText('归档前需要确认')).toBeVisible();
-    await capture('prompts');
-    await tray(page).getByRole('button', { name: '允许', exact: true }).click();
-    await expect(tray(page)).toHaveCount(0);
-    for (const [id, label, example] of examples) {
-      await nav(page, label).click();
-      await expect(page.getByRole('heading', { name: label, exact: true })).toBeVisible();
-      await expect(page.getByText(example, { exact: true }).first()).toBeVisible();
-      if (id === 'settings') {
-        await expect(page.getByText('Fake Cortana backend ready.', { exact: true })).toBeVisible();
-        await expect(page.getByText('仅打包版可用')).toBeVisible();
-      }
-      await capture(id);
-      if (id === 'channels') {
-        await telegram(page).getByRole('button', { name: '编辑设置' }).click();
-        await telegram(page).getByText('高级', { exact: true }).click();
-        await telegram(page).getByLabel('API 地址').scrollIntoViewIfNeeded();
-        await capture('channel-settings');
-        await telegram(page).getByRole('button', { name: '取消' }).click();
+    for (const [width, height, collapsed] of [[1120, 760, false], [760, 540, false], [760, 540, true]] as const) {
+      await app.evaluate(({ BrowserWindow }, [w, h]) => BrowserWindow.getAllWindows()[0].setSize(w, h), [width, height]);
+      await expect.poll(() => page.evaluate(() => innerWidth)).toBe(width);
+      const toggleName = collapsed ? '收起侧边栏' : '展开侧边栏';
+      const toggleSidebar = page.getByRole('button', { name: toggleName });
+      if (await toggleSidebar.count()) await toggleSidebar.click();
+      await expect(page.locator('.sidebar')).toHaveCSS('width', collapsed ? '64px' : '214px');
+      for (const [id, label, example] of examples) {
+        await nav(page, label).click();
+        await expect(page.getByRole('heading', { name: label, exact: true })).toBeVisible();
+        await expect(page.getByText(example, { exact: true }).first()).toBeVisible();
+        const geometry = await page.evaluate(async () => {
+          await document.fonts.ready;
+          const workspace = document.querySelector('.workspace')!;
+          const header = document.querySelector('.window-header')!.getBoundingClientRect();
+          const settings = document.querySelector('.settings-nav')!.getBoundingClientRect();
+          const toggle = document.querySelector('.sidebar-toggle')!.getBoundingClientRect();
+          const scrollers = [...document.querySelectorAll('.workspace, .pane-scroll, .split-nav, .split-reader, .chat-scroll')];
+          return { height: header.height, settingsGap: toggle.top - settings.bottom,
+            widthOverflow: Math.max(...scrollers.map((el) => el.scrollWidth - el.clientWidth)),
+            bottom: workspace.getBoundingClientRect().bottom, viewport: innerHeight,
+            depth: Math.max(...[...workspace.querySelectorAll('*')].filter((element) =>
+              !element.closest('.prose, svg')).map((element) => {
+                let depth = 1;
+                for (let parent = element.parentElement; parent && parent.id !== 'root'; parent = parent.parentElement) depth++;
+                return depth;
+              })),
+          };
+        });
+        expect(geometry.height).toBe(54);
+        expect(geometry.settingsGap).toBeGreaterThanOrEqual(0);
+        expect(geometry.widthOverflow).toBeLessThanOrEqual(1);
+        expect(geometry.bottom).toBeLessThanOrEqual(geometry.viewport + 1);
+        expect(geometry.depth).toBeLessThanOrEqual(10);
+        await page.screenshot({ path: info.outputPath(theme, String(width), collapsed ? 'collapsed' : 'expanded', id + '.png'),
+          animations: 'disabled' });
       }
     }
   }
+  await page.reload();
+  await expect(page.locator('.sidebar')).toHaveCSS('width', '64px');
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
 });
 
 test('performs task, memory, transcript, and MCP actions', async ({ launch }) => {
@@ -350,8 +311,8 @@ test('performs task, memory, transcript, and MCP actions', async ({ launch }) =>
   await page.keyboard.press('Meta+2');
   await expect(page.getByRole('heading', { name: '任务', exact: true })).toBeVisible();
   await expect(page.locator('.task-card').filter({ has: page.getByRole('heading', { name: '任务 #4', exact: true }) })
-    .locator('.topic-tag')).toHaveText('日常记录');
-  await expect(page.getByText('每天', { exact: true })).toBeVisible();
+    .locator('.card-subtitle')).toHaveText('桌面 · 后台');
+  await expect(page.getByText('Telegram · 定时 · 每天', { exact: true })).toBeVisible();
   await expect(page.getByRole('button', { name: '取消任务', exact: true })).toHaveCount(1);
   await page.getByRole('button', { name: '取消任务', exact: true }).click();
   await page.keyboard.press('Escape');
@@ -371,19 +332,35 @@ test('performs task, memory, transcript, and MCP actions', async ({ launch }) =>
   await expect(page.getByText('已整理记忆：核对了 3 条记录，更新了 1 份笔记。')).toBeVisible();
 
   await nav(page, '记录').click();
-  await expect(page.getByText('新话题', { exact: true })).toBeAttached();
+  await expect(page.getByText('上下文分隔', { exact: true })).toBeAttached();
   await expect(page.getByText('{"status":"ok","steps":2}')).toHaveCount(0);
   await page.getByRole('checkbox', { name: '显示事件' }).check();
   await expect(page.getByText('{"status":"ok","steps":2}')).toBeAttached();
   await page.getByRole('button', { name: '更早', exact: true }).click();
   await expect(page.getByText('历史记录 1', { exact: true })).toBeAttached();
   await page.getByRole('button', { name: '较新', exact: true }).click();
-  await expect(page.getByText('新话题', { exact: true })).toBeAttached();
+  await expect(page.getByText('上下文分隔', { exact: true })).toBeAttached();
   await page.getByRole('textbox', { name: '搜索记录' }).fill('备份');
   await page.getByRole('button', { name: '搜索', exact: true }).click();
   await expect(page.locator('mark').first()).toHaveText('备份');
   await page.locator('.hit').first().click();
   await expect(page.locator('.highlight-entry')).toBeVisible();
+  await expect(page.locator('.highlight-entry mark').first()).toHaveText('备份');
+  const jumpLayout = await page.evaluate(() => {
+    const entry = document.querySelector('.highlight-entry')!;
+    const title = document.querySelector('.reader-title')!.getBoundingClientRect();
+    const pager = document.querySelector('.pager')!.getBoundingClientRect();
+    const rect = entry.getBoundingClientRect();
+    return {
+      top: rect.top, bottom: rect.bottom, titleBottom: title.bottom, pagerTop: pager.top,
+      scrollMarginBottom: getComputedStyle(entry).scrollMarginBottom,
+    };
+  });
+  expect(jumpLayout.scrollMarginBottom).toBe('64px');
+  expect(jumpLayout.top).toBeGreaterThanOrEqual(jumpLayout.titleBottom - 1);
+  expect(jumpLayout.bottom).toBeLessThanOrEqual(jumpLayout.pagerTop + 1);
+  await expect(page.getByText('上下文整理', { exact: true })).toBeAttached();
+  await expect(page.getByRole('complementary', { name: '记录来源' }).getByRole('button', { name: /^桌面 / })).toHaveCount(1);
 
   await nav(page, 'MCP').click();
   await expect(page.getByText('notes__find_note')).toBeVisible();
@@ -525,7 +502,7 @@ test('confirms disabling Telegram and only saves changed schema values', async (
   await expect(toggle(page)).toBeChecked();
   await toggle(page).click();
   let confirmation = page.getByRole('dialog', { name: '停用 Telegram' });
-  await expect(confirmation).toContainText('停用后 Telegram 消息不会被处理；进行中的 Telegram 任务会在重新启用后接着做。');
+  await expect(confirmation).toContainText('停用会暂停 Telegram 消息处理。重新启用后，进行中的任务会接着做。');
   await confirmation.getByRole('button', { name: '取消' }).click();
   await expect(toggle(page)).toBeChecked();
   await toggle(page).click();

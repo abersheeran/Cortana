@@ -656,7 +656,7 @@ pub struct Status {
     pub configured: usize,
     /// Enabled servers.
     pub enabled: usize,
-    /// Tools the asking conversation's topic has mounted, from [`Mcp::mounted`].
+    /// Tools loaded for the asking conversation, from [`Mcp::mounted`].
     pub mounted: Vec<String>,
     /// "Always allow" keys in sorted order.
     pub approvals: Vec<String>,
@@ -715,7 +715,7 @@ impl Status {
     /// - github  stdio  已连接 · 协议 2025-11-25 · 工具 41/57 · 空闲 3 分钟
     /// - notes   stdio  未连接 · 工具 6（缓存于 2 小时前）
     /// - linear  http   未连接 · OAuth 未登录 · 工具尚未发现 · 登录：cortana mcp-login linear 或 /mcp login linear
-    /// 本话题已挂载：github__create_issue、github__list_issues
+    /// 当前已加载：github__create_issue、github__list_issues
     /// 始终允许：github__add_issue_comment
     /// 已放行网站：edge/x.com
     /// 撤销：/mcp revoke <名字>，或 /mcp revoke --all
@@ -755,7 +755,7 @@ impl Status {
             );
         }
         if !self.mounted.is_empty() {
-            let _ = write!(out, "\n本话题已挂载：{}", self.mounted.join("、"));
+            let _ = write!(out, "\n当前已加载：{}", self.mounted.join("、"));
         }
         if !self.approvals.is_empty() {
             let _ = write!(out, "\n始终允许：{}", self.approvals.join("、"));

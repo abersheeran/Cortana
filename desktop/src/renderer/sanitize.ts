@@ -1,6 +1,7 @@
 import DOMPurify from 'dompurify';
 import { marked } from 'marked';
 import { externalUrl } from '../shared/desktop.js';
+import { highlightPattern } from './format.js';
 
 const telegramTags = [
   'b', 'strong', 'i', 'em', 'u', 'ins', 's', 'strike', 'del', 'code', 'pre',
@@ -37,11 +38,11 @@ export function sanitizePrompt(html: string) {
   return serialize(fragment);
 }
 
-export function renderMarkdown(text: string, relativeLinks: boolean) {
+export function renderMarkdown(text: string, relativeLinks: boolean, highlight = '') {
   const fragment = clean(marked.parse(text, { async: false, breaks: true }), [
     'p', 'br', 'a', 'b', 'strong', 'em', 'i', 'del', 's', 'ul', 'ol', 'li', 'code', 'pre',
     'blockquote', 'hr', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'table', 'thead', 'tbody', 'tr', 'th', 'td',
-  ], ['href', 'title', 'start']);
+  ], ['href', 'title', 'start', 'class']);
   for (const link of fragment.querySelectorAll('a[href]')) {
     const href = link.getAttribute('href') ?? '';
     const target = externalUrl(href);
@@ -55,17 +56,44 @@ export function renderMarkdown(text: string, relativeLinks: boolean) {
     slugs.set(slug, count + 1);
     heading.dataset.heading = count ? slug + '-' + count : slug;
   }
+  const language = new Map<Element, string>();
+  for (const element of fragment.querySelectorAll('[class]')) {
+    if (element.matches('pre > code')) {
+      const match = /^language-([\w.+#-]{1,32})$/.exec(element.className);
+      if (match) language.set(element, match[1]);
+    }
+    element.removeAttribute('class');
+  }
+  const pattern = highlightPattern(highlight);
+  if (pattern) {
+    const walker = document.createTreeWalker(fragment, NodeFilter.SHOW_TEXT);
+    const nodes: Text[] = [];
+    while (walker.nextNode()) nodes.push(walker.currentNode as Text);
+    for (const node of nodes) {
+      const parts = node.data.split(pattern);
+      if (parts.length === 1) continue;
+      node.replaceWith(...parts.map((part, index) => {
+        if (index % 2 === 0) return part;
+        const mark = document.createElement('mark');
+        mark.textContent = part;
+        return mark;
+      }));
+    }
+  }
   for (const code of fragment.querySelectorAll('pre > code')) {
     const pre = code.parentElement!;
     const shell = document.createElement('div');
     shell.className = 'code-block';
+    const label = document.createElement('span');
+    label.className = 'code-language';
+    label.textContent = language.get(code) ?? '文本';
     const button = document.createElement('button');
     button.type = 'button';
     button.className = 'code-copy';
     button.dataset.copyCode = '';
     button.textContent = '复制代码';
     pre.replaceWith(shell);
-    shell.append(button, pre);
+    shell.append(label, button, pre);
   }
   return serialize(fragment);
 }

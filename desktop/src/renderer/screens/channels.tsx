@@ -3,7 +3,7 @@ import { isActiveChannel } from '../../shared/desktop.js';
 import { RpcError, type Channel, type ChannelField, type Channels, type SettingValue } from '../../shared/protocol.js';
 import { api } from '../api';
 import { addListEntry, channelDraft, settingsPatch, type FieldDraft } from '../channels';
-import { Badge, Confirm, ErrorLine, Fields, Icon, useClock } from '../components';
+import { Badge, Confirm, ErrorLine, Fields, HeaderActions, Icon, useClock } from '../components';
 import { errorText, localTime, secondsUntil } from '../format';
 
 type Refresh = () => Promise<Channels | null>;
@@ -102,7 +102,6 @@ export function ChannelForm({ channel, operation, canSaveWithoutVerification, on
       </div>
     </fieldset>
     <ErrorLine>{error}</ErrorLine>
-    <p className="meta">保存会写入配置文件，其他内容和注释保持不变。</p>
   </form>;
 }
 
@@ -155,7 +154,7 @@ function FieldEditor({ field, draft, secretSet, change }: {
             inputMode={kind === 'integer_list' ? 'numeric' : undefined} value={draft.entry ?? ''}
             onChange={(event) => { setError(''); change({ ...draft, entry: event.target.value }); }}
             onKeyDown={(event) => {
-              if (event.key === 'Enter' && !event.nativeEvent.isComposing) { event.preventDefault(); add(); }
+              if (event.key === 'Enter' && !event.nativeEvent.isComposing && event.keyCode !== 229) { event.preventDefault(); add(); }
             }} />
           <button type="button" className="button" onClick={add} disabled={!draft.entry?.trim()}>添加</button>
         </div>
@@ -259,7 +258,7 @@ function ChannelCard({ channel, revision, now, timezone, proxyConfigured, refres
   const blocked = !!operation || !revision;
 
   return <article className="surface channel-card" aria-labelledby={heading}>
-    <div className="row-heading wrap">
+    <header className="row-heading card-header">
       <span className="item-icon"><Icon name="channels" /></span>
       <h2 className="grow" id={heading}>{channel.label}</h2>
       <Badge tone={tone}>{statusLabel(channel, now)}</Badge>
@@ -271,7 +270,7 @@ function ChannelCard({ channel, revision, now, timezone, proxyConfigured, refres
             else setConfirmDisable(true);
           }} />
       </label>
-    </div>
+    </header>
     {channel.pending_reload && <div className="channel-banner">
       <span>配置文件中的 {channel.label} 设置已更改</span>
       <button className="button" disabled={!!operation} onClick={restart}>应用</button>
@@ -303,13 +302,14 @@ function ChannelCard({ channel, revision, now, timezone, proxyConfigured, refres
       <button className="button quiet" aria-controls={diagnostics} aria-expanded={showDiagnostics}
         onClick={() => setShowDiagnostics(!showDiagnostics)}>{showDiagnostics ? '收起诊断' : '查看诊断'}</button>
     </div>
-    {showDiagnostics && <div className="channel-diagnostics" id={diagnostics}>
+    {showDiagnostics && <section className="channel-diagnostics" id={diagnostics} aria-label="诊断记录">
       {channel.recent.length ? <ul>{channel.recent.map(({ at, level, text }, index) => {
         const time = localTime(at, timezone);
         return <li key={index}><span className="meta">{time.day} {time.time} · {level}</span><p>{text}</p></li>;
       })}</ul> : <p className="meta">暂无诊断记录</p>}
-    </div>}
-    {issue && <ErrorLine>{issue.text}</ErrorLine>}
+    </section>}
+    {issue && (issue.code === 'revision_conflict'
+      ? <p className="channel-banner" role="alert">{issue.text}</p> : <ErrorLine>{issue.text}</ErrorLine>)}
     {saved && <p className="channel-saved" role="status">{saved}</p>}
     {editing && <ChannelForm key={editing.revision} channel={editing.channel} operation={operation}
       canSaveWithoutVerification={issue?.code === 'verify_unreachable'} onSave={save}
@@ -317,14 +317,14 @@ function ChannelCard({ channel, revision, now, timezone, proxyConfigured, refres
       onEdit={() => { if (issue?.code !== 'revision_conflict') setIssue(null); }} />}
     {confirmDisable && <Confirm title={`停用 ${channel.label}`} action="停用" cancelLabel="取消"
       onCancel={() => setConfirmDisable(false)} onConfirm={() => setEnabled(false)}>
-      {telegram ? '停用后 Telegram 消息不会被处理；进行中的 Telegram 任务会在重新启用后接着做。'
+      {telegram ? '停用会暂停 Telegram 消息处理。重新启用后，进行中的任务会接着做。'
         : `停用后 ${channel.label} 消息将停止处理。`}
     </Confirm>}
   </article>;
 }
 
-export function ChannelsScreen({ channels, error, proxyConfigured, timezone, refresh }: {
-  channels: Channels | null; error: string; proxyConfigured: boolean; timezone: string; refresh: Refresh;
+export function ChannelsScreen({ channels, error, proxyConfigured, timezone, refresh, actions }: {
+  channels: Channels | null; error: string; proxyConfigured: boolean; timezone: string; refresh: Refresh; actions: HTMLElement | null;
 }) {
   useEffect(() => {
     void refresh();
@@ -338,8 +338,10 @@ export function ChannelsScreen({ channels, error, proxyConfigured, timezone, ref
   }, [refresh]);
   const now = useClock(!!channels?.channels.some((channel) => channel.name !== 'desktop' &&
     (isActiveChannel(channel) || channel.state === 'external')));
-  return <div className="pane-scroll"><div className="pane channels-pane">
-    <p className="channel-intro">Cortana 通过这些通道和你对话。启用的通道随桌面应用启动。</p>
+  return <section className="pane-scroll channels-pane" aria-label="通道管理">
+    <HeaderActions target={actions}>
+      <button className="button" onClick={() => void refresh()}><Icon name="refresh" />刷新</button>
+    </HeaderActions>
     <ErrorLine>{channels?.config_error}</ErrorLine>
     {error && <div className="actions"><ErrorLine>{error}</ErrorLine>
       <button className="button" onClick={() => void refresh()}>重新加载通道</button>
@@ -350,11 +352,11 @@ export function ChannelsScreen({ channels, error, proxyConfigured, timezone, ref
         <h2 className="grow" id="desktop-channel-title">桌面</h2>
         <Badge tone="accent">始终开启</Badge>
       </div>
-      <p className="channel-note">就是这个窗口。终端对话（cortana chat）只能在命令行运行。</p>
+      <p className="channel-note">桌面对话由这个窗口接收。</p>
     </article>
     {!channels && !error && <p className="meta" role="status">正在加载通道…</p>}
     {channels?.channels.filter(({ name }) => name !== 'desktop').map((channel) =>
       <ChannelCard key={channel.name} channel={channel} revision={channels.revision} now={now}
         timezone={timezone} proxyConfigured={proxyConfigured} refresh={refresh} />)}
-  </div></div>;
+  </section>;
 }

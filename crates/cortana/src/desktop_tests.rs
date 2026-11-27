@@ -101,10 +101,31 @@ impl Model for ContinueTopic {
     ) -> Result<LlmResponse, BoxError> {
         Ok(LlmResponse {
             message: AssistantMessage {
-                content: if request.system.starts_with("Give this topic a title") {
-                    "测试话题"
-                } else {
-                    "continue"
+                content: {
+                    let input = request
+                        .messages
+                        .last()
+                        .and_then(|message| match message {
+                            Message::User(text) => text
+                                .rsplit_once("New message:\n")
+                                .map(|(_, text)| text.trim()),
+                            _ => None,
+                        })
+                        .unwrap_or_default();
+                    if request.system.starts_with("Give this topic a title") {
+                        "Internal title"
+                    } else if input.starts_with("subject ")
+                        || matches!(
+                            input,
+                            "fourth prompt" | "cancel before start" | "Schedule a check"
+                        )
+                    {
+                        "new"
+                    } else if request.system.contains("numbered candidate") {
+                        "1"
+                    } else {
+                        "continue"
+                    }
                 }
                 .into(),
                 ..Default::default()
@@ -335,7 +356,7 @@ fn shell_call(command: &str) -> Step {
 async fn ready_status_and_request_validation() {
     let temp = Temp::new();
     let (mut gui, mut ready) = Gui::start(&temp, Script::new([]), false).await;
-    assert_eq!(ready["protocol"], 3);
+    assert_eq!(ready["protocol"], 4);
     assert_eq!(ready["channels"][0]["name"], "desktop");
     assert_eq!(ready["channels"][1]["state"], "disabled");
     assert_eq!(ready["model"], "scripted");
@@ -372,10 +393,23 @@ async fn ready_status_and_request_validation() {
         gui.request("foo", None).await["error"],
         "Unknown method: foo"
     );
+    for removed in ["topics", "retopic"] {
+        assert_eq!(
+            gui.request(removed, None).await["error"],
+            format!("Unknown method: {removed}")
+        );
+    }
     for (method, params) in [
         ("send", json!({"message_id":"m", "text":" \t"})),
         ("send", json!({"message_id":"m", "text":1})),
         ("send", json!(["m", "text"])),
+        (
+            "send",
+            json!({"message_id":"m", "text":"hello", "topic":"new"}),
+        ),
+        ("stop", json!({"topic":1})),
+        ("history", json!({"topic":1})),
+        ("mcp_status", json!({"topic":1})),
         ("history", json!({"limit": 201})),
         ("history", json!({"before": 0})),
         ("status", json!({"extra": true})),
@@ -462,7 +496,7 @@ async fn streams_turns_and_only_interjects_before_a_command_barrier() {
     assert_eq!(
         gui.event("turn_finished").await,
         json!({
-            "event":"turn_finished", "turn":"one", "topic":1, "text":"Final reply", "error":null, "cancelled":false,
+            "event":"turn_finished", "turn":"one", "text":"Final reply", "error":null, "cancelled":false,
         })
     );
     assert_eq!(gui.event("turn_started").await["turn"], "command");
@@ -511,16 +545,16 @@ async fn shell_approvals_and_stop_close_prompts_without_dropping_queued_turns() 
         shell_call("touch should-not-exist"),
         Step::Reply("Denied"),
         shell_call("touch cancelled-shell"),
-        Step::Reply("Queued"),
     ]);
     let (mut gui, ready) = Gui::start(&temp, script, true).await;
     assert_eq!(ready["features"]["shell"], "ask");
 
     gui.send("allow", "Run a local check").await;
     let prompt = gui.event("prompt").await;
-    assert_eq!(prompt["topic"], 1);
     assert_eq!(prompt["source"], json!({"turn":"allow"}));
-    assert!(prompt["topic_title"].is_string());
+    assert!(prompt.get("topic_title").is_none());
+    assert!(prompt.get("topic").is_none());
+    assert!(!prompt["html"].as_str().unwrap().contains("话题："));
     assert!(
         prompt["html"]
             .as_str()
@@ -581,13 +615,10 @@ async fn shell_approvals_and_stop_close_prompts_without_dropping_queued_turns() 
 
     gui.send("cancel", "Start another shell turn").await;
     let prompt = gui.event("prompt").await;
-    gui.result(
-        "send",
-        Some(json!({"message_id":"queued", "text":"A concurrent turn", "topic":"new"})),
-    )
-    .await;
+    gui.send("queued", "/start").await;
     let state = gui.result("state", None).await;
-    assert_eq!(state["turns"][0]["turn"], "cancel");
+    assert_eq!(state["turns"], json!(["cancel"]));
+    assert_eq!(state["queued"], 1);
     assert_eq!(
         gui.result("stop", Some(json!({"turn":"cancel"}))).await,
         json!({"stopped": ["cancel"]})
@@ -602,10 +633,13 @@ async fn shell_approvals_and_stop_close_prompts_without_dropping_queued_turns() 
         gui.find(|frame| frame["event"] == "turn_finished" && frame["turn"] == "cancel")
             .await,
         json!({
-            "event":"turn_finished", "turn":"cancel", "topic":1, "text":null, "error":null, "cancelled":true,
+            "event":"turn_finished", "turn":"cancel", "text":null, "error":null, "cancelled":true,
         })
     );
-    assert_eq!(gui.event("turn_finished").await["text"], "Queued");
+    assert_eq!(
+        gui.event("turn_finished").await["text"],
+        "Hi, I'm Cortana. Send me a message to get started."
+    );
     assert_eq!(gui.result("prompts", None).await, json!({"prompts": []}));
     assert_eq!(
         gui.request(
@@ -833,72 +867,238 @@ async fn manual_sleep_waits_for_work_and_leaves_other_requests_responsive() {
 }
 
 #[tokio::test]
-async fn transcript_methods_query_the_shared_store_and_preserve_page_boundaries() {
+async fn transcript_methods_merge_conversations_and_keep_global_cursor_boundaries() {
     let temp = Temp::new();
     let (mut gui, _) = Gui::start(&temp, Script::new([]), false).await;
-    let tape = Tape::new("other", gui.server.store.clone());
-    tape.handoff("topic", json!({"title":"seed"}))
-        .await
-        .unwrap();
-    tape.append(
-        EntryKind::Message(Message::User(format!(
-            "{}Élan needle {}",
-            "点".repeat(350),
-            "中".repeat(300)
-        ))),
-        Value::Null,
-    )
-    .await
-    .unwrap();
-    tape.event("record", json!({"details": "长".repeat(4001)}))
-        .await
-        .unwrap();
-    let desktop = Tape::new(DESKTOP_TAPE, gui.server.store.clone());
+    let store = &gui.server.store;
+    let long = format!("{}Élan needle {}", "点".repeat(350), "中".repeat(300));
+    // Tape-local IDs intentionally collide, while the conversation sequences have gaps.
+    for (tape, text, meta) in [
+        ("desktop", "First", Value::Null),
+        ("other", "Élan without the other term", Value::Null),
+        (
+            "desktop~t2",
+            "Élan needle hidden by metadata",
+            json!({"source":"retopic"}),
+        ),
+        (
+            "desktop~topics",
+            "Élan needle hidden in ledger",
+            Value::Null,
+        ),
+        ("desktop~t2", long.as_str(), Value::Null),
+    ] {
+        Tape::new(tape, store.clone())
+            .append(EntryKind::Message(Message::User(text.into())), meta)
+            .await
+            .unwrap();
+    }
+    let desktop = Tape::new(DESKTOP_TAPE, store.clone());
     desktop
+        .event("record", json!({"details": "长".repeat(4001)}))
+        .await
+        .unwrap();
+    Tape::new("desktop~t3", store.clone())
         .append(
-            EntryKind::Message(Message::User("Élan without the other term".into())),
+            EntryKind::Message(Message::User(crate::hub::MOVE_IGNORE_FRAME.into())),
             Value::Null,
         )
         .await
         .unwrap();
+    Tape::new("telegram:123~t2", store.clone())
+        .append(
+            EntryKind::Message(Message::User("Second needle".into())),
+            Value::Null,
+        )
+        .await
+        .unwrap();
+    Tape::new("cortana:dream", store.clone())
+        .handoff("topic", json!({"title":"seed"}))
+        .await
+        .unwrap();
+    desktop
+        .append(
+            EntryKind::Message(Message::User("Last".into())),
+            Value::Null,
+        )
+        .await
+        .unwrap();
+    desktop
+        .event("topic_input", json!({"message_id":"internal"}))
+        .await
+        .unwrap();
+    Tape::new("legacy_hidden", store.clone())
+        .append(
+            EntryKind::Message(Message::User("Legacy retopic".into())),
+            json!({"source":"retopic"}),
+        )
+        .await
+        .unwrap();
+    Tape::new("legacy_hidden", store.clone())
+        .event("topic_input", json!({"message_id":"hidden-only"}))
+        .await
+        .unwrap();
 
-    let tapes = gui.result("tapes", None).await;
-    assert_eq!(tapes["tapes"][0]["name"], "desktop");
-    assert_eq!(tapes["tapes"][1]["name"], "other");
-    assert_eq!(tapes["tapes"][1]["entries"], 3);
+    let visible = store.transcript_tapes().await.unwrap();
+    let first_at = visible
+        .iter()
+        .filter(|tape| matches!(tape.name.as_str(), "desktop" | "desktop~t2" | "desktop~t3"))
+        .map(|tape| tape.first_at)
+        .min()
+        .unwrap();
+    let last_at = visible
+        .iter()
+        .filter(|tape| matches!(tape.name.as_str(), "desktop" | "desktop~t2" | "desktop~t3"))
+        .map(|tape| tape.last_at)
+        .max()
+        .unwrap();
+    let result = gui.result("tapes", None).await;
+    let tapes = result["tapes"].as_array().unwrap();
+    assert_eq!(tapes.len(), 4);
+    assert!(
+        tapes
+            .iter()
+            .all(|tape| !tape["name"].as_str().unwrap().contains('~'))
+    );
+    assert!(!tapes.iter().any(|tape| tape["name"] == "legacy_hidden"));
+    assert!(
+        tapes
+            .windows(2)
+            .all(|window| window[0]["last_at"].as_u64() >= window[1]["last_at"].as_u64())
+    );
+    let desktop_summary = tapes.iter().find(|tape| tape["name"] == "desktop").unwrap();
+    assert_eq!(
+        desktop_summary,
+        &json!({
+            "name":"desktop", "entries":4, "first_at":first_at, "last_at":last_at,
+        })
+    );
+    let all_desktop = gui
+        .result(
+            "transcript_read",
+            Some(json!({"tape":"desktop", "limit":50})),
+        )
+        .await;
+    assert_eq!(
+        all_desktop["entries"].as_array().unwrap().len() as u64,
+        desktop_summary["entries"].as_u64().unwrap()
+    );
+    assert!(tapes.iter().any(|tape| tape["name"] == "telegram:123"));
+    assert!(tapes.iter().any(|tape| tape["name"] == "cortana:dream"));
+
     let hits = gui
         .result("transcript_search", Some(json!({"query":"ÉLAN NEEDLE"})))
         .await;
     let hits = hits["hits"].as_array().unwrap();
     assert_eq!(hits.len(), 1);
-    assert_eq!(hits[0]["id"], 2);
-    let excerpt = hits[0]["text"].as_str().unwrap();
+    let hit = &hits[0];
+    assert_eq!(hit["tape"], "desktop");
+    assert_eq!(hit["id"], 5);
+    let excerpt = hit["text"].as_str().unwrap();
     assert!(excerpt.contains("Élan needle"));
     assert_eq!(excerpt.chars().count(), 300);
-    let first = gui
+    let selected = gui
         .result(
-            "transcript_read",
-            Some(json!({"tape":"other", "from":1, "limit":1})),
+            "transcript_search",
+            Some(json!({"query":"ÉLAN NEEDLE","tape":"desktop","limit":1})),
         )
         .await;
-    assert_eq!(first["entries"][0]["kind"], "anchor");
-    assert_eq!(first["entries"][0]["text"], r#"{"title":"seed"}"#);
-    assert_eq!(first["more_before"], false);
-    assert_eq!(first["more_after"], true);
-    let latest = gui
-        .result("transcript_read", Some(json!({"tape":"other", "limit":1})))
+    assert_eq!(selected["hits"], json!([hit]));
+    let telegram = gui
+        .result(
+            "transcript_search",
+            Some(json!({"query":"needle","tape":"telegram:123"})),
+        )
         .await;
-    assert_eq!(latest["entries"][0]["name"], "record");
-    assert_eq!(
-        latest["entries"][0]["text"]
-            .as_str()
+    assert_eq!(telegram["hits"][0]["id"], 8);
+    assert_eq!(telegram["hits"][0]["tape"], "telegram:123");
+    let hidden = gui
+        .result("transcript_search", Some(json!({"query":"请忽略"})))
+        .await;
+    assert_eq!(hidden["hits"], json!([]));
+
+    for (cursor, ids, earlier, later) in [
+        (json!({}), vec![6, 10], true, false),
+        (json!({"before":6, "from":10}), vec![1, 5], false, true),
+        (json!({"from":hit["id"]}), vec![5, 6], true, true),
+        (json!({"from":7}), vec![10], true, false),
+        (json!({"from":12}), vec![], true, false),
+        (json!({"before":1}), vec![], false, true),
+    ] {
+        let mut params = json!({"tape":"desktop", "limit":2});
+        params
+            .as_object_mut()
             .unwrap()
-            .chars()
-            .count(),
-        4_000
+            .extend(cursor.as_object().unwrap().clone());
+        let page = gui.result("transcript_read", Some(params)).await;
+        let entries = page["entries"].as_array().unwrap();
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry["id"].as_u64().unwrap())
+                .collect::<Vec<_>>(),
+            ids
+        );
+        assert_eq!(page["more_before"], earlier);
+        assert_eq!(page["more_after"], later);
+        if let Some(entry) = entries.iter().find(|entry| entry["id"] == 6) {
+            assert_eq!(entry["text"].as_str().unwrap().chars().count(), 4_000);
+        }
+    }
+    let dream = gui
+        .result("transcript_read", Some(json!({"tape":"cortana:dream"})))
+        .await;
+    assert_eq!(dream["entries"][0]["kind"], "anchor");
+    assert_eq!(dream["entries"][0]["name"], "context");
+    assert_eq!(dream["entries"][0]["text"], "");
+    for tape in ["desktop~topics", "desktop~t2"] {
+        assert!(
+            gui.request("transcript_read", Some(json!({"tape":tape})))
+                .await["error"]
+                .is_string()
+        );
+    }
+    let history = gui.result("history", None).await;
+    assert_eq!(
+        history["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["id"].as_u64().unwrap())
+            .collect::<Vec<_>>(),
+        [1, 5, 10]
     );
-    assert_eq!(latest["more_before"], true);
-    assert_eq!(latest["more_after"], false);
+    gui.close().await;
+}
+
+#[tokio::test]
+async fn desktop_reads_saved_mcp_status_with_the_current_label() {
+    let temp = Temp::new();
+    let (mut gui, _) = Gui::start(&temp, Script::new([]), false).await;
+    let saved = "MCP 服务器：notes\n本话题已挂载：notes__lookup";
+    let tape = gui.server.app.agent.tape(DESKTOP_TAPE);
+    tape.event(history::REPLY_EVENT, json!(saved))
+        .await
+        .unwrap();
+
+    let timeline = gui.result("history", None).await;
+    let expected = "MCP 服务器：notes\n当前已加载：notes__lookup";
+    assert_eq!(timeline["items"][0]["text"], expected);
+    let hits = gui
+        .result(
+            "transcript_search",
+            Some(json!({"query":"当前已加载", "tape":"desktop"})),
+        )
+        .await;
+    let records = gui
+        .result(
+            "transcript_read",
+            Some(json!({"tape":"desktop", "from":hits["hits"][0]["id"]})),
+        )
+        .await;
+    assert_eq!(records["entries"][0]["text"], json!(expected).to_string());
+    assert!(matches!(&tape.entries().await.unwrap()[0].kind,
+        EntryKind::Event { data, .. } if data == saved));
     gui.close().await;
 }
 
@@ -1062,7 +1262,7 @@ async fn channel_updates_verify_credentials_and_change_the_allowlist_in_place() 
     .unwrap();
     let model = Script::new([Step::Reply("Allowed reply")]);
     let (mut gui, ready) = Gui::start(&temp, model.clone(), false).await;
-    assert_eq!(ready["protocol"], 3);
+    assert_eq!(ready["protocol"], 4);
     let before = gui.result("channels", None).await;
     assert_eq!(telegram(&before)["state"], "disabled");
     assert_eq!(telegram(&before)["settings"]["token_set"], false);
@@ -1619,49 +1819,23 @@ async fn desktop_runs_three_topics_and_merges_the_waiting_topics_messages_in_ord
         Step::Reply("combined answer"),
     ]);
     let (mut gui, _) = Gui::start(&temp, model.clone(), false).await;
-    for (topic, id) in ["a", "b", "c"].into_iter().enumerate() {
-        gui.result(
-            "send",
-            Some(json!({"message_id":id, "text":format!("subject {id}"), "topic":"new"})),
-        )
-        .await;
-        let routed = gui
-            .find(|frame| frame["event"] == "routed" && frame["message_id"] == id)
-            .await;
-        assert_eq!(routed["topic"], topic + 1);
-        assert_eq!(routed["how"], "explicit");
+    for id in ["a", "b", "c"] {
+        gui.send(id, &format!("subject {id}")).await;
+        assert_eq!(
+            gui.event("turn_started").await,
+            json!({"event":"turn_started", "turn":id})
+        );
         let delta = gui
             .find(|frame| frame["event"] == "text" && frame["turn"] == id)
             .await;
         assert!(delta["delta"].as_str().unwrap().starts_with("stream "));
     }
-    for (id, text, topic) in [
-        ("d", "fourth prompt", json!("new")),
-        ("d2", "follow-up", json!(4)),
-    ] {
-        gui.result(
-            "send",
-            Some(json!({"message_id":id, "text":text, "topic":topic})),
-        )
-        .await;
-    }
-    let topic = gui
-        .find(|frame| frame["event"] == "topic" && frame["id"] == 4 && frame["queued"] == 2)
-        .await;
-    assert_eq!(topic["state"], "queued");
-    assert_eq!(
-        gui.result("state", None).await["turns"]
-            .as_array()
-            .unwrap()
-            .len(),
-        3
-    );
-    assert_eq!(gui.result("topics", None).await["topics"][0]["id"], 4);
-    gui.result(
-        "send",
-        Some(json!({"message_id":"e","text":"cancel before start","topic":"new"})),
-    )
-    .await;
+    gui.send("d", "fourth prompt").await;
+    gui.send("d2", "follow-up").await;
+    let state = gui.result("state", None).await;
+    assert_eq!(state["turns"], json!(["a", "b", "c"]));
+    assert_eq!(state["queued"], 2);
+    gui.send("e", "cancel before start").await;
     assert_eq!(
         gui.result("stop", Some(json!({"turn":"e"}))).await,
         json!({"stopped":["e"]})
@@ -1696,7 +1870,7 @@ async fn desktop_runs_three_topics_and_merges_the_waiting_topics_messages_in_ord
     }
 
     assert_eq!(
-        gui.result("stop", Some(json!({"topic":1}))).await,
+        gui.result("stop", Some(json!({"turn":"a"}))).await,
         json!({"stopped":["a"]})
     );
     assert_eq!(
@@ -1708,70 +1882,35 @@ async fn desktop_runs_three_topics_and_merges_the_waiting_topics_messages_in_ord
 }
 
 #[tokio::test]
-async fn desktop_retopic_cancels_the_source_and_resends_the_original_text() {
+async fn desktop_stop_all_clears_every_running_and_waiting_reply() {
     let temp = Temp::new();
-    let hold = Arc::new(Notify::new());
-    let model = Script::new([
-        Step::Stream(hold, "wrong topic"),
-        Step::Reply("answer after move"),
-    ]);
+    let model = Script::new(
+        ["stream A", "stream B", "stream C"]
+            .map(|text| Step::Stream(Arc::new(Notify::new()), text)),
+    );
     let (mut gui, _) = Gui::start(&temp, model.clone(), false).await;
-    let original = "  keep the whitespace\n";
-    gui.send("move-me", original).await;
-    gui.event("text").await;
-    assert!(
-        gui.request("retopic", Some(json!({"message_id":"move-me","topic":99})))
-            .await["error"]
-            .as_str()
-            .unwrap()
-            .contains("Unknown topic")
-    );
+    for id in ["a", "b", "c"] {
+        gui.send(id, &format!("subject {id}")).await;
+        gui.find(|frame| frame["event"] == "text" && frame["turn"] == id)
+            .await;
+    }
+    gui.send("d", "fourth prompt").await;
+    gui.send("follow", "follow-up").await;
+    assert_eq!(gui.result("state", None).await["queued"], 2);
     assert_eq!(
-        gui.result("retopic", Some(json!({"message_id":"move-me","topic":1})))
-            .await["topic"],
-        1
+        gui.result("stop", None).await,
+        json!({"stopped":["a","b","c","d","follow"]})
     );
-    assert_eq!(
-        gui.result("state", None).await["turns"][0]["turn"],
-        "move-me"
-    );
-    assert_eq!(
-        gui.result(
-            "retopic",
-            Some(json!({"message_id":"move-me","topic":"new"}))
-        )
-        .await["topic"],
-        2
-    );
-    let cancelled = gui
-        .find(|frame| frame["event"] == "turn_finished" && frame["topic"] == 1)
-        .await;
-    assert_eq!(cancelled["cancelled"], true);
-    let routed = gui
-        .find(|frame| frame["event"] == "routed" && frame["how"] == "moved")
-        .await;
-    assert_eq!(routed["message_id"], "move-me");
-    assert_eq!(routed["topic"], 2);
-    assert_eq!(
-        gui.find(|frame| frame["event"] == "turn_finished" && frame["topic"] == 2)
-            .await["text"],
-        "answer after move"
-    );
-    let source = gui
-        .server
-        .app
-        .agent
-        .tape(DESKTOP_TAPE)
-        .entries()
-        .await
-        .unwrap();
-    assert!(source.iter().any(|entry| matches!(&entry.kind,
-        EntryKind::Message(Message::User(text)) if text == crate::hub::MOVE_IGNORE_FRAME)));
-    let history = gui.result("history", Some(json!({"topic":1}))).await;
-    assert_eq!(history["items"].as_array().unwrap().len(), 1);
-    assert_eq!(history["items"][0]["text"], original);
-    let target = gui.result("history", Some(json!({"topic":2}))).await;
-    assert_eq!(target["items"][0]["text"], original);
+    for id in ["a", "b", "c", "d", "follow"] {
+        let event = gui
+            .find(|frame| frame["event"] == "turn_finished" && frame["turn"] == id)
+            .await;
+        assert_eq!(event["cancelled"], true);
+    }
+    let state = gui.result("state", None).await;
+    assert_eq!(state["turns"], json!([]));
+    assert_eq!(state["queued"], 0);
+    assert_eq!(model.requests.lock().unwrap().len(), 3);
     gui.close().await;
 }
 
@@ -1836,9 +1975,10 @@ async fn desktop_history_pages_use_global_ids_and_keep_tool_results_on_their_tap
     }
     let recent = gui.result("history", Some(json!({"limit":2}))).await;
     let items = recent["items"].as_array().unwrap();
-    assert_eq!(items[0]["topic"], 2);
+    assert_eq!(items[0]["text"], "Reply beta");
+    assert!(items[0].get("topic").is_none());
     assert_eq!(items[0]["tools"], json!([{"name":"beta","is_error":true}]));
-    assert_eq!(items[1]["topic"], 1);
+    assert_eq!(items[1]["text"], "Reply alpha");
     assert_eq!(
         items[1]["tools"],
         json!([{"name":"alpha","is_error":false}])
@@ -1900,40 +2040,42 @@ impl Model for TopicTaskModel {
 }
 
 #[tokio::test]
-async fn desktop_task_from_topic_two_keeps_its_topic_prompt_and_delivery() {
+async fn desktop_task_preserves_internal_delivery_and_shows_its_task_id() {
     let temp = Temp::new();
     let release = Arc::new(Notify::new());
     let (mut gui, _) = Gui::start(&temp, Arc::new(TopicTaskModel(release.clone())), true).await;
     gui.send("hold", "Hold topic one").await;
     gui.event("reasoning").await;
-    gui.result(
-        "send",
-        Some(json!({"message_id":"schedule", "text":"Schedule a check", "topic":"new"})),
-    )
-    .await;
+    gui.send("schedule", "Schedule a check").await;
     let prompt = gui.event("prompt").await;
-    assert_eq!(prompt["topic"], 2);
     assert_eq!(prompt["source"], json!({"task":1}));
     assert!(prompt["html"].as_str().unwrap().contains("来源：后台任务"));
-    assert!(prompt["html"].as_str().unwrap().contains("话题："));
+    assert!(!prompt["html"].as_str().unwrap().contains("话题："));
     let tasks = gui.result("tasks", None).await;
-    assert_eq!(tasks["tasks"][0]["topic"], 2);
-    assert_eq!(tasks["tasks"][0]["thread"], "desktop~t2");
-    assert!(tasks["tasks"][0]["topic_title"].is_string());
+    for field in ["topic", "topic_title", "thread"] {
+        assert!(tasks["tasks"][0].get(field).is_none());
+    }
+    assert_eq!(tasks["tasks"][0]["origin"], DESKTOP_TAPE);
     gui.result(
         "answer",
         Some(json!({"prompt_id":prompt["prompt_id"],"button":"allow"})),
     )
     .await;
     let message = gui.event("message").await;
-    assert_eq!(message["topic"], 2);
+    assert!(message.get("topic").is_none());
     assert_eq!(message["task"], 1);
     assert_eq!(message["text"], "[Task #1] Checked");
-    assert_eq!(
-        gui.result("state", None).await["turns"],
-        json!([{"turn":"hold","topic":1}])
-    );
-    let history = gui.result("history", Some(json!({"topic":2}))).await;
+    assert_eq!(gui.result("state", None).await["turns"], json!(["hold"]));
+    let history = gui.result("history", None).await;
+    let stored = gui
+        .server
+        .app
+        .agent
+        .tape("desktop~t2")
+        .entries()
+        .await
+        .unwrap();
+    assert!(stored.iter().any(|entry| entry.meta["source"] == "task"));
     assert_eq!(
         history["items"].as_array().unwrap().last().unwrap()["source"],
         "task"
@@ -1945,7 +2087,7 @@ async fn desktop_task_from_topic_two_keeps_its_topic_prompt_and_delivery() {
 }
 
 #[tokio::test]
-async fn desktop_mcp_status_reads_mounts_from_the_requested_topic() {
+async fn desktop_mcp_status_and_command_merge_and_sort_mounts() {
     let temp = Temp::new();
     fs::write(
         temp.0.join("config.toml"),
@@ -1964,10 +2106,17 @@ mount = true
     let hash = shape.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
         (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
     });
-    fs::write(temp.0.join("mcp-catalog.json"), json!({"version":1,"servers":{"local":{
-        "config_hash":format!("{hash:016x}"), "fetched_at":now(), "has_resources":false,
-        "tools":[{"name":"lookup", "description":"Read locally", "inputSchema":{"type":"object"}}],
-    }}}).to_string()).unwrap();
+    let tools = ["lookup", "recent", "read", "other"]
+        .map(|name| json!({"name":name, "inputSchema":{"type":"object"}}));
+    fs::write(
+        temp.0.join("mcp-catalog.json"),
+        json!({"version":1,"servers":{"local":{
+            "config_hash":format!("{hash:016x}"), "fetched_at":now(), "has_resources":false,
+            "tools":tools,
+        }}})
+        .to_string(),
+    )
+    .unwrap();
     let (mut gui, _) = Gui::start(&temp, Script::new([]), false).await;
     for (id, input) in [("one", "First"), ("two", "Second")] {
         gui.server
@@ -1977,24 +2126,33 @@ mount = true
             .await
             .unwrap();
     }
-    gui.server
-        .app
-        .agent
-        .tape("desktop~t2")
-        .event("mcp_mount", json!({"tool":"local__lookup"}))
-        .await
-        .unwrap();
-    let first = gui.result("mcp_status", Some(json!({"topic":1}))).await;
-    let second = gui.result("mcp_status", Some(json!({"topic":2}))).await;
-    assert_eq!(first["mounted"], json!([]));
-    assert_eq!(second["mounted"], json!(["local__lookup"]));
+    for (tape, name) in [
+        ("desktop", "recent"),
+        ("desktop", "lookup"),
+        ("desktop~t2", "read"),
+        ("desktop~t2", "lookup"),
+        ("cli", "other"),
+    ] {
+        gui.server
+            .app
+            .agent
+            .tape(tape)
+            .event("mcp_mount", json!({"tool":format!("local__{name}")}))
+            .await
+            .unwrap();
+    }
+    let status = gui.result("mcp_status", None).await;
     assert_eq!(
-        gui.result("mcp_status", None).await["mounted"],
-        second["mounted"]
+        status["mounted"],
+        json!(["local__lookup", "local__read", "local__recent"])
     );
-    assert_eq!(
-        gui.request("mcp_status", Some(json!({"topic":3}))).await["error"],
-        "Unknown topic 3"
+    gui.send("mcp", "/mcp").await;
+    let done = gui.event("turn_finished").await;
+    assert!(
+        done["text"]
+            .as_str()
+            .unwrap()
+            .contains("当前已加载：local__lookup、local__read、local__recent")
     );
     gui.close().await;
 }

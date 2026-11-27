@@ -41,7 +41,7 @@ use tokio::{
 use tracing_subscriber::EnvFilter;
 
 use app::{App, AppSettings, consolidate};
-use channels::{Channels, Host, RouterOutbox, topic_list};
+use channels::{Channels, Host, RouterOutbox};
 use claude_prompts::Owners;
 use config::{Command, Config, JudgeConfig, ShellApproval, ShellSetup};
 use hub::{StopTarget, Submission, Surface};
@@ -410,39 +410,21 @@ async fn chat(app: &Arc<App>, terminal: Terminal) -> Result<(), BoxError> {
         let trimmed = line.trim();
         match trimmed {
             "" => continue,
-            "/new" => {
-                app.hub.new_on_next_message(CLI_TAPE);
-                terminal::print_message("好的，下一条消息会开启新话题。")?;
-            }
-            "/topics" => {
-                let topics = app.hub.topics(app, CLI_TAPE, false).await?;
-                terminal::print_message(&topic_list(&topics))?;
-            }
             "/stop" => {
                 let stopped = app.hub.stop(app, CLI_TAPE, StopTarget::All).await;
                 terminal::print_message(if stopped.is_empty() {
-                    "当前没有在运行的话题。"
+                    "当前没有在进行的回复。"
                 } else {
-                    "已停止当前话题。"
+                    "已停止当前回复。"
                 })?;
             }
             _ => {
                 let seq = app.hub.conversation(CLI_TAPE).owner_message();
-                let mut message = Submission::new(
+                let message = Submission::new(
                     format!("cli-{session}-{}-{seq}", std::process::id()),
                     line,
                     RouteHint::Auto,
                 );
-                if let Some(text) = message
-                    .text
-                    .trim_start()
-                    .strip_prefix("/new")
-                    .filter(|text| text.starts_with(char::is_whitespace))
-                {
-                    message.text = text.trim_start().into();
-                    message.hint = RouteHint::New;
-                    message.allow_commands = false;
-                }
                 if let Err(error) = app.hub.submit(app, CLI_TAPE, message).await {
                     eprintln!("Error: {error}");
                     terminal::print_prompt();

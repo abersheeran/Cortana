@@ -22,7 +22,7 @@ npm start
 
 ## 后端与配置
 
-桌面端使用 [stdio 协议 v2](PROTOCOL.md) 与 `cortana desktop` 通信。它优先使用 `CORTANA_BIN`，打包版默认使用 `Cortana.app/Contents/Resources/bin/cortana`，开发版默认使用仓库里的 `target/desktop/release/cortana`。设置 `CORTANA_CONFIG` 可以指定 TOML 配置，否则后端使用 `~/.cortana/config.toml`。配置示例和 MCP 命令见 [cortana README](../crates/cortana/README.md)。
+桌面端使用 [Desktop Protocol v4](PROTOCOL.md) 与 `cortana desktop` 通信。它优先使用 `CORTANA_BIN`，打包版默认使用 `Cortana.app/Contents/Resources/bin/cortana`，开发版默认使用仓库里的 `target/desktop/release/cortana`。设置 `CORTANA_CONFIG` 可以指定 TOML 配置，否则后端使用 `~/.cortana/config.toml`。配置示例和 MCP 命令见 [cortana README](../crates/cortana/README.md)。
 
 从 Finder 或 Dock 启动时，桌面端会从登录 shell 补全后端的 PATH、代理等环境。shell 未能在约 5 秒内完成时，使用桌面端原有的环境。
 
@@ -37,14 +37,20 @@ npm start
 - 后端日志在 `~/Library/Logs/Cortana/backend.log`，「设置」可查看最近的输出。
 - 外观、通知、快捷键、登录时启动、退出确认、侧边栏与窗口位置保存在 `~/Library/Application Support/Cortana/preferences.json`。
 - 「记忆」可在应用内阅读及搜索 `memory/` 下的 Markdown 和文本笔记。每份笔记最多 512 KiB。
-- 等待作答的请求在输入框上方的待确认托盘中显示完整卡片，对话里留有一行提示。托盘可独立滚动。请求结束后，托盘移除该卡片，对话里显示最终内容与处理状态。
+- 等待作答的请求在输入框上方的待确认托盘中显示完整卡片，对话里留有一行提示。托盘可独立滚动。请求结束后，对话里留下处理状态，可展开查看最终内容。
+
+## 对话与记录
+
+Cortana 自动延续对话上下文，可以同时处理三条回复。文本、思考、工具进度、任务结果与待确认提示都进入同一条时间线。顶栏的「停止」和输入 `/stop` 会停止当前桌面对话进行中与排队的全部回复。侧栏可收起，浅色与深色外观均可在「设置」切换。
+
+「记录」按桌面、终端、Telegram 会话、任务和记忆整理显示。可以切换来源、搜索并跳转到命中位置，或用「显示事件」检查执行记录。「MCP」汇总当前对话已加载的工具，也可以查看服务器、运行提示词和撤销已保存的授权。
 
 ## 快捷键
 
 | 按键 | 操作 |
 | --- | --- |
 | ⌘1 至 ⌘8 | 依次打开对话、任务、Claude Code、记忆、记录、MCP、通道、设置 |
-| ⌘. | 停止当前对话 |
+| ⌘. | 停止正在进行和排队的回复 |
 | Esc | 关闭命令菜单或确认框 |
 | Return / ⇧Return | 发送消息 / 换行 |
 | ⌃⌥空格 | 显示或隐藏 Cortana，可在「设置」关闭 |
@@ -59,9 +65,9 @@ npm run build
 npm run e2e
 ```
 
-`npm run e2e` 使用 `e2e/fake-backend.mjs`，截图写入 `test-results/screenshots/light/` 和 `test-results/screenshots/dark/`。
+`npm run e2e` 使用 `e2e/fake-backend.mjs`，截图按主题和窗口尺寸写入 Playwright 输出目录。可以用 `npm run e2e -- --output /tmp/cortana-e2e` 指定临时目录。
 
-真实后端测试需要支持协议 v2 的 release 可执行文件。用独立目录构建并打包，可避免覆盖正在运行的应用。以下命令从仓库根目录开始。
+真实后端测试需要支持协议 v4 的后端可执行文件。用独立目录构建并打包，可避免覆盖正在运行的应用。以下命令从仓库根目录开始。
 
 ```sh
 cortana_test_root=$(mktemp -d)
@@ -82,6 +88,6 @@ CORTANA_PACKAGE_APP="$cortana_test_root/release/$cortana_bundle_dir/Cortana.app"
 | `CORTANA_PACKAGE_OUT` | `npm run package` 的输出目录 | `desktop/release/` |
 | `CORTANA_PACKAGE_APP` | `e2e:package` 测试的 `.app` | `desktop/release/mac-arm64/Cortana.app`（Intel 上为 `desktop/release/mac/Cortana.app`） |
 
-真实后端测试使用临时配置、数据和 HOME，通过 loopback 上的模拟模型和 Bot API 收发消息。`test:real` 直接从 Node 驱动后端，`e2e:real` 和 `e2e:package` 使用隐藏的 Electron 窗口。真实测试的截图写入 `test-results/real/light/` 和 `test-results/real/dark/`。缺少 release 后端时，`test:real` 和 `e2e:real` 会提示构建命令并跳过。
+真实后端测试使用临时配置、数据和 HOME，通过 loopback 上的模拟模型和 Bot API 收发消息。`test:real` 直接从 Node 驱动后端，`e2e:real` 和 `e2e:package` 使用隐藏的 Electron 窗口。真实测试的截图跟随临时测试目录一起清理。缺少 release 后端时，`test:real` 和 `e2e:real` 会提示构建命令并跳过。
 
 Electron 测试需要访问 macOS 窗口服务器。Telegram 真实后端用例需要没有其他 `cortana telegram` 进程的隔离环境，以便测试租约交接和自动接管。用例只关闭它自己启动的子进程。
