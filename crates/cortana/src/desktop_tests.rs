@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use cortana_claude_code::{Approver as ClaudeApprover, Choice, Question, SessionInfo};
 use cortana_core::{
     AssistantMessage, Delta, EntryKind, LlmRequest, LlmResponse, Message, Model, RunContext, Tape,
-    ToolCall, ToolContext,
+    ToolCall, ToolContext, Usage,
 };
 use cortana_memory::Memory;
 use cortana_shell::{ApprovalMode, Shell, ShellConfig};
@@ -34,6 +34,7 @@ enum Step {
     Reply(&'static str),
     Wait(Arc<Notify>, Vec<ToolCall>),
     Stream(Arc<Notify>, &'static str),
+    Fail,
 }
 
 #[derive(Default)]
@@ -66,6 +67,7 @@ impl Model for Script {
             .pop_front()
             .expect("unexpected model step");
         let mut message = AssistantMessage::default();
+        let mut usage = Usage::default();
         match step {
             Step::Calls(calls) => message.tool_calls = calls,
             Step::Reply(text) => {
@@ -80,13 +82,20 @@ impl Model for Script {
             Step::Wait(release, calls) => {
                 on_delta(Delta::Reasoning("checking".into()));
                 release.notified().await;
+                message.provider_data = Some(json!({"reasoning_content":"checking"}));
+                if !calls.is_empty() {
+                    message.content = "Checking the saved records".into();
+                    on_delta(Delta::Text(message.content.clone()));
+                }
                 message.tool_calls = calls;
+                usage = Usage {
+                    input_tokens: 50,
+                    output_tokens: 6,
+                };
             }
+            Step::Fail => return Err("offline model failure".into()),
         }
-        Ok(LlmResponse {
-            message,
-            ..Default::default()
-        })
+        Ok(LlmResponse { message, usage })
     }
 }
 
@@ -449,7 +458,7 @@ async fn ready_status_and_request_validation() {
 async fn streams_turns_and_only_interjects_before_a_command_barrier() {
     let temp = Temp::new();
     let release = Arc::new(Notify::new());
-    let progress = "桌面".repeat(260);
+    let progress = "桌面".repeat(2_100);
     let script = Script::new([
         Step::Wait(
             release.clone(),
@@ -464,7 +473,15 @@ async fn streams_turns_and_only_interjects_before_a_command_barrier() {
     let (mut gui, _) = Gui::start(&temp, script.clone(), false).await;
     gui.send("one", "start").await;
     assert_eq!(gui.event("turn_started").await["turn"], "one");
-    assert_eq!(gui.event("reasoning").await["delta"], "checking");
+    let step1 = gui.event("step_started").await;
+    assert_eq!(
+        step1,
+        json!({"event":"step_started", "turn":"one", "step":1, "at":step1["at"]})
+    );
+    assert_eq!(
+        gui.event("reasoning").await,
+        json!({"event":"reasoning", "turn":"one", "step":1, "delta":"checking"})
+    );
     gui.send("two", "progress?").await;
     gui.send("command", "/mcp").await;
     gui.send("three", "after the command").await;
@@ -476,9 +493,16 @@ async fn streams_turns_and_only_interjects_before_a_command_barrier() {
     assert!(queued.get("turn").is_none());
     release.notify_one();
 
+    assert_eq!(
+        gui.event("text").await["delta"],
+        "Checking the saved records"
+    );
     let start = gui.event("tool_started").await;
     assert_eq!(start["call_id"], "call-reply");
-    assert_eq!(start["arguments"].as_str().unwrap().chars().count(), 500);
+    assert_eq!(start["step"], 1);
+    assert!(start["at"].is_u64());
+    assert_eq!(start["arguments"].as_str().unwrap().chars().count(), 4_000);
+    assert_eq!(start["arguments_truncated"], true);
     assert!(start["arguments"].as_str().unwrap().ends_with('…'));
     let reply = gui.event("message").await;
     assert_eq!(reply["kind"], "reply");
@@ -488,11 +512,34 @@ async fn streams_turns_and_only_interjects_before_a_command_barrier() {
     let finish = gui.event("tool_finished").await;
     assert_eq!(finish["name"], "reply");
     assert_eq!(finish["is_error"], false);
+    assert_eq!(finish["step"], 1);
+    assert!(finish["at"].as_u64() >= start["at"].as_u64());
+    assert!(finish["duration_ms"].is_u64());
+    assert!(finish.get("output_truncated").is_none());
     assert_eq!(gui.event("tool_finished").await["is_error"], true);
     let interjected = gui.event("interjected").await;
     assert_eq!(interjected["turn"], "one");
     assert_eq!(interjected["message_id"], "two");
-    assert_eq!(gui.event("text").await["delta"], "Final reply");
+    let end1 = gui.event("step_finished").await;
+    assert_eq!(end1["step"], 1);
+    assert_eq!(end1["status"], "done");
+    assert!(end1["duration_ms"].as_u64() >= end1["llm_duration_ms"].as_u64());
+    assert!(end1["llm_duration_ms"].is_u64());
+    assert_eq!(end1["usage"], json!({"input_tokens":50,"output_tokens":6}));
+    let step2 = gui.event("step_started").await;
+    assert_eq!(step2["step"], 2);
+    assert_eq!(
+        gui.event("text").await,
+        json!({"event":"text", "turn":"one", "step":2, "delta":"Final reply"})
+    );
+    let end2 = gui.event("step_finished").await;
+    assert_eq!(end2["step"], 2);
+    assert_eq!(end2["status"], "done");
+    assert!(
+        !gui.saved
+            .iter()
+            .any(|frame| frame["event"] == "turn_finished" && frame["turn"] == "one")
+    );
     assert_eq!(
         gui.event("turn_finished").await,
         json!({
@@ -519,6 +566,8 @@ async fn streams_turns_and_only_interjects_before_a_command_barrier() {
     assert_eq!(items[0]["role"], "owner");
     assert_eq!(items[1]["source"], "reply");
     assert_eq!(items[1]["text"], progress);
+    assert!(items[1].get("tools").is_none());
+    assert!(items[1].get("trace").is_none());
     assert_eq!(items[2]["text"], "progress?");
     assert_eq!(
         items[3]["tools"],
@@ -529,6 +578,28 @@ async fn streams_turns_and_only_interjects_before_a_command_barrier() {
     assert!(items[4]["text"].as_str().unwrap().contains("MCP 未配置"));
     assert_eq!(items[6]["text"], "After command");
     assert!(items[6].get("tools").is_none());
+    assert!(items[6].get("trace").is_none());
+    assert!(items[1].get("trace").is_none());
+    let trace = &items[3]["trace"];
+    assert_eq!(trace["status"], "ok");
+    assert_eq!(trace["usage"], end1["usage"]);
+    assert_eq!(trace["steps"][0]["reasoning"], "checking");
+    assert_eq!(trace["steps"][0]["note"], "Checking the saved records");
+    assert_eq!(
+        trace["steps"][0]["tools"][0]["arguments"],
+        start["arguments"]
+    );
+    assert_eq!(trace["steps"][0]["tools"][1]["status"], "error");
+    assert_eq!(trace["steps"][1]["step"], 2);
+    for frame in [&step1, &end1, &step2, &end2, &start, &finish, &history] {
+        let serialized = frame.to_string();
+        for hidden in ["\"topic\"", "\"topic_title\"", "\"run_id\"", "话题", "〔"] {
+            assert!(
+                !serialized.contains(hidden),
+                "{hidden} appeared in the desktop stream"
+            );
+        }
+    }
     let older = gui
         .result("history", Some(json!({"before":items[3]["id"], "limit":1})))
         .await;
@@ -537,10 +608,31 @@ async fn streams_turns_and_only_interjects_before_a_command_barrier() {
 }
 
 #[tokio::test]
+async fn model_failure_closes_the_desktop_step_before_the_turn() {
+    let temp = Temp::new();
+    let (mut gui, _) = Gui::start(&temp, Script::new([Step::Fail]), false).await;
+    gui.send("fail", "Check the model").await;
+    assert_eq!(gui.event("step_started").await["step"], 1);
+    let step = gui.event("step_finished").await;
+    assert_eq!(step["status"], "error");
+    assert!(step["duration_ms"].is_u64());
+    assert!(step.get("llm_duration_ms").is_none());
+    assert!(
+        !gui.saved
+            .iter()
+            .any(|frame| frame["event"] == "turn_finished")
+    );
+    let turn = gui.event("turn_finished").await;
+    assert_eq!(step["error"], "model call failed (offline model failure)");
+    assert_eq!(step["error"], turn["error"]);
+    gui.close().await;
+}
+
+#[tokio::test]
 async fn shell_approvals_and_stop_close_prompts_without_dropping_queued_turns() {
     let temp = Temp::new();
     let script = Script::new([
-        shell_call("printf 'desktop shell ok'"),
+        shell_call("printf 'desktop shell ok '; printf '%08010d' 0"),
         Step::Reply("Allowed"),
         shell_call("touch should-not-exist"),
         Step::Reply("Denied"),
@@ -586,6 +678,8 @@ async fn shell_approvals_and_stop_close_prompts_without_dropping_queued_turns() 
     assert!(closed["html"].as_str().unwrap().contains("<b>已允许</b>"));
     let finish = gui.event("tool_finished").await;
     assert_eq!(finish["is_error"], false);
+    assert_eq!(finish["output_truncated"], true);
+    assert_eq!(finish["output"].as_str().unwrap().chars().count(), 8_000);
     assert!(
         finish["output"]
             .as_str()
@@ -629,6 +723,12 @@ async fn shell_approvals_and_stop_close_prompts_without_dropping_queued_turns() 
             "event":"prompt_closed", "prompt_id":prompt["prompt_id"], "html":null,
         })
     );
+    let stopped = gui
+        .find(|frame| frame["event"] == "step_finished" && frame["turn"] == "cancel")
+        .await;
+    assert_eq!(stopped["step"], 1);
+    assert_eq!(stopped["status"], "interrupted");
+    assert!(stopped["duration_ms"].is_u64());
     assert_eq!(
         gui.find(|frame| frame["event"] == "turn_finished" && frame["turn"] == "cancel")
             .await,
@@ -1172,6 +1272,154 @@ enabled = false
     let mcp = gui.result("mcp_status", None).await;
     assert_eq!(mcp["approvals"], json!([]));
     assert_eq!(mcp["sites"], json!([]));
+    gui.close().await;
+}
+
+#[tokio::test]
+async fn step_finished_precedes_delayed_compaction_interjection_and_cancel() {
+    struct CompactionModel {
+        compact_started: Arc<Notify>,
+        compact_release: Arc<Notify>,
+        conversation_calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl Model for CompactionModel {
+        async fn complete(
+            &self,
+            request: &LlmRequest,
+            on_delta: &mut (dyn FnMut(Delta) + Send),
+        ) -> Result<LlmResponse, BoxError> {
+            if request.system.starts_with("Write a checkpoint") {
+                self.compact_started.notify_one();
+                self.compact_release.notified().await;
+                return Ok(LlmResponse {
+                    message: AssistantMessage {
+                        content: "Checkpoint after step 1".into(),
+                        ..Default::default()
+                    },
+                    usage: Usage::default(),
+                });
+            }
+            let turn = self.conversation_calls.fetch_add(1, Ordering::SeqCst);
+            match turn {
+                0 | 2 => Ok(LlmResponse {
+                    message: AssistantMessage {
+                        content: "x".repeat(50_000),
+                        tool_calls: vec![call("memory_search", json!({"query": "backup"}))],
+                        ..Default::default()
+                    },
+                    usage: Usage {
+                        input_tokens: 70_000,
+                        output_tokens: 12,
+                    },
+                }),
+                1 => {
+                    on_delta(Delta::Text("Compacted final reply".into()));
+                    Ok(LlmResponse {
+                        message: AssistantMessage {
+                            content: "Compacted final reply".into(),
+                            ..Default::default()
+                        },
+                        usage: Usage {
+                            input_tokens: 40,
+                            output_tokens: 5,
+                        },
+                    })
+                }
+                _ => unreachable!("unexpected model call {turn}"),
+            }
+        }
+    }
+
+    let compact_started = Arc::new(Notify::new());
+    let compact_release = Arc::new(Notify::new());
+    let model = Arc::new(CompactionModel {
+        compact_started: compact_started.clone(),
+        compact_release: compact_release.clone(),
+        conversation_calls: AtomicUsize::new(0),
+    });
+    let temp = Temp::new();
+    let (mut gui, _) = Gui::start(&temp, model, false).await;
+
+    // Turn 1: Step 1 finishes its tool BEFORE delayed in-run compaction & interjection.
+    gui.send("t1", "Start work").await;
+    assert_eq!(gui.event("step_started").await["step"], 1);
+    assert_eq!(gui.event("tool_started").await["name"], "memory_search");
+    assert_eq!(gui.event("tool_finished").await["name"], "memory_search");
+
+    // Wait until Compactor is actively paused in flight, then verify step_finished ALREADY arrived!
+    compact_started.notified().await;
+    let end1 = gui.event("step_finished").await;
+    assert_eq!(end1["turn"], "t1");
+    assert_eq!(end1["step"], 1);
+    assert_eq!(end1["status"], "done");
+    let live_step1_ms = end1["duration_ms"].as_u64().unwrap();
+
+    // Hold compaction for 140ms and send an interjection while Compactor is running.
+    tokio::time::sleep(Duration::from_millis(140)).await;
+    gui.send("mid", "also note this").await;
+    let interjected = gui.event("interjected").await;
+    assert_eq!(interjected["turn"], "t1");
+    assert_eq!(interjected["message_id"], "mid");
+    compact_release.notify_one();
+
+    let step2 = gui.event("step_started").await;
+    assert_eq!(step2["turn"], "t1");
+    assert_eq!(step2["step"], 2);
+    assert_eq!(step2["compacted"], true);
+    let end2 = gui.event("step_finished").await;
+    assert_eq!(end2["step"], 2);
+    assert_eq!(end2["status"], "done");
+    assert_eq!(
+        gui.event("turn_finished").await["text"],
+        "Compacted final reply"
+    );
+
+    // Step 1 live duration must NOT include the 140ms compaction pause, matching SQLite history.
+    assert!(
+        live_step1_ms < 120,
+        "live step 1 duration {live_step1_ms}ms included compaction delay"
+    );
+    let timeline = gui.result("history", None).await;
+    let final_item = timeline["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["text"] == "Compacted final reply")
+        .unwrap();
+    let hist_step1_ms = final_item["trace"]["steps"][0]["duration_ms"]
+        .as_u64()
+        .unwrap();
+    assert!(
+        hist_step1_ms < 120,
+        "history step 1 duration {hist_step1_ms}ms unexpectedly high"
+    );
+    assert_eq!(final_item["trace"]["steps"][1]["compacted"], true);
+
+    // Turn 2: Cancel while Compactor is blocked between Step 1 and Step 2.
+    // Step 1 must remain "done" and NOT emit a duplicate "interrupted" or "error" step_finished.
+    gui.send("t2", "Cancel during compaction").await;
+    assert_eq!(gui.event("step_started").await["turn"], "t2");
+    assert_eq!(gui.event("tool_finished").await["turn"], "t2");
+    compact_started.notified().await;
+    let t2_end1 = gui.event("step_finished").await;
+    assert_eq!(t2_end1["turn"], "t2");
+    assert_eq!(t2_end1["step"], 1);
+    assert_eq!(t2_end1["status"], "done");
+
+    let stop = gui.result("stop", Some(json!({"turn": "t2"}))).await;
+    assert_eq!(stop["stopped"], json!(["t2"]));
+    let t2_done = gui.event("turn_finished").await;
+    assert_eq!(t2_done["turn"], "t2");
+    assert_eq!(t2_done["cancelled"], true);
+    assert!(
+        !gui.saved
+            .iter()
+            .any(|frame| frame["event"] == "step_finished" && frame["turn"] == "t2"),
+        "Step 1 must not receive a duplicate step_finished on cancellation during compaction"
+    );
+
     gui.close().await;
 }
 
@@ -1829,6 +2077,11 @@ async fn desktop_runs_three_topics_and_merges_the_waiting_topics_messages_in_ord
             .find(|frame| frame["event"] == "text" && frame["turn"] == id)
             .await;
         assert!(delta["delta"].as_str().unwrap().starts_with("stream "));
+        assert_eq!(delta["step"], 1);
+        let step = gui
+            .find(|frame| frame["event"] == "step_started" && frame["turn"] == id)
+            .await;
+        assert_eq!(step["step"], 1);
     }
     gui.send("d", "fourth prompt").await;
     gui.send("d2", "follow-up").await;

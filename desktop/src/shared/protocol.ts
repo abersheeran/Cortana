@@ -80,6 +80,47 @@ export interface Activity {
 
 export type StopTarget = { turn?: string };
 
+export interface TokenUsage {
+  input_tokens: number;
+  output_tokens: number;
+}
+
+type FinishedStep = 'done' | 'error' | 'interrupted';
+interface TraceTiming {
+  started_at?: number;
+  finished_at?: number;
+  duration_ms?: number;
+}
+
+export interface StepToolTrace extends TraceTiming {
+  call_id: string;
+  name: string;
+  status: 'running' | FinishedStep;
+  is_error?: boolean;
+  arguments?: string;
+  arguments_truncated?: boolean;
+  output?: string;
+  output_truncated?: boolean;
+}
+
+export interface StepTrace extends TraceTiming {
+  step: number;
+  status: 'running' | FinishedStep;
+  llm_duration_ms?: number;
+  usage?: TokenUsage;
+  compacted?: boolean;
+  reasoning?: string;
+  note?: string;
+  tools: StepToolTrace[];
+  error?: string;
+}
+
+export interface TurnTrace extends TraceTiming {
+  status: 'running' | 'ok' | 'error' | 'interrupted';
+  usage?: TokenUsage;
+  steps: StepTrace[];
+}
+
 export interface HistoryItem {
   id: number;
   at: number;
@@ -87,6 +128,7 @@ export interface HistoryItem {
   text: string;
   tools?: { name: string; is_error: boolean }[];
   source?: 'reply' | 'task';
+  trace?: TurnTrace;
 }
 
 type Buttons = { label: string; data: string }[][];
@@ -119,9 +161,14 @@ export type ProtocolEvent =
   | ({ event: 'activity' } & Activity)
   | { event: 'turn_started'; turn: string }
   | { event: 'interjected'; turn: string; message_id: string }
-  | { event: 'text' | 'reasoning'; turn: string; delta: string }
-  | { event: 'tool_started'; turn: string; call_id: string; name: string; arguments: string }
-  | { event: 'tool_finished'; turn: string; call_id: string; name: string; is_error: boolean; output: string }
+  | { event: 'step_started'; turn: string; step: number; at: number; compacted?: boolean }
+  | { event: 'step_finished'; turn: string; step: number; at: number; duration_ms: number;
+        llm_duration_ms?: number; status: FinishedStep; usage?: TokenUsage; error?: string }
+  | { event: 'text' | 'reasoning'; turn: string; delta: string; step?: number }
+  | { event: 'tool_started'; turn: string; call_id: string; name: string; arguments: string;
+        step?: number; at?: number; arguments_truncated?: boolean }
+  | { event: 'tool_finished'; turn: string; call_id: string; name: string; is_error: boolean; output: string;
+        step?: number; at?: number; duration_ms?: number; output_truncated?: boolean }
   | { event: 'turn_finished'; turn: string; text: string | null; error: string | null; cancelled: boolean }
   | OwnerMessage
   | PromptEvent
@@ -130,7 +177,7 @@ export type ProtocolEvent =
 
 export const eventNames = new Set<string>([
   'ready', 'fatal', 'channel', 'activity', 'turn_started', 'interjected', 'text', 'reasoning',
-  'tool_started', 'tool_finished', 'turn_finished', 'message', 'prompt',
+  'step_started', 'step_finished', 'tool_started', 'tool_finished', 'turn_finished', 'message', 'prompt',
   'prompt_updated', 'prompt_closed',
 ] satisfies ProtocolEvent['event'][]);
 

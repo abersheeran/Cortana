@@ -36,6 +36,7 @@ use crate::{
     config::{Config, ShellApproval},
     config_write::{ChannelError, Update},
     hub::{StopTarget, Submission, Surface},
+    mcp_prompts::clip,
 };
 
 pub(super) use history::REPLY_EVENT;
@@ -43,6 +44,8 @@ pub(super) use prompts::DesktopPrompt;
 pub(super) use stdio::{Stdin, Stdout};
 
 pub(super) const DESKTOP_TAPE: &str = "desktop";
+pub(super) const TRACE_ARGUMENT_CHARS: usize = 4_000;
+pub(super) const TRACE_OUTPUT_CHARS: usize = 8_000;
 const PROTOCOL: u8 = 4;
 
 type Frames = mpsc::UnboundedReceiver<Option<Value>>;
@@ -734,7 +737,13 @@ async fn write_line(output: &mut (impl AsyncWrite + Unpin), frame: &Value) -> io
     output.flush().await
 }
 
-fn now() -> u64 {
+pub(super) fn trace_excerpt(text: &str, limit: usize) -> (String, bool) {
+    let excerpt = clip(text, limit);
+    let truncated = excerpt != text;
+    (excerpt, truncated)
+}
+
+pub(super) fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()

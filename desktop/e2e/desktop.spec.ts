@@ -95,7 +95,7 @@ async function send(page: Page, text: string) {
   await composer(page).press('Enter');
 }
 
-test('loads a hidden, sandboxed window and streams turns with IME-safe sending', async ({ launch }) => {
+test('streams turns with IME-safe sending and opens progress on demand', async ({ launch }, info) => {
   const { app, page } = await launch();
   await expect(page.getByRole('heading', { name: '对话' })).toBeVisible();
   await expect(composer(page)).toBeEnabled();
@@ -122,10 +122,74 @@ test('loads a hidden, sandboxed window and streams turns with IME-safe sending',
   await expect(page.getByText('已插话', { exact: true })).toBeVisible();
   await expect(page.getByText('已查到备份', { exact: true })).toBeVisible();
   await expect(page.getByText('一切正常', { exact: true })).toBeVisible();
-  await page.getByText('思考过程', { exact: true }).click();
-  await expect(page.getByText('先核对已有笔记，再给出简短的结论。')).toBeVisible();
-  await page.locator('details.tool summary').click();
-  await expect(page.getByText('找到一份备份笔记')).toBeVisible();
+  const live = page.getByRole('article', { name: 'Cortana 回复' })
+    .filter({ has: page.getByText('一切正常', { exact: true }) }).locator('.progress');
+  const progress = live.locator('.progress-toggle');
+  await expect(progress).toHaveAttribute('aria-expanded', 'false');
+  await expect(progress).toContainText('2 步 · 2 次工具调用');
+  await expect(progress).toContainText('1 项出错');
+  await expect(live.locator('.step')).toHaveCount(0);
+  await progress.click();
+  await expect(live.locator('.progress-toolbar')).toContainText('输入 1,240 · 输出 185');
+  await expect(live.locator('.progress-toolbar')).toContainText('已压缩上下文');
+  const first = live.locator('.step').first();
+  const firstToggle = first.locator('.step-toggle');
+  await expect(firstToggle).toHaveAttribute('aria-expanded', 'false');
+  await expect(first.locator('.step-tool')).toHaveCount(0);
+  await firstToggle.click();
+  await expect(first.getByText('先核对已有笔记，再给出简短的结论。')).toBeVisible();
+  await expect(first.getByText('我会先核对已有记录。')).toBeVisible();
+  expect(await first.locator('.step-tool[data-status="done"] pre[aria-label="参数"]').textContent()).toBe('{\n  "query": "备份"\n}');
+  await expect(first.getByText('找到一份备份笔记')).toBeVisible();
+  await expect(first.locator('.step-tool[data-status="error"]')).toContainText('远端备份服务暂时不可用。');
+  await expect(first.getByRole('button', { name: '复制错误输出' })).toBeVisible();
+  await expect(first.getByText('已截断')).toBeVisible();
+  await expect(first.locator('.step-facts')).toContainText(/耗时 \d/);
+  await live.getByRole('button', { name: '展开全部' }).click();
+  await expect(live.getByText('根据备份笔记总结。')).toBeVisible();
+  await live.getByRole('button', { name: '收起全部' }).click();
+  await expect(live.locator('.step-section, .step-tool')).toHaveCount(0);
+  await live.getByRole('button', { name: '展开全部' }).click();
+
+  const archived = page.locator('[id="history:56"] .progress');
+  await expect(archived.locator('.progress-toggle')).toHaveAttribute('aria-expanded', 'false');
+  await expect(archived.locator('.step')).toHaveCount(0);
+  await archived.locator('.progress-toggle').click();
+  await archived.getByRole('button', { name: '展开全部' }).click();
+  await expect(archived.getByText('先读归档记录，再核对完成情况。')).toBeVisible();
+  await expect(archived.locator('.step-tool[data-status="error"]')).toContainText('备份服务暂时不可用。');
+  await expect(page.getByLabel('对话消息')).not.toContainText(/\btopic\b|话题|〔/i);
+
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await app.evaluate(({ BrowserWindow }) => {
+    const window = BrowserWindow.getAllWindows()[0];
+    window.setMinimumSize(680, 540);
+    window.setSize(680, 600);
+  });
+  await expect.poll(() => page.evaluate(() => innerWidth)).toBe(680);
+  const geometry = await page.evaluate(async () => {
+    await document.fonts.ready;
+    const workspace = document.querySelector('.workspace')!;
+    const depth = (element: Element) => {
+      let depth = 1;
+      for (let parent = element.parentElement; parent && parent.id !== 'root'; parent = parent.parentElement) depth++;
+      return depth;
+    };
+    const elements = [...workspace.querySelectorAll('*')].filter((element) => !element.closest('.prose, svg'));
+    const scrollers = [workspace, ...workspace.querySelectorAll('.chat-scroll, .progress, .step-io, .step-text')];
+    const offset = Math.max(...[...workspace.querySelectorAll('.progress[data-open="true"]')].map((card) => {
+      const lefts = [...card.querySelectorAll('.step-index')].map((node) => node.getBoundingClientRect().left);
+      return Math.max(...lefts) - Math.min(...lefts);
+    }));
+    return { workspace: Math.max(...elements.map(depth)), progress: Math.max(...elements.filter((el) => el.closest('.progress')).map(depth)),
+      overflow: Math.max(...scrollers.map((el) => el.scrollWidth - el.clientWidth)), offset };
+  });
+  expect(geometry.workspace).toBeLessThanOrEqual(10);
+  expect(geometry.progress).toBeLessThanOrEqual(9);
+  expect(geometry.overflow).toBeLessThanOrEqual(1);
+  expect(geometry.offset).toBeLessThanOrEqual(0.5);
+  await live.scrollIntoViewIfNeeded();
+  await page.screenshot({ path: info.outputPath('progress-680.png'), animations: 'disabled' });
   await expect(page.getByRole('button', { name: '复制代码' })).toBeVisible();
   await expect(page.getByText('后台任务 · #4', { exact: true })).toBeVisible();
   await expect(page.getByText('我找到了相关记录。', { exact: true })).toBeVisible();
@@ -156,7 +220,7 @@ test('streams three replies, queues a fourth, and stops all from the header, key
   }
   await send(page, '并行 第四条');
   await expect(timeline.locator('.owner').filter({ hasText: '并行 第四条' })).toContainText('排队中');
-  await expect(timeline.locator('.stream-cursor')).toHaveCount(3);
+  await expect(timeline.locator('.progress[data-status="running"]')).toHaveCount(3);
   await expect(timeline.getByText('正在处理：第四条', { exact: false })).toHaveCount(0);
   await stop.click();
   await expect(timeline.getByText('已停止', { exact: true })).toHaveCount(4);

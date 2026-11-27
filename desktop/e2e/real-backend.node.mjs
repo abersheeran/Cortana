@@ -33,6 +33,7 @@ test('real backend speaks NDJSON through Backend and shuts down cleanly', {
     waitFor(name, () => events.find((frame) => frame.event === name && matches(frame)));
   const send = (id, text) => backend.request('send', { message_id: id, text });
   const finished = (turn) => event('turn_finished', (frame) => frame.turn === turn);
+  const steps = (turn) => events.filter((frame) => frame.turn === turn && frame.event.startsWith('step_'));
   let pid;
   t.after(async () => {
     try {
@@ -74,6 +75,15 @@ test('real backend speaks NDJSON through Backend and shuts down cleanly', {
   assert.deepEqual(await finished('plain'), {
     event: 'turn_finished', turn: 'plain', text: turns.firstDelta + turns.lastDelta, error: null, cancelled: false,
   });
+  const plainFrames = events.filter(({ turn, event }) => turn === 'plain' &&
+    ['step_started', 'reasoning', 'text', 'step_finished', 'turn_finished'].includes(event));
+  assert.deepEqual(plainFrames.map(({ event, step }) => [event, step]), [
+    ['step_started', 1], ['reasoning', 1], ['text', 1], ['text', 1], ['step_finished', 1], ['turn_finished', undefined],
+  ]);
+  assert.partialDeepStrictEqual(steps('plain')[1], {
+    status: 'done', usage: { input_tokens: 30, output_tokens: 12 },
+  });
+  assert.ok(Number.isInteger(steps('plain')[1].llm_duration_ms));
 
   await send('allow', turns.allow);
   const allow = await event('prompt');
@@ -86,9 +96,18 @@ test('real backend speaks NDJSON through Backend and shuts down cleanly', {
   await backend.request('answer', { prompt_id: allow.prompt_id, button: 'allow' });
   assert.match((await event('prompt_closed', (frame) => frame.prompt_id === allow.prompt_id)).html, /已允许/);
   const allowed = await event('tool_finished', (frame) => frame.turn === 'allow');
+  const startedTool = await event('tool_started', (frame) => frame.turn === 'allow');
+  assert.equal(startedTool.arguments, JSON.stringify({ command: turns.command }));
+  assert.equal(startedTool.step, 1);
+  assert.equal(allowed.step, 1);
+  assert.ok(allowed.at >= startedTool.at && Number.isInteger(allowed.duration_ms));
   assert.equal(allowed.is_error, false);
   assert.match(allowed.output, /exit code: 0\nstdout:\ncortana-e2e\b/);
   assert.equal((await finished('allow')).text, `命令输出：${turns.commandOutput}`);
+  assert.deepEqual(steps('allow').map(({ event, step, compacted, status }) => [event, step, compacted, status]), [
+    ['step_started', 1, undefined, undefined], ['step_finished', 1, undefined, 'done'],
+    ['step_started', 2, true, undefined], ['step_finished', 2, undefined, 'done'],
+  ]);
 
   await send('deny', turns.deny);
   const deny = await event('prompt', (frame) => frame.prompt_id !== allow.prompt_id);
@@ -115,11 +134,17 @@ test('real backend speaks NDJSON through Backend and shuts down cleanly', {
   });
   assert.deepEqual(await backend.request('stop', { turn: 'waiting' }), { stopped: ['waiting'] });
   assert.equal((await finished('waiting')).cancelled, true);
+  assert.deepEqual(steps('waiting'), []);
   assert.deepEqual(await backend.request('stop', { turn: 'parallel' }), { stopped: ['parallel'] });
   assert.equal((await finished('parallel')).cancelled, true);
   assert.deepEqual((await backend.request('state')).turns, ['slow', 'third']);
   assert.deepEqual(await backend.request('stop'), { stopped: ['slow', 'third'] });
   for (const turn of ['slow', 'third']) assert.equal((await finished(turn)).cancelled, true);
+  for (const turn of ['slow', 'parallel', 'third']) {
+    assert.deepEqual(steps(turn).map(({ event, step, status }) => [event, step, status]), [
+      ['step_started', 1, undefined], ['step_finished', 1, 'interrupted'],
+    ]);
+  }
   assert.deepEqual(await backend.request('state'), { busy: false, queued: 0, sleeping: false, tasks_running: 0, turns: [] });
   await send('queued', turns.queued);
   assert.equal((await finished('queued')).text, turns.queuedReply);
@@ -144,9 +169,23 @@ test('real backend speaks NDJSON through Backend and shuts down cleanly', {
   assert.ok(earlier.entries[0]?.id < other.id);
   assert.equal(earlier.more_after, true);
   const { items } = await backend.request('history', { limit: 50 });
-  assert.ok(items.some(({ role, text }) => role === 'cortana' && text === turns.queuedReply));
+  const plainReply = items.find(({ role, text }) => role === 'cortana' && text === turns.firstDelta + turns.lastDelta);
+  assert.equal(plainReply?.trace?.steps[0].reasoning, turns.reasoning);
+  assert.deepEqual(plainReply.trace.usage, { input_tokens: 30, output_tokens: 12 });
+  const shell = items.find(({ text }) => text === `命令输出：${turns.commandOutput}`);
+  assert.deepEqual(shell?.tools, [{ name: 'shell', is_error: false }]);
+  assert.deepEqual(shell.trace.usage, { input_tokens: 120, output_tokens: 24 });
+  assert.equal(shell.trace.steps[0].reasoning, turns.shellReasoning);
+  assert.equal(shell.trace.steps[0].note, turns.shellNote);
+  assert.equal(shell.trace.steps[0].tools[0].arguments, startedTool.arguments);
+  assert.equal(shell.trace.steps[0].tools[0].output, allowed.output);
+  assert.ok(Number.isInteger(shell.trace.steps[0].tools[0].duration_ms));
+  assert.equal(shell.trace.steps[1].compacted, true);
+  assert.ok(!items.some(({ text }) => text === turns.shellNote));
+  const simple = items.find(({ role, text }) => role === 'cortana' && text === turns.queuedReply);
+  assert.ok(simple && !Object.hasOwn(simple, 'trace'));
   assert.ok(items.some(({ role, text }) => role === 'owner' && text === turns.parallel));
-  assert.ok(items.every((item) => !Object.hasOwn(item, 'topic')));
+  assert.doesNotMatch(JSON.stringify({ items, events }), /"(?:topic|topic_title|run_id|thread)"|话题|〔/);
   assert.deepEqual(await backend.request('mcp_status'), { enabled: false });
 
   const { tasks } = await backend.request('tasks');
@@ -169,4 +208,12 @@ test('real backend speaks NDJSON through Backend and shuts down cleanly', {
   assert.equal(backend.state.phase, 'exited');
   assert.equal(backend.state.error, '后端已退出（退出码 0）');
   assert.equal(running(pid), false);
+
+  backend.start(releaseBinary, fixture.config, fixture.root, fixture.env);
+  pid = backend.state.pid;
+  const restarted = await waitFor('backend restart', () => backend.state.phase !== 'starting' && backend.state);
+  assert.equal(restarted.phase, 'ready', restarted.error ?? undefined);
+  const replay = await backend.request('history', { limit: 50 });
+  assert.deepEqual(replay.items.find(({ id }) => id === plainReply.id)?.trace, plainReply.trace);
+  assert.deepEqual(replay.items.find(({ id }) => id === shell.id)?.trace, shell.trace);
 });

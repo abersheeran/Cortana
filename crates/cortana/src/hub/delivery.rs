@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     io::{self, Write},
     sync::{
         Arc, Mutex,
@@ -9,7 +10,10 @@ use std::{
 
 use async_trait::async_trait;
 use cortana_channel_telegram::Chat;
-use cortana_core::{BoxError, RunEvent, RunOptions, Tape};
+use cortana_core::{
+    BoxError, EntryKind, Error, LlmResponse, Message, RunContext, RunEvent, RunOptions, RunOutput,
+    Tape, Usage,
+};
 use cortana_live::{ORIGIN, THREAD, Turn};
 use cortana_topic::{TOPIC_STATE_KEY, TopicInfo, TopicState, Topics};
 use serde_json::json;
@@ -18,7 +22,7 @@ use tokio::{task::JoinHandle, time};
 use super::{ConvState, QueuedTurn, State, TURN_STATE_KEY, activity};
 use crate::{
     app::{App, CommandReply, Conversation, Interjection},
-    desktop::{Desktop, REPLY_EVENT},
+    desktop::{Desktop, REPLY_EVENT, TRACE_ARGUMENT_CHARS, TRACE_OUTPUT_CHARS, now, trace_excerpt},
     mcp_prompts::clip,
     prompt_surface::{PromptContext, PromptSource},
     terminal,
@@ -176,9 +180,76 @@ pub(super) struct TurnDelivery {
     pub(super) job: Arc<QueuedTurn>,
     pub(super) topic: TopicInfo,
     pub(super) tape: Tape,
+    pub(super) progress: Mutex<TurnProgress>,
+}
+
+#[derive(Default)]
+pub(super) struct TurnProgress {
+    step: Option<ProgressStep>,
+    tools: HashMap<String, time::Instant>,
+}
+
+struct ProgressStep {
+    number: usize,
+    started: time::Instant,
+    llm_started: Option<time::Instant>,
+    llm_duration_ms: Option<u64>,
+    usage: Usage,
+    remaining_tools: usize,
+}
+
+impl TurnProgress {
+    fn take_step_finished(
+        &mut self,
+        turn: &str,
+        status: &str,
+        error: Option<&dyn std::error::Error>,
+    ) -> Option<serde_json::Value> {
+        let step = self.step.take()?;
+        self.tools.clear();
+        let mut frame = json!({"event": "step_finished", "turn": turn,
+            "step": step.number, "at": now(), "duration_ms": elapsed_ms(step.started), "status": status});
+        if let Some(ms) = step.llm_duration_ms {
+            frame["llm_duration_ms"] = json!(ms);
+        }
+        if step.usage != Usage::default() {
+            frame["usage"] = json!(step.usage);
+        }
+        if let Some(error) = error {
+            frame["error"] = json!(error.to_string());
+        }
+        Some(frame)
+    }
+}
+
+fn elapsed_ms(started: time::Instant) -> u64 {
+    started.elapsed().as_millis() as u64
 }
 
 impl TurnDelivery {
+    fn close_step(&self, status: &str, error: Option<&dyn std::error::Error>) {
+        let Surface::Desktop(desktop) = &self.job.surface else {
+            return;
+        };
+        let frame = self
+            .progress
+            .lock()
+            .unwrap()
+            .take_step_finished(&self.job.id, status, error);
+        if let Some(frame) = frame {
+            let _ = desktop.emit(frame);
+        }
+    }
+
+    /// Close any step left open when the worker exits, including on cancellation.
+    pub(super) fn finish_progress(&self, outcome: Option<&Result<String, BoxError>>) {
+        match outcome {
+            Some(Ok(_)) => self.close_step("done", None),
+            Some(Err(error)) => self.close_step("error", Some(&**error)),
+            None => self.close_step("interrupted", None),
+        }
+    }
+
     pub(super) async fn execute(
         self: Arc<Self>,
         app: &App,
@@ -285,18 +356,64 @@ impl TurnDelivery {
         let turn = &self.job.id;
         match &self.job.surface {
             Surface::Desktop(desktop) => {
-                let _ = desktop.emit(match event {
-                    RunEvent::Text(delta) => json!({"event": "text", "turn": turn, "delta": delta}),
-                    RunEvent::Reasoning(delta) => json!({"event": "reasoning", "turn": turn, "delta": delta}),
-                    RunEvent::ToolStart(call) => json!({
-                        "event": "tool_started", "turn": turn, "call_id": call.id, "name": call.name,
-                        "arguments": clip(&call.arguments.to_string(), 500),
-                    }),
-                    RunEvent::ToolEnd(result) => json!({
-                        "event": "tool_finished", "turn": turn, "call_id": result.call_id,
-                        "name": result.name, "is_error": result.is_error, "output": clip(&result.content, 500),
-                    }),
-                });
+                let (frame, finished) = {
+                    let mut progress = self.progress.lock().unwrap();
+                    let mut finish_step = false;
+                    let mut frame = match event {
+                        RunEvent::Text(delta) => {
+                            json!({"event": "text", "turn": turn, "delta": delta})
+                        }
+                        RunEvent::Reasoning(delta) => {
+                            json!({"event": "reasoning", "turn": turn, "delta": delta})
+                        }
+                        RunEvent::ToolStart(call) => {
+                            let at = now();
+                            progress.tools.insert(call.id.clone(), time::Instant::now());
+                            let (arguments, truncated) =
+                                trace_excerpt(&call.arguments.to_string(), TRACE_ARGUMENT_CHARS);
+                            let mut frame = json!({"event": "tool_started", "turn": turn, "call_id": call.id,
+                                "name": call.name, "arguments": arguments, "at": at});
+                            if truncated {
+                                frame["arguments_truncated"] = json!(true);
+                            }
+                            frame
+                        }
+                        RunEvent::ToolEnd(result) => {
+                            let at = now();
+                            let duration = progress.tools.remove(&result.call_id).map(elapsed_ms);
+                            let (output, truncated) =
+                                trace_excerpt(&result.content, TRACE_OUTPUT_CHARS);
+                            let mut frame = json!({"event": "tool_finished", "turn": turn, "call_id": result.call_id,
+                                "name": result.name, "is_error": result.is_error, "output": output, "at": at});
+                            if let Some(ms) = duration {
+                                frame["duration_ms"] = json!(ms);
+                            }
+                            if truncated {
+                                frame["output_truncated"] = json!(true);
+                            }
+                            if let Some(step) = &mut progress.step
+                                && step.remaining_tools > 0
+                            {
+                                step.remaining_tools -= 1;
+                                if step.remaining_tools == 0 {
+                                    finish_step = true;
+                                }
+                            }
+                            frame
+                        }
+                    };
+                    if let Some(step) = &progress.step {
+                        frame["step"] = json!(step.number);
+                    }
+                    let finished = finish_step
+                        .then(|| progress.take_step_finished(turn, "done", None))
+                        .flatten();
+                    (frame, finished)
+                };
+                let _ = desktop.emit(frame);
+                if let Some(finished) = finished {
+                    let _ = desktop.emit(finished);
+                }
             }
             Surface::Telegram(telegram) if matches!(event, RunEvent::Text(ref text) if !text.is_empty()) =>
             {
@@ -366,6 +483,65 @@ impl Conversation for TurnDelivery {
             }
             Surface::Telegram(telegram) => self.telegram_reply(telegram, text).await,
             Surface::Terminal => terminal::print_message(text),
+        }
+    }
+
+    async fn on_step_start(&self, run: &RunContext) {
+        let Surface::Desktop(desktop) = &self.job.surface else {
+            return;
+        };
+        self.close_step("done", None);
+        // The compactor runs first. Only an anchor after the previous model response can mark this step.
+        let compacted = run.tape.entries().await.is_ok_and(|entries| {
+            entries.iter().rev().take_while(|entry| {
+                !matches!(entry.kind, EntryKind::Message(Message::Assistant(_)))
+                    || entry.meta["source"] == "task"
+            }).any(|entry| entry.meta["run_id"] == run.run_id
+                && matches!(&entry.kind, EntryKind::Anchor { name, .. } if name == "compact"))
+        });
+        let mut progress = self.progress.lock().unwrap();
+        progress.step = Some(ProgressStep {
+            number: run.step,
+            started: time::Instant::now(),
+            llm_started: None,
+            llm_duration_ms: None,
+            usage: Usage::default(),
+            remaining_tools: 0,
+        });
+        let mut frame =
+            json!({"event": "step_started", "turn": self.job.id, "step": run.step, "at": now()});
+        if compacted {
+            frame["compacted"] = json!(true);
+        }
+        let _ = desktop.emit(frame);
+    }
+
+    fn on_llm_start(&self, _run: &RunContext) {
+        if matches!(self.job.surface, Surface::Desktop(_))
+            && let Some(step) = &mut self.progress.lock().unwrap().step
+        {
+            step.llm_started = Some(time::Instant::now());
+        }
+    }
+
+    fn on_llm_finished(&self, _run: &RunContext, response: &LlmResponse) {
+        if !matches!(self.job.surface, Surface::Desktop(_)) {
+            return;
+        }
+        if let Some(step) = &mut self.progress.lock().unwrap().step {
+            step.llm_duration_ms = step.llm_started.map(elapsed_ms);
+            step.usage = response.usage;
+            step.remaining_tools = response.message.tool_calls.len();
+        }
+        if response.message.tool_calls.is_empty() {
+            self.close_step("done", None);
+        }
+    }
+
+    fn on_run_end(&self, _run: &RunContext, outcome: Result<&RunOutput, &Error>) {
+        match outcome {
+            Ok(_) => self.close_step("done", None),
+            Err(error) => self.close_step("error", Some(error)),
         }
     }
 }

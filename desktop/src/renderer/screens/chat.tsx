@@ -2,10 +2,11 @@ import {
   Fragment, useEffect, useId, useLayoutEffect, useRef, useState,
   type FormEvent, type KeyboardEvent, type ReactNode,
 } from 'react';
-import type { Answer, HistoryItem } from '../../shared/protocol.js';
+import type { Answer, HistoryItem, TurnTrace } from '../../shared/protocol.js';
 import { Badge, CopyButton, ErrorLine, Icon, Markdown, PresenceMark, PromptHtml } from '../components';
-import { promptKey, type ChatItem, type Conversation, type HistoryPage, type PromptCard, type ToolActivity } from '../conversation';
+import { promptKey, type ChatItem, type Conversation, type HistoryPage, type PromptCard } from '../conversation';
 import { errorText, localTime } from '../format';
+import { hasProgress, TurnProgress } from './progress';
 
 const commands = [
   { command: '/dream', label: '整理记忆' },
@@ -161,25 +162,6 @@ function OpenPromptCard({ prompt, answer, disabled }: {
   </article>;
 }
 
-const toolStatus = { running: '运行中', done: '完成', error: '出错', interrupted: '已中断' };
-
-function Tools({ tools }: { tools: ToolActivity[] }) {
-  if (!tools.length) return null;
-  return <div className="tool-list" aria-label="工具调用">{tools.map((tool, index) => {
-    const key = tool.id + ':' + index;
-    const label = <><span className="tool-state" aria-hidden="true">{tool.status === 'done' && <Icon name="check" />}</span>
-      <code>{tool.name}</code><small>{toolStatus[tool.status]}</small></>;
-    if (tool.args === undefined && tool.output === undefined) {
-      return <span className="tool tool-static" key={key} data-status={tool.status}>{label}</span>;
-    }
-    return <details className="tool" key={key} data-status={tool.status}>
-      <summary>{label}</summary>
-      {tool.args !== undefined && <pre aria-label="参数"><span>参数</span>{tool.args}</pre>}
-      {tool.output !== undefined && <pre aria-label="输出"><span>输出</span>{tool.output}</pre>}
-    </details>;
-  })}</div>;
-}
-
 function Time({ at, timezone }: { at: number; timezone: string }) {
   return <time dateTime={new Date(at).toISOString()}>{localTime(at, timezone).time}</time>;
 }
@@ -209,7 +191,6 @@ function Reply({ id, at, timezone, text, task, taskResult = false, running, chil
   return <article className="message assistant" id={id} aria-label={taskResult ? '后台任务结果' : 'Cortana 回复'}>
     <header className="message-head">
       <PresenceMark small state={running ? 'busy' : 'idle'} /><span>Cortana</span>
-      {running && body && <span className="stream-cursor" aria-label="正在回复" role="status">正在回复</span>}
       {taskResult && <Badge tone="accent">{taskId == null ? '后台任务' : '后台任务 · #' + taskId}</Badge>}
       {body && <CopyButton text={body} label="复制此消息" iconOnly />}
       <Time at={at} timezone={timezone} />
@@ -229,17 +210,15 @@ function Message({ item, timezone, prompt, hasPendingPrompt }: {
     }
     case 'turn': {
       const running = item.state === 'running';
-      const thinking = running && !item.text && !item.tools.some((tool) => tool.status === 'running') && !hasPendingPrompt;
-      if ((item.state === 'done' || (running && hasPendingPrompt)) &&
-          !item.text && !item.reasoning && !item.tools.length) return null;
+      if (item.state === 'done' && !item.text && !hasProgress(item.steps)) return null;
+      const startedAt = Math.min(item.at, item.steps[0]?.started_at ?? item.at);
+      const status = { running: 'running', done: 'ok', cancelled: 'interrupted', interrupted: 'interrupted', error: 'error' } as const;
+      const trace: TurnTrace = { status: status[item.state], steps: item.steps,
+        started_at: startedAt, finished_at: item.finishedAt,
+        duration_ms: item.finishedAt === undefined ? undefined : Math.max(0, item.finishedAt - startedAt) };
       return <Reply id={item.key} at={item.at} timezone={timezone} text={item.text} running={running}>
-        {item.reasoning ? <details className="reasoning">
-          <summary>{thinking && <span className="thinking-dot" aria-hidden="true" />}
-            {thinking ? '正在思考…' : '思考过程'}</summary>
-          <p>{item.reasoning}</p>
-        </details> : thinking && <p className="thinking" role="status"><span className="thinking-dot" aria-hidden="true" />正在思考…</p>}
-        <Tools tools={item.tools} />
-        {item.state === 'cancelled' && <Badge>已停止</Badge>}
+        <TurnProgress trace={trace} timezone={timezone} waiting={hasPendingPrompt} replying={!!item.text}
+          stopped={item.state === 'cancelled'} />
         <ErrorLine>{item.error}</ErrorLine>
       </Reply>;
     }
@@ -262,10 +241,14 @@ function Message({ item, timezone, prompt, hasPendingPrompt }: {
 function HistoryMessage({ item, timezone }: { item: HistoryItem; timezone: string }) {
   const props = { id: 'history:' + item.id, text: item.text, at: item.at, timezone };
   if (item.role === 'owner') return <OwnerMessage {...props} />;
-  const tools = (item.tools ?? []).map((tool, index): ToolActivity => ({
-    id: String(index), name: tool.name, status: tool.is_error ? 'error' : 'done',
-  }));
-  return <Reply {...props} taskResult={item.source === 'task'}><Tools tools={tools} /></Reply>;
+  const legacy: TurnTrace | undefined = item.source !== 'reply' && item.source !== 'task' && item.tools?.length
+    ? { status: 'ok', steps: [{ step: 1, status: 'done',
+      tools: item.tools.map((tool, index) => ({ ...tool, call_id: String(index), status: tool.is_error ? 'error' : 'done' })),
+    }] } : undefined;
+  const trace = item.trace ?? legacy;
+  return <Reply {...props} taskResult={item.source === 'task'}>
+    {trace && <TurnProgress trace={trace} timezone={timezone} />}
+  </Reply>;
 }
 
 export function ChatScreen({ chat, timezone, history, historyError, restoreError, loadOlder, loadHistory,

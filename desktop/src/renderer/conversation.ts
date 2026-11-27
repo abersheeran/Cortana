@@ -1,17 +1,10 @@
 import { turnKey } from '../shared/protocol.js';
-import type { Activity, HistoryItem, OwnerMessage, Prompt, ProtocolEvent, Result } from '../shared/protocol.js';
-
-export interface ToolActivity {
-  id: string;
-  name: string;
-  status: 'running' | 'done' | 'error' | 'interrupted';
-  args?: string;
-  output?: string;
-}
+import type { Activity, HistoryItem, OwnerMessage, Prompt, ProtocolEvent, Result, StepTrace, StepToolTrace } from '../shared/protocol.js';
 
 export type ChatItem =
   | { type: 'owner'; key: string; id: string; at: number; text: string; state: 'queued' | 'started' | 'interjected' | 'cancelled' | 'failed'; error?: string }
-  | { type: 'turn'; key: string; id: string; at: number; text: string; reasoning: string; tools: ToolActivity[]; state: 'running' | 'done' | 'cancelled' | 'error'; error?: string }
+  | { type: 'turn'; key: string; id: string; at: number; text: string; textStep?: number; steps: StepTrace[];
+      state: 'running' | 'done' | 'cancelled' | 'interrupted' | 'error'; finishedAt?: number; error?: string }
   | { type: 'message'; key: string; at: number; message: OwnerMessage }
   | { type: 'prompt'; key: string; id: string; at: number };
 
@@ -42,7 +35,7 @@ export type ChatAction =
   | { type: 'history'; items: HistoryItem[]; more: boolean }
   | { type: 'prompts'; prompts: Prompt[]; at: number }
   | { type: 'state'; activity: Activity; since: number; at: number }
-  | { type: 'disconnect' };
+  | { type: 'disconnect'; at: number };
 
 export const ownerKey = (id: string) => 'owner:' + id;
 export const promptKey = (id: string) => 'prompt:' + id;
@@ -53,7 +46,7 @@ function withOwner(items: ChatItem[], id: string, patch: Partial<Owner>) {
 }
 
 function newTurn(id: string, at: number): Turn {
-  return { type: 'turn', key: turnKey(id), id, at, text: '', reasoning: '', tools: [], state: 'running' };
+  return { type: 'turn', key: turnKey(id), id, at, text: '', steps: [], state: 'running' };
 }
 
 function withActiveTurn(state: Conversation, id: string, at: number, update: (turn: Turn) => Turn): Conversation {
@@ -80,8 +73,40 @@ function withPrompt(state: Conversation, prompt: PromptCard, at: number) {
   return { ...state, items, prompts: { ...state.prompts, [id]: prompt } };
 }
 
-function interrupted(tools: ToolActivity[]): ToolActivity[] {
-  return tools.map((tool) => tool.status === 'running' ? { ...tool, status: 'interrupted' } : tool);
+function withStep(turn: Turn, number: number | undefined, startedAt: number | undefined, update: (step: StepTrace) => StepTrace): Turn {
+  const step = number ?? turn.steps.at(-1)?.step ?? 1;
+  const index = turn.steps.findIndex((entry) => entry.step === step);
+  const steps = turn.steps.slice();
+  if (index >= 0) steps[index] = update(steps[index]);
+  else {
+    steps.push(update({ step, started_at: startedAt, status: 'running', tools: [] }));
+    steps.sort((a, b) => a.step - b.step);
+  }
+  return { ...turn, steps };
+}
+
+function elapsed(start: number | undefined, end: number) {
+  return start !== undefined && end >= start ? end - start : undefined;
+}
+
+function interruptTools(tools: StepToolTrace[], at: number): StepToolTrace[] {
+  return tools.map((tool) => tool.status === 'running' ? {
+    ...tool, status: 'interrupted', is_error: true, finished_at: at, duration_ms: elapsed(tool.started_at, at),
+  } : tool);
+}
+
+function finishTurn(turn: Turn, at: number, state: Exclude<Turn['state'], 'running'>, error?: string): Turn {
+  return {
+    ...turn, state, error, finishedAt: at,
+    steps: turn.steps.map((step) => {
+      const tools = interruptTools(step.tools, at);
+      if (step.status !== 'running') return { ...step, tools };
+      const status = state === 'error' ? 'error' : state !== 'done' || tools.some((tool) => tool.status === 'interrupted')
+        ? 'interrupted' : 'done';
+      return { ...step, status, tools, error: status === 'error' ? error : undefined,
+        finished_at: at, duration_ms: elapsed(step.started_at, at) };
+    }),
+  };
 }
 
 export function conversationReducer(state: Conversation, action: ChatAction): Conversation {
@@ -119,7 +144,7 @@ export function conversationReducer(state: Conversation, action: ChatAction): Co
         ])),
         items: state.items.map((item) => {
           if (item.type === 'turn' && item.state === 'running') {
-            return { ...item, state: 'error', error: '已断开', tools: interrupted(item.tools) };
+            return finishTurn(item, action.at, 'interrupted', '已断开');
           }
           if (item.type === 'owner' && item.state === 'queued') return { ...item, state: 'failed', error: '已断开' };
           return item;
@@ -142,22 +167,66 @@ function handleEvent(state: Conversation, event: ProtocolEvent, sequence: number
     }
     case 'interjected':
       return { ...state, items: withOwner(state.items, event.message_id, { state: 'interjected' }) };
+    case 'step_started':
+      return withActiveTurn(state, event.turn, at, (turn) => {
+        const closed: Turn = {
+          ...turn,
+          steps: turn.steps.map((step) => step.step < event.step && step.status === 'running'
+            ? { ...step, status: 'done', finished_at: event.at, duration_ms: elapsed(step.started_at, event.at),
+                tools: interruptTools(step.tools, event.at) }
+            : step),
+        };
+        return withStep(closed, event.step, event.at, (step) =>
+          ({ ...step, started_at: event.at, compacted: event.compacted }));
+      });
+    case 'step_finished':
+      return withActiveTurn(state, event.turn, at, (turn) => withStep(turn, event.step, event.at - event.duration_ms, (step) => ({
+        ...step, status: event.status, finished_at: event.at, duration_ms: event.duration_ms,
+        llm_duration_ms: event.llm_duration_ms, usage: event.usage, error: event.error,
+        tools: interruptTools(step.tools, event.at),
+      })));
     case 'text':
-      return withActiveTurn(state, event.turn, at, (turn) => ({ ...turn, text: turn.text + event.delta }));
+      return withActiveTurn(state, event.turn, at, (turn) => {
+        const latest = turn.steps.at(-1);
+        // On older backends, text after a tool batch is the reply unless a new step is announced.
+        const textStep = event.step ?? (latest?.tools.length ? undefined : latest?.step ?? 1);
+        const next = event.step === undefined ? turn : withStep(turn, event.step, at, (step) => step);
+        return { ...next, text: turn.text + event.delta, textStep };
+      });
     case 'reasoning':
-      return withActiveTurn(state, event.turn, at, (turn) => ({ ...turn, reasoning: turn.reasoning + event.delta }));
+      return withActiveTurn(state, event.turn, at, (turn) => withStep(turn, event.step, at, (step) =>
+        ({ ...step, reasoning: (step.reasoning ?? '') + event.delta })));
     case 'tool_started': {
-      const tool: ToolActivity = { id: event.call_id, name: event.name, args: event.arguments, status: 'running' };
-      return withActiveTurn(state, event.turn, at, (turn) => ({ ...turn, tools: [...turn.tools, tool] }));
+      const startedAt = event.at ?? at;
+      const tool: StepToolTrace = { call_id: event.call_id, name: event.name, arguments: event.arguments,
+        arguments_truncated: event.arguments_truncated, started_at: startedAt, status: 'running' };
+      return withActiveTurn(state, event.turn, at, (turn) => {
+        const number = event.step ?? turn.steps.at(-1)?.step ?? 1;
+        const note = turn.textStep === number ? turn.text : '';
+        const next = withStep(turn, number, startedAt, (step) => ({ ...step,
+          tools: [...step.tools, tool], note: note.trim() ? (step.note ?? '') + note : step.note }));
+        return turn.textStep === number ? { ...next, text: '', textStep: undefined } : next;
+      });
     }
     case 'tool_finished':
       return withActiveTurn(state, event.turn, at, (turn) => {
-        const tool = turn.tools.findLast((entry) => entry.id === event.call_id);
-        const finished: ToolActivity = {
-          ...tool, id: event.call_id, name: event.name, status: event.is_error ? 'error' : 'done', output: event.output,
-        };
-        const tools = tool ? turn.tools.map((entry) => entry === tool ? finished : entry) : [...turn.tools, finished];
-        return { ...turn, tools };
+        const finishedAt = event.at ?? at;
+        const number = event.step ?? turn.steps.findLast((step) =>
+          step.tools.some((tool) => tool.call_id === event.call_id && tool.status === 'running'))?.step;
+        return withStep(turn, number, undefined, (step) => {
+          const index = step.tools.findLastIndex((tool) => tool.call_id === event.call_id && tool.status === 'running');
+          const tool = step.tools[index];
+          const duration = event.duration_ms ?? elapsed(tool?.started_at, finishedAt);
+          const finished: StepToolTrace = { ...tool, call_id: event.call_id, name: event.name,
+            status: event.is_error ? 'error' : 'done', is_error: event.is_error,
+            output: event.output, output_truncated: event.output_truncated,
+            started_at: tool?.started_at ?? (duration === undefined ? undefined : finishedAt - duration),
+            finished_at: finishedAt, duration_ms: duration };
+          const tools = step.tools.slice();
+          if (index < 0) tools.push(finished);
+          else tools[index] = finished;
+          return { ...step, tools };
+        });
       });
     case 'turn_finished': {
       const index = state.items.findIndex((item) => item.key === turnKey(event.turn));
@@ -167,10 +236,8 @@ function handleEvent(state: Conversation, event: ProtocolEvent, sequence: number
       if (index >= 0 || !event.cancelled || !owner) {
         const saved = items[index];
         const turn = saved?.type === 'turn' ? saved : newTurn(event.turn, at);
-        const finished: Turn = {
-          ...turn, text: event.text ?? turn.text, tools: interrupted(turn.tools),
-          state: event.cancelled ? 'cancelled' : event.error ? 'error' : 'done', error: event.error ?? undefined,
-        };
+        const finished = finishTurn({ ...turn, text: event.text ?? turn.text }, at,
+          event.cancelled ? 'cancelled' : event.error ? 'error' : 'done', event.error ?? undefined);
         if (index >= 0) items[index] = finished;
         else items.push(finished);
       }

@@ -86,13 +86,15 @@ Version 4 removed the `topics` and `retopic` methods, the `routed` and `topic` e
 | --- | --- | --- |
 | `turn_started` | `turn` | The queued message started a turn. `turn` is its `message_id`. |
 | `interjected` | `turn`, `message_id` | The message was accepted as an interjection into a running turn. |
-| `text` | `turn`, `delta` | Visible text from the model. |
-| `reasoning` | `turn`, `delta` | Model reasoning. |
-| `tool_started` | `turn`, `call_id`, `name`, `arguments` | A tool call. `arguments` is the compact JSON text, cut to 500 characters with `…`. |
-| `tool_finished` | `turn`, `call_id`, `name`, `is_error`, `output` | Its result. `output` is cut to 500 characters with `…`. |
+| `step_started` | `turn`, `step`, `at`, optional `compacted` | The next model step started. `step` counts from 1 within the turn. `compacted` is present with value `true` when this run just compacted context before this step. |
+| `text` | `turn`, `delta`, optional `step` | Text from the model. When the step calls tools, text streamed before the first call becomes a note for that step. |
+| `reasoning` | `turn`, `delta`, optional `step` | Model reasoning for the step. |
+| `tool_started` | `turn`, `call_id`, `name`, `arguments`, optional `step`, `at`, `arguments_truncated` | A tool call. `arguments` is compact JSON text limited to 4,000 Unicode characters. |
+| `tool_finished` | `turn`, `call_id`, `name`, `is_error`, `output`, optional `step`, `at`, `duration_ms`, `output_truncated` | Its result. `output` is limited to 8,000 Unicode characters. |
+| `step_finished` | `turn`, `step`, `at`, `duration_ms`, `status`, optional `llm_duration_ms`, `usage`, `error` | The step ended with `done`, `error`, or `interrupted`. A failed tool is recorded on its own result. `usage` contains `input_tokens` and `output_tokens` when reported. |
 | `turn_finished` | `turn`, `text`, `error`, `cancelled` | The turn ended. `text` is the final reply or command reply, or `null`. `error` is a message or `null`. `cancelled` marks a stopped turn. |
 
-Incremental events can interleave across replies. Associate each event with the reply identified by `turn`. Tool call IDs are scoped to their turn.
+Incremental events can interleave across replies. Associate each event with its `turn` and, when present, its `step`. Older backends can omit step events and the additional stream fields. A step closes after its deltas and tool results and before the next step or `turn_finished`. Pending tools at an interrupted step have no result. The `at` values are Unix milliseconds. Durations are elapsed milliseconds. The truncation flags are present with value `true` when the text ends with an added `…` that fits within the corresponding limit.
 
 ### `stop`
 
@@ -116,13 +118,40 @@ The result is `{"items": [...], "more": bool}` with items from the entire deskto
 
 ```json
 {"id": 12, "at": 1700000000000, "role": "owner", "text": "hello"}
-{"id": 15, "at": 1700000001000, "role": "cortana", "text": "Hi.", "tools": [{"name": "memory", "is_error": false}], "source": "reply"}
+{"id": 14, "at": 1700000000500, "role": "cortana", "text": "Still checking…", "source": "reply"}
+{"id": 15, "at": 1700000001000, "role": "cortana", "text": "Hi.", "tools": [{"name": "memory", "is_error": false}]}
 ```
 
-- `role` is `owner` or `cortana`. Only owner messages and Cortana's visible text appear. Tool messages, anchors, and events do not.
+- `role` is `owner` or `cortana`. Each ordinary reply appears once. Text on a tool step followed by another model response is stored in the step's `note`. A final recorded text with no later model response can still appear when the run ends early.
 - An owner message read as an interjection appears without the app's interjection frame.
-- `tools` lists the tool calls Cortana made before that text in the same run, in order. It is omitted when empty.
+- `tools` lists the tool calls Cortana made before an ordinary reply in the same run, in order. It is omitted when empty and on `reply` / `task` items.
 - `source` is `reply` for the `reply` tool, `task` for a delivered task result, and omitted for a normal reply.
+
+An ordinary reply may include an optional `trace` object. It appears for multiple recorded steps or when a step includes reasoning, tools, context compaction, a note, or an error.
+
+```json
+{
+  "status": "ok", "started_at": 1700000000000, "finished_at": 1700000001400, "duration_ms": 1400,
+  "usage": {"input_tokens": 1240, "output_tokens": 185},
+  "steps": [
+    {
+      "step": 1, "status": "done", "started_at": 1700000000000, "finished_at": 1700000000800,
+      "duration_ms": 800, "llm_duration_ms": 380, "reasoning": "Check the archive first.",
+      "note": "I’ll look for the backup.",
+      "tools": [
+        {"call_id": "call-1", "name": "memory_search", "status": "done", "arguments": "{\"query\":\"backup\"}",
+         "output": "Backup checked.", "started_at": 1700000000380, "finished_at": 1700000000800, "duration_ms": 420}
+      ]
+    },
+    {"step": 2, "status": "done", "started_at": 1700000000900, "finished_at": 1700000001380,
+     "duration_ms": 480, "llm_duration_ms": 480, "compacted": true, "tools": []}
+  ]
+}
+```
+
+- The turn `status` is `ok`, `error`, or `interrupted`. Step and tool statuses are `done`, `error`, or `interrupted`. A missing tool result has `is_error: true` and no `output`. A failed step can include an `error` message.
+- History derives timing from the timestamps of the stored owner messages, model responses, tool results, compaction anchors, and run events. Missing timestamps and durations are omitted. Historical token usage is the nonzero total stored on the run event. Live step events can report per-step usage.
+- Reasoning is limited to 16,000 Unicode characters. Tool arguments and output use the same limits and flags as the live events. Empty optional strings and false flags are omitted. Replies from the `reply` tool and delivered task results omit `tools` and `trace`.
 
 ## Owner prompts
 

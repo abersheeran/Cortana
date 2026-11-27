@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { highlightPattern, localTime, mcpPromptCommand, noteLink, originLabel, repeatInterval, shellQuote, tapeLabel } from '../src/renderer/format';
+import { formatDuration, formatJsonDisplay, formatTokens, highlightPattern, localClockTime, localTime, mcpPromptCommand, noteLink, originLabel, repeatInterval, shellQuote, tapeLabel } from '../src/renderer/format';
 
 describe('desktop formatting', () => {
   it('quotes MCP values as documented, including whitespace, quotes, backslash and empty strings', () => {
@@ -24,6 +24,14 @@ describe('desktop formatting', () => {
     const date = Date.parse('2026-11-25T18:00:00Z');
     expect(localTime(date, '+08:00')).toEqual({ day: '2026年11月26日', time: '02:00' });
     expect(localTime(date, '-03:30')).toEqual({ day: '2026年11月25日', time: '14:30' });
+    expect(localClockTime(date + 3500, '+08:00')).toBe('02:00:03');
+  });
+
+  it('formats progress durations, usage and readable JSON', () => {
+    expect([undefined, 0, 420, 1800, 12_400, 72_600].map(formatDuration)).toEqual(['', '0ms', '420ms', '1.8s', '12.4s', '1m 12s']);
+    expect(formatTokens({ input_tokens: 1240, output_tokens: 185 })).toBe('输入 1,240 · 输出 185');
+    expect(formatJsonDisplay('{"query":"备份"}')).toBe('{\n  "query": "备份"\n}');
+    expect(formatJsonDisplay('{"query":…')).toBe('{"query":…');
   });
 
   it('shows daily, whole-hour, and minute repeat intervals', () => {

@@ -1,3 +1,5 @@
+import type { TokenUsage } from '../shared/protocol.js';
+
 export function tapeLabel(name: string): string {
   if (name === 'desktop') return '桌面';
   if (name === 'cli') return '终端';
@@ -15,12 +17,42 @@ export function originLabel(origin: string): string {
 
 const day = new Intl.DateTimeFormat('zh-CN', { timeZone: 'UTC', year: 'numeric', month: 'long', day: 'numeric' });
 const time = new Intl.DateTimeFormat('zh-CN', { timeZone: 'UTC', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+const clock = new Intl.DateTimeFormat('zh-CN', { timeZone: 'UTC', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' });
+const tokenCount = new Intl.NumberFormat('zh-CN');
 
-export function localTime(at: number, offset: string) {
+function offsetDate(at: number, offset: string) {
   const match = /^([+-])(\d\d):(\d\d)$/.exec(offset);
   const minutes = match ? (Number(match[2]) * 60 + Number(match[3])) * (match[1] === '-' ? -1 : 1) : 0;
-  const date = new Date(at + minutes * 60_000);
+  return new Date(at + minutes * 60_000);
+}
+
+export function localTime(at: number, offset: string) {
+  const date = offsetDate(at, offset);
   return { day: day.format(date), time: time.format(date) };
+}
+
+export function localClockTime(at: number, offset: string): string {
+  return clock.format(offsetDate(at, offset));
+}
+
+export function formatDuration(ms: number | undefined): string {
+  if (ms === undefined || !Number.isFinite(ms) || ms < 0) return '';
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  if (ms < 60_000) return `${Number((ms / 1000).toFixed(1))}s`;
+  const seconds = Math.floor(ms / 1000);
+  return `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
+}
+
+export function formatTokens(usage: TokenUsage): string {
+  return `输入 ${tokenCount.format(usage.input_tokens)} · 输出 ${tokenCount.format(usage.output_tokens)}`;
+}
+
+export function formatJsonDisplay(raw: string): string {
+  try {
+    return JSON.stringify(JSON.parse(raw), null, 2);
+  } catch {
+    return raw;
+  }
 }
 
 export function dateTime(at: number | null, offset: string) {

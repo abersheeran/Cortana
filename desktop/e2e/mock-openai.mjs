@@ -12,6 +12,8 @@ export const turns = {
   deny: '运行命令（文字拒绝）',
   command: 'echo cortana-e2e',
   commandOutput: 'cortana-e2e',
+  shellReasoning: '先核对这条命令。',
+  shellNote: '我会先请求确认。',
   telegramAllow: '从 Telegram 运行命令',
   telegramCommand: 'echo cortana-e2e-telegram',
   telegramCommandOutput: 'cortana-e2e-telegram',
@@ -25,6 +27,9 @@ export const turns = {
   waiting: '暂未运行的请求',
   queued: '排队测试',
   queuedReply: '排队消息已处理。',
+  replyProgress: '先回复进展再查记忆',
+  replyEarly: '正在核对银杏笔记，马上给出结论。',
+  replyFinal: '银杏笔记已核对完毕。',
 };
 const topicTitle = '银杏记录';
 
@@ -33,15 +38,24 @@ function chunk(response, delta, finishReason = null) {
   response.write(`data: ${JSON.stringify({ choices })}\n\n`);
 }
 
-function finish(response, reason = 'stop') {
+function finish(response, reason = 'stop', usage) {
   chunk(response, {}, reason);
+  if (usage) response.write(`data: ${JSON.stringify({ choices: [], usage })}\n\n`);
   response.end('data: [DONE]\n\n');
 }
 
-function reply(response, content) {
+function reply(response, content, usage) {
   chunk(response, { content });
-  finish(response);
+  finish(response, 'stop', usage);
 }
+
+function shellReply(result) {
+  const stdout = /^exit code: 0\nstdout:\n([^\n]+)/m.exec(result)?.[1];
+  const denied = /Shell approval was denied\.[\s\S]*?Reason: ([^\n]+)/.exec(result)?.[1];
+  return stdout ? `命令输出：${stdout}` : denied ? `命令未执行：${denied}` : 'Shell 工具返回错误。';
+}
+
+const shellCheckpoint = 'Shell result for the reply: ';
 
 async function complete(request, response, plain, requests) {
   if (request.method !== 'POST' || request.url !== '/v1/chat/completions') {
@@ -77,6 +91,13 @@ async function complete(request, response, plain, requests) {
     requests.push('compact');
     return reply(response, 'The owner is exercising the Cortana desktop conversation.');
   }
+  if (system.startsWith('Write a checkpoint')) {
+    requests.push('compact-in-run');
+    const content = messages.at(-1).content;
+    if (content.includes(turns.replyProgress)) return reply(response, shellCheckpoint + turns.replyFinal);
+    const result = content.split(/\nTool (?:result|error) shell: /).at(-1);
+    return reply(response, shellCheckpoint + shellReply(result));
+  }
   if (system.startsWith('You are consolidating your own long-term memory')) {
     requests.push('dream');
     return reply(response, 'Fixture memory consolidation finished.');
@@ -89,21 +110,24 @@ async function complete(request, response, plain, requests) {
   requests.push('conversation');
   const owner = messages.findLastIndex(({ role }) => role === 'user');
   const input = messages[owner]?.content ?? '';
+  if (input.startsWith('[handoff: compact]\n')) {
+    const summary = JSON.parse(input.slice(input.indexOf('\n') + 1));
+    if (summary.startsWith(shellCheckpoint)) return reply(response, summary.slice(shellCheckpoint.length),
+      { prompt_tokens: 35, completion_tokens: 9 });
+  }
   if (input.includes('运行命令')) {
     const deny = input === turns.deny;
     const telegram = input.includes(turns.telegramAllow);
     const id = telegram ? 'call-telegram' : deny ? 'call-deny' : 'call-allow';
     const result = messages.slice(owner + 1).find(({ role, tool_call_id }) => role === 'tool' && tool_call_id === id);
-    if (result) {
-      const stdout = /^exit code: 0\nstdout:\n([^\n]+)/m.exec(result.content)?.[1];
-      const denied = /Shell approval was denied\.[\s\S]*?Reason: ([\s\S]+)/.exec(result.content)?.[1];
-      return reply(response, stdout ? `命令输出：${stdout}` : denied ? `命令未执行：${denied}` : 'Shell 工具返回错误。');
-    }
+    if (result) return reply(response, shellReply(result.content), { prompt_tokens: 35, completion_tokens: 9 });
     const command = telegram ? turns.telegramCommand : deny ? 'echo cortana-e2e-denied' : turns.command;
+    chunk(response, { reasoning_content: turns.shellReasoning });
+    chunk(response, { content: turns.shellNote });
     chunk(response, { tool_calls: [{
       index: 0, id, type: 'function', function: { name: 'shell', arguments: JSON.stringify({ command }) },
     }] });
-    return finish(response, 'tool_calls');
+    return finish(response, 'tool_calls', { prompt_tokens: 85, completion_tokens: 15 });
   }
   const held = { [turns.slow]: turns.slowDelta, [turns.parallel]: turns.parallelDelta, [turns.third]: turns.thirdDelta }[input];
   if (held) {
@@ -112,12 +136,24 @@ async function complete(request, response, plain, requests) {
     response.once('close', () => clearTimeout(timer));
     return;
   }
+  if (input === turns.replyProgress) {
+    const toolResults = messages.slice(owner + 1).filter(({ role }) => role === 'tool');
+    if (toolResults.length >= 2) {
+      return reply(response, turns.replyFinal, { prompt_tokens: 42, completion_tokens: 11 });
+    }
+    chunk(response, { reasoning_content: '先同步进展再检索记忆。' });
+    chunk(response, { tool_calls: [
+      { index: 0, id: 'call-reply', type: 'function', function: { name: 'reply', arguments: JSON.stringify({ text: turns.replyEarly }) } },
+      { index: 1, id: 'call-memory', type: 'function', function: { name: 'memory_search', arguments: JSON.stringify({ query: turns.keyword }) } },
+    ] });
+    return finish(response, 'tool_calls', { prompt_tokens: 68, completion_tokens: 18 });
+  }
   if (input === turns.queued) return reply(response, turns.queuedReply);
   if (input === turns.plain) {
     chunk(response, { reasoning_content: turns.reasoning });
     chunk(response, { content: turns.firstDelta });
     await plain;
-    if (!response.destroyed) reply(response, turns.lastDelta);
+    if (!response.destroyed) reply(response, turns.lastDelta, { prompt_tokens: 30, completion_tokens: 12 });
     return;
   }
   reply(response, 'Cortana 已收到消息。');

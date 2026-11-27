@@ -7,8 +7,8 @@ use std::{
 use async_trait::async_trait;
 use cortana_claude_code::ClaudeCode;
 use cortana_core::{
-    Agent, BoxError, EntryKind, Hook, LlmRequest, Message, Model, RunContext, TapeStore, Tool,
-    ToolCall, ToolDecision, ToolResult, tool,
+    Agent, BoxError, EntryKind, Error, Hook, LlmRequest, LlmResponse, Message, Model, RunContext,
+    RunOutput, TapeStore, Tool, ToolCall, ToolDecision, ToolResult, tool,
 };
 #[cfg(test)]
 use cortana_core::{RunEvent, RunOptions};
@@ -67,6 +67,18 @@ pub(super) trait Conversation: Send + Sync {
 
     /// Send a message to the owner during the response.
     async fn send(&self, text: &str) -> Result<(), BoxError>;
+
+    /// Observe a step after queued interjections have been recorded.
+    async fn on_step_start(&self, _run: &RunContext) {}
+
+    /// Observe when the step is ready to call the model.
+    fn on_llm_start(&self, _run: &RunContext) {}
+
+    /// Observe the response after the model's last delta.
+    fn on_llm_finished(&self, _run: &RunContext, _response: &LlmResponse) {}
+
+    /// Observe the outcome using the kernel hook's borrowed result.
+    fn on_run_end(&self, _run: &RunContext, _outcome: Result<&RunOutput, &Error>) {}
 }
 
 /// A question to the owner of a conversation, answered with free text.
@@ -142,8 +154,8 @@ impl App {
                 hub: hub.clone(),
             }))
             .hook(Compactor::new(model, settings.context_tokens).hook())
-            .hook(LoopGuard::wrap_up().hook())
-            .hook(conversations.clone());
+            .hook(conversations.clone())
+            .hook(LoopGuard::wrap_up().hook());
         if settings.claude_code.is_some() {
             builder = builder.hook(Arc::new(BackgroundClaudeCode));
         }
@@ -693,6 +705,41 @@ impl Hook for Conversations {
                     meta,
                 )
                 .await?;
+        }
+        conversation.on_step_start(run).await;
+        Ok(())
+    }
+
+    async fn before_llm_call(
+        &self,
+        run: &RunContext,
+        _request: &mut LlmRequest,
+    ) -> Result<Option<String>, BoxError> {
+        if let Some(conversation) = self.get(run.tape.name()) {
+            conversation.on_llm_start(run);
+        }
+        Ok(None)
+    }
+
+    async fn after_llm_call(
+        &self,
+        run: &RunContext,
+        _request: &LlmRequest,
+        response: &LlmResponse,
+    ) -> Result<(), BoxError> {
+        if let Some(conversation) = self.get(run.tape.name()) {
+            conversation.on_llm_finished(run, response);
+        }
+        Ok(())
+    }
+
+    async fn on_run_end(
+        &self,
+        run: &RunContext,
+        outcome: Result<&RunOutput, &Error>,
+    ) -> Result<(), BoxError> {
+        if let Some(conversation) = self.get(run.tape.name()) {
+            conversation.on_run_end(run, outcome);
         }
         Ok(())
     }

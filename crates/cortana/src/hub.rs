@@ -306,7 +306,7 @@ impl Hub {
                 .flatten()
                 .unwrap_or_else(|| job.topic.clone());
             let stream = Arc::new(delivery::Stream::default());
-            let work = {
+            let (work, active) = {
                 let mut state = conv.state.lock().unwrap();
                 let slot = state
                     .topics
@@ -323,10 +323,12 @@ impl Hub {
                     job: job.clone(),
                     topic: display_topic.clone(),
                     tape,
+                    progress: Mutex::default(),
                 });
                 let work = tokio::spawn({
                     let app = app.clone();
                     let stream = stream.clone();
+                    let active = active.clone();
                     async move {
                         started.await?;
                         active.execute(&app, turn, &stream).await
@@ -352,7 +354,7 @@ impl Hub {
                 slot.running = Some(running);
                 job.surface.activity(&state, &app);
                 let _ = start.send(());
-                work
+                (work, active)
             };
 
             let mut outcome = match work.await {
@@ -382,6 +384,7 @@ impl Hub {
             };
             conv.changed.notify_waiters();
 
+            active.finish_progress(outcome.as_ref());
             job.surface.finished(&job, outcome.as_ref(), &stream);
             drop(permit);
             if display_topic.created_at != 0

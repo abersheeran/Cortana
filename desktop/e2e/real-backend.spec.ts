@@ -21,6 +21,8 @@ const nav = (page: Page, name: string) => page.getByRole('navigation', { name: '
 const composer = (page: Page) => page.getByRole('textbox', { name: '消息', exact: true });
 const tray = (page: Page) => page.getByRole('complementary', { name: '待确认托盘' });
 const inline = (page: Page) => page.locator('.chat-scroll');
+const replyProgress = (page: Page, text: string) => inline(page).getByRole('article', { name: 'Cortana 回复' })
+  .filter({ has: page.getByText(text, { exact: true }) }).locator('.progress');
 
 function processTree(pid: number) {
   const tree = [pid];
@@ -161,14 +163,30 @@ test('uses the real release backend from conversation through restart', async ({
   const stop = page.getByRole('button', { name: '停止', exact: true });
   expect(await page.evaluate(async () => (await window.cortana.snapshot()).backend.status?.protocol)).toBe(4);
 
+  const captured = await page.evaluateHandle(() => {
+    const steps: [string, number][] = [];
+    const unsubscribe = window.cortana.subscribe((update) => {
+      if (update.type === 'event' && (update.event.event === 'step_started' || update.event.event === 'step_finished')) {
+        steps.push([update.event.event, update.event.step]);
+      }
+    });
+    return { steps, unsubscribe };
+  });
   await send(page, turns.plain);
   await expect(inline(page).getByText(turns.firstDelta, { exact: true })).toBeVisible();
   await expect(stop).toBeVisible();
   fixture.mock.releasePlain();
   await expect(inline(page).getByText(plaintextReply, { exact: true })).toBeVisible();
   await expect(stop).toHaveCount(0);
-  await page.getByText('思考过程', { exact: true }).click();
-  await expect(page.getByText(turns.reasoning, { exact: true })).toBeVisible();
+  expect(await captured.evaluate(({ steps, unsubscribe }) => { unsubscribe(); return steps; }))
+    .toEqual([['step_started', 1], ['step_finished', 1]]);
+  await captured.dispose();
+  const first = replyProgress(page, plaintextReply);
+  await expect(first.locator('.progress-toggle')).toHaveAttribute('aria-expanded', 'false');
+  await expect(first.getByText(turns.reasoning, { exact: true })).toHaveCount(0);
+  await first.locator('.progress-toggle').click();
+  await expect(first.locator('.step-toggle')).toHaveAttribute('aria-expanded', 'true');
+  await expect(first.getByText(turns.reasoning, { exact: true })).toBeVisible();
 
   await send(page, turns.allow);
   await expect(tray(page).getByText('Shell 命令请求', { exact: true })).toBeVisible();
@@ -224,6 +242,40 @@ test('uses the real release backend from conversation through restart', async ({
   await expect(inline(page).getByText(turns.queuedReply, { exact: true })).toBeVisible();
   await expect(stop).toHaveCount(0);
 
+  // Verify reply-tool progress messages never show a progress bar live or after restart,
+  // while the final reply carries the full multi-step trace and closes step 1 right after its tools.
+  const replyEvents = await page.evaluateHandle(() => {
+    const events: string[] = [];
+    const unsubscribe = window.cortana.subscribe((update) => {
+      if (update.type !== 'event') return;
+      if (update.event.event === 'step_started') {
+        events.push(`step_started:${update.event.step}:${update.event.compacted ? 'compact' : 'plain'}`);
+      } else if (update.event.event === 'step_finished') {
+        events.push(`step_finished:${update.event.step}:${update.event.status}`);
+      } else if (update.event.event === 'tool_finished') {
+        events.push(`tool_finished:${update.event.name}`);
+      }
+    });
+    return { events, unsubscribe };
+  });
+  await send(page, turns.replyProgress);
+  await expect(inline(page).getByText(turns.replyEarly, { exact: true })).toBeVisible();
+  await expect(inline(page).getByText(turns.replyFinal, { exact: true })).toBeVisible();
+  await expect(stop).toHaveCount(0);
+  const replyOrder = await replyEvents.evaluate(({ events, unsubscribe }) => { unsubscribe(); return events; });
+  await replyEvents.dispose();
+  expect(replyOrder).toEqual([
+    'step_started:1:plain',
+    'tool_finished:reply',
+    'tool_finished:memory_search',
+    'step_finished:1:done',
+    'step_started:2:compact',
+    'step_finished:2:done',
+  ]);
+  await expect(replyProgress(page, turns.replyEarly)).toHaveCount(0);
+  const liveReplyFinal = replyProgress(page, turns.replyFinal);
+  await expect(liveReplyFinal.locator('.progress-toggle')).toContainText('2 步 · 2 次工具调用');
+
   const views = [
     ['chat', '对话', turns.queuedReply],
     ['tasks', '任务', taskPrompt],
@@ -260,6 +312,34 @@ test('uses the real release backend from conversation through restart', async ({
   await expect.poll(() => running(firstPid)).toBe(false);
   await nav(page, '对话').click();
   await expect(inline(page).getByText(turns.queuedReply, { exact: true })).toBeVisible();
+  const saved = await page.evaluate(() => window.cortana.request('history'));
+  if (!saved.ok) throw new Error(saved.error);
+  const entry = saved.result.items.find(({ text }) => text === plaintextReply);
+  expect(entry?.trace?.steps[0].reasoning).toBe(turns.reasoning);
+  const restored = replyProgress(page, plaintextReply);
+  await expect(restored.locator('.progress-toggle')).toHaveAttribute('aria-expanded', 'false');
+  await restored.locator('.progress-toggle').click();
+  await expect(restored.getByText(turns.reasoning, { exact: true })).toBeVisible();
+  const restoredShell = replyProgress(page, `命令输出：${turns.commandOutput}`);
+  await restoredShell.locator('.progress-toggle').click();
+  await restoredShell.getByRole('button', { name: '展开全部' }).click();
+  await expect(restoredShell.getByText(turns.shellNote, { exact: true })).toBeVisible();
+  await expect(restoredShell.locator('.progress-toolbar')).toContainText('输入 120 · 输出 24');
+
+  const savedEarly = saved.result.items.find(({ text }) => text === turns.replyEarly);
+  expect(savedEarly?.source).toBe('reply');
+  expect(savedEarly?.tools).toBeUndefined();
+  expect(savedEarly?.trace).toBeUndefined();
+  await expect(inline(page).getByText(turns.replyEarly, { exact: true })).toBeVisible();
+  await expect(replyProgress(page, turns.replyEarly)).toHaveCount(0);
+  await expect(inline(page)).not.toContainText('历史记录仅保存了调用状态');
+  const restoredReplyFinal = replyProgress(page, turns.replyFinal);
+  await expect(restoredReplyFinal.locator('.progress-toggle')).toHaveAttribute('aria-expanded', 'false');
+  await expect(restoredReplyFinal.locator('.progress-toggle')).toContainText('2 步 · 2 次工具调用');
+  await restoredReplyFinal.locator('.progress-toggle').click();
+  await restoredReplyFinal.getByRole('button', { name: '展开全部' }).click();
+  await expect(restoredReplyFinal.getByText('先同步进展再检索记忆。', { exact: true })).toBeVisible();
+  await expect(restoredReplyFinal.locator('.step-tool code').filter({ hasText: 'memory_search' })).toBeVisible();
 });
 
 test('manages Telegram polling, source-specific approvals, lease handoff and Bot API conflicts', async ({ launch }) => {

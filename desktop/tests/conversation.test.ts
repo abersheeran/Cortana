@@ -4,7 +4,8 @@ import { conversationReducer, initialConversation, type ChatAction } from '../sr
 
 const at = 1_700_000_000_000;
 const enqueue = (id: string) => ({ type: 'enqueue', id, text: id, at } as const);
-const event = (value: ProtocolEvent, sequence = 1) => ({ type: 'event', event: value, sequence, at } as const);
+const event = (value: ProtocolEvent, sequence = 1, receivedAt = at) =>
+  ({ type: 'event', event: value, sequence, at: receivedAt } as const);
 const reduce = (...actions: ChatAction[]) => actions.reduce(conversationReducer, initialConversation);
 const prompt: Prompt = {
   prompt_id: 'p1', html: '<b>确认</b>', buttons: [[{ label: '允许', data: 'allow' }]], hint: '回复',
@@ -23,36 +24,90 @@ describe('conversation reducer', () => {
 
   it('keeps concurrent streams and reused tool IDs independent, without moving the finished reply', () => {
     const state = reduce(started('m1'),
-      event({ event: 'text', turn: 'm1', delta: '查到' }), started('m2'),
-      event({ event: 'text', turn: 'm2', delta: '文件已整理' }),
-      event({ event: 'reasoning', turn: 'm1', delta: '先检查' }),
-      event({ event: 'tool_started', turn: 'm1', call_id: 'tc', name: 'memory', arguments: '{}' }),
-      event({ event: 'tool_started', turn: 'm2', call_id: 'tc', name: 'second_tool', arguments: '{}' }),
-      event({ event: 'text', turn: 'm1', delta: '了' }),
-      event({ event: 'tool_finished', turn: 'm1', call_id: 'tc', name: 'memory', is_error: false, output: '资料' }));
-    expect(state.items[0]).toMatchObject({ key: 'turn:m1', text: '查到了', reasoning: '先检查',
-      tools: [{ id: 'tc', name: 'memory', args: '{}', output: '资料', status: 'done' }] });
-    expect(state.items[1]).toMatchObject({ key: 'turn:m2', text: '文件已整理', tools: [{ name: 'second_tool', status: 'running' }] });
+      event({ event: 'step_started', turn: 'm1', step: 1, at }),
+      event({ event: 'text', turn: 'm1', step: 1, delta: '先找资料。' }), started('m2'), started('m3'),
+      event({ event: 'step_started', turn: 'm2', step: 1, at }),
+      event({ event: 'text', turn: 'm2', step: 1, delta: '整理目录。' }),
+      event({ event: 'reasoning', turn: 'm1', step: 1, delta: '先检查' }),
+      event({ event: 'tool_started', turn: 'm1', step: 1, call_id: 'tc', name: 'memory', arguments: '{}', at: at + 200 }),
+      event({ event: 'tool_started', turn: 'm2', step: 1, call_id: 'tc', name: 'second_tool', arguments: '{}' }),
+      event({ event: 'tool_finished', turn: 'm1', step: 1, call_id: 'tc', name: 'memory', is_error: false,
+        output: '资料', at: at + 400, duration_ms: 200 }),
+      event({ event: 'step_finished', turn: 'm1', step: 1, at: at + 400, duration_ms: 400, llm_duration_ms: 200,
+        status: 'done', usage: { input_tokens: 73, output_tokens: 8 } }),
+      event({ event: 'step_started', turn: 'm1', step: 2, at: at + 700, compacted: true }),
+      event({ event: 'reasoning', turn: 'm1', step: 2, delta: '再总结' }),
+      event({ event: 'step_started', turn: 'm3', step: 1, at }),
+      event({ event: 'text', turn: 'm3', step: 1, delta: '独立回复' }),
+      event({ event: 'text', turn: 'm1', step: 2, delta: '查到了' }));
+    expect(state.items[0]).toMatchObject({ key: 'turn:m1', text: '查到了', steps: [
+      { step: 1, status: 'done', reasoning: '先检查', note: '先找资料。', finished_at: at + 400,
+        duration_ms: 400, llm_duration_ms: 200, usage: { input_tokens: 73, output_tokens: 8 },
+        tools: [{ call_id: 'tc', name: 'memory', arguments: '{}', output: '资料', status: 'done', duration_ms: 200 }] },
+      { step: 2, status: 'running', reasoning: '再总结', started_at: at + 700, compacted: true },
+    ] });
+    expect(state.items[1]).toMatchObject({ key: 'turn:m2', text: '', steps: [{ note: '整理目录。',
+      tools: [{ call_id: 'tc', name: 'second_tool', status: 'running' }] }] });
+    expect(state.items[2]).toMatchObject({ key: 'turn:m3', text: '独立回复', steps: [{ tools: [] }] });
     const finished = conversationReducer(state,
-      event({ event: 'turn_finished', turn: 'm1', text: '最终回复', cancelled: false, error: null }));
-    expect(finished.items[0]).toMatchObject({ type: 'turn', state: 'done', text: '最终回复' });
-    expect(finished.activity).toMatchObject({ busy: true, turns: ['m2'] });
+      event({ event: 'turn_finished', turn: 'm1', text: '最终回复', cancelled: false, error: null }, 1, at + 900));
+    expect(finished.items[0]).toMatchObject({ type: 'turn', state: 'done', text: '最终回复', finishedAt: at + 900,
+      steps: [{ status: 'done', duration_ms: 400 }, { status: 'done', duration_ms: 200 }] });
+    expect(finished.activity).toMatchObject({ busy: true, turns: ['m2', 'm3'] });
     const late = conversationReducer(finished, event({ event: 'text', turn: 'm1', delta: '忽略迟到的增量' }));
     expect(late).toBe(finished);
   });
 
+  it('restores an implicit first step and streams old-style text after tools into the reply', () => {
+    const state = reduce(started('legacy'),
+      event({ event: 'text', turn: 'legacy', delta: '先翻阅。' }),
+      event({ event: 'reasoning', turn: 'legacy', delta: '找记录' }),
+      event({ event: 'tool_started', turn: 'legacy', call_id: 't1', name: 'lookup', arguments: '{}' }),
+      event({ event: 'tool_finished', turn: 'legacy', call_id: 't1', name: 'lookup', is_error: false, output: '记录' }, 1, at + 30),
+      event({ event: 'text', turn: 'legacy', delta: '找到' }), event({ event: 'text', turn: 'legacy', delta: '了。' }),
+      event({ event: 'tool_finished', turn: 'reload', call_id: 't2', name: 'other', is_error: true, output: '失败' }));
+    expect(state.items[0]).toMatchObject({ text: '找到了。', steps: [{ step: 1, note: '先翻阅。', reasoning: '找记录',
+      tools: [{ status: 'done', duration_ms: 30, output: '记录' }] }] });
+    expect(state.items[1]).toMatchObject({ steps: [{ step: 1, tools: [{ status: 'error', output: '失败' }] }] });
+  });
+
   it('keeps partial text on cancellation and marks unfinished tools and queued messages', () => {
     const state = reduce(started('m1'), enqueue('m2'), enqueue('m3'),
+      event({ event: 'tool_started', turn: 'm1', call_id: 'tc', name: 'memory', arguments: '{}', at: at - 120 }),
       event({ event: 'text', turn: 'm1', delta: '进行中' }),
-      event({ event: 'tool_started', turn: 'm1', call_id: 'tc', name: 'memory', arguments: '{}' }),
       cancelled('m1'), cancelled('m2'));
     expect(state.items).toMatchObject([
-      { key: 'turn:m1', state: 'cancelled', text: '进行中', tools: [{ status: 'interrupted' }] },
+      { key: 'turn:m1', state: 'cancelled', text: '进行中', finishedAt: at,
+        steps: [{ status: 'interrupted', duration_ms: 120, tools: [{ status: 'interrupted', is_error: true, duration_ms: 120 }] }] },
       { key: 'owner:m2', state: 'cancelled' },
       { key: 'owner:m3', state: 'queued' },
     ]);
   });
 
+  it('closes an earlier running step when a newer step starts without step_finished', () => {
+    const state = reduce(started('m1'),
+      event({ event: 'step_started', turn: 'm1', step: 1, at }),
+      event({ event: 'tool_started', turn: 'm1', step: 1, at: at + 20, call_id: 't1', name: 'lookup', arguments: '{}' }),
+      event({ event: 'step_started', turn: 'm1', step: 2, at: at + 100 }));
+    expect(state.items[0]).toMatchObject({ steps: [
+      { step: 1, status: 'done', finished_at: at + 100, duration_ms: 100,
+        tools: [{ status: 'interrupted', is_error: true, duration_ms: 80 }] },
+      { step: 2, status: 'running', started_at: at + 100 },
+    ] });
+  });
+
+  it('marks active steps and tools interrupted on disconnect and retains earlier results', () => {
+    const state = reduce(started('m1'),
+      event({ event: 'step_started', turn: 'm1', step: 1, at }),
+      event({ event: 'step_finished', turn: 'm1', step: 1, at: at + 10, duration_ms: 10, status: 'done' }),
+      event({ event: 'step_started', turn: 'm1', step: 2, at: at + 20 }),
+      event({ event: 'tool_started', turn: 'm1', step: 2, at: at + 40, call_id: 't', name: 'lookup', arguments: '{}' }),
+      { type: 'disconnect', at: at + 100 });
+    expect(state.items[0]).toMatchObject({ finishedAt: at + 100, state: 'interrupted', error: '已断开', steps: [
+      { step: 1, status: 'done', duration_ms: 10 },
+      { step: 2, status: 'interrupted', duration_ms: 80, tools: [{ status: 'interrupted', duration_ms: 60 }] },
+    ] });
+  });
   it('keeps a delta received during reload and recovers the other running reply from state', () => {
     const state = reduce(event({ event: 'text', turn: 'm1', delta: '收到' }),
       { type: 'state', activity: { ...initialConversation.activity, busy: true, turns: ['m1', 'm2'] }, since: 1, at },

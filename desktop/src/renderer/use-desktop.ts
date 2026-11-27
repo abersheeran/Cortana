@@ -38,7 +38,7 @@ export function useDesktop() {
         setChannelError('');
       }
       current.current = next;
-      if (next.phase === 'exited' || next.phase === 'fatal' || next.phase === 'stopping') dispatch({ type: 'disconnect' });
+      if (next.phase === 'exited' || next.phase === 'fatal' || next.phase === 'stopping') dispatch({ type: 'disconnect', at: Date.now() });
       dispatchChannels({ type: 'snapshot', snapshot: next.channels });
       setBackend(next);
     };
