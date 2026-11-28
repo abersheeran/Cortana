@@ -46,7 +46,18 @@ impl Model for WorkingModel {
             assert!(request.disable_tool_calls);
             assert!(request.tools.is_empty());
             self.transcripts.lock().unwrap().push(transcript.clone());
-            answer("Checkpoint for the remaining work")
+            answer(
+                &json!({
+                    "goal_update": null,
+                    "pinned_add": {"directives": [], "facts": []},
+                    "pinned_supersede": [], "pinned_retire": [],
+                    "progress": {
+                        "completed": [], "ruled_out": [], "open_questions": [],
+                        "next_step": "Checkpoint for the remaining work"
+                    }
+                })
+                .to_string(),
+            )
         } else {
             let step = {
                 let mut requests = self.requests.lock().unwrap();
@@ -223,7 +234,7 @@ async fn same_topic_interjection_is_read_after_the_in_run_checkpoint() {
     assert_eq!(requests.len(), 2);
     assert!(matches!(&requests[1].messages[..],
         [Message::User(checkpoint), Message::User(message)]
-        if checkpoint.starts_with("[handoff: compact]")
+        if checkpoint.starts_with("[handoff: compact |")
             && message == &format!("{INTERJECTION_FRAME}{owner_update}")
     ));
 }
@@ -315,13 +326,8 @@ async fn background_task_compacts_its_own_tape_and_delivers_the_result() {
     assert_eq!(transcripts.len(), 1);
     assert!(transcripts[0].contains("Check the background records"));
     let requests = model.requests.lock().unwrap();
-    assert!(
-        requests[3]
-            .system
-            .contains("compacted into a checkpoint during this run")
-    );
     assert!(matches!(&requests[3].messages[..], [Message::User(text)]
-        if text.starts_with("[handoff: compact]")));
+        if text.starts_with("[handoff: compact |") && text.contains("Resume this run")));
 }
 
 #[tokio::test]

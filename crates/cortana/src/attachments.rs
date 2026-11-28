@@ -16,6 +16,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use cortana_channel_telegram::{IncomingAttachment, MediaKind};
 use cortana_core::{BoxError, EntryKind, Hook, Image, LlmRequest, Message, RunContext, TapeEntry};
 use cortana_files::shown_path;
+use cortana_topic::context_window;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -419,20 +420,14 @@ impl Hook for AttachmentStore {
 }
 
 fn image_candidates(entries: &[TapeEntry], messages: &[Message]) -> Vec<(usize, String)> {
-    let start = entries
-        .iter()
-        .rposition(|entry| matches!(entry.kind, EntryKind::Anchor { .. }))
-        .unwrap_or(0);
-    let entries = &entries[start..];
-    let handoff = entries.first().is_some_and(
-        |entry| matches!(&entry.kind, EntryKind::Anchor { state, .. } if !state.is_null()),
-    );
-    // LastAnchor preserves the order of user messages even when repairing tool results.
+    let window = context_window(entries);
+    let entries = &entries[window.replay_start..];
+    // The handoff precedes the replayed tail and later entries, whose user order is unchanged.
     let users = messages
         .iter()
         .enumerate()
         .filter_map(|(index, message)| matches!(message, Message::User(_)).then_some(index))
-        .skip(usize::from(handoff));
+        .skip(usize::from(window.has_handoff_message));
     let indices: HashMap<_, _> = entries
         .iter()
         .filter_map(|entry| {
@@ -759,6 +754,7 @@ mod tests {
     use std::{os::unix::fs::symlink, sync::Arc};
 
     use cortana_core::{AssistantMessage, Context, InMemoryTapeStore, LastAnchor, Tape, ToolCall};
+    use cortana_topic::CompactContext;
 
     use super::*;
     use crate::test_support::Temp;
@@ -857,6 +853,104 @@ mod tests {
                 .unwrap()
                 .contains(&STANDARD.encode(png(3)))
         );
+    }
+
+    async fn check_tail_images(tail_has_image: bool, before_tail_has_image: bool) {
+        let dir = Temp::new();
+        let files = AttachmentStore::new(&dir.0).unwrap();
+        let run = RunContext {
+            run_id: "tail-images".into(),
+            step: 1,
+            state: Arc::default(),
+            tape: Tape::new("desktop", Arc::new(InMemoryTapeStore::default())),
+        };
+        let user = |caption: &'static str| {
+            run.tape.append(
+                EntryKind::Message(Message::User(caption.into())),
+                Value::Null,
+            )
+        };
+        let image = |marker| files.save("file", None, None, &png(marker)).unwrap();
+        let before = user("Before the tail").await.unwrap();
+        if before_tail_has_image {
+            record(&run, before.id, "before", "Before the tail", &[image(0)])
+                .await
+                .unwrap();
+        }
+        let tail = user("Retained user").await.unwrap();
+        if tail_has_image {
+            record(&run, tail.id, "tail", "Retained user", &[image(1)])
+                .await
+                .unwrap();
+        }
+        run.tape
+            .append(
+                EntryKind::Message(Message::Assistant(AssistantMessage {
+                    tool_calls: vec![ToolCall {
+                        id: "missing".into(),
+                        name: "lookup".into(),
+                        arguments: json!({}),
+                    }],
+                    ..Default::default()
+                })),
+                Value::Null,
+            )
+            .await
+            .unwrap();
+        run.tape.handoff("compact", json!({
+            "v": 2,
+            "pinned": {
+                "goal": "Review attachments", "goal_source": "desktop#1",
+                "directives": [], "facts": [], "next_directive_id": 1, "next_fact_id": 1
+            },
+            "progress": {"completed": [], "ruled_out": [], "open_questions": [], "next_step": ""},
+            "coverage": {
+                "generation": 1, "tape": "desktop", "covered_from_id": 1,
+                "covered_through_id": tail.id - 1, "tail_from_id": tail.id,
+                "omitted_entries": tail.id - 1, "omitted_images": usize::from(before_tail_has_image)
+            }
+        })).await.unwrap();
+        let post = user("Post-anchor user").await.unwrap();
+        record(&run, post.id, "post", "Post-anchor user", &[image(2)])
+            .await
+            .unwrap();
+
+        let entries = run.tape.entries().await.unwrap();
+        let mut request = LlmRequest {
+            messages: CompactContext.messages(&entries),
+            ..Default::default()
+        };
+        assert_eq!(request.messages[1], Message::User("Retained user".into()));
+        assert!(matches!(&request.messages[3], Message::Tool(result) if result.is_error));
+        assert_eq!(
+            request.messages[4],
+            Message::User("Post-anchor user".into())
+        );
+        files.before_llm_call(&run, &mut request).await.unwrap();
+        let expected = if tail_has_image { vec![1, 4] } else { vec![4] };
+        assert_eq!(
+            request.user_images.keys().copied().collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(request.user_images[&4][0].data, STANDARD.encode(png(2)));
+        if tail_has_image {
+            assert_eq!(request.user_images[&1][0].data, STANDARD.encode(png(1)));
+        }
+    }
+
+    #[tokio::test]
+    async fn images_bind_to_tail_and_post_anchor_user_messages() {
+        check_tail_images(true, false).await;
+    }
+
+    #[tokio::test]
+    async fn imageless_tail_user_does_not_shift_the_post_anchor_image() {
+        check_tail_images(false, false).await;
+    }
+
+    #[tokio::test]
+    async fn image_before_tail_start_stays_out_of_the_request() {
+        check_tail_images(true, true).await;
     }
 
     #[test]

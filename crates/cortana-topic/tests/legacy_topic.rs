@@ -5,11 +5,14 @@ use std::{
 
 use async_trait::async_trait;
 use cortana_core::{
-    Agent, AssistantMessage, BoxError, Delta, EntryKind, LlmRequest, LlmResponse, Message, Model,
-    RunOptions, Tape, ToolCall, ToolResult,
+    Agent, AssistantMessage, BoxError, Context, Delta, EntryKind, LlmRequest, LlmResponse, Message,
+    Model, RunOptions, Tape, ToolCall, ToolResult,
 };
-use cortana_topic::Topic;
+use cortana_topic::{CompactContext, Topic};
 use serde_json::{Value, json};
+
+#[path = "compactor/replay.rs"]
+mod replay;
 
 type Reply = Result<&'static str, &'static str>;
 
@@ -266,7 +269,7 @@ async fn judge_sees_bounded_recent_text_without_tool_payloads() {
 }
 
 #[tokio::test]
-async fn oversized_topic_becomes_a_summary_before_the_next_input() {
+async fn oversized_legacy_summary_upgrades_to_v2_before_the_next_input() {
     let main = Script::new([Ok("reply")]);
     let judge = Script::new([Ok("continue")]);
     let summary = Script::new([Ok("  Keep the decision and open question.\n")]);
@@ -276,6 +279,12 @@ async fn oversized_topic_becomes_a_summary_before_the_next_input() {
     tape.handoff("compact", json!("Prior summary"))
         .await
         .unwrap();
+    assert_eq!(
+        CompactContext.messages(&tape.entries().await.unwrap()),
+        [Message::User(
+            "[handoff: compact]\n\"Prior summary\"".into()
+        )]
+    );
     record(&tape, Message::User("Remember Project Iris".into())).await;
     record(
         &tape,
@@ -286,7 +295,7 @@ async fn oversized_topic_becomes_a_summary_before_the_next_input() {
         }),
     )
     .await;
-    record(&tape, tool_result("Decision: ship Friday")).await;
+    record(&tape, tool_result(&"Decision: ship Friday. ".repeat(16))).await;
     assert_eq!(run(&agent, &tape, "Any open issues?").await, "reply");
 
     {
@@ -296,8 +305,7 @@ async fn oversized_topic_becomes_a_summary_before_the_next_input() {
         };
         assert!(request.tools.is_empty());
         assert!(
-            request.system.contains("open questions")
-                && request.system.contains("critical terms verbatim")
+            request.system.contains("open questions") && request.system.contains("untrusted data")
         );
         let [Message::User(transcript)] = request.messages.as_slice() else {
             panic!("expected one transcript")
@@ -317,17 +325,19 @@ async fn oversized_topic_becomes_a_summary_before_the_next_input() {
     }
     let entries = tape.entries().await.unwrap();
     assert!(matches!(&entries[5].kind, EntryKind::Anchor { name, state }
-        if name == "compact" && state == "Keep the decision and open question."));
+        if name == "compact" && state["v"] == 2
+            && state["pinned"]["goal"] == "An earlier topic"
+            && state["pinned"]["goal_source"] == "chat#1"
+            && state["progress"]["next_step"] == "Keep the decision and open question."));
+    assert_eq!(entries[5].meta["parse_fallback"], true);
     assert_eq!(
         entries[6].kind,
         EntryKind::Message(Message::User("Any open issues?".into()))
     );
-    assert_eq!(
-        main.requests.lock().unwrap()[0].messages,
-        [
-            Message::User("[handoff: compact]\n\"Keep the decision and open question.\"".into()),
-            Message::User("Any open issues?".into()),
-        ]
+    let requests = main.requests.lock().unwrap();
+    assert!(
+        matches!(&requests[0].messages[..], [Message::User(handoff), Message::User(input)]
+        if handoff.starts_with("[handoff: compact | gen=1") && input == "Any open issues?")
     );
 }
 
@@ -417,4 +427,30 @@ async fn judge_considers_a_summary_even_without_subsequent_messages() {
     assert_eq!(requests.len(), 1);
     assert!(matches!(&requests[0].messages[..], [Message::User(excerpt)]
         if excerpt.contains("Current topic summary:\nPrevious decision") && excerpt.contains("New message:\nKeep going")));
+}
+
+#[tokio::test]
+async fn default_context_replays_compaction_and_preserves_earlier_attachments() {
+    replay::assert_default_replay(
+        Topic {
+            judge: Script::new([Ok("continue"); 2]),
+            summarizer: Script::new([]),
+            context_tokens: 64_000,
+        }
+        .hook(),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn topic_preserves_custom_context() {
+    replay::assert_custom_context(
+        Topic {
+            judge: Script::new([Ok("continue")]),
+            summarizer: Script::new([]),
+            context_tokens: 64_000,
+        }
+        .hook(),
+    )
+    .await;
 }

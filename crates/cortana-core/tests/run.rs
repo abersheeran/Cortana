@@ -220,7 +220,7 @@ async fn tool_loop_records_exact_history_and_streams_events_in_order() {
             name: "run".into(),
             data: json!({
                 "run_id": output.run_id, "status": "ok", "steps": 2,
-                "usage": {"input_tokens": 10, "output_tokens": 3}
+                "usage": {"input_tokens": 10, "output_tokens": 3}, "last_input_tokens": 7
             }),
         },
     ];
@@ -244,6 +244,34 @@ async fn tool_loop_records_exact_history_and_streams_events_in_order() {
             Message::Tool(tool_result),
         ]
     );
+}
+
+#[tokio::test]
+async fn run_event_omits_last_input_tokens_when_the_final_step_has_no_usage() {
+    let mut middle = reply("Still working", vec![call("2", "work", json!({}))]);
+    middle.outcome.as_mut().unwrap().usage.input_tokens = 12;
+    let mut last = reply("Done", vec![]);
+    last.outcome.as_mut().unwrap().usage = Usage::default();
+    let model = ScriptedModel::new([
+        reply("Start", vec![call("1", "work", json!({}))]),
+        middle,
+        last,
+    ]);
+    let agent = Agent::builder(model)
+        .tool(tool("work", "Work", json!({}), |_, _| async {
+            Ok("ok".into())
+        }))
+        .build();
+    let tape = agent.tape("last-usage");
+    agent
+        .run(&tape, "Work", RunOptions::default())
+        .await
+        .unwrap();
+
+    let entries = tape.entries().await.unwrap();
+    let data = audit_data(&entries);
+    assert_eq!(data["usage"]["input_tokens"], 15);
+    assert!(data.get("last_input_tokens").is_none());
 }
 
 #[tokio::test]
@@ -604,7 +632,8 @@ impl Hook for FailAfterModel {
             audit_data(&entries),
             &json!({
                 "run_id": run.run_id, "status": "error", "steps": 1,
-                "usage": {"input_tokens": 3, "output_tokens": 2}, "error": error.to_string()
+                "usage": {"input_tokens": 3, "output_tokens": 2}, "last_input_tokens": 3,
+                "error": error.to_string()
             })
         );
         self.saw_end.store(true, Ordering::Relaxed);

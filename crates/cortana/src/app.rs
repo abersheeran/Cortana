@@ -2,6 +2,7 @@ use std::{
     collections::HashMap,
     path::PathBuf,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use async_trait::async_trait;
@@ -19,7 +20,7 @@ use cortana_mcp::{Authorization, Mcp, PromptInfo};
 use cortana_memory::{DreamReport, Memory};
 use cortana_shell::Shell;
 use cortana_skills::Skills;
-use cortana_topic::{Compactor, JudgeKind, Topics, TopicsConfig, run_topic};
+use cortana_topic::{CompactContext, Compactor, JudgeKind, Topics, TopicsConfig, run_topic};
 use serde_json::{Value, json};
 use tokio::{task::AbortHandle, time};
 
@@ -52,6 +53,10 @@ pub(super) struct App {
 pub(super) struct AppSettings {
     pub data_dir: PathBuf,
     pub context_tokens: usize,
+    /// Model for run-start and in-run context summaries.
+    pub compact_model: Arc<dyn Model>,
+    /// Deadline for each summary request.
+    pub compact_timeout: Duration,
     pub judge_kind: JudgeKind,
     /// Optional step limit per conversation reply or task run.
     pub max_steps: Option<usize>,
@@ -128,30 +133,32 @@ impl App {
                 model: model.clone(),
                 store: store.clone(),
                 context_tokens: settings.context_tokens,
+                compact_model: settings.compact_model.clone(),
+                compact_timeout: settings.compact_timeout,
             }),
         )?;
         let title_model = match settings.judge_kind {
             JudgeKind::OpenAi => judge.clone(),
             JudgeKind::TypeSafe => model.clone(),
         };
-        let topics = Topics::new(
-            store.clone(),
-            TopicsConfig::new(
-                judge,
-                settings.judge_kind,
-                title_model,
-                model.clone(),
-                settings.context_tokens,
-            ),
+        let mut topic_config = TopicsConfig::new(
+            judge,
+            settings.judge_kind,
+            title_model,
+            settings.compact_model.clone(),
+            settings.context_tokens,
         );
+        topic_config.compact_timeout = settings.compact_timeout;
+        let topics = Topics::new(store.clone(), topic_config);
         let hub = Hub::default();
         let logins = Arc::new(Logins::default());
         let conversations = Arc::new(Conversations {
             active: Mutex::default(),
             logins: logins.clone(),
         });
-        let mut builder = Agent::builder(model.clone())
+        let mut builder = Agent::builder(model)
             .store(store.clone())
+            .context(Arc::new(CompactContext))
             .system_prompt(settings.persona)
             .tool(memory.tool())
             .tool(memory.search_tool())
@@ -183,7 +190,11 @@ impl App {
                 topics: topics.clone(),
                 hub: hub.clone(),
             }))
-            .hook(Compactor::new(model, settings.context_tokens).hook())
+            .hook(
+                Compactor::new(settings.compact_model, settings.context_tokens)
+                    .with_timeout(settings.compact_timeout)
+                    .hook(),
+            )
             .hook(conversations.clone())
             .hook(Arc::new(attachments.clone()))
             .hook(LoopGuard::wrap_up().hook());
@@ -921,6 +932,8 @@ struct MemorySleeper {
     model: Arc<dyn Model>,
     store: Arc<dyn TapeStore>,
     context_tokens: usize,
+    compact_model: Arc<dyn Model>,
+    compact_timeout: Duration,
 }
 
 #[async_trait]
@@ -931,6 +944,8 @@ impl Sleeper for MemorySleeper {
             self.model.clone(),
             self.store.clone(),
             self.context_tokens,
+            self.compact_model.clone(),
+            self.compact_timeout,
         )
         .await
     }
@@ -941,15 +956,20 @@ pub(super) async fn consolidate(
     model: Arc<dyn Model>,
     store: Arc<dyn TapeStore>,
     context_tokens: usize,
+    compact_model: Arc<dyn Model>,
+    compact_timeout: Duration,
 ) -> Result<String, BoxError> {
     let report = memory
-        .dream_with_hooks(
-            model.clone(),
+        .dream_with_context(
+            model,
             store,
             vec![
-                Compactor::new(model, context_tokens).hook(),
+                Compactor::new(compact_model, context_tokens)
+                    .with_timeout(compact_timeout)
+                    .hook(),
                 LoopGuard::fail().hook(),
             ],
+            Arc::new(CompactContext),
         )
         .await?;
     Ok(summarize(&report))

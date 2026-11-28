@@ -130,11 +130,15 @@ async fn run_command(
         .transpose()?;
     let resources = async {
         let model: Arc<dyn Model> = Arc::new(OpenAiModel::new(config.openai)?);
+        let compact_model: Arc<dyn Model> = Arc::new(
+            OpenAiModel::new(config.compact.openai)
+                .map_err(|error| format!("Invalid topic.compact configuration ({error})"))?,
+        );
         let store = Arc::new(transcripts::open(&config.data_dir).await?);
         let memory = Memory::open(config.data_dir.join("memory"))?;
-        Ok((model, store, memory))
+        Ok((model, compact_model, store, memory))
     };
-    let (model, store, memory) = if let Some(input) = &mut desktop_input {
+    let (model, compact_model, store, memory) = if let Some(input) = &mut desktop_input {
         let Some(resources) = input.during_startup(resources).await? else {
             return Ok(());
         };
@@ -149,7 +153,7 @@ async fn run_command(
     };
     if command == Command::Dream {
         return tokio::select! {
-            result = consolidate(&memory, model, store, config.context_tokens) => result.map(|report| println!("{report}")),
+            result = consolidate(&memory, model, store, config.context_tokens, compact_model, config.compact.timeout) => result.map(|report| println!("{report}")),
             _ = shutdown => Ok(()),
         };
     }
@@ -219,6 +223,8 @@ async fn run_command(
                 AppSettings {
                     data_dir: config.data_dir.clone(),
                     context_tokens: config.context_tokens,
+                    compact_model,
+                    compact_timeout: config.compact.timeout,
                     judge_kind,
                     max_steps: config.max_steps,
                     persona: config.persona,

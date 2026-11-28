@@ -89,6 +89,8 @@ impl Command {
 pub(super) struct Config {
     pub data_dir: PathBuf,
     pub openai: OpenAiConfig,
+    /// Model and deadline for context compaction.
+    pub compact: CompactConfig,
     pub judge: Option<JudgeConfig>,
     pub context_tokens: usize,
     /// Optional step limit per conversation reply or task run.
@@ -102,6 +104,14 @@ pub(super) struct Config {
     pub live: LiveConfig,
     pub mcp: Option<McpConfig>,
     pub mcp_configured: usize,
+}
+
+/// Resolved configuration for the context summarizer.
+pub struct CompactConfig {
+    /// OpenAI-compatible client settings for summary requests.
+    pub openai: OpenAiConfig,
+    /// Deadline for each summary request.
+    pub timeout: Duration,
 }
 
 pub(super) enum JudgeConfig {
@@ -197,6 +207,7 @@ impl Config {
         if context_tokens == 0 {
             return Err("topic.context_tokens must be greater than zero".into());
         }
+        let compact = topic.compact.unwrap_or_default().resolve(&openai)?;
         let judge = resolve_judge(
             "topic",
             &openai,
@@ -276,6 +287,7 @@ impl Config {
         Ok(Self {
             data_dir,
             openai,
+            compact,
             judge,
             context_tokens,
             max_steps,
@@ -328,6 +340,75 @@ struct TopicSettings {
     base_url: Option<String>,
     api_key: Option<String>,
     context_tokens: Option<usize>,
+    compact: Option<CompactSettings>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CompactSettings {
+    model: Option<String>,
+    base_url: Option<String>,
+    api_key: Option<String>,
+    timeout_secs: Option<u64>,
+    extra: Option<Map<String, Value>>,
+}
+
+impl CompactSettings {
+    fn resolve(self, main: &OpenAiConfig) -> Result<CompactConfig, BoxError> {
+        if self
+            .model
+            .as_deref()
+            .is_some_and(|model| model.trim().is_empty())
+        {
+            return Err("topic.compact.model must be nonempty when set".into());
+        }
+        if self
+            .base_url
+            .as_deref()
+            .is_some_and(|url| url.trim().is_empty())
+        {
+            return Err("topic.compact.base_url must be nonempty when set".into());
+        }
+        let timeout = Duration::from_secs(self.timeout_secs.unwrap_or(60));
+        if timeout.is_zero() {
+            return Err("topic.compact.timeout_secs must be greater than zero".into());
+        }
+        let api_key = self
+            .api_key
+            .filter(|key| !key.trim().is_empty())
+            .or_else(|| {
+                if self
+                    .base_url
+                    .as_ref()
+                    .is_none_or(|url| url == &main.base_url)
+                {
+                    main.api_key.clone()
+                } else {
+                    None
+                }
+            });
+        let extra = self.extra.unwrap_or_else(|| {
+            if self.model.is_some() || self.base_url.is_some() {
+                return Map::new();
+            }
+            let mut extra = main.extra.clone();
+            for key in ["reasoning_effort", "reasoning", "thinking"] {
+                extra.remove(key);
+            }
+            extra
+        });
+        Ok(CompactConfig {
+            openai: OpenAiConfig {
+                model: self.model.unwrap_or_else(|| main.model.clone()),
+                base_url: self.base_url.unwrap_or_else(|| main.base_url.clone()),
+                api_key,
+                extra,
+                echo_reasoning: false,
+                ..OpenAiConfig::default()
+            },
+            timeout,
+        })
+    }
 }
 
 #[derive(Default, Deserialize)]

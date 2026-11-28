@@ -217,13 +217,15 @@ impl Bot {
         let owners = Arc::new(Owners::default());
         let app = Arc::new(
             App::new(
-                model,
+                model.clone(),
                 Arc::new(Judge),
                 Arc::new(InMemoryTapeStore::default()),
                 Memory::open(temp.0.join("memory")).unwrap(),
                 AppSettings {
                     data_dir: temp.0.clone(),
                     context_tokens: 64_000,
+                    compact_model: model,
+                    compact_timeout: Duration::from_secs(60),
                     judge_kind: JudgeKind::OpenAi,
                     max_steps: Some(100),
                     persona: "Offline".into(),

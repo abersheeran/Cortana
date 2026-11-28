@@ -1,4 +1,5 @@
 use super::*;
+use cortana_provider_openai::OpenAiModel;
 use serde_json::json;
 
 const CONFIG_DIR: &str = "/tmp/cortana-config";
@@ -61,6 +62,120 @@ fn minimal_config_uses_defaults() {
             Path::new(CONFIG_DIR).join("attachments")
         ]
     );
+}
+
+#[test]
+fn compact_defaults_inherit_main_settings_without_reasoning() {
+    let settings = "
+echo_reasoning = true
+[model.extra]
+reasoning_effort = 'max'
+reasoning = { enabled = true }
+thinking = { type = 'enabled' }
+temperature = 0.2
+";
+    let config = parse(&format!("{MODEL_WITH_ENDPOINT}{settings}"), false).unwrap();
+    let compact = config.compact;
+    assert_eq!(compact.timeout, Duration::from_secs(60));
+    assert_eq!(compact.openai.model, config.openai.model);
+    assert_eq!(compact.openai.base_url, config.openai.base_url);
+    assert_eq!(compact.openai.api_key, config.openai.api_key);
+    assert!(!compact.openai.echo_reasoning);
+    assert_eq!(json!(compact.openai.extra), json!({"temperature": 0.2}));
+    assert!(config.openai.echo_reasoning);
+    assert_eq!(config.openai.extra.len(), 4);
+}
+
+#[test]
+fn compact_accepts_explicit_settings_and_uses_extra_verbatim() {
+    let settings = "
+[model.extra]
+temperature = 0.4
+
+[topic.compact]
+model = 'summary-model'
+base_url = 'http://localhost:9000/v1'
+api_key = 'summary-key'
+timeout_secs = 12
+
+[topic.compact.extra]
+reasoning_effort = 'low'
+thinking = { type = 'off' }
+";
+    let config = parse(&format!("{MODEL_WITH_ENDPOINT}{settings}"), false).unwrap();
+    let compact = config.compact;
+    assert_eq!(compact.openai.model, "summary-model");
+    assert_eq!(compact.openai.base_url, "http://localhost:9000/v1");
+    assert_eq!(compact.openai.api_key.as_deref(), Some("summary-key"));
+    assert_eq!(compact.timeout, Duration::from_secs(12));
+    assert!(!compact.openai.echo_reasoning);
+    assert_eq!(
+        json!(compact.openai.extra),
+        json!({"reasoning_effort": "low", "thinking": {"type": "off"}})
+    );
+    assert!(OpenAiModel::new(compact.openai).is_ok());
+}
+
+#[test]
+fn compact_only_inherits_credentials_for_the_main_endpoint() {
+    for (settings, api_key) in [
+        ("model = 'summary-model'", Some("main-key")),
+        (
+            "base_url = 'http://localhost:8000/v1'\napi_key = ''",
+            Some("main-key"),
+        ),
+        ("base_url = 'http://localhost:9000/v1'", None),
+        ("base_url = 'http://localhost:9000/v1'\napi_key = ''", None),
+    ] {
+        let config = parse(
+            &format!(
+                "{MODEL_WITH_ENDPOINT}[model.extra]\ntemperature = 0.2\n[topic.compact]\n{settings}"
+            ),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            config.compact.openai.api_key.as_deref(),
+            api_key,
+            "{settings}"
+        );
+        assert!(config.compact.openai.extra.is_empty(), "{settings}");
+    }
+}
+
+#[test]
+fn compact_rejects_invalid_settings_and_reserved_request_fields() {
+    for (setting, expected) in [
+        (
+            "timeout_secs = 0",
+            "topic.compact.timeout_secs must be greater than zero",
+        ),
+        (
+            "model = ''",
+            "topic.compact.model must be nonempty when set",
+        ),
+        (
+            "base_url = '  '",
+            "topic.compact.base_url must be nonempty when set",
+        ),
+    ] {
+        assert_eq!(
+            parse_error(&format!("{MINIMAL}[topic.compact]\n{setting}"), false),
+            expected
+        );
+    }
+    for key in ["model", "messages", "tools", "stream"] {
+        let config = parse(
+            &format!("{MINIMAL}[topic.compact.extra]\n{key} = 'reserved'"),
+            false,
+        )
+        .unwrap();
+        let error = OpenAiModel::new(config.compact.openai).err().unwrap();
+        assert_eq!(
+            error.to_string(),
+            format!("OpenAI extra contains reserved key {key:?}")
+        );
+    }
 }
 
 #[test]

@@ -753,9 +753,7 @@ async fn searches_only_registered_transcript_text_and_reads_numbered_entries() {
     let store = Arc::new(InMemoryTapeStore::default());
     let tape = Tape::new("test", store.clone());
     let secret = Tape::new("unregistered", store.clone());
-    let dream = Tape::new("cortana:dream", store.clone());
     register(&memory, tape.clone()).await;
-    register(&memory, dream.clone()).await;
     let user = |text: &str| EntryKind::Message(Message::User(text.into()));
     let first = tape
         .append(user("UTF job updates\ntoday"), Value::Null)
@@ -799,10 +797,6 @@ async fn searches_only_registered_transcript_text_and_reads_numbered_entries() {
         .append(user("UTF job SECRET"), Value::Null)
         .await
         .unwrap();
-    dream
-        .append(user("UTF job DREAM"), Value::Null)
-        .await
-        .unwrap();
     let tools = memory.transcript_tools(store);
     let search = &*tools[0];
     let read = &*tools[1];
@@ -821,18 +815,23 @@ async fn searches_only_registered_transcript_text_and_reads_numbered_entries() {
             .unwrap(),
         hits[0]
     );
-    assert!(
+    assert_eq!(
         call(read, json!({"tape":"unregistered"}))
             .await
             .unwrap_err()
-            .to_string()
-            .contains("not registered")
+            .to_string(),
+        "tape \"unregistered\" is not registered"
     );
-    assert!(call(read, json!({"tape":"cortana:dream"})).await.is_err());
-    assert!(
+    assert_eq!(
         call(search, json!({"query":"UTF","tape":"unregistered"}))
             .await
-            .is_err()
+            .unwrap_err()
+            .to_string(),
+        "tape \"unregistered\" is not registered"
+    );
+    assert_eq!(
+        call(read, json!({"tape":"cortana:dream"})).await.unwrap(),
+        "No transcript entries in range."
     );
     let selected = call(read, json!({"tape":"test","from":6,"limit":2}))
         .await
@@ -845,7 +844,181 @@ async fn searches_only_registered_transcript_text_and_reads_numbered_entries() {
 }
 
 #[tokio::test]
-async fn transcript_search_lists_latest_activity_across_chats_and_tasks_without_a_query() {
+async fn transcript_read_recovers_long_tool_results_by_unicode_scalar_offset() {
+    let temp = Temp::new();
+    let memory = temp.memory();
+    let store = Arc::new(InMemoryTapeStore::default());
+    let tape = Tape::new("chat", store.clone());
+    register(&memory, tape.clone()).await;
+    let short = "🦀é字".repeat(1_000);
+    let long = format!("start\n{}\nend", "a🦀é字e\u{301}\n".repeat(8_200));
+    for content in [&short, &long] {
+        tape.append(
+            EntryKind::Message(Message::Tool(ToolResult {
+                call_id: "call".into(),
+                name: "fetch".into(),
+                content: content.clone(),
+                is_error: false,
+                images: Vec::new(),
+            })),
+            Value::Null,
+        )
+        .await
+        .unwrap();
+    }
+    tape.handoff("after", Value::Null).await.unwrap();
+    let tools = memory.transcript_tools(store);
+    let read = &*tools[1];
+
+    let result = call(read, json!({"tape":"chat","from":1,"limit":1}))
+        .await
+        .unwrap();
+    assert_eq!(
+        result.split_once(" UTC tool: ").unwrap().1,
+        format!("fetch {short}\n")
+    );
+
+    let expected = format!("fetch {long}");
+    let total = expected.chars().count();
+    let mut reconstructed = String::new();
+    for start in (0..total).step_by(20_000) {
+        let mut args = json!({"tape":"chat","from":2,"char_offset":start});
+        if start == 0 {
+            args["limit"] = json!(1);
+        }
+        let page = call(read, args).await.unwrap();
+        assert!(page.starts_with("chat#2 "));
+        let end = (start + 20_000).min(total);
+        let suffix = if end < total {
+            format!(
+                "\n[truncated: showing chars {start}..{end} of {total}; call transcript_read(tape=\"chat\", from=2, limit=1, char_offset={end}) to continue]\n"
+            )
+        } else {
+            "\n".into()
+        };
+        let body = page
+            .split_once(" UTC tool: ")
+            .unwrap()
+            .1
+            .strip_suffix(&suffix)
+            .expect("missing exact pagination suffix");
+        assert_eq!(body.chars().count(), end - start);
+        reconstructed.push_str(body);
+    }
+    assert_eq!(reconstructed, expected);
+
+    let first_50_000: String = expected.chars().take(50_000).collect();
+    for char_limit in [50_000, 50_001, usize::MAX] {
+        let page = call(
+            read,
+            json!({"tape":"chat","from":2,"limit":1,"char_limit":char_limit}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            page.split_once(" UTC tool: ").unwrap().1,
+            format!(
+                "{first_50_000}\n[truncated: showing chars 0..50000 of {total}; call transcript_read(tape=\"chat\", from=2, limit=1, char_offset=50000) to continue]\n"
+            )
+        );
+    }
+}
+
+#[tokio::test]
+async fn transcript_read_validates_character_pagination() {
+    let temp = Temp::new();
+    let memory = temp.memory();
+    let store = Arc::new(InMemoryTapeStore::default());
+    let tape = Tape::new("chat", store.clone());
+    register(&memory, tape.clone()).await;
+    tape.append(
+        EntryKind::Message(Message::User("🦀é字".into())),
+        Value::Null,
+    )
+    .await
+    .unwrap();
+    let tools = memory.transcript_tools(store);
+    let read = &*tools[1];
+
+    for (args, error) in [
+        (
+            json!({"tape":"chat","char_limit":0}),
+            "char_limit must be at least 1",
+        ),
+        (
+            json!({"tape":"chat","char_offset":1,"limit":2}),
+            "char_offset requires limit=1",
+        ),
+        (
+            json!({"tape":"chat","char_offset":1,"limit":0}),
+            "char_offset requires limit=1",
+        ),
+    ] {
+        assert_eq!(call(read, args).await.unwrap_err().to_string(), error);
+    }
+    for offset in [3, 4, usize::MAX] {
+        assert_eq!(
+            call(read, json!({"tape":"chat","char_offset":offset}))
+                .await
+                .unwrap(),
+            format!("chat#1 has 3 characters; char_offset={offset} is past the end.\n")
+        );
+    }
+    let last = call(read, json!({"tape":"chat","char_offset":2,"char_limit":1}))
+        .await
+        .unwrap();
+    assert_eq!(last.split_once(" UTC user: ").unwrap().1, "字\n");
+}
+
+#[tokio::test]
+async fn transcript_read_caps_combined_entry_text_and_points_to_the_next_entry() {
+    let temp = Temp::new();
+    let memory = temp.memory();
+    let store = Arc::new(InMemoryTapeStore::default());
+    let tape = Tape::new("chat", store.clone());
+    register(&memory, tape.clone()).await;
+    let first = "🙂".repeat(30_000);
+    let second = "é".repeat(30_000);
+    for content in [&first, &second, "The next entry"] {
+        tape.append(
+            EntryKind::Message(Message::User(content.into())),
+            Value::Null,
+        )
+        .await
+        .unwrap();
+    }
+    let tools = memory.transcript_tools(store);
+    let read = &*tools[1];
+    let result = call(read, json!({"tape":"chat","limit":40,"char_limit":50000}))
+        .await
+        .unwrap();
+    let [one, two, entry_hint, batch_hint] = result.lines().collect::<Vec<_>>()[..] else {
+        panic!("expected two entries and two continuation hints");
+    };
+    assert_eq!(one.split_once(" UTC user: ").unwrap().1, first);
+    assert_eq!(two.split_once(" UTC user: ").unwrap().1, "é".repeat(20_000));
+    assert_eq!(
+        entry_hint,
+        "[truncated: showing chars 0..20000 of 30000; call transcript_read(tape=\"chat\", from=2, limit=1, char_offset=20000) to continue]"
+    );
+    assert_eq!(
+        batch_hint,
+        "[truncated at 50000 chars; continue with from=3]"
+    );
+    let next = call(
+        read,
+        json!({"tape":"chat","from":3,"limit":40,"char_limit":50000}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        next.split_once(" UTC user: ").unwrap().1,
+        "The next entry\n"
+    );
+}
+
+#[tokio::test]
+async fn dream_transcripts_are_retrievable_and_latest_activity_lists_chats_and_tasks() {
     let temp = Temp::new();
     let memory = temp.memory();
     let store = Arc::new(InMemoryTapeStore::default());
@@ -860,6 +1033,7 @@ async fn transcript_search_lists_latest_activity_across_chats_and_tasks_without_
             .await
             .unwrap();
     }
+    assert_eq!(temp.state()["tapes"], json!(["cli", "cortana:task:1"]));
     let tools = memory.transcript_tools(store);
     let search = &*tools[0];
     let found = call(search, json!({})).await.unwrap();
@@ -867,12 +1041,38 @@ async fn transcript_search_lists_latest_activity_across_chats_and_tasks_without_
     assert_eq!(hits.len(), 2);
     assert!(hits[0].starts_with("cortana:task:1#1 ") && hits[0].ends_with("user: Task update"));
     assert!(hits[1].starts_with("cli#1 ") && hits[1].ends_with("user: Chat update"));
+    assert!(!found.contains("cortana:dream"));
     assert_eq!(call(search, json!({"query":"  \t"})).await.unwrap(), found);
-    assert_eq!(
-        call(search, json!({"query":"update"})).await.unwrap(),
-        found
-    );
     assert_eq!(call(search, json!({"limit":1})).await.unwrap(), hits[0]);
+
+    let global_query = call(search, json!({"query":"update"})).await.unwrap();
+    assert_eq!(global_query, found);
+    assert!(!global_query.contains("cortana:dream"));
+    assert_eq!(
+        call(search, json!({"query":"Dream"})).await.unwrap(),
+        "No matching transcript entries."
+    );
+
+    let dream = call(search, json!({"tape":"cortana:dream"})).await.unwrap();
+    assert!(dream.starts_with("cortana:dream#1 ") && dream.ends_with("user: Dream update"));
+    assert_eq!(
+        call(
+            search,
+            json!({"tape":"cortana:dream","query":"DREAM update"})
+        )
+        .await
+        .unwrap(),
+        dream
+    );
+    assert_eq!(
+        call(
+            &*tools[1],
+            json!({"tape":"cortana:dream","from":1,"limit":1})
+        )
+        .await
+        .unwrap(),
+        format!("{dream}\n")
+    );
 }
 
 #[tokio::test]
@@ -1498,9 +1698,27 @@ async fn dream_input_lists_only_new_successful_note_writes_and_includes_full_sho
     );
     temp.note("SHORT-TERM.md", &short_term);
 
+    let expected_entries = source
+        .entries()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|entry| entry.id > checkpoint)
+        .count()
+        + task.entries().await.unwrap().len();
     let model = Script::new([answer("Reviewed")]);
-    let report = memory.dream(model.clone(), store).await.unwrap();
-    assert_eq!(report.tapes, 2);
+    let report = memory.dream(model.clone(), store.clone()).await.unwrap();
+    assert_eq!((report.tapes, report.entries), (2, expected_entries));
+    let state = temp.state();
+    assert_eq!(state["tapes"], json!(["cortana:task:1", "source"]));
+    assert!(state["dreamed_through"].get("cortana:dream").is_none());
+    assert_eq!(
+        memory.dream(Script::new([]), store).await.unwrap(),
+        DreamReport {
+            skipped: true,
+            ..Default::default()
+        }
+    );
     let requests = model.requests.lock().unwrap();
     let [Message::User(input)] = &requests[0].messages[..] else {
         panic!("missing dreaming input")
@@ -1755,7 +1973,14 @@ async fn transcript_search_filters_conversation_topics_and_intersects_with_tape(
     let temp = Temp::new();
     let memory = temp.memory();
     let store = Arc::new(InMemoryTapeStore::default());
-    for name in ["conv", "conv~t2", "conv~topics", "conv2", "conv2~t2"] {
+    for name in [
+        "conv",
+        "conv~t2",
+        "conv~topics",
+        "conv2",
+        "conv2~t2",
+        "cortana:dream",
+    ] {
         let tape = Tape::new(name, store.clone());
         register(&memory, tape.clone()).await;
         tape.append(
@@ -1785,16 +2010,36 @@ async fn transcript_search_filters_conversation_topics_and_intersects_with_tape(
         .unwrap();
     assert_eq!(hits.lines().count(), 2);
     assert!(hits.contains("conv#1") && hits.contains("conv~t2#1"));
-    assert!(!hits.contains("conv~topics") && !hits.contains("conv2"));
+    assert!(
+        !hits.contains("conv~topics") && !hits.contains("conv2") && !hits.contains("cortana:dream")
+    );
     let hit = call(search, json!({"conversation":"conv","tape":"conv~t2"}))
         .await
         .unwrap();
     assert_eq!(hit.lines().count(), 1);
     assert!(hit.starts_with("conv~t2#1"));
-    assert_eq!(
-        call(search, json!({"conversation":"conv","tape":"conv2"}))
-            .await
-            .unwrap(),
-        "No matching transcript entries."
-    );
+    for tape in ["conv2", "cortana:dream"] {
+        assert_eq!(
+            call(search, json!({"conversation":"conv","tape":tape}))
+                .await
+                .unwrap(),
+            "No matching transcript entries."
+        );
+    }
+    for tool in &tools {
+        assert_eq!(
+            call(&**tool, json!({"tape":"conv~topics"}))
+                .await
+                .unwrap_err()
+                .to_string(),
+            "tape \"conv~topics\" is not registered"
+        );
+    }
+    let across_tapes = call(search, json!({"query":"phrase"})).await.unwrap();
+    assert!(!across_tapes.contains("conv~topics"));
+    assert!(!across_tapes.contains("cortana:dream"));
+    let dream_only = call(search, json!({"tape":"cortana:dream","query":"phrase"}))
+        .await
+        .unwrap();
+    assert!(dream_only.contains("cortana:dream#1"));
 }

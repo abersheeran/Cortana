@@ -57,6 +57,15 @@ base_url = "https://api.typesafe.ai/v1" # Default endpoint for TypeSafe.
 api_key = "..."                         # Optional bearer key for the judge.
 context_tokens = 64000                  # Optional positive budget. Defaults to 64000.
 
+[topic.compact]                         # Optional checkpoint model settings.
+# model = "fast-summary-model"          # Defaults to the main model name.
+# base_url = "http://127.0.0.1:8000/v1" # Defaults to the main endpoint.
+# api_key = "<summary-api-key>"         # Inherits only on the main endpoint.
+# timeout_secs = 60                    # Positive deadline per summary call.
+
+# [topic.compact.extra]                 # Optional replacement request fields.
+# temperature = 0.2
+
 [telegram]                              # Required for the telegram command.
 token = "<bot-token>"                  # Replace with the bot token when Telegram is enabled.
 allowed_users = []                      # Add the owner's numeric Telegram user ID. An empty list denies everyone.
@@ -89,6 +98,8 @@ env = { LANG = "en_US.UTF-8" }           # Optional additions and overrides.
 Omit the judge settings to reuse the main model. `model` accepts the alias `judge_model`. If you omit `provider`, a model named `jev` or starting with `jev-` selects TypeSafe, regardless of case.
 
 An OpenAI judge defaults to the main model name and API root. It inherits the main bearer key only when its API root is omitted or matches the main API root. An empty `api_key` is treated as unset.
+
+`[topic.compact]` configures the OpenAI-compatible summarizer for conversations, tasks, and dreaming. It always disables reasoning replay. By default it inherits the main request extras with `reasoning_effort`, `reasoning`, and `thinking` removed. A model or endpoint override starts with empty extras. An explicit `[topic.compact.extra]` supplies the request fields directly.
 
 Cortana supports HTTP and SOCKS5 proxies through the standard `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, and `NO_PROXY` environment variables and their lowercase forms. Loopback endpoints (`localhost`, `127.0.0.0/8`, and `::1`) always connect directly.
 
@@ -178,6 +189,8 @@ Read the install report before sending `/skill enable`. Cortana checks installed
 ## Transcripts
 
 The data directory holds the raw records of conversations, tasks, and dreaming in `transcripts.db`. SQLite can keep `transcripts.db-wal` and `transcripts.db-shm` beside it while the database is open. Use a local filesystem for the data directory.
+
+Context compaction shortens older tool results and, when needed, writes a checkpoint with the goal, constraints, facts, and working progress. Recent steps can follow the checkpoint verbatim. The Records view retains the original entries, including those outside the model's active window.
 
 The desktop Records view combines the storage for each conversation and uses global sequence numbers for search and paging. Tasks and memory consolidation each retain their own source. The first internal context uses the existing conversation key. Further topics use `{conv}~t{n}`, and `{conv}~topics` holds the topic ledger. Cortana discovers legacy Topic 1 when first reading the conversation. The ledger periodically checkpoints its state and retains message and task associations for 30 days.
 

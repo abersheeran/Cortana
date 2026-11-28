@@ -8,7 +8,8 @@ use std::{
 
 use cap_std::fs::Dir;
 use cortana_core::{
-    Agent, BoxError, EntryKind, Hook, Message, Model, RunOptions, TapeEntry, TapeStore, Usage,
+    Agent, BoxError, Context, EntryKind, Hook, LastAnchor, Message, Model, RunOptions, TapeEntry,
+    TapeStore, Usage,
 };
 use percent_encoding::percent_decode_str;
 use pulldown_cmark::{Event, Parser, Tag};
@@ -86,6 +87,21 @@ impl Memory {
         store: Arc<dyn TapeStore>,
         hooks: Vec<Arc<dyn Hook>>,
     ) -> Result<DreamReport, BoxError> {
+        self.dream_with_context(model, store, hooks, Arc::new(LastAnchor))
+            .await
+    }
+
+    /// Run memory consolidation with additional hooks and the supplied tape context.
+    ///
+    /// Use this to replay application-defined checkpoints and retained tape entries
+    /// during dreaming.
+    pub async fn dream_with_context(
+        &self,
+        model: Arc<dyn Model>,
+        store: Arc<dyn TapeStore>,
+        hooks: Vec<Arc<dyn Hook>>,
+        context: Arc<dyn Context>,
+    ) -> Result<DreamReport, BoxError> {
         // Always acquire the pass lock before accessing notes or checkpoints.
         let _dream = self.lock(DREAM_LOCK).await?;
         let (state, short_term) = self
@@ -148,6 +164,7 @@ impl Memory {
         );
         let mut builder = Agent::builder(model)
             .store(store.clone())
+            .context(context)
             .system_prompt(PROMPT)
             .tool(self.dream_tool())
             .tool(self.search_tool());

@@ -235,12 +235,14 @@ fn cli_app(dir: &Path) -> Arc<App> {
     Arc::new(
         App::new(
             model.clone(),
-            model,
+            model.clone(),
             store,
             Memory::open(dir.join("memory")).unwrap(),
             AppSettings {
                 data_dir: dir.to_owned(),
                 context_tokens: 64_000,
+                compact_model: model,
+                compact_timeout: Duration::from_secs(60),
                 judge_kind: cortana_topic::JudgeKind::OpenAi,
                 max_steps: None,
                 persona: String::new(),
@@ -420,6 +422,8 @@ async fn shutdown_closes_pending_telegram_approval_before_draining_turns() {
             AppSettings {
                 data_dir: temp.0.clone(),
                 context_tokens: 64_000,
+                compact_model: model.clone(),
+                compact_timeout: Duration::from_secs(60),
                 judge_kind: cortana_topic::JudgeKind::OpenAi,
                 max_steps: Some(8),
                 persona: "Offline".into(),

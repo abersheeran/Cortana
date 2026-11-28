@@ -11,7 +11,8 @@ use cortana_core::{
     LlmResponse, Message, Model, RunContext, RunOptions, Tape, ToolCall, ToolResult,
 };
 use cortana_topic::{
-    JudgeKind, RouteHint, RouteHow, TOPIC_STATE_KEY, TopicState, Topics, TopicsConfig, run_topic,
+    CompactContext, JudgeKind, RouteHint, RouteHow, TOPIC_STATE_KEY, TopicState, Topics,
+    TopicsConfig, run_topic,
 };
 use serde_json::{Value, json};
 use tokio::{sync::Barrier, time::Instant};
@@ -564,6 +565,7 @@ async fn compaction_counts_tool_payloads_summarizes_and_never_opens_a_topic_anch
     let main = Script::new([Ok("Done")]);
     let agent = Agent::builder(main.clone())
         .store(store)
+        .context(Arc::new(CompactContext))
         .hook(Arc::new(Compact(topics)))
         .build();
     let tape = agent.tape("conv");
@@ -588,7 +590,7 @@ async fn compaction_counts_tool_payloads_summarizes_and_never_opens_a_topic_anch
         EntryKind::Message(Message::Tool(ToolResult {
             call_id: "call".into(),
             name: "lookup".into(),
-            content: "Pinned result".into(),
+            content: "Pinned result. ".repeat(24),
             is_error: false,
             images: Vec::new(),
         })),
@@ -608,17 +610,15 @@ async fn compaction_counts_tool_payloads_summarizes_and_never_opens_a_topic_anch
     let anchors: Vec<_> = entries
         .iter()
         .filter_map(|entry| match &entry.kind {
-            EntryKind::Anchor { name, state } => Some((name.as_str(), state.as_str())),
+            EntryKind::Anchor { name, state } => Some((name.as_str(), state)),
             _ => None,
         })
         .collect();
-    assert_eq!(
-        anchors,
-        [
-            ("topic", Some("Legacy boundary")),
-            ("compact", Some("Keep the decision."))
-        ]
-    );
+    assert_eq!(anchors.len(), 2);
+    assert_eq!(anchors[0], ("topic", &json!("Legacy boundary")));
+    assert_eq!(anchors[1].0, "compact");
+    assert_eq!(anchors[1].1["v"], 2);
+    assert_eq!(anchors[1].1["progress"]["next_step"], "Keep the decision.");
     let summaries = summary.requests.lock().unwrap();
     let [Message::User(input)] = summaries[0].messages.as_slice() else {
         panic!("missing summary input");

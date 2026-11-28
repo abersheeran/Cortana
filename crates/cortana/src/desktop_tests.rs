@@ -216,13 +216,15 @@ impl Gui {
         .unwrap();
         let app = Arc::new(
             App::new(
-                model,
+                model.clone(),
                 Arc::new(ContinueTopic),
                 store.clone(),
                 Memory::open(temp.0.join("memory")).unwrap(),
                 AppSettings {
                     data_dir: config.data_dir.clone(),
                     context_tokens: 64_000,
+                    compact_model: model,
+                    compact_timeout: config.compact.timeout,
                     judge_kind: cortana_topic::JudgeKind::OpenAi,
                     max_steps: None,
                     persona: "Test persona".into(),
@@ -1769,6 +1771,8 @@ async fn external_lease_holder_releases_to_desktop_without_running_the_same_task
             AppSettings {
                 data_dir: config.data_dir.clone(),
                 context_tokens: 64_000,
+                compact_model: model.clone(),
+                compact_timeout: config.compact.timeout,
                 judge_kind: cortana_topic::JudgeKind::OpenAi,
                 max_steps: config.max_steps,
                 persona: "Offline CLI".into(),

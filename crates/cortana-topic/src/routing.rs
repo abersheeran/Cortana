@@ -1,11 +1,11 @@
 use std::{collections::HashMap, fmt::Write as _, time::Duration};
 
-use cortana_core::{BoxError, EntryKind, LlmResponse, Model};
+use cortana_core::{BoxError, LlmResponse, Model};
 use tokio::{task::JoinSet, time};
 
 use crate::{
     JudgeKind, RouteDecision, RouteHint, RouteHow, TopicInfo, Topics,
-    context::{complete, current_topic, dialogue, prefix},
+    context::{complete, current_topic, dialogue, prefix, real_owner, topic_entries},
     now,
 };
 
@@ -126,10 +126,6 @@ impl Topics {
         let elapsed = now().saturating_sub(topic.last_at) / 60_000;
         let entries = self.tape(&topic.tape).entries().await?;
         let (summary, recent) = current_topic(&entries);
-        let legacy_boundary = entries.iter().rposition(
-            |entry| matches!(&entry.kind, EntryKind::Anchor { name, .. } if name == "topic"),
-        );
-        let original = &entries[legacy_boundary.map_or(0, |i| i + 1)..];
         let mut output = format!(
             "Title: {}\nLast activity: {elapsed} minutes ago\n",
             topic.title
@@ -146,11 +142,7 @@ impl Topics {
         if let Some(summary) = summary {
             let _ = writeln!(output, "Current topic summary: {}", prefix(&summary, 1000));
         }
-        if let Some((_, text)) = original
-            .iter()
-            .filter_map(dialogue)
-            .find(|(role, _)| *role == "Owner")
-        {
+        if let Some(text) = topic_entries(&entries).iter().find_map(real_owner) {
             let _ = writeln!(output, "First user message: {}", prefix(text, 600));
         }
         let mut owners = 0;

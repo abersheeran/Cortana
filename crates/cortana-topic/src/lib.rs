@@ -1,8 +1,11 @@
 //! Persistent conversation topics, automatic routing, and context compaction.
 #![warn(missing_docs)]
 
+mod checkpoint;
+mod compaction_input;
 mod compactor;
 mod context;
+mod estimate;
 mod ledger;
 mod routing;
 mod topic;
@@ -16,12 +19,13 @@ use std::{
 
 use cortana_core::{BoxError, Model, RunContext, Tape, TapeStore};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use tokio::{sync::Mutex as AsyncMutex, time};
 
-use context::{SUMMARY_PROMPT, bounded_transcript, complete, current_topic, prefix, topic_bytes};
+use compactor::{DEFAULT_COMPACT_TIMEOUT, compact_before_run};
+use context::{complete, prefix};
 
 pub use compactor::Compactor;
+pub use context::{CompactContext, ContextWindow, context_window};
 pub use topic::Topic;
 
 /// Run state key for the topic being answered.
@@ -72,10 +76,12 @@ pub struct TopicsConfig {
     pub dormant_after: Duration,
     /// Deadline for a routing model call.
     pub route_timeout: Duration,
+    /// Deadline for summarizing a continuing topic.
+    pub compact_timeout: Duration,
 }
 
 impl TopicsConfig {
-    /// Use a 24-hour dormancy threshold and an eight-second routing deadline.
+    /// Use 24-hour dormancy, an eight-second routing deadline, and a 60-second summary deadline.
     pub fn new(
         judge: Arc<dyn Model>,
         judge_kind: JudgeKind,
@@ -91,6 +97,7 @@ impl TopicsConfig {
             context_tokens,
             dormant_after: Duration::from_hours(24),
             route_timeout: Duration::from_secs(8),
+            compact_timeout: DEFAULT_COMPACT_TIMEOUT,
         }
     }
 }
@@ -220,26 +227,20 @@ impl Topics {
     }
 
     /// Compact the current context using a budget that also includes the incoming input.
+    ///
+    /// Use [CompactContext] in the agent to replay the resulting checkpoint and tail.
     pub async fn compact_with_input(&self, run: &RunContext, input: &str) -> Result<(), BoxError> {
+        let config = &self.0.config;
         let entries = run.tape.entries().await?;
-        let (state, current) = current_topic(&entries);
-        if topic_bytes(state.as_deref(), current).saturating_add(input.len()) / 3
-            <= self.0.config.context_tokens
-            || current.is_empty()
-        {
-            return Ok(());
-        }
-        let input = bounded_transcript(state.as_deref(), current, self.0.config.context_tokens);
-        match complete(&*self.0.config.summarizer, SUMMARY_PROMPT, input).await {
-            Ok(response) if !response.message.content.trim().is_empty() => {
-                run.tape
-                    .handoff("compact", json!(response.message.content.trim()))
-                    .await?;
-            }
-            Ok(_) => tracing::warn!("Topic summarizer returned an empty summary"),
-            Err(error) => tracing::warn!(%error, "Topic summarization failed"),
-        }
-        Ok(())
+        compact_before_run(
+            run,
+            entries,
+            input,
+            &*config.summarizer,
+            config.context_tokens,
+            config.compact_timeout,
+        )
+        .await
     }
 
     /// Show up to five other active topics by title and status for model context.

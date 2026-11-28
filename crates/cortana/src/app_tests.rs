@@ -60,13 +60,15 @@ impl Temp {
     ) -> App {
         let skills = self.skills(model.clone());
         App::new(
-            model,
+            model.clone(),
             judge,
             store,
             Memory::open(&self.0).unwrap(),
             AppSettings {
                 data_dir: self.0.clone(),
                 context_tokens,
+                compact_model: model,
+                compact_timeout: Duration::from_secs(60),
                 judge_kind: cortana_topic::JudgeKind::OpenAi,
                 max_steps: None,
                 persona: "Persona".into(),
@@ -316,6 +318,8 @@ async fn respond_returns_and_records_the_wrap_up_at_the_configured_step_limit() 
         AppSettings {
             data_dir: dir.0.clone(),
             context_tokens: 64_000,
+            compact_model: model.clone(),
+            compact_timeout: Duration::from_secs(60),
             judge_kind: cortana_topic::JudgeKind::OpenAi,
             max_steps: Some(2),
             persona: "Persona".into(),
@@ -723,6 +727,8 @@ async fn conversations_hand_claude_code_to_background_tasks() {
         AppSettings {
             data_dir: dir.0.clone(),
             context_tokens: 64_000,
+            compact_model: model.clone(),
+            compact_timeout: Duration::from_secs(60),
             judge_kind: cortana_topic::JudgeKind::OpenAi,
             max_steps: None,
             persona: "Persona".into(),
@@ -833,6 +839,8 @@ async fn exposes_claude_code_tools_when_enabled() {
         AppSettings {
             data_dir: dir.0.clone(),
             context_tokens: 64_000,
+            compact_model: model.clone(),
+            compact_timeout: Duration::from_secs(60),
             judge_kind: cortana_topic::JudgeKind::OpenAi,
             max_steps: None,
             persona: "Persona".into(),
@@ -942,12 +950,14 @@ impl Temp {
         let skills = self.skills(model.clone());
         App::new(
             model.clone(),
-            model,
+            model.clone(),
             store,
             Memory::open(&self.0).unwrap(),
             AppSettings {
                 data_dir: self.0.clone(),
                 context_tokens: 64_000,
+                compact_model: model,
+                compact_timeout: Duration::from_secs(60),
                 judge_kind: cortana_topic::JudgeKind::OpenAi,
                 max_steps: None,
                 persona: "Persona".into(),
@@ -998,6 +1008,8 @@ async fn only_apps_with_shell_settings_offer_the_shell_tool() {
             AppSettings {
                 data_dir: dir.0.clone(),
                 context_tokens: 64_000,
+                compact_model: model.clone(),
+                compact_timeout: Duration::from_secs(60),
                 judge_kind: cortana_topic::JudgeKind::OpenAi,
                 max_steps: None,
                 persona: "Persona".into(),
@@ -1065,6 +1077,8 @@ async fn auto_shell_uses_the_main_model_when_no_separate_judge_is_configured() {
         AppSettings {
             data_dir: dir.0.clone(),
             context_tokens: 64_000,
+            compact_model: main_model.clone(),
+            compact_timeout: Duration::from_secs(60),
             judge_kind: cortana_topic::JudgeKind::OpenAi,
             max_steps: None,
             persona: "Persona".into(),

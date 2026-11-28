@@ -192,8 +192,9 @@ impl Agent {
 
         record(&run, EntryKind::Message(Message::User(prompt.to_owned()))).await?;
         let mut usage = Usage::default();
+        let mut last_input_tokens = None;
         let outcome = self
-            .run_steps(&mut run, &mut usage, &mut options)
+            .run_steps(&mut run, &mut usage, &mut last_input_tokens, &mut options)
             .await
             .map(|text| RunOutput {
                 run_id: run.run_id.clone(),
@@ -208,6 +209,9 @@ impl Agent {
             "steps": run.step,
             "usage": usage,
         });
+        if let Some(tokens) = last_input_tokens {
+            data["last_input_tokens"] = json!(tokens);
+        }
         if let Err(error) = &outcome {
             data["error"] = json!(error.to_string());
         }
@@ -229,6 +233,7 @@ impl Agent {
         &self,
         run: &mut RunContext,
         usage: &mut Usage,
+        last_input_tokens: &mut Option<u64>,
         options: &mut RunOptions<'_>,
     ) -> Result<String, Error> {
         if self.max_steps == Some(0) {
@@ -263,7 +268,9 @@ impl Agent {
                     .collect(),
                 disable_tool_calls: final_step,
             };
-            let (message, disable_tool_calls) = self.complete(run, request, usage, options).await?;
+            let (message, disable_tool_calls) = self
+                .complete(run, request, usage, last_input_tokens, options)
+                .await?;
             record(run, EntryKind::Message(Message::Assistant(message.clone()))).await?;
             if message.tool_calls.is_empty() {
                 return Ok(message.content);
@@ -298,6 +305,7 @@ impl Agent {
         run: &RunContext,
         mut request: LlmRequest,
         usage: &mut Usage,
+        last_input_tokens: &mut Option<u64>,
         options: &mut RunOptions<'_>,
     ) -> Result<(AssistantMessage, bool), Error> {
         let mut finish = None;
@@ -331,6 +339,8 @@ impl Agent {
                 .map_err(Error::Model)?
         };
         *usage += response.usage;
+        *last_input_tokens =
+            (response.usage.input_tokens > 0).then_some(response.usage.input_tokens);
         for hook in &self.hooks {
             hook.after_llm_call(run, &request, &response)
                 .await
