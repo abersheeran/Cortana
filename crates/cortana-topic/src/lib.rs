@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use tokio::{sync::Mutex as AsyncMutex, time};
 
 use compactor::{DEFAULT_COMPACT_TIMEOUT, compact_before_run};
-use context::{complete, prefix};
+use context::{complete, prefix, strip_interjection_frame};
 
 pub use compactor::Compactor;
 pub use context::{CompactContext, ContextWindow, context_window};
@@ -102,6 +102,23 @@ impl TopicsConfig {
     }
 }
 
+/// Foreground work on a topic at the time a new message is routed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TopicActivity {
+    /// A turn is accepting interjections.
+    Running {
+        /// The owner message that started the turn.
+        prompt: String,
+        /// Interjections waiting to be read, in arrival order.
+        pending: Vec<String>,
+    },
+    /// Owner messages are waiting for a turn to start.
+    Queued {
+        /// Messages in the order they are queued for processing.
+        prompts: Vec<String>,
+    },
+}
+
 /// A routing hint supplied by a channel.
 #[derive(Clone, Debug, Default)]
 pub enum RouteHint {
@@ -127,7 +144,7 @@ pub enum RouteHow {
     Auto,
     /// Selected explicitly by the owner.
     Explicit,
-    /// Continued the most recent topic after a judge failure.
+    /// After a judge failure, used the most recent topic if idle or opened a new one.
     Fallback,
     /// Reassigned by the owner after an earlier route.
     Moved,
@@ -292,7 +309,7 @@ impl Topics {
         }
         let input = format!(
             "Owner: {}\nCortana: {}",
-            prefix(user_text, 1000),
+            prefix(strip_interjection_frame(user_text), 1000),
             prefix(assistant_text, 1000)
         );
         let response = time::timeout(

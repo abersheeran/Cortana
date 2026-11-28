@@ -13,7 +13,7 @@ use std::{
 
 use cortana_channel_telegram::Quoted;
 use cortana_core::{BoxError, EntryKind};
-use cortana_topic::{RouteHint, TopicInfo};
+use cortana_topic::{RouteHint, TopicActivity, TopicInfo};
 use serde_json::{Value, json};
 use tokio::{
     sync::{Mutex as AsyncMutex, Notify, Semaphore, oneshot, watch},
@@ -250,7 +250,7 @@ impl Hub {
             };
             let decision = app
                 .topics
-                .route_with_activity(name, &id, &text, hint, &conv.active_prompts())
+                .route_with_activity(name, &id, &text, hint, &conv.topic_activity())
                 .await?;
             app.topics
                 .get(name, decision.topic_id)
@@ -656,15 +656,32 @@ impl ConvState {
         })
     }
 
-    fn active_prompts(&self) -> HashMap<u64, String> {
+    fn topic_activity(&self) -> HashMap<u64, TopicActivity> {
         self.state
             .lock()
             .unwrap()
             .topics
             .iter()
             .filter_map(|(&topic, slot)| {
-                let turn = slot.running.as_ref().filter(|turn| turn.accepting)?;
-                Some((topic, turn.trigger.text.clone()))
+                let activity =
+                    if let Some(turn) = slot.running.as_ref().filter(|turn| turn.accepting) {
+                        TopicActivity::Running {
+                            prompt: turn.trigger.text.clone(),
+                            pending: turn.pending.iter().map(|job| job.text.clone()).collect(),
+                        }
+                    } else {
+                        let prompts: Vec<_> = slot
+                            .inbox
+                            .iter()
+                            .filter(|job| !job.command)
+                            .map(|job| job.text.clone())
+                            .collect();
+                        if prompts.is_empty() {
+                            return None;
+                        }
+                        TopicActivity::Queued { prompts }
+                    };
+                Some((topic, activity))
             })
             .collect()
     }

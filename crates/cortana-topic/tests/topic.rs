@@ -11,11 +11,14 @@ use cortana_core::{
     LlmResponse, Message, Model, RunContext, RunOptions, Tape, ToolCall, ToolResult,
 };
 use cortana_topic::{
-    CompactContext, JudgeKind, RouteHint, RouteHow, TOPIC_STATE_KEY, TopicState, Topics,
-    TopicsConfig, run_topic,
+    CompactContext, JudgeKind, RouteHint, RouteHow, TOPIC_STATE_KEY, TopicActivity, TopicState,
+    Topics, TopicsConfig, run_topic,
 };
 use serde_json::{Value, json};
 use tokio::{sync::Barrier, time::Instant};
+
+const INTERJECTION_FRAME: &str = "[Sent while you were working on this topic. Answer with reply now if it should reach the owner before your final reply. Adjust or stop your current work if this changes it; otherwise carry on.]\n";
+const LEGACY_INTERJECTION_FRAME: &str = "[Sent while you were working. Answer with reply now if it should reach the owner before your final reply. Start independent new work as a background task. Carry on unless this changes or stops your work.]\n";
 
 #[derive(Default)]
 struct Script {
@@ -73,6 +76,13 @@ async fn user(tape: &Tape, text: &str) -> u64 {
         .await
         .unwrap()
         .at
+}
+
+fn running(prompt: &str) -> TopicActivity {
+    TopicActivity::Running {
+        prompt: prompt.into(),
+        pending: Vec::new(),
+    }
 }
 
 #[tokio::test]
@@ -133,8 +143,8 @@ async fn openai_routes_empty_single_and_numbered_candidates() {
         .await
         .unwrap();
     user(&tape, "old dialogue excluded").await;
-    user(&tape, "recent one").await;
-    user(&tape, "recent two").await;
+    user(&tape, &format!("{LEGACY_INTERJECTION_FRAME}recent one")).await;
+    user(&tape, &format!("{INTERJECTION_FRAME}recent two")).await;
     assert_eq!(
         topics
             .route("conv", "2", "Follow-up", RouteHint::Auto)
@@ -151,7 +161,19 @@ async fn openai_routes_empty_single_and_numbered_candidates() {
         (second.topic_id, second.how, second.tape.as_str()),
         (2, RouteHow::Explicit, "conv~t2")
     );
-    let activity = HashMap::from([(1, "work in progress".into())]);
+    let pending_long = "测".repeat(400);
+    let activity = HashMap::from([(
+        1,
+        TopicActivity::Running {
+            prompt: "first owner text".into(),
+            pending: vec![
+                "old pending excluded".into(),
+                "first correction".into(),
+                "second correction".into(),
+                format!("{pending_long}truncated pending tail"),
+            ],
+        },
+    )]);
     let picked = topics
         .route_with_activity(
             "conv",
@@ -218,16 +240,22 @@ async fn openai_routes_empty_single_and_numbered_candidates() {
     for present in [
         "Candidate 1",
         "Candidate 2",
-        "first owner text",
+        "First user message: first owner text",
         "retained summary",
-        "recent one",
-        "recent two",
+        "Owner: recent one",
+        "Owner: recent two",
         "State: running",
-        "work in progress",
+        "Active prompt: first owner text",
+        "Pending interjection: first correction\nPending interjection: second correction\n",
         "quoted data",
     ] {
         assert!(excerpt.contains(present), "missing {present}");
     }
+    assert!(excerpt.contains(&format!("Pending interjection: {pending_long}\n")));
+    assert_eq!(excerpt.matches("Pending interjection:").count(), 3);
+    assert!(!excerpt.contains("old pending excluded"));
+    assert!(!excerpt.contains("truncated pending tail"));
+    assert!(!excerpt.contains("[Sent while you were working"));
     assert!(!excerpt.contains("old dialogue excluded"));
     let [Message::User(candidates)] = requests[3].messages.as_slice() else {
         panic!("expected route excerpt");
@@ -237,9 +265,136 @@ async fn openai_routes_empty_single_and_numbered_candidates() {
     assert!(!candidates.contains("Title: Second topic"));
 }
 
+#[tokio::test]
+async fn single_running_candidate_requires_a_confirmed_continuation() {
+    let judge = Script::new([
+        Ok("continue"),
+        Ok("new"),
+        Err("offline judge failure"),
+        Ok("invalid choice"),
+    ]);
+    let (store, topics) = setup(judge.clone(), JudgeKind::OpenAi);
+    let prompt = "Prepare migration notes";
+    let activity = HashMap::from([(1, running(prompt))]);
+    for (conversation, text, expected) in [
+        (
+            "supplement",
+            "Use staging",
+            (1, false, RouteHow::Auto, false),
+        ),
+        ("separate", "Plan lunch", (2, true, RouteHow::Auto, false)),
+        ("error", "More work", (2, true, RouteHow::Fallback, true)),
+        ("invalid", "More work", (2, true, RouteHow::Fallback, true)),
+    ] {
+        topics
+            .route(conversation, "start", prompt, RouteHint::New)
+            .await
+            .unwrap();
+        user(&Tape::new(conversation, store.clone()), prompt).await;
+        let route = topics
+            .route_with_activity(conversation, "next", text, RouteHint::Auto, &activity)
+            .await
+            .unwrap();
+        assert_eq!(
+            (route.topic_id, route.is_new, route.how, route.uncertain),
+            expected
+        );
+    }
+    for request in judge.requests.lock().unwrap().iter() {
+        assert!(request.system.contains("queued to work on it"));
+        assert!(request.system.contains("handled inside that work"));
+        assert!(
+            request
+                .system
+                .contains("just because it arrived immediately")
+        );
+        assert!(
+            request
+                .system
+                .ends_with("Answer with exactly one word: continue or new.")
+        );
+        let [Message::User(excerpt)] = request.messages.as_slice() else {
+            panic!("expected route excerpt");
+        };
+        assert!(excerpt.contains(&format!("State: running\nActive prompt: {prompt}\n")));
+        assert_eq!(excerpt.matches(prompt).count(), 1);
+        assert!(!excerpt.contains("First user message:") && !excerpt.contains("Owner:"));
+    }
+}
+
+#[tokio::test]
+async fn openai_distinguishes_running_work_idle_followups_and_new_topics() {
+    let judge = Script::new([Ok("2."), Ok("Candidate 2"), Ok("tOpIc 2"), Ok("new")]);
+    let (store, topics) = setup(judge.clone(), JudgeKind::OpenAi);
+    let ledger = Tape::new("conv~topics", store);
+    seed(&ledger, 1, 2).await;
+    seed(&ledger, 2, 1).await;
+    let activity = HashMap::from([(1, running("Prepare migration notes"))]);
+    for (id, text, expected_topic) in [
+        ("supplement", "Use staging", 1),
+        ("follow-up", "Check the earlier invoice", 2),
+        ("correction", "Use the test database instead", 1),
+        ("unrelated", "Plan lunch", 3),
+    ] {
+        let route = topics
+            .route_with_activity("conv", id, text, RouteHint::Auto, &activity)
+            .await
+            .unwrap();
+        assert_eq!(
+            (route.topic_id, route.is_new, route.how, route.uncertain),
+            (expected_topic, expected_topic == 3, RouteHow::Auto, false),
+        );
+    }
+    for request in judge.requests.lock().unwrap().iter() {
+        assert!(request.system.contains("running or queued topic"));
+        assert!(request.system.contains("continues an idle topic"));
+        assert!(request.system.contains("unrelated topic, choose new"));
+        assert!(
+            request
+                .system
+                .contains("just because it arrived immediately")
+        );
+        assert!(request.system.ends_with(
+            "Answer only with one of the numbered candidate indices, or new if none matches."
+        ));
+    }
+}
+
+#[tokio::test]
+async fn numbered_choices_accept_wrappers_and_reject_unknown_answers() {
+    for (answer, expected) in [
+        ("**2**", (1, RouteHow::Auto, false)),
+        ("#2", (1, RouteHow::Auto, false)),
+        ("- 2", (1, RouteHow::Auto, false)),
+        ("Candidate # 2", (1, RouteHow::Auto, false)),
+        ("invalid choice", (2, RouteHow::Fallback, true)),
+        ("9 invalid", (2, RouteHow::Fallback, true)),
+        ("Candidate 9", (2, RouteHow::Fallback, true)),
+        ("---", (2, RouteHow::Fallback, true)),
+    ] {
+        let (_, topics) = setup(Script::new([Ok(answer)]), JudgeKind::OpenAi);
+        for title in ["A", "B"] {
+            topics
+                .route("conv", title, title, RouteHint::New)
+                .await
+                .unwrap();
+        }
+        let route = topics
+            .route("conv", "next", "Follow-up", RouteHint::Auto)
+            .await
+            .unwrap();
+        assert_eq!(
+            (route.topic_id, route.how, route.uncertain),
+            expected,
+            "{answer}"
+        );
+    }
+}
+
 struct Classifier {
     barrier: Barrier,
     answers: HashMap<&'static str, Result<(&'static str, Value), &'static str>>,
+    requests: Mutex<Vec<LlmRequest>>,
 }
 
 #[async_trait]
@@ -251,6 +406,7 @@ impl Model for Classifier {
     ) -> Result<LlmResponse, BoxError> {
         self.barrier.wait().await;
         assert!(request.system.contains("continue or new"));
+        self.requests.lock().unwrap().push(request.clone());
         let [Message::User(input)] = request.messages.as_slice() else {
             panic!("missing input")
         };
@@ -286,6 +442,7 @@ async fn typesafe_compares_binary_probabilities_in_parallel() {
             Arc::new(Classifier {
                 barrier: Barrier::new(3),
                 answers,
+                requests: Mutex::default(),
             }),
             JudgeKind::TypeSafe,
         );
@@ -311,6 +468,7 @@ async fn typesafe_handles_missing_probabilities_failures_and_one_candidate() {
         Arc::new(Classifier {
             barrier: Barrier::new(2),
             answers: HashMap::from([("A", Err("failed")), ("B", Err("failed"))]),
+            requests: Mutex::default(),
         }),
         JudgeKind::TypeSafe,
     );
@@ -336,6 +494,7 @@ async fn typesafe_handles_missing_probabilities_failures_and_one_candidate() {
                 ("A", Ok(("continue", json!({"confidence":0.61})))),
                 ("B", Err("failed")),
             ]),
+            requests: Mutex::default(),
         }),
         JudgeKind::TypeSafe,
     );
@@ -358,6 +517,7 @@ async fn typesafe_handles_missing_probabilities_failures_and_one_candidate() {
                 "A",
                 Ok(("continue", json!({"probabilities":{"continue":0.61}}))),
             )]),
+            requests: Mutex::default(),
         }),
         JudgeKind::TypeSafe,
     );
@@ -368,6 +528,113 @@ async fn typesafe_handles_missing_probabilities_failures_and_one_candidate() {
             .unwrap()
             .uncertain
     );
+}
+
+#[tokio::test]
+async fn typesafe_uses_the_binary_prompt_for_each_candidates_activity() {
+    for (text, probabilities, expected_topic) in [
+        ("Use staging", [0.91, 0.20], 1),
+        ("Check the earlier invoice", [0.15, 0.89], 2),
+        ("Plan lunch", [0.08, 0.10], 3),
+    ] {
+        let judge = Arc::new(Classifier {
+            barrier: Barrier::new(2),
+            answers: ["Migration", "Invoice"]
+                .into_iter()
+                .zip(probabilities.map(|p| {
+                    Ok((
+                        if p >= 0.5 { "continue" } else { "new" },
+                        json!({"probabilities":{"continue":p}}),
+                    ))
+                }))
+                .collect(),
+            requests: Mutex::default(),
+        });
+        let (_, topics) = setup(judge.clone(), JudgeKind::TypeSafe);
+        for title in ["Migration", "Invoice"] {
+            topics
+                .route("conv", title, title, RouteHint::New)
+                .await
+                .unwrap();
+        }
+        let route = topics
+            .route_with_activity(
+                "conv",
+                "next",
+                text,
+                RouteHint::Auto,
+                &HashMap::from([(1, running("Prepare migration notes"))]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            (route.topic_id, route.is_new, route.how, route.uncertain),
+            (expected_topic, expected_topic == 3, RouteHow::Auto, false),
+        );
+        let requests = judge.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        for request in requests.iter() {
+            let [Message::User(excerpt)] = request.messages.as_slice() else {
+                panic!("expected route excerpt");
+            };
+            if excerpt.starts_with("Title: Migration\n") {
+                assert!(
+                    excerpt.contains("State: running\nActive prompt: Prepare migration notes\n")
+                );
+                assert!(request.system.contains("handled inside that work"));
+            } else {
+                assert!(
+                    excerpt.starts_with("Title: Invoice\n") && excerpt.contains("State: idle\n")
+                );
+                assert!(
+                    request
+                        .system
+                        .starts_with("Decide whether the owner's new message continues this topic")
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn unavailable_multi_candidate_judges_fall_back_based_on_the_first_candidate() {
+    for (kind, replies) in [
+        (JudgeKind::OpenAi, vec![Ok("invalid choice")]),
+        (JudgeKind::OpenAi, vec![Err("offline judge failure")]),
+        (
+            JudgeKind::TypeSafe,
+            vec![Ok("invalid choice"), Err("offline judge failure")],
+        ),
+    ] {
+        for (active_id, expected_topic) in [(2, 3), (1, 2)] {
+            let (_, topics) = setup(Script::new(replies.iter().copied()), kind);
+            for title in ["A", "B"] {
+                topics
+                    .route("conv", title, title, RouteHint::New)
+                    .await
+                    .unwrap();
+            }
+            let activity = HashMap::from([(
+                active_id,
+                TopicActivity::Queued {
+                    prompts: vec!["Queued work".into()],
+                },
+            )]);
+            let route = topics
+                .route_with_activity("conv", "next", "Follow-up", RouteHint::Auto, &activity)
+                .await
+                .unwrap();
+            assert_eq!(
+                (route.topic_id, route.is_new, route.how, route.uncertain),
+                (
+                    expected_topic,
+                    expected_topic == 3,
+                    RouteHow::Fallback,
+                    true
+                ),
+            );
+        }
+    }
 }
 
 struct Slow;
@@ -385,24 +652,35 @@ impl Model for Slow {
 
 #[tokio::test(start_paused = true)]
 async fn after_eight_seconds_the_judge_falls_back_with_uncertainty() {
-    for (count, kind) in [(1, JudgeKind::OpenAi), (3, JudgeKind::TypeSafe)] {
-        let (_, topics) = setup(Arc::new(Slow), kind);
-        for n in 1..=count {
-            topics
-                .route("conv", &n.to_string(), "Old topic", RouteHint::New)
+    for (count, kind) in [
+        (1, JudgeKind::OpenAi),
+        (2, JudgeKind::OpenAi),
+        (3, JudgeKind::TypeSafe),
+    ] {
+        for active in [false, true] {
+            let (_, topics) = setup(Arc::new(Slow), kind);
+            for n in 1..=count {
+                topics
+                    .route("conv", &n.to_string(), "Old topic", RouteHint::New)
+                    .await
+                    .unwrap();
+            }
+            let activity = if active {
+                HashMap::from([(count, running("Old topic"))])
+            } else {
+                HashMap::new()
+            };
+            let start = Instant::now();
+            let route = topics
+                .route_with_activity("conv", "next", "Follow-up", RouteHint::Auto, &activity)
                 .await
                 .unwrap();
+            assert_eq!(
+                (route.topic_id, route.is_new, route.how, route.uncertain),
+                (count + u64::from(active), active, RouteHow::Fallback, true)
+            );
+            assert_eq!(start.elapsed(), Duration::from_secs(8));
         }
-        let start = Instant::now();
-        let route = topics
-            .route("conv", "next", "Follow-up", RouteHint::Auto)
-            .await
-            .unwrap();
-        assert_eq!(
-            (route.topic_id, route.how, route.uncertain),
-            (count, RouteHow::Fallback, true)
-        );
-        assert_eq!(start.elapsed(), Duration::from_secs(8));
     }
 }
 
@@ -659,7 +937,12 @@ async fn titles_are_generated_once_and_other_topics_only_show_their_titles_and_s
             .unwrap();
     }
     let result = topics
-        .generate_title("private:secret", 8, "Message", "Response")
+        .generate_title(
+            "private:secret",
+            8,
+            &format!("{LEGACY_INTERJECTION_FRAME}Message"),
+            "Response",
+        )
         .await
         .unwrap()
         .unwrap();
@@ -671,7 +954,14 @@ async fn titles_are_generated_once_and_other_topics_only_show_their_titles_and_s
             .unwrap()
             .is_none()
     );
-    assert_eq!(title.requests.lock().unwrap().len(), 1);
+    {
+        let requests = title.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].messages,
+            [Message::User("Owner: Message\nCortana: Response".into())]
+        );
+    }
     assert!(judge.requests.lock().unwrap().is_empty());
     let prompt = topics
         .other_topics_prompt("private:secret", 7, &HashMap::from([(8, "running")]))
@@ -722,7 +1012,7 @@ async fn punctuated_judge_tokens_and_running_dormant_topics_route_cleanly() {
             "m3",
             "Follow up on dormant work",
             RouteHint::Auto,
-            &HashMap::from([(1, "running dormant job".into())]),
+            &HashMap::from([(1, running("running dormant job"))]),
         )
         .await
         .unwrap();
@@ -746,4 +1036,60 @@ async fn punctuated_judge_tokens_and_running_dormant_topics_route_cleanly() {
     assert_eq!(follow.topic_id, 1);
     assert_eq!(follow.how, RouteHow::Auto);
     assert!(!follow.uncertain);
+}
+
+#[tokio::test]
+async fn older_active_topics_keep_their_slots_and_recency_order() {
+    let judge = Script::new([Ok("4")]);
+    let (store, topics) = setup(judge.clone(), JudgeKind::OpenAi);
+    let ledger = Tape::new("conv~topics", store);
+    for (id, age) in [(1, 26), (2, 25), (3, 5), (4, 4), (5, 3), (6, 2), (7, 1)] {
+        seed(&ledger, id, age).await;
+    }
+    let queued_long = "排".repeat(600);
+    let activity = HashMap::from([
+        (1, running("Running work")),
+        (
+            2,
+            TopicActivity::Queued {
+                prompts: vec![
+                    "Waiting to start".into(),
+                    "Second queued message".into(),
+                    format!("{queued_long}truncated queued tail"),
+                    "fourth prompt excluded".into(),
+                ],
+            },
+        ),
+    ]);
+    let route = topics
+        .route_with_activity(
+            "conv",
+            "next",
+            "Follow up on queued work",
+            RouteHint::Auto,
+            &activity,
+        )
+        .await
+        .unwrap();
+    assert_eq!(route.topic_id, 2);
+    let requests = judge.requests.lock().unwrap();
+    let [Message::User(excerpt)] = requests[0].messages.as_slice() else {
+        panic!("expected route excerpt");
+    };
+    let titles: Vec<_> = excerpt
+        .lines()
+        .filter_map(|line| line.strip_prefix("Title: "))
+        .collect();
+    assert_eq!(
+        titles,
+        ["Title 7", "Title 6", "Title 5", "Title 2", "Title 1"]
+    );
+    assert!(excerpt.contains(
+        "State: queued\nQueued prompt: Waiting to start\nQueued prompt: Second queued message\n"
+    ));
+    assert!(excerpt.contains(&format!("Queued prompt: {queued_long}\n")));
+    assert_eq!(excerpt.matches("Queued prompt:").count(), 3);
+    assert!(
+        !excerpt.contains("truncated queued tail") && !excerpt.contains("fourth prompt excluded")
+    );
 }

@@ -23,7 +23,7 @@ use tokio::{
 
 use super::*;
 use crate::{
-    app::{AppSettings, Ask},
+    app::{AppSettings, Ask, INTERJECTION_FRAME, LEGACY_INTERJECTION_FRAME},
     channels::Host,
     claude_prompts::Owners,
     test_support::{BotApi, BotReply, TOKEN, Temp, USER, no_processes},
@@ -99,7 +99,10 @@ impl Model for Script {
     }
 }
 
-struct ContinueTopic;
+#[derive(Default)]
+struct ContinueTopic {
+    requests: Mutex<Vec<LlmRequest>>,
+}
 
 #[async_trait]
 impl Model for ContinueTopic {
@@ -108,35 +111,35 @@ impl Model for ContinueTopic {
         request: &LlmRequest,
         _: &mut (dyn FnMut(Delta) + Send),
     ) -> Result<LlmResponse, BoxError> {
+        let answer = if request.system.starts_with("Give this topic a title") {
+            "Internal title"
+        } else {
+            self.requests.lock().unwrap().push(request.clone());
+            let input = request
+                .messages
+                .last()
+                .and_then(|message| match message {
+                    Message::User(text) => text
+                        .rsplit_once("New message:\n")
+                        .map(|(_, text)| text.trim()),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            match input {
+                "Check the saved invoice total" => "2",
+                "Send an update with the judge offline" => {
+                    return Err("offline judge failure".into());
+                }
+                "Send an update with an invalid judgment" => "invalid choice",
+                "fourth prompt" | "cancel before start" | "Schedule a check" => "new",
+                text if text.starts_with("subject ") => "new",
+                _ if request.system.contains("numbered candidate") => "1",
+                _ => "continue",
+            }
+        };
         Ok(LlmResponse {
             message: AssistantMessage {
-                content: {
-                    let input = request
-                        .messages
-                        .last()
-                        .and_then(|message| match message {
-                            Message::User(text) => text
-                                .rsplit_once("New message:\n")
-                                .map(|(_, text)| text.trim()),
-                            _ => None,
-                        })
-                        .unwrap_or_default();
-                    if request.system.starts_with("Give this topic a title") {
-                        "Internal title"
-                    } else if input.starts_with("subject ")
-                        || matches!(
-                            input,
-                            "fourth prompt" | "cancel before start" | "Schedule a check"
-                        )
-                    {
-                        "new"
-                    } else if request.system.contains("numbered candidate") {
-                        "1"
-                    } else {
-                        "continue"
-                    }
-                }
-                .into(),
+                content: answer.into(),
                 ..Default::default()
             },
             ..Default::default()
@@ -148,6 +151,7 @@ struct Gui {
     stdin: WriteHalf<DuplexStream>,
     stdout: Lines<BufReader<ReadHalf<DuplexStream>>>,
     server: Arc<Server>,
+    judge: Arc<ContinueTopic>,
     running: JoinHandle<Result<(), BoxError>>,
     next_id: u64,
     saved: VecDeque<Value>,
@@ -214,10 +218,11 @@ impl Gui {
             model.clone(),
         )
         .unwrap();
+        let judge = Arc::new(ContinueTopic::default());
         let app = Arc::new(
             App::new(
                 model.clone(),
-                Arc::new(ContinueTopic),
+                judge.clone(),
                 store.clone(),
                 Memory::open(temp.0.join("memory")).unwrap(),
                 AppSettings {
@@ -275,6 +280,7 @@ impl Gui {
             stdin,
             stdout: BufReader::new(stdout).lines(),
             server,
+            judge,
             running,
             next_id: 1,
             saved: VecDeque::new(),
@@ -552,6 +558,10 @@ async fn streams_turns_and_only_interjects_before_a_command_barrier() {
     gui.send("two", "progress?").await;
     gui.send("command", "/mcp").await;
     gui.send("three", "after the command").await;
+    assert!(matches!(
+        gui.judge.requests.lock().unwrap().last().unwrap().messages.as_slice(),
+        [Message::User(excerpt)] if excerpt.contains("Active prompt: start\nPending interjection: progress?\n")
+    ));
     assert_eq!(gui.result("state", None).await["queued"], 2);
     let queued = gui
         .find(|frame| frame["event"] == "activity" && frame["queued"] == 2)
@@ -622,7 +632,7 @@ async fn streams_turns_and_only_interjects_before_a_command_barrier() {
         let requests = script.requests.lock().unwrap();
         assert!(
             matches!(requests[1].messages.last(), Some(Message::User(text))
-            if text == &format!("{}progress?", crate::app::INTERJECTION_FRAME))
+            if text == &format!("{INTERJECTION_FRAME}progress?"))
         );
         assert_eq!(requests.len(), 3);
     }
@@ -1765,7 +1775,7 @@ async fn external_lease_holder_releases_to_desktop_without_running_the_same_task
     let app = Arc::new(
         App::new(
             model.clone(),
-            Arc::new(ContinueTopic),
+            Arc::new(ContinueTopic::default()),
             Arc::new(SqliteTapeStore::open(temp.0.join("transcripts.db")).unwrap()),
             Memory::open(temp.0.join("memory")).unwrap(),
             AppSettings {
@@ -2127,6 +2137,106 @@ async fn webhook_failure_waits_for_a_config_change_and_never_removes_the_webhook
 }
 
 #[tokio::test]
+async fn desktop_routes_only_confirmed_supplements_into_the_running_turn() {
+    for (incoming, expected_topic) in [
+        ("Use staging for the migration", 2),
+        ("Check the saved invoice total", 1),
+        ("subject dinner", 3),
+        ("Send an update with the judge offline", 3),
+        ("Send an update with an invalid judgment", 3),
+    ] {
+        let temp = Temp::new();
+        let release = Arc::new(Notify::new());
+        let interjected = expected_topic == 2;
+        let mut steps = vec![Step::Wait(
+            release.clone(),
+            vec![call("missing_offline_tool", json!({}))],
+        )];
+        if !interjected {
+            steps.push(Step::Reply("Separate answer"));
+        }
+        steps.push(Step::Reply("Migration done"));
+        let model = Script::new(steps);
+        let (mut gui, _) = Gui::start(&temp, model.clone(), false).await;
+        let invoice = gui
+            .server
+            .app
+            .topics
+            .route(DESKTOP_TAPE, "old", "Record the invoice", RouteHint::New)
+            .await
+            .unwrap();
+        let tape = gui.server.app.agent.tape(invoice.tape.as_str());
+        for message in [
+            Message::User("Record the invoice".into()),
+            Message::Assistant(AssistantMessage {
+                content: "Invoice saved".into(),
+                ..Default::default()
+            }),
+        ] {
+            tape.append(EntryKind::Message(message), Value::Null)
+                .await
+                .unwrap();
+        }
+
+        gui.send("active", "subject migration").await;
+        assert_eq!(gui.event("reasoning").await["turn"], "active");
+        gui.send("incoming", incoming).await;
+        if interjected {
+            let event = gui.event("interjected").await;
+            assert_eq!(event["turn"], "active");
+            assert_eq!(event["message_id"], "incoming");
+        } else {
+            gui.find(|frame| frame["event"] == "turn_started" && frame["turn"] == "incoming")
+                .await;
+            let finished = gui
+                .find(|frame| frame["event"] == "turn_finished" && frame["turn"] == "incoming")
+                .await;
+            assert_eq!(finished["text"], "Separate answer");
+            assert_eq!(gui.result("state", None).await["turns"], json!(["active"]));
+        }
+        let routed = gui
+            .server
+            .app
+            .topics
+            .lookup_routed_message(DESKTOP_TAPE, "incoming")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(routed.topic_id, expected_topic, "{incoming}");
+        release.notify_one();
+        let finished = gui
+            .find(|frame| frame["event"] == "turn_finished" && frame["turn"] == "active")
+            .await;
+        assert_eq!(finished["text"], "Migration done");
+        assert!(
+            !gui.saved
+                .iter()
+                .any(|frame| frame["event"] == "interjected")
+        );
+        {
+            let requests = model.requests.lock().unwrap();
+            let migration = requests.last().unwrap();
+            let framed = Message::User(format!("{INTERJECTION_FRAME}{incoming}"));
+            assert_eq!(migration.messages.contains(&framed), interjected);
+            if interjected {
+                assert_eq!(requests.len(), 2);
+                assert_eq!(migration.messages.last(), Some(&framed));
+            } else {
+                assert_eq!(requests.len(), 3);
+                let separate = &requests[1].messages;
+                assert_eq!(separate.last(), Some(&Message::User(incoming.into())));
+                assert_eq!(
+                    separate.contains(&Message::User("Record the invoice".into())),
+                    expected_topic == 1
+                );
+                assert!(!migration.messages.contains(&Message::User(incoming.into())));
+            }
+        }
+        gui.close().await;
+    }
+}
+
+#[tokio::test]
 async fn desktop_runs_three_topics_and_merges_the_waiting_topics_messages_in_order() {
     let temp = Temp::new();
     let a = Arc::new(Notify::new());
@@ -2161,6 +2271,10 @@ async fn desktop_runs_three_topics_and_merges_the_waiting_topics_messages_in_ord
     assert_eq!(state["turns"], json!(["a", "b", "c"]));
     assert_eq!(state["queued"], 2);
     gui.send("e", "cancel before start").await;
+    assert!(matches!(
+        gui.judge.requests.lock().unwrap().last().unwrap().messages.as_slice(),
+        [Message::User(excerpt)] if excerpt.contains("State: queued\nQueued prompt: fourth prompt\nQueued prompt: follow-up\n")
+    ));
     assert_eq!(
         gui.result("stop", Some(json!({"turn":"e"}))).await,
         json!({"stopped":["e"]})
@@ -2236,6 +2350,63 @@ async fn desktop_stop_all_clears_every_running_and_waiting_reply() {
     assert_eq!(state["turns"], json!([]));
     assert_eq!(state["queued"], 0);
     assert_eq!(model.requests.lock().unwrap().len(), 3);
+    gui.close().await;
+}
+
+#[tokio::test]
+async fn desktop_history_keeps_both_interjection_frames_inside_the_turn() {
+    let temp = Temp::new();
+    let (mut gui, _) = Gui::start(&temp, Script::new([]), false).await;
+    let tape = gui.server.app.agent.tape(DESKTOP_TAPE);
+    let meta = json!({"run_id": "past-run"});
+    for message in [
+        Message::User("Start work".into()),
+        Message::Assistant(AssistantMessage {
+            content: "Checking".into(),
+            tool_calls: vec![call("offline_tool", json!({}))],
+            ..Default::default()
+        }),
+        Message::Tool(cortana_core::ToolResult {
+            call_id: "call-offline_tool".into(),
+            name: "offline_tool".into(),
+            content: "Done".into(),
+            is_error: false,
+            images: Vec::new(),
+        }),
+        Message::User(format!("{LEGACY_INTERJECTION_FRAME}First correction")),
+        Message::User(format!("{INTERJECTION_FRAME}Second correction")),
+        Message::Assistant(AssistantMessage {
+            content: "Final answer".into(),
+            ..Default::default()
+        }),
+    ] {
+        tape.append(EntryKind::Message(message), meta.clone())
+            .await
+            .unwrap();
+    }
+    tape.event("run", json!({"run_id":"past-run", "status":"ok"}))
+        .await
+        .unwrap();
+
+    let history = gui.result("history", None).await;
+    let items = history["items"].as_array().unwrap();
+    let messages: Vec<_> = items
+        .iter()
+        .map(|item| item["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        messages,
+        [
+            "Start work",
+            "First correction",
+            "Second correction",
+            "Final answer"
+        ]
+    );
+    let steps = items[3]["trace"]["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 2);
+    assert_eq!(steps[0]["note"], "Checking");
+    assert_eq!(steps[0]["tools"][0]["status"], "done");
     gui.close().await;
 }
 

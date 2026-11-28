@@ -87,6 +87,31 @@ temperature = 0.2
 }
 
 #[test]
+fn reused_non_reasoning_openai_preserves_endpoint_and_non_reasoning_fields() {
+    let mut main = parse(MODEL_WITH_ENDPOINT, false).unwrap().openai;
+    main.echo_reasoning = true;
+    main.extra = json!({
+        "reasoning_effort": "high",
+        "reasoning": {"enabled": true},
+        "thinking": {"type": "enabled"},
+        "temperature": 0.5,
+        "service_tier": "default",
+    })
+    .as_object()
+    .unwrap()
+    .clone();
+    let reused = reused_non_reasoning_openai(&main);
+    assert_eq!(reused.model, main.model);
+    assert_eq!(reused.base_url, main.base_url);
+    assert_eq!(reused.api_key, main.api_key);
+    assert_eq!(
+        json!(reused.extra),
+        json!({"temperature": 0.5, "service_tier": "default"})
+    );
+    assert!(!reused.echo_reasoning);
+}
+
+#[test]
 fn compact_accepts_explicit_settings_and_uses_extra_verbatim() {
     let settings = "
 [model.extra]

@@ -13,6 +13,9 @@ pub(super) const DEFAULT_MIN_PRUNE_BYTES: usize = 1_024;
 pub(super) const DREAM_TAPE: &str = "cortana:dream";
 // Legacy move marker also recognized by the SQLite transcript viewer.
 const MOVE_IGNORE_FRAME: &str = "[主人把上一条移到了别的话题，请忽略]";
+// Both versions can appear on tapes written by the app's Conversations hook.
+const INTERJECTION_FRAME: &str = "[Sent while you were working on this topic. Answer with reply now if it should reach the owner before your final reply. Adjust or stop your current work if this changes it; otherwise carry on.]\n";
+const LEGACY_INTERJECTION_FRAME: &str = "[Sent while you were working. Answer with reply now if it should reach the owner before your final reply. Start independent new work as a background task. Carry on unless this changes or stops your work.]\n";
 
 /// The window of tape history that supplies model context.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -321,10 +324,16 @@ pub(super) fn real_owner(entry: &TapeEntry) -> Option<&str> {
         EntryKind::Message(Message::User(text))
             if entry.meta["source"] != "retopic" && text != MOVE_IGNORE_FRAME =>
         {
-            Some(text)
+            Some(strip_interjection_frame(text))
         }
         _ => None,
     }
+}
+
+pub(super) fn strip_interjection_frame(text: &str) -> &str {
+    text.strip_prefix(INTERJECTION_FRAME)
+        .or_else(|| text.strip_prefix(LEGACY_INTERJECTION_FRAME))
+        .unwrap_or(text)
 }
 
 pub(super) fn dialogue(entry: &TapeEntry) -> Option<(&'static str, &str)> {

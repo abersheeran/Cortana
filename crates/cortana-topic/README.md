@@ -2,7 +2,9 @@
 
 Create `Topics::new(store, config)` with the agent's tape store and a `TopicsConfig` containing the routing judge, its `JudgeKind`, the title model, the summarizer, and a positive context budget. These model calls use no tools.
 
-Call `route` or `route_with_activity` before running the agent. The latter also passes current prompts for running topics. `RouteHint` supports automatic routing, a new topic, an explicit topic ID, and context from an unrecognized quote. The judge sees up to five candidates. The default deadline is eight seconds, with uncertain fallback to the most recent topic. Topics go dormant after 24 hours. An explicit ID can wake a topic.
+Call `route` or `route_with_activity` before running the agent. Pass a map of topic IDs to `TopicActivity` when the host has active work. `Running` shows the current prompt and up to three pending interjections. `Queued` shows up to three prompts waiting to start. The judge uses this context to distinguish a message for active work, a continuation of an idle topic, and a new topic.
+
+`RouteHint` supports automatic routing, a new topic, an explicit topic ID, and context from an unrecognized quote. The judge sees up to five candidates in order of recency. Running and queued topics get priority for these slots, even after the 24-hour dormancy threshold. An explicit ID can wake a dormant topic. The judge has an eight-second deadline by default. If the judge is unavailable or returns an invalid answer, routing falls back to the most recent candidate when idle or opens a new topic when that candidate is running or queued. Both fallbacks are marked uncertain.
 
 Each conversation's ledger records title and activity changes and recent associations for owner messages, Telegram replies, and tasks. The first topic uses the original conversation tape. Later topics use `{conv}~t{n}`. The host schedules turns, can generate titles with `generate_title`, and can add a summary of other active topics with `other_topics_prompt`.
 

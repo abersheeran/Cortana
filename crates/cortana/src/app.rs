@@ -731,7 +731,16 @@ impl Drop for RegisteredConversation<'_> {
     }
 }
 
-pub(super) const INTERJECTION_FRAME: &str = "[Sent while you were working. Answer with reply now if it should reach the owner before your final reply. Start independent new work as a background task. Carry on unless this changes or stops your work.]\n";
+/// Instruction prefixed to new messages admitted to a running turn.
+pub(super) const INTERJECTION_FRAME: &str = "[Sent while you were working on this topic. Answer with reply now if it should reach the owner before your final reply. Adjust or stop your current work if this changes it; otherwise carry on.]\n";
+/// Instruction used in interjections on older tapes.
+pub(super) const LEGACY_INTERJECTION_FRAME: &str = "[Sent while you were working. Answer with reply now if it should reach the owner before your final reply. Start independent new work as a background task. Carry on unless this changes or stops your work.]\n";
+
+/// Return the owner message when the tape text has a known interjection prefix.
+pub(super) fn strip_interjection_frame(text: &str) -> Option<&str> {
+    text.strip_prefix(INTERJECTION_FRAME)
+        .or_else(|| text.strip_prefix(LEGACY_INTERJECTION_FRAME))
+}
 
 #[derive(Default)]
 pub(super) struct Interjection {

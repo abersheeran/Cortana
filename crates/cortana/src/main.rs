@@ -32,7 +32,7 @@ use cortana_core::{BoxError, Model};
 use cortana_files::Files;
 use cortana_mcp::Mcp;
 use cortana_memory::Memory;
-use cortana_provider_openai::OpenAiModel;
+use cortana_provider_openai::{OpenAiConfig, OpenAiModel};
 use cortana_provider_typesafe::TypeSafeModel;
 use cortana_shell::{ApprovalMode, Shell, ShellConfig};
 use cortana_skills::{Skills, SkillsConfig};
@@ -47,7 +47,9 @@ use tracing_subscriber::EnvFilter;
 use app::{App, AppSettings, consolidate};
 use channels::{Channels, Host, RouterOutbox};
 use claude_prompts::Owners;
-use config::{Command, Config, JudgeConfig, ShellApproval, ShellSetup};
+use config::{
+    Command, Config, JudgeConfig, ShellApproval, ShellSetup, reused_non_reasoning_openai,
+};
 use hub::{StopTarget, Submission, Surface};
 use terminal::Terminal;
 
@@ -128,7 +130,13 @@ async fn run_command(
         .as_ref()
         .map(|_| desktop::status(&config_path, &config))
         .transpose()?;
+    let judge_kind = if matches!(&config.judge, Some(JudgeConfig::TypeSafe(_))) {
+        JudgeKind::TypeSafe
+    } else {
+        JudgeKind::OpenAi
+    };
     let resources = async {
+        let judge = (command != Command::Dream).then(|| build_judge(config.judge, &config.openai));
         let model: Arc<dyn Model> = Arc::new(OpenAiModel::new(config.openai)?);
         let compact_model: Arc<dyn Model> = Arc::new(
             OpenAiModel::new(config.compact.openai)
@@ -136,9 +144,9 @@ async fn run_command(
         );
         let store = Arc::new(transcripts::open(&config.data_dir).await?);
         let memory = Memory::open(config.data_dir.join("memory"))?;
-        Ok((model, compact_model, store, memory))
+        Ok((model, compact_model, store, memory, judge.transpose()?))
     };
-    let (model, compact_model, store, memory) = if let Some(input) = &mut desktop_input {
+    let (model, compact_model, store, memory, judge) = if let Some(input) = &mut desktop_input {
         let Some(resources) = input.during_startup(resources).await? else {
             return Ok(());
         };
@@ -151,19 +159,13 @@ async fn run_command(
             tracing::error!(%error, "Failed to listen for Ctrl-C");
         }
     };
-    if command == Command::Dream {
+    let Some(judge) = judge else {
         return tokio::select! {
             result = consolidate(&memory, model, store, config.context_tokens, compact_model, config.compact.timeout) => result.map(|report| println!("{report}")),
             _ = shutdown => Ok(()),
         };
-    }
-
-    let judge_kind = if matches!(&config.judge, Some(JudgeConfig::TypeSafe(_))) {
-        JudgeKind::TypeSafe
-    } else {
-        JudgeKind::OpenAi
     };
-    let judge = build_judge(config.judge, &model)?;
+
     let (desktop, frames) = if command == Command::Desktop {
         let (desktop, frames) = desktop::Desktop::channel();
         (Some(desktop), Some(frames))
@@ -328,12 +330,17 @@ async fn run_command(
 
 fn build_judge(
     config: Option<JudgeConfig>,
-    main_model: &Arc<dyn Model>,
+    main: &OpenAiConfig,
 ) -> Result<Arc<dyn Model>, BoxError> {
+    build_configured_judge(
+        config.unwrap_or_else(|| JudgeConfig::OpenAi(reused_non_reasoning_openai(main))),
+    )
+}
+
+fn build_configured_judge(config: JudgeConfig) -> Result<Arc<dyn Model>, BoxError> {
     Ok(match config {
-        Some(JudgeConfig::OpenAi(config)) => Arc::new(OpenAiModel::new(config)?),
-        Some(JudgeConfig::TypeSafe(config)) => Arc::new(TypeSafeModel::new(config)?),
-        None => main_model.clone(),
+        JudgeConfig::OpenAi(config) => Arc::new(OpenAiModel::new(config)?),
+        JudgeConfig::TypeSafe(config) => Arc::new(TypeSafeModel::new(config)?),
     })
 }
 
@@ -344,7 +351,8 @@ fn build_shell_config(
     let approval = match settings.approval {
         ShellApproval::Ask => ApprovalMode::Ask,
         ShellApproval::Allow => ApprovalMode::Allow,
-        ShellApproval::Auto(judge) => ApprovalMode::Auto(build_judge(judge, main_model)?),
+        ShellApproval::Auto(Some(judge)) => ApprovalMode::Auto(build_configured_judge(judge)?),
+        ShellApproval::Auto(None) => ApprovalMode::Auto(main_model.clone()),
     };
     Ok(ShellConfig {
         program: settings.program,

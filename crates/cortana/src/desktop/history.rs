@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 use super::{TRACE_ARGUMENT_CHARS, TRACE_OUTPUT_CHARS, trace_excerpt};
 use crate::{
-    app::INTERJECTION_FRAME,
+    app::strip_interjection_frame,
     attachments::{EVENT as ATTACHMENT_EVENT, public_items},
     hub::{MOVE_IGNORE_FRAME, task_reply_id},
     mcp_prompts::clip,
@@ -305,7 +305,7 @@ fn tape_history(
         let visible = match &entry.kind {
             EntryKind::Message(Message::User(text)) if text == MOVE_IGNORE_FRAME => None,
             EntryKind::Message(Message::User(text)) => {
-                let text = if let Some(text) = text.strip_prefix(INTERJECTION_FRAME) {
+                let text = if let Some(text) = strip_interjection_frame(text) {
                     progress.next_step_at = entry.at;
                     text
                 } else {
@@ -423,7 +423,7 @@ fn after_step<'a>(entries: &[&'a SequencedEntry], run: Option<&str>) -> Followin
                 return Following::Step;
             }
             EntryKind::Message(Message::User(text))
-                if text != MOVE_IGNORE_FRAME && !text.starts_with(INTERJECTION_FRAME) =>
+                if text != MOVE_IGNORE_FRAME && strip_interjection_frame(text).is_none() =>
             {
                 break;
             }

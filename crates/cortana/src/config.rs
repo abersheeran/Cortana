@@ -353,6 +353,22 @@ struct CompactSettings {
     extra: Option<Map<String, Value>>,
 }
 
+/// Reuse the main model's endpoint and credentials for a non-reasoning request.
+pub(super) fn reused_non_reasoning_openai(main: &OpenAiConfig) -> OpenAiConfig {
+    let mut extra = main.extra.clone();
+    for key in ["reasoning_effort", "reasoning", "thinking"] {
+        extra.remove(key);
+    }
+    OpenAiConfig {
+        model: main.model.clone(),
+        base_url: main.base_url.clone(),
+        api_key: main.api_key.clone(),
+        extra,
+        echo_reasoning: false,
+        ..OpenAiConfig::default()
+    }
+}
+
 impl CompactSettings {
     fn resolve(self, main: &OpenAiConfig) -> Result<CompactConfig, BoxError> {
         if self
@@ -373,41 +389,32 @@ impl CompactSettings {
         if timeout.is_zero() {
             return Err("topic.compact.timeout_secs must be greater than zero".into());
         }
-        let api_key = self
-            .api_key
-            .filter(|key| !key.trim().is_empty())
-            .or_else(|| {
-                if self
-                    .base_url
-                    .as_ref()
-                    .is_none_or(|url| url == &main.base_url)
-                {
-                    main.api_key.clone()
-                } else {
-                    None
-                }
-            });
-        let extra = self.extra.unwrap_or_else(|| {
-            if self.model.is_some() || self.base_url.is_some() {
-                return Map::new();
-            }
-            let mut extra = main.extra.clone();
-            for key in ["reasoning_effort", "reasoning", "thinking"] {
-                extra.remove(key);
-            }
-            extra
-        });
-        Ok(CompactConfig {
-            openai: OpenAiConfig {
+        let mut openai = if self.model.is_none() && self.base_url.is_none() {
+            reused_non_reasoning_openai(main)
+        } else {
+            let api_key = if self
+                .base_url
+                .as_ref()
+                .is_none_or(|url| url == &main.base_url)
+            {
+                main.api_key.clone()
+            } else {
+                None
+            };
+            OpenAiConfig {
                 model: self.model.unwrap_or_else(|| main.model.clone()),
                 base_url: self.base_url.unwrap_or_else(|| main.base_url.clone()),
                 api_key,
-                extra,
-                echo_reasoning: false,
                 ..OpenAiConfig::default()
-            },
-            timeout,
-        })
+            }
+        };
+        if let Some(key) = self.api_key.filter(|key| !key.trim().is_empty()) {
+            openai.api_key = Some(key);
+        }
+        if let Some(extra) = self.extra {
+            openai.extra = extra;
+        }
+        Ok(CompactConfig { openai, timeout })
     }
 }
 
