@@ -10,14 +10,14 @@ export function hasProgress(steps: StepTrace[]) {
     step.compacted || step.error || step.status === 'error' || step.status === 'interrupted');
 }
 
-function runningDuration(ms: number) {
+export function runningDuration(ms: number) {
   const seconds = Math.floor(ms / 1000);
   if (seconds < 1) return '';
   if (seconds < 60) return `${seconds}s`;
   return formatDuration(seconds * 1000);
 }
 
-function runningLabel(step: StepTrace | undefined, waiting: boolean, replying: boolean) {
+export function runningLabel(step: StepTrace | undefined, waiting: boolean, replying: boolean) {
   const activeStep = step?.status === 'running' ? step : undefined;
   const runningTools = activeStep?.tools.filter(({ status }) => status === 'running') ?? [];
   const label = waiting ? '等待确认'

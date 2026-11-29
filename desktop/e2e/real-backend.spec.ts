@@ -17,12 +17,19 @@ const bundle = process.env.CORTANA_PACKAGE_APP ? resolve(process.env.CORTANA_PAC
   : join(desktop, 'release', process.arch === 'x64' ? 'mac' : `mac-${process.arch}`, 'Cortana.app');
 const packagedBackend = join(bundle, 'Contents/Resources/bin/cortana');
 const plaintextReply = turns.firstDelta + turns.lastDelta;
-const nav = (page: Page, name: string) => page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name, exact: true });
+const menuTrigger = (page: Page) => page.getByRole('button', { name: '功能菜单', exact: true });
+const nav = (page: Page, name: string) => page.getByRole('navigation', { name: '功能导航' }).getByRole('button', { name, exact: true });
 const composer = (page: Page) => page.getByRole('textbox', { name: '消息', exact: true });
-const tray = (page: Page) => page.getByRole('complementary', { name: '待确认托盘' });
+const approvals = (page: Page) => page.getByRole('complementary', { name: '右侧活动栏' })
+  .getByRole('region', { name: '待确认', exact: true });
 const inline = (page: Page) => page.locator('.chat-scroll');
 const replyProgress = (page: Page, text: string) => inline(page).getByRole('article', { name: 'Cortana 回复' })
   .filter({ has: page.getByText(text, { exact: true }) }).locator('.progress');
+
+async function openView(page: Page, label: string) {
+  await menuTrigger(page).click();
+  await nav(page, label).click();
+}
 
 function processTree(pid: number) {
   const tree = [pid];
@@ -105,7 +112,7 @@ const test = base.extend<{ launch: (options?: { packaged?: boolean; telegram?: b
 });
 
 async function readyInSettings(page: Page, fixture: Fixture) {
-  await nav(page, '设置').click();
+  await openView(page, '设置');
   await expect(page.getByText('已连接', { exact: true })).toBeVisible();
   await expect(page.getByText(modelName, { exact: true })).toBeVisible();
   await expect(page.getByText(fixture.config, { exact: true })).toBeVisible();
@@ -170,7 +177,7 @@ async function send(page: Page, text: string) {
 }
 
 async function appearance(page: Page, theme: Theme) {
-  await nav(page, '设置').click();
+  await openView(page, '设置');
   await page.getByRole('combobox', { name: '外观' }).selectOption(theme);
   await expect(page.locator('html')).toHaveAttribute('data-theme', theme);
 }
@@ -208,7 +215,7 @@ test('uses the real release backend from conversation through restart', async ({
   pids.add(firstPid);
   expect(running(firstPid)).toBe(true);
   await appearance(page, 'light');
-  await nav(page, '对话').click();
+  await openView(page, '对话');
   const stop = page.getByRole('button', { name: '停止', exact: true });
   expect(await page.evaluate(async () => (await window.cortana.snapshot()).backend.status?.protocol)).toBe(4);
 
@@ -238,15 +245,17 @@ test('uses the real release backend from conversation through restart', async ({
   await expect(first.getByText(turns.reasoning, { exact: true })).toBeVisible();
 
   await send(page, turns.allow);
-  await expect(tray(page).getByText('Shell 命令请求', { exact: true })).toBeVisible();
-  await expect(tray(page).getByText(turns.command, { exact: true })).toBeVisible();
-  await expect(inline(page).getByText('等待确认 · 见下方', { exact: true })).toBeVisible();
+  await expect(approvals(page).getByText('Shell 命令请求', { exact: true })).toBeVisible();
+  await expect(approvals(page).getByText(turns.command, { exact: true })).toBeVisible();
+  await expect(inline(page).getByText('等待确认 · 见右侧', { exact: true })).toBeVisible();
   await expect(inline(page).getByText('Shell 命令请求', { exact: true })).toHaveCount(0);
   await expect(page.getByRole('button', { name: '允许', exact: true })).toHaveCount(1);
-  await expect(nav(page, '对话').locator('.nav-badge')).toHaveText('1');
+  await menuTrigger(page).click();
+  await expect(nav(page, '对话').locator('.nav-badge.warning')).toHaveText('1');
+  await page.keyboard.press('Escape');
   await screenshot(page, fixture, 'light', 'chat-prompt');
-  await tray(page).getByRole('button', { name: '允许', exact: true }).click();
-  await expect(tray(page)).toHaveCount(0);
+  await approvals(page).getByRole('button', { name: '允许', exact: true }).click();
+  await expect(approvals(page)).toHaveCount(0);
   await expect(inline(page).getByText('已处理', { exact: true })).toBeVisible();
   await inline(page).getByText('已处理', { exact: true }).click();
   await expect(inline(page).getByText('已允许', { exact: true })).toBeVisible();
@@ -254,13 +263,13 @@ test('uses the real release backend from conversation through restart', async ({
   await expect(stop).toHaveCount(0);
 
   await appearance(page, 'dark');
-  await nav(page, '对话').click();
+  await openView(page, '对话');
   await send(page, turns.deny);
-  await expect(tray(page).getByText('Shell 命令请求', { exact: true })).toBeVisible();
+  await expect(approvals(page).getByText('Shell 命令请求', { exact: true })).toBeVisible();
   await page.reload();
-  await expect(tray(page).getByRole('button', { name: '拒绝', exact: true })).toBeVisible();
-  await expect(inline(page).getByText('等待确认 · 见下方', { exact: true })).toBeVisible();
-  const answer = tray(page).getByRole('textbox');
+  await expect(approvals(page).getByRole('button', { name: '拒绝', exact: true })).toBeVisible();
+  await expect(inline(page).getByText('等待确认 · 见右侧', { exact: true })).toBeVisible();
+  const answer = approvals(page).getByRole('textbox');
   await expect(answer).toHaveCount(1);
   await screenshot(page, fixture, 'dark', 'chat-prompt');
   await answer.fill(turns.denial);
@@ -269,7 +278,7 @@ test('uses the real release backend from conversation through restart', async ({
   await expect(answer).toHaveValue(turns.denial);
   await answer.dispatchEvent('compositionend');
   await answer.press('Enter');
-  await expect(tray(page)).toHaveCount(0);
+  await expect(approvals(page)).toHaveCount(0);
   await inline(page).getByText('已处理', { exact: true }).click();
   await expect(inline(page).getByText(`已拒绝：${turns.denial}`, { exact: true })).toBeVisible();
   await expect(inline(page).getByText(`命令未执行：${turns.denial}`, { exact: true })).toBeVisible();
@@ -338,8 +347,9 @@ test('uses the real release backend from conversation through restart', async ({
   for (const theme of ['light', 'dark'] as const) {
     await appearance(page, theme);
     for (const [id, label, sample] of views) {
-      await nav(page, label).click();
-      await expect(page.getByRole('heading', { name: label, exact: true })).toBeVisible();
+      await openView(page, label);
+      if (id === 'chat') await expect(composer(page)).toBeEnabled();
+      else await expect(page.getByRole('heading', { name: label, exact: true })).toBeVisible();
       if (id === 'records') await readTranscript(page);
       // A task card repeats its prompt inside the collapsed details, so check the first, visible copy.
       else await expect(page.getByText(sample, { exact: id !== 'claude' && id !== 'mcp' }).first()).toBeVisible();
@@ -359,7 +369,7 @@ test('uses the real release backend from conversation through restart', async ({
   expect(secondPid).not.toBe(firstPid);
   expect(running(secondPid)).toBe(true);
   await expect.poll(() => running(firstPid)).toBe(false);
-  await nav(page, '对话').click();
+  await openView(page, '对话');
   await expect(inline(page).getByText(turns.queuedReply, { exact: true })).toBeVisible();
   const saved = await page.evaluate(() => window.cortana.request('history'));
   if (!saved.ok) throw new Error(saved.error);
@@ -403,7 +413,7 @@ test('manages Telegram polling, source-specific approvals, lease handoff and Bot
   const sent = (text: string) => bot.calls.find((call) => call.method === 'sendMessage' &&
     call.body.chat_id === ownerId && typeof call.body.text === 'string' && call.body.text.includes(text));
 
-  await nav(page, '通道').click();
+  await openView(page, '通道');
   await expect(card.getByText('已停用', { exact: true })).toBeVisible();
   expect(polling()).toBe(0);
   await enabled.click();
@@ -412,7 +422,7 @@ test('manages Telegram polling, source-specific approvals, lease handoff and Bot
   bot.injectMessage(turns.queued);
   await expect.poll(() => !!sent(turns.queuedReply)).toBe(true);
 
-  await nav(page, '对话').click();
+  await openView(page, '对话');
   bot.injectMessage(turns.telegramAllow);
   await expect.poll(() => !!sent(turns.telegramCommand)).toBe(true);
   const telegramPrompt = sent(turns.telegramCommand)!;
@@ -421,16 +431,16 @@ test('manages Telegram polling, source-specific approvals, lease handoff and Bot
   const keyboard: { text: string; callback_data: string }[][] = telegramPrompt.body.reply_markup.inline_keyboard;
   const allow = keyboard.flat().find(({ text }) => text === '允许');
   expect(allow?.callback_data).toEqual(expect.any(String));
-  await expect(tray(page)).toHaveCount(0);
+  await expect(approvals(page)).toHaveCount(0);
   await expect(inline(page).getByText(turns.telegramCommand, { exact: true })).toHaveCount(0);
 
   const beforeDesktop = bot.calls.length;
   await send(page, turns.allow);
-  await expect(tray(page).getByText(turns.command, { exact: true })).toBeVisible();
-  await expect(tray(page).getByText(turns.telegramCommand, { exact: true })).toHaveCount(0);
+  await expect(approvals(page).getByText(turns.command, { exact: true })).toBeVisible();
+  await expect(approvals(page).getByText(turns.telegramCommand, { exact: true })).toHaveCount(0);
   expect(bot.calls.slice(beforeDesktop).filter(({ method, body }) =>
     method === 'sendMessage' && body.text?.includes('Shell 命令请求'))).toEqual([]);
-  await tray(page).getByRole('button', { name: '允许', exact: true }).click();
+  await approvals(page).getByRole('button', { name: '允许', exact: true }).click();
   await expect(inline(page).getByText(`命令输出：${turns.commandOutput}`, { exact: true })).toBeVisible();
   const ownApprovalCount = () => bot.calls.filter(({ method, body }) =>
     method === 'sendMessage' && body.text?.includes('Shell 命令请求')).length;
@@ -438,9 +448,9 @@ test('manages Telegram polling, source-specific approvals, lease handoff and Bot
   bot.injectCallback(telegramPrompt.messageId!, allow!.callback_data);
   await expect.poll(() => bot.count('answerCallbackQuery')).toBeGreaterThan(0);
   await expect.poll(() => !!sent(`命令输出：${turns.telegramCommandOutput}`)).toBe(true);
-  await expect(tray(page)).toHaveCount(0);
+  await expect(approvals(page)).toHaveCount(0);
 
-  await nav(page, '通道').click();
+  await openView(page, '通道');
   await enabled.click();
   await page.getByRole('dialog', { name: '停用 Telegram' }).getByRole('button', { name: '停用' }).click();
   await expect(card.getByText('已停用', { exact: true })).toBeVisible();
@@ -490,7 +500,11 @@ test('manages Telegram polling, source-specific approvals, lease handoff and Bot
     .toMatchObject({ pid: backendPid, host: 'desktop' });
   bot.fail('getUpdates', 409);
   await expect(card.getByText('冲突', { exact: true })).toBeVisible();
-  await expect(nav(page, '通道').locator('.nav-badge')).toHaveText('1');
+  await expect(menuTrigger(page).locator('.menu-alert')).toBeVisible();
+  await expect(menuTrigger(page)).toHaveAccessibleDescription('1 个通道异常');
+  await menuTrigger(page).click();
+  await expect(nav(page, '通道').locator('.nav-badge.danger')).toHaveText('1');
+  await page.keyboard.press('Escape');
 });
 
 test('starts the packaged app with its bundled backend @package', async ({ launch }) => {

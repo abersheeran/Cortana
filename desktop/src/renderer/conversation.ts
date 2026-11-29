@@ -9,8 +9,8 @@ export type ChatItem =
   | { type: 'message'; key: string; at: number; message: OwnerMessage }
   | { type: 'prompt'; key: string; id: string; at: number };
 
-type Turn = Extract<ChatItem, { type: 'turn' }>;
-type Owner = Extract<ChatItem, { type: 'owner' }>;
+export type Turn = Extract<ChatItem, { type: 'turn' }>;
+export type Owner = Extract<ChatItem, { type: 'owner' }>;
 export type PromptCard = Prompt & { open: boolean; abandoned?: boolean };
 export type HistoryPage = Result<'history'>;
 
@@ -41,6 +41,10 @@ export type ChatAction =
 
 export const ownerKey = (id: string) => 'owner:' + id;
 export const promptKey = (id: string) => 'prompt:' + id;
+
+export function turnStartedAt(turn: Turn) {
+  return Math.min(turn.at, turn.steps[0]?.started_at ?? turn.at);
+}
 
 function withOwner(items: ChatItem[], id: string, patch: Partial<Owner>) {
   const key = ownerKey(id);

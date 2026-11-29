@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type RefObject } from 'react';
 import { createRoot } from 'react-dom/client';
 import { api } from './api';
 import { channelNeedsAttention } from './channels';
@@ -33,11 +33,82 @@ const presenceLabels = {
   idle: '在线', busy: '正在思考…', prompt: '等你确认', sleeping: '正在整理记忆…',
   starting: '正在启动…', working: '正在执行任务…', stopping: '正在停止…', offline: '已断开',
 };
+type Presence = keyof typeof presenceLabels;
+
+function FeatureMenu({ id, view, presence, pending, runningTasks, channelAlerts, trigger, onClose, navigate }: {
+  id: string; view: View; presence: Presence; pending: number; runningTasks: number; channelAlerts: number;
+  trigger: RefObject<HTMLButtonElement | null>; onClose: () => void; navigate: (view: View) => void;
+}) {
+  const menu = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const active = menu.current?.querySelector<HTMLButtonElement>('.menu-item[aria-current="page"]');
+    (active ?? menu.current?.querySelector<HTMLButtonElement>('.menu-item'))?.focus();
+  }, []);
+  useEffect(() => {
+    const outside = (event: PointerEvent) => {
+      const target = event.target;
+      if (target instanceof Node && !menu.current?.contains(target) && !trigger.current?.contains(target)) onClose();
+    };
+    document.addEventListener('pointerdown', outside);
+    return () => document.removeEventListener('pointerdown', outside);
+  }, [trigger, onClose]);
+
+  const moveFocus = (event: ReactKeyboardEvent<HTMLElement>) => {
+    if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
+    const buttons = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('.menu-item'));
+    const current = buttons.indexOf(document.activeElement as HTMLButtonElement);
+    const last = buttons.length - 1;
+    const next = event.key === 'Home' ? 0 : event.key === 'End' ? last
+      : event.key === 'ArrowDown' ? (current + 1) % buttons.length : current <= 0 ? last : current - 1;
+    event.preventDefault();
+    buttons[next]?.focus();
+  };
+
+  const item = (key: View, count = 0, tone?: 'warning' | 'accent' | 'danger', description?: string) => {
+    const index = views.findIndex((entry) => entry.key === key);
+    const { label, icon } = views[index];
+    return <button type="button" className="menu-item" aria-current={view === key ? 'page' : undefined}
+      aria-label={label} aria-description={count ? description : undefined}
+      aria-keyshortcuts={`Meta+${index + 1}${key === 'settings' ? ' Meta+,' : ''}`}
+      onClick={() => {
+        if (view === key) trigger.current?.focus();
+        navigate(key);
+      }}>
+      <Icon name={icon} /><span>{label}</span>
+      {count > 0 && <span className={`nav-badge ${tone}`} aria-hidden="true">{count}</span>}
+      <kbd>{key === 'settings' ? '⌘, / ⌘8' : '⌘' + (index + 1)}</kbd>
+    </button>;
+  };
+
+  return <div className="feature-menu" id={id} ref={menu}>
+    <header className="menu-identity">
+      <PresenceMark small state={presence} /><strong>Cortana</strong>
+      <span className="presence-status" role="status" data-presence={presence}>{presenceLabels[presence]}</span>
+    </header>
+    <nav className="menu-nav" aria-label="功能导航" onKeyDown={moveFocus}>
+      {item('chat', pending, 'warning', `${pending} 项待确认`)}
+      <p className="nav-group-label">工作</p>
+      {item('tasks', runningTasks, 'accent', `${runningTasks} 项任务运行中`)}
+      {item('claude')}
+      <p className="nav-group-label">知识</p>
+      {item('memory')}
+      {item('records')}
+      <p className="nav-group-label">连接</p>
+      {item('mcp')}
+      {item('channels', channelAlerts, 'danger', `${channelAlerts} 个通道异常`)}
+      <hr />
+      {item('settings')}
+    </nav>
+  </div>;
+}
 
 function App() {
   const desktop = useDesktop();
   const { backend, prefs, chat, send, stop, target, channels, channelError, refreshChannels, loginItemAvailable } = desktop;
   const [view, setView] = useState<View>('chat');
+  const [menuOpen, setMenuOpen] = useState(false);
+  const menuId = useId();
+  const menuTrigger = useRef<HTMLButtonElement>(null);
   const [headerActions, setHeaderActions] = useState<HTMLDivElement | null>(null);
   const [toast, setToast] = useState<{ text: string; error: boolean } | null>(null);
   const toastTimer = useRef(0);
@@ -52,10 +123,12 @@ function App() {
   const ready = backend?.phase === 'ready';
   const timezone = backend?.status?.timezone ?? '+00:00';
   const { busy, sleeping, queued, tasks_running: runningTasks } = chat.activity;
-  const canStop = ready && (busy || queued > 0 || chat.items.some((item) => item.type === 'owner' && item.state === 'queued'));
-  const presence = phase === 'starting' || phase === 'stopping' ? phase : !ready ? 'offline'
-    : pending ? 'prompt' : sleeping ? 'sleeping' : busy ? 'busy' : runningTasks ? 'working' : 'idle';
-  const collapsed = prefs?.sidebarCollapsed ?? false;
+  const canStop = ready && (busy || queued > 0 || chat.items.some((item) =>
+    (item.type === 'owner' && item.state === 'queued') || (item.type === 'turn' && item.state === 'running')));
+  const presence: Presence = phase === 'starting' || phase === 'stopping' ? phase : !ready ? 'offline'
+    : pending ? 'prompt' : sleeping || sleep.pending ? 'sleeping' : busy ? 'busy' : runningTasks ? 'working' : 'idle';
+  const showSettings = phase !== 'stopping' && view === 'settings' && !!backend && !!prefs;
+  const connecting = phase !== 'stopping' && !showSettings && (!ready || view === 'settings');
 
   const notify: Notify = useCallback((text, error = false) => {
     window.clearTimeout(toastTimer.current);
@@ -100,18 +173,41 @@ function App() {
 
   useLayoutEffect(() => {
     document.documentElement.dataset.theme = prefs?.theme ?? 'system';
-    root.classList.toggle('sidebar-collapsed', collapsed);
-  }, [prefs?.theme, collapsed]);
+  }, [prefs?.theme]);
   useEffect(() => () => window.clearTimeout(toastTimer.current), []);
-  useEffect(() => { if (target) setView('chat'); }, [target]);
+
+  const closeMenu = useCallback((restoreFocus = false) => {
+    setMenuOpen(false);
+    if (restoreFocus) menuTrigger.current?.focus();
+  }, []);
+  const navigate = useCallback((next: View) => {
+    setMenuOpen(false);
+    setView(next);
+  }, []);
+  useEffect(() => { if (target) navigate('chat'); }, [target, navigate]);
   useEffect(() => {
     const key = (event: KeyboardEvent) => {
-      if (!event.metaKey || event.shiftKey || event.altKey || event.ctrlKey || event.isComposing ||
+      if (event.defaultPrevented || event.isComposing ||
         event.keyCode === 229 || event.repeat || document.querySelector('dialog[open]')) return;
+      if (event.key === 'Escape') {
+        if (menuOpen) {
+          event.preventDefault();
+          closeMenu(true);
+        } else if (view !== 'chat' && !document.activeElement?.closest('input, textarea, select, [contenteditable]')) {
+          event.preventDefault();
+          navigate('chat');
+        }
+        return;
+      }
+      if (!event.metaKey || event.shiftKey || event.altKey || event.ctrlKey) return;
       const index = /^[1-8]$/.test(event.key) ? Number(event.key) - 1 : -1;
-      if (index >= 0) {
+      if (event.key.toLowerCase() === 'k') {
         event.preventDefault();
-        setView(views[index].key);
+        if (menuOpen) closeMenu(true);
+        else setMenuOpen(true);
+      } else if (index >= 0 || event.key === ',') {
+        event.preventDefault();
+        navigate(index >= 0 ? views[index].key : 'settings');
       } else if (event.key === '.' && canStop) {
         event.preventDefault();
         void requestStop();
@@ -119,77 +215,38 @@ function App() {
     };
     window.addEventListener('keydown', key);
     return () => window.removeEventListener('keydown', key);
-  }, [canStop, requestStop]);
+  }, [canStop, closeMenu, menuOpen, navigate, requestStop, view]);
 
   const command = (text: string) => {
-    setView('chat');
+    navigate('chat');
     void send(text);
   };
   const openConfig = () => void api.openConfig().catch((error) => notify(errorText(error), true));
 
-  const nav = (key: View, count = 0, description?: string) => {
-    const index = views.findIndex((entry) => entry.key === key);
-    const { label, icon } = views[index];
-    return <button className={'nav-item' + (key === 'settings' ? ' settings-nav' : '')}
-      aria-current={view === key ? 'page' : undefined} aria-label={label}
-      aria-description={count ? description : undefined} aria-keyshortcuts={'Meta+' + (index + 1)}
-      title={label + ' · ⌘' + (index + 1)} onClick={() => setView(key)}>
-      <Icon name={icon} /><span className="nav-label">{label}</span>
-      {count > 0 && <span className={'nav-badge ' + (key === 'chat' ? 'warning' : 'danger')} aria-hidden="true">{count}</span>}
-    </button>;
-  };
+  const menuButton = <button type="button" className="button quiet icon-button menu-trigger" ref={menuTrigger}
+    aria-label="功能菜单" aria-haspopup="true" aria-expanded={menuOpen} aria-controls={menuOpen ? menuId : undefined}
+    aria-keyshortcuts="Meta+K" aria-description={channelAlerts ? `${channelAlerts} 个通道异常` : undefined}
+    title="功能菜单 · ⌘K" onClick={() => setMenuOpen(!menuOpen)}>
+    <Icon name="menu" />{channelAlerts > 0 && <span className="menu-alert" aria-hidden="true" />}
+  </button>;
 
-  return <>
-    <aside className="sidebar" aria-label="Cortana">
-      <header className="identity" title={'Cortana · ' + presenceLabels[presence]}>
-        <PresenceMark state={presence} />
-        <strong>Cortana</strong>
-        <span className="presence-status" role="status" data-presence={presence}>{presenceLabels[presence]}</span>
-      </header>
-      <nav className="navigation" aria-label="主导航">
-        {nav('chat', pending, pending + ' 项待确认')}
-        <p className="nav-group-label">工作</p>
-        {nav('tasks')}
-        {nav('claude')}
-        <p className="nav-group-label">知识</p>
-        {nav('memory')}
-        {nav('records')}
-        <p className="nav-group-label">连接</p>
-        {nav('mcp')}
-        {nav('channels', channelAlerts, channelAlerts + ' 个通道异常')}
-        {nav('settings')}
-      </nav>
-      <button className="button quiet sidebar-toggle" aria-label={collapsed ? '展开侧边栏' : '收起侧边栏'}
-        title={collapsed ? '展开侧边栏' : '收起侧边栏'} disabled={!prefs} aria-pressed={collapsed}
-        onClick={() => void desktop.updatePrefs({ sidebarCollapsed: !collapsed }).catch((error) => notify(errorText(error), true))}>
-        <Icon name="sidebar" /><span className="nav-label">收起侧边栏</span>
+  return <main className="workspace">
+    {phase === 'stopping' ? null : connecting ? <header className="chat-topbar">{menuButton}</header> : view !== 'chat' && <header className="view-header">
+      {menuButton}
+      <button type="button" className="button quiet back-button" aria-label="返回对话" aria-keyshortcuts="Meta+1"
+        aria-description={pending ? `${pending} 项待确认` : undefined} onClick={() => navigate('chat')}>
+        <Icon name="back" />对话{pending > 0 && <Badge tone="warning">{pending}</Badge>}
       </button>
-    </aside>
-    <main className="workspace">
-      <header className="window-header">
-        <h1>{views.find(({ key }) => key === view)?.label}</h1>
-        {ready && <span className="header-status" role="status">
-          {pending > 0 ? <Badge tone="warning">{pending > 1 ? `${pending} 项待确认` : '等你确认'}</Badge>
-            : sleeping || sleep.pending ? <Badge tone="accent">整理记忆中</Badge>
-              : chat.activity.turns.length > 1 || queued > 0 ? <Badge tone="accent">
-                {chat.activity.turns.length} 条回复中{queued > 0 ? ` · ${queued} 条排队` : ''}
-              </Badge>
-                : runningTasks > 0 && <Badge tone="accent">{runningTasks} 项任务运行中</Badge>}
-        </span>}
-        <div className="header-actions" ref={setHeaderActions}>
-          {view === 'chat' && canStop && <button className="button stop-button" disabled={stopping} aria-label="停止"
-            aria-keyshortcuts="Meta+." title="停止回复 · ⌘." onClick={() => void requestStop()}>
-            <Icon name="stop" />{stopping ? '正在停止…' : '停止'}<kbd>⌘.</kbd>
-          </button>}
-        </div>
-      </header>
-      {phase === 'stopping' ? <section className="connection-screen" role="status">
+      <h1>{views.find(({ key }) => key === view)?.label}</h1>
+      <div className="header-actions" ref={setHeaderActions} />
+    </header>}
+    {showSettings ? <SettingsScreen backend={backend} prefs={prefs}
+      save={desktop.updatePrefs} restart={() => void restart()} restarting={restarting} notify={notify}
+      loginItemAvailable={loginItemAvailable} now={now} actions={headerActions} />
+      : phase === 'stopping' ? <section className="connection-screen" role="status">
         <PresenceMark state="busy" />
         <h2>{backend?.stoppingChannels ? '正在停止通道…' : '正在停止后端…'}</h2>
-      </section> : view === 'settings' && backend && prefs ? <SettingsScreen backend={backend} prefs={prefs}
-        save={desktop.updatePrefs} restart={() => void restart()} restarting={restarting} notify={notify}
-        loginItemAvailable={loginItemAvailable} now={now} actions={headerActions} />
-        : !ready ? <section className="connection-screen">
+      </section> : connecting ? <section className="connection-screen">
           <PresenceMark state={presence} />
           <h2>{desktop.startupError || phase === 'fatal' ? 'Cortana 启动失败' : phase === 'exited' ? '后端已断开' : '正在连接 Cortana'}</h2>
           <ErrorLine>{desktop.startupError || backend?.error}</ErrorLine>
@@ -203,18 +260,22 @@ function App() {
               </button>
             </div>
           </>}
-        </section> : view === 'chat' ? <ChatScreen {...desktop} timezone={timezone} stop={() => void requestStop()} />
+        </section> : view === 'chat' ? <ChatScreen {...desktop} timezone={timezone} menuButton={menuButton}
+          featureMenuOpen={menuOpen} sleepPending={sleep.pending} canStop={canStop} stopping={stopping}
+          onStopAll={() => void requestStop()} onStopTurn={(turn) => void stop({ turn }).catch((error) => notify(errorText(error), true))}
+          onTasks={() => navigate('tasks')} onMemory={() => navigate('memory')} />
           : view === 'tasks' ? <TasksScreen timezone={timezone} notify={notify} actions={headerActions} />
             : view === 'claude' ? <ClaudeScreen notify={notify} actions={headerActions} />
               : view === 'memory' ? <MemoryScreen sleeping={sleeping} sleep={{ ...sleep, run: () => void runSleep() }}
                 notify={notify} actions={headerActions} />
                 : view === 'records' ? <RecordsScreen timezone={timezone} actions={headerActions} />
                   : view === 'mcp' ? <McpScreen command={command} notify={notify} actions={headerActions} />
-                    : <ChannelsScreen channels={channels} error={channelError} proxyConfigured={backend.proxyConfigured}
+                    : <ChannelsScreen channels={channels} error={channelError} proxyConfigured={!!backend?.proxyConfigured}
                       timezone={timezone} refresh={refreshChannels} actions={headerActions} />}
-      {toast && <p className={'toast' + (toast.error ? ' error' : '')} role={toast.error ? 'alert' : 'status'}>{toast.text}</p>}
-    </main>
-  </>;
+    {menuOpen && <FeatureMenu id={menuId} view={view} presence={presence} pending={pending} runningTasks={runningTasks}
+      channelAlerts={channelAlerts} trigger={menuTrigger} onClose={closeMenu} navigate={navigate} />}
+    {toast && <p className={'toast' + (toast.error ? ' error' : '')} role={toast.error ? 'alert' : 'status'}>{toast.text}</p>}
+  </main>;
 }
 
 createRoot(root).render(<App />);

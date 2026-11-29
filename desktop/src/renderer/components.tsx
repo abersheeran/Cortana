@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useRef, useState, type MouseEvent, type ReactNode } from 'react';
+import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { externalUrl } from '../shared/desktop.js';
 import { api } from './api';
@@ -15,7 +15,9 @@ const iconPaths = {
   channels: <><path d="M5.6 18.4a9 9 0 0 1 0-12.8m12.8 0a9 9 0 0 1 0 12.8M8.5 15.5a5 5 0 0 1 0-7m7 0a5 5 0 0 1 0 7"/><circle cx="12" cy="12" r="1.5"/></>,
   desktop: <><rect x="3.5" y="5" width="17" height="12" rx="2"/><path d="M9 20h6m-3-3v3"/></>,
   settings: <><path d="M4 7h16M4 17h16"/><circle cx="9" cy="7" r="2.2"/><circle cx="15" cy="17" r="2.2"/></>,
-  sidebar: <><rect x="3.5" y="5" width="17" height="14" rx="2"/><path d="M9 5v14"/></>,
+  menu: <path d="M4.5 6.5h15m-15 5.5h15m-15 5.5h15" />,
+  back: <path d="M18 12H6m5-5-5 5 5 5" />,
+  panelRight: <><rect x="3.5" y="5" width="17" height="14" rx="2"/><path d="M14.5 5v14"/></>,
   send: <path d="M12 19V5m-5 5 5-5 5 5"/>,
   stop: <rect x="7" y="7" width="10" height="10" rx="2"/>,
   slash: <path d="m8 19 8-14"/>,
@@ -63,6 +65,10 @@ export function Empty({ children }: { children: ReactNode }) {
 
 export function ErrorLine({ children }: { children: ReactNode }) {
   return children ? <p className="error-line" role="alert">{children}</p> : null;
+}
+
+export function duringComposition(event: KeyboardEvent, composing: boolean) {
+  return composing || event.nativeEvent.isComposing || event.keyCode === 229;
 }
 
 export function Fields({ rows }: { rows: readonly (readonly [string, ReactNode])[] }) {

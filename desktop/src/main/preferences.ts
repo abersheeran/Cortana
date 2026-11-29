@@ -3,7 +3,7 @@ import type { Rectangle } from 'electron';
 import type { Preferences } from '../shared/desktop.js';
 
 const defaults: Preferences = {
-  theme: 'system', notifications: true, globalShortcut: true, sidebarCollapsed: false,
+  theme: 'system', notifications: true, globalShortcut: true,
   openAtLogin: false, confirmQuit: true,
 };
 
@@ -12,7 +12,7 @@ function preferencePatch(value: unknown): Partial<Preferences> {
   const patch = value as Partial<Preferences>;
   const result: Partial<Preferences> = {};
   if (patch.theme === 'system' || patch.theme === 'light' || patch.theme === 'dark') result.theme = patch.theme;
-  for (const key of ['notifications', 'globalShortcut', 'sidebarCollapsed', 'openAtLogin', 'confirmQuit'] as const) {
+  for (const key of ['notifications', 'globalShortcut', 'openAtLogin', 'confirmQuit'] as const) {
     if (typeof patch[key] === 'boolean') result[key] = patch[key];
   }
   return result;

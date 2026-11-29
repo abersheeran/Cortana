@@ -1,13 +1,14 @@
 import {
-  Fragment, useEffect, useId, useLayoutEffect, useRef, useState,
+  Fragment, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState,
   type DragEvent, type FormEvent, type KeyboardEvent, type ReactNode,
 } from 'react';
 import { maxAttachments, type Answer, type HistoryItem, type PublicAttachment, type TurnTrace } from '../../shared/protocol.js';
 import { api } from '../api';
 import { incomingFiles, useDraftAttachments, type DraftAttachment } from '../attachments';
-import { Badge, CopyButton, ErrorLine, Icon, Markdown, PresenceMark, PromptHtml } from '../components';
-import { promptKey, type ChatItem, type Conversation, type HistoryPage, type PromptCard } from '../conversation';
+import { Badge, CopyButton, duringComposition, ErrorLine, Icon, Markdown, PresenceMark, PromptHtml } from '../components';
+import { turnStartedAt, type ChatItem, type Conversation, type HistoryPage, type Owner, type PromptCard, type Turn } from '../conversation';
 import { errorText, localTime } from '../format';
+import { ActivityRail, StopRepliesButton } from './activity';
 import { hasProgress, TurnProgress } from './progress';
 
 const commands = [
@@ -18,8 +19,23 @@ const commands = [
   { command: '/stop', label: '停止当前正在进行的回复' },
 ];
 
-function duringComposition(event: KeyboardEvent, composing: boolean) {
-  return composing || event.nativeEvent.isComposing || event.keyCode === 229;
+const narrowChatQuery = '(max-width: 899px)';
+
+function useNarrowChat() {
+  const [narrow, setNarrow] = useState(() => typeof window !== 'undefined' &&
+    (window.matchMedia?.(narrowChatQuery)?.matches ?? window.innerWidth < 900));
+  useEffect(() => {
+    const media = window.matchMedia?.(narrowChatQuery);
+    const measure = () => setNarrow(media?.matches ?? window.innerWidth < 900);
+    measure();
+    if (media?.addEventListener) {
+      media.addEventListener('change', measure);
+      return () => media.removeEventListener('change', measure);
+    }
+    window.addEventListener('resize', measure);
+    return () => window.removeEventListener('resize', measure);
+  }, []);
+  return narrow;
 }
 
 function Composer({ busy, disabled, sending, files, onSend }: {
@@ -168,41 +184,6 @@ function Composer({ busy, disabled, sending, files, onSend }: {
   </form>;
 }
 
-function OpenPromptCard({ prompt, answer, disabled }: {
-  prompt: PromptCard; answer: (id: string, choice: Answer) => Promise<void>; disabled: boolean;
-}) {
-  const [text, setText] = useState('');
-  const [error, setError] = useState('');
-  const composing = useRef(false);
-  const submit = (value: Answer) => {
-    setError('');
-    void answer(prompt.prompt_id, value).then(() => {
-      if ('text' in value) setText('');
-    }).catch((reason) => setError(errorText(reason)));
-  };
-  return <article className="prompt-card" aria-label="待确认请求" aria-busy={disabled}>
-    {prompt.source && 'task' in prompt.source && <Badge tone="warning">任务 #{prompt.source.task}</Badge>}
-    <PromptHtml html={prompt.html} />
-    {prompt.buttons.map((row, index) => <div className="actions prompt-options" key={index}>
-      {row.map((button) => <button key={button.data} type="button"
-        className={'button ' + (button.data === 'allow' ? 'primary' : button.data === 'deny' ? 'quiet deny' : '')}
-        disabled={disabled} onClick={() => submit({ button: button.data })}>{button.label}</button>)}
-    </div>)}
-    <form className="prompt-answer" onSubmit={(event) => {
-      event.preventDefault();
-      if (text.trim() && !disabled && !composing.current) submit({ text });
-    }}>
-      <input aria-label="文字答复" title={prompt.hint} placeholder={prompt.hint || '输入文字答复'}
-        value={text} disabled={disabled} onChange={(event) => setText(event.target.value)}
-        onCompositionStart={() => { composing.current = true; }}
-        onCompositionEnd={() => { composing.current = false; }}
-        onKeyDown={(event) => { if (event.key === 'Enter' && duringComposition(event, composing.current)) event.preventDefault(); }} />
-      <button className="button" type="submit" disabled={disabled || !text.trim()}>回复</button>
-    </form>
-    <ErrorLine>{error}</ErrorLine>
-  </article>;
-}
-
 function Time({ at, timezone }: { at: number; timezone: string }) {
   return <time dateTime={new Date(at).toISOString()}>{localTime(at, timezone).time}</time>;
 }
@@ -289,8 +270,8 @@ function Reply({ id, at, timezone, text, task, taskResult = false, running, chil
   </article>;
 }
 
-function Message({ item, timezone, prompt, hasPendingPrompt }: {
-  item: ChatItem; timezone: string; prompt?: PromptCard; hasPendingPrompt: boolean;
+function Message({ item, timezone, prompt, hasPendingPrompt, onOpenPrompts }: {
+  item: ChatItem; timezone: string; prompt?: PromptCard; hasPendingPrompt: boolean; onOpenPrompts: () => void;
 }) {
   switch (item.type) {
     case 'owner': {
@@ -301,7 +282,7 @@ function Message({ item, timezone, prompt, hasPendingPrompt }: {
     case 'turn': {
       const running = item.state === 'running';
       if (item.state === 'done' && !item.text && !hasProgress(item.steps)) return null;
-      const startedAt = Math.min(item.at, item.steps[0]?.started_at ?? item.at);
+      const startedAt = turnStartedAt(item);
       const status = { running: 'running', done: 'ok', cancelled: 'interrupted', interrupted: 'interrupted', error: 'error' } as const;
       const trace: TurnTrace = { status: status[item.state], steps: item.steps,
         started_at: startedAt, finished_at: item.finishedAt,
@@ -320,7 +301,8 @@ function Message({ item, timezone, prompt, hasPendingPrompt }: {
         task={item.message.task} taskResult={item.message.kind === 'task'} />;
     case 'prompt':
       if (!prompt) return null;
-      if (prompt.open) return <p className="inline-prompt waiting" id={item.key}><Icon name="shield" />等待确认 · 见下方</p>;
+      if (prompt.open) return <button type="button" className="button quiet inline-prompt waiting" id={item.key}
+        onClick={onOpenPrompts}><Icon name="shield" />等待确认 · 见右侧</button>;
       return <details className="inline-prompt" id={item.key} aria-label="已结束的请求">
         <summary><Icon name="check" />{prompt.abandoned ? '请求已结束' : '已处理'}</summary>
         {prompt.html && <PromptHtml html={prompt.html} />}
@@ -342,12 +324,15 @@ function HistoryMessage({ item, timezone }: { item: HistoryItem; timezone: strin
 }
 
 export function ChatScreen({ chat, timezone, history, historyError, restoreError, loadOlder, loadHistory,
-  send, stop, answer, answering, target, clearTarget }: {
+  send, answer, answering, target, clearTarget, menuButton, featureMenuOpen, sleepPending,
+  canStop, stopping, onStopAll, onStopTurn, onTasks, onMemory }: {
   chat: Conversation; timezone: string; history?: HistoryPage; historyError: string; restoreError: string;
   loadOlder: () => Promise<boolean>; loadHistory: () => Promise<unknown>;
   send: (text: string, attachments?: DraftAttachment[]) => Promise<boolean>;
-  stop: () => void; answer: (id: string, value: Answer) => Promise<void>;
+  answer: (id: string, value: Answer) => Promise<void>;
   answering: string[]; target: { key: string } | null; clearTarget: () => void;
+  menuButton: ReactNode; featureMenuOpen: boolean; sleepPending: boolean; canStop: boolean; stopping: boolean;
+  onStopAll: () => void; onStopTurn: (id: string) => void; onTasks: () => void; onMemory: () => void;
 }) {
   const scroll = useRef<HTMLElement>(null);
   const sticky = useRef(true);
@@ -360,8 +345,77 @@ export function ChatScreen({ chat, timezone, history, historyError, restoreError
   const [sending, setSending] = useState(false);
   const sendingFiles = useRef(false);
   const files = useDraftAttachments();
-  const pending = Object.values(chat.prompts).filter((prompt) => prompt.open);
-  const busy = chat.activity.busy || chat.activity.queued > 0;
+  const pending = useMemo(() => Object.values(chat.prompts).filter((prompt) => prompt.open), [chat.prompts]);
+  const waitingTurns = new Set(pending.flatMap(({ source }) => source && 'turn' in source ? [source.turn] : []));
+  const runningTurns: Turn[] = [];
+  const queuedOwners: Owner[] = [];
+  const owners = new Map<string, Owner>();
+  for (const item of chat.items) {
+    if (item.type === 'turn' && item.state === 'running') runningTurns.push(item);
+    if (item.type === 'owner') {
+      owners.set(item.id, item);
+      if (item.state === 'queued') queuedOwners.push(item);
+    }
+  }
+  const queuedCount = Math.max(chat.activity.queued, queuedOwners.length);
+  const runningTasks = chat.activity.tasks_running;
+  const organizingMemory = chat.activity.sleeping || sleepPending;
+  const busy = chat.activity.busy || runningTurns.length > 0 || queuedCount > 0;
+  const hasActivity = pending.length > 0 || runningTurns.length > 0 || queuedCount > 0 || runningTasks > 0 || organizingMemory;
+  const narrow = useNarrowChat();
+  const [railOverride, setRailOverride] = useState<boolean | null>(null);
+  const railOpen = hasActivity && (railOverride ?? (!narrow || pending.length > 0));
+  const docked = railOpen && !narrow;
+  const overlay = railOpen && narrow;
+  const previousPrompts = useRef(new Set<string>());
+  const promptsRef = useRef<HTMLElement>(null);
+  const activityToggle = useRef<HTMLButtonElement>(null);
+  const focusPromptsOnOpen = useRef(false);
+  const focusToggleOnClose = useRef(false);
+
+  useLayoutEffect(() => {
+    if (!hasActivity || pending.some(({ prompt_id }) => !previousPrompts.current.has(prompt_id))) setRailOverride(null);
+    previousPrompts.current = new Set(pending.map(({ prompt_id }) => prompt_id));
+  }, [hasActivity, pending]);
+
+  const focusPrompts = useCallback(() => {
+    promptsRef.current?.focus({ preventScroll: true });
+    promptsRef.current?.scrollIntoView?.({ block: 'start' });
+  }, []);
+  const openPrompts = () => {
+    if (promptsRef.current) focusPrompts();
+    else {
+      focusPromptsOnOpen.current = true;
+      setRailOverride(true);
+    }
+  };
+  const closeRail = useCallback((restoreFocus = true) => {
+    focusToggleOnClose.current = restoreFocus;
+    setRailOverride(false);
+  }, []);
+
+  useLayoutEffect(() => {
+    if (railOpen && focusPromptsOnOpen.current) {
+      focusPromptsOnOpen.current = false;
+      focusPrompts();
+    }
+    if (!railOpen && focusToggleOnClose.current) {
+      focusToggleOnClose.current = false;
+      activityToggle.current?.focus();
+    }
+  }, [focusPrompts, railOpen]);
+
+  useEffect(() => {
+    if (!narrow || !railOpen || featureMenuOpen) return;
+    const escape = (event: globalThis.KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented || event.repeat || event.isComposing || event.keyCode === 229 ||
+        document.querySelector('dialog[open]')) return;
+      event.preventDefault();
+      closeRail(!!document.activeElement?.closest('.activity-rail'));
+    };
+    window.addEventListener('keydown', escape);
+    return () => window.removeEventListener('keydown', escape);
+  }, [closeRail, featureMenuOpen, narrow, railOpen]);
 
   const syncMetrics = (node: HTMLElement) => {
     metrics.current = { width: node.clientWidth, height: node.clientHeight, scrollTop: node.scrollTop };
@@ -396,7 +450,7 @@ export function ChatScreen({ chat, timezone, history, historyError, restoreError
     } else {
       syncMetrics(node);
     }
-  }, [history, chat.items, chat.prompts]);
+  }, [history, chat.items, chat.prompts, docked]);
 
   useEffect(() => {
     const node = scroll.current;
@@ -432,9 +486,16 @@ export function ChatScreen({ chat, timezone, history, historyError, restoreError
     if (scroll.current) pinToBottom(scroll.current);
     setShowJump(false);
   };
+  const jumpToTurn = (id: string) => {
+    const turn = document.getElementById(id);
+    if (!turn) return;
+    sticky.current = false;
+    const reducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches;
+    turn.scrollIntoView?.({ block: 'nearest', behavior: reducedMotion ? 'auto' : 'smooth' });
+  };
   const submit = async (text: string, attachments: DraftAttachment[]) => {
     if (!attachments.length && text.trim() === '/stop') {
-      stop();
+      onStopAll();
       return true;
     }
     if (sendingFiles.current) return false;
@@ -464,8 +525,13 @@ export function ChatScreen({ chat, timezone, history, historyError, restoreError
   };
 
   const dragFiles = (event: DragEvent) => event.dataTransfer.types.includes('Files');
+  const activityLabel = pending.length > 0 ? `等你确认 ${pending.length}`
+    : runningTurns.length > 0 || queuedCount > 0 ? [
+      runningTurns.length > 0 && `${runningTurns.length} 条回复中`, queuedCount > 0 && `${queuedCount} 条排队`,
+    ].filter(Boolean).join(' · ')
+    : runningTasks > 0 ? `${runningTasks} 项任务运行中` : '整理记忆中';
 
-  return <div className="chat-surface"
+  return <div className={'chat-surface' + (docked ? ' has-rail' : overlay ? ' has-overlay' : '')}
     onDragEnter={(event) => {
       if (!dragFiles(event)) return;
       event.preventDefault();
@@ -488,6 +554,15 @@ export function ChatScreen({ chat, timezone, history, historyError, restoreError
       setDropping(false);
       if (history && !sendingFiles.current) void files.receive(incomingFiles(event.dataTransfer, api.pathForFile, false));
     }}>
+    <header className="chat-topbar">
+      {menuButton}
+      {hasActivity && !railOpen && <div className="chat-topbar-activity">
+        <button type="button" className={'button activity-pill' + (pending.length ? ' warning' : '')}
+          ref={activityToggle} aria-label="展开右侧活动栏" aria-description={activityLabel} aria-expanded={false}
+          onClick={() => setRailOverride(true)}><Icon name="panelRight" />{activityLabel}</button>
+        {canStop && <StopRepliesButton compact stopping={stopping} onStop={onStopAll} />}
+      </div>}
+    </header>
     <section className={'chat-scroll' + (empty ? ' is-empty' : '')}
       aria-label="对话消息" ref={scroll} tabIndex={0} onScroll={(event) => {
         const node = event.currentTarget;
@@ -517,17 +592,16 @@ export function ChatScreen({ chat, timezone, history, historyError, restoreError
       {visibleHistory.map((item) => dated(item.at, 'history:' + item.id, <HistoryMessage item={item} timezone={timezone} />))}
       {chat.items.map((item) => dated(item.at, item.key, <Message item={item} timezone={timezone}
         prompt={item.type === 'prompt' ? chat.prompts[item.id] : undefined}
-        hasPendingPrompt={item.type === 'turn' && pending.some(({ source }) => source && 'turn' in source && source.turn === item.id)} />))}
+        hasPendingPrompt={item.type === 'turn' && waitingTurns.has(item.id)} onOpenPrompts={openPrompts} />))}
     </section>
     <footer className="chat-bottom">
       {showJump && <button className="button jump-latest" onClick={scrollToEnd}>回到底部<Icon name="down" /></button>}
-      {!!pending.length && <aside className="prompt-tray" aria-label="待确认托盘">
-        <h2><Icon name="shield" />等你确认<Badge tone="warning">{pending.length}</Badge></h2>
-        {pending.map((prompt) => <OpenPromptCard key={promptKey(prompt.prompt_id)}
-          prompt={prompt} answer={answer} disabled={answering.includes(prompt.prompt_id)} />)}
-      </aside>}
       <Composer busy={busy} disabled={!history} sending={sending} files={files} onSend={submit} />
     </footer>
+    <ActivityRail open={railOpen} pending={pending} promptsRef={promptsRef} answer={answer} answering={answering}
+      replies={{ runningTurns, queuedOwners, queuedCount, owners, waitingTurns }} runningTasks={runningTasks} organizingMemory={organizingMemory}
+      canStop={canStop} stopping={stopping} onStopAll={onStopAll} onStopTurn={onStopTurn} onJump={jumpToTurn}
+      onTasks={onTasks} onMemory={onMemory} onCollapse={() => closeRail()} />
     {dropping && <div className="attachment-drop" role="status"><Icon name="paperclip" />释放以添加附件</div>}
   </div>;
 }

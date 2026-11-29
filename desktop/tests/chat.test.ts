@@ -30,23 +30,32 @@ const open = conversationReducer(initialConversation, { type: 'prompts', prompts
 function render(chat: Conversation) {
   const html = renderToStaticMarkup(createElement(ChatScreen, {
     chat, timezone: '+00:00', history: { items: [], more: false }, historyError: '', restoreError: '',
-    loadOlder: vi.fn(), loadHistory: vi.fn(), send: vi.fn(), stop: vi.fn(),
+    loadOlder: vi.fn(), loadHistory: vi.fn(), send: vi.fn(),
     answer: vi.fn(), answering: [], target: null, clearTarget: vi.fn(),
+    menuButton: null, featureMenuOpen: false, sleepPending: false, canStop: false, stopping: false,
+    onStopAll: vi.fn(), onStopTurn: vi.fn(), onTasks: vi.fn(), onMemory: vi.fn(),
   }));
   return new DOMParser().parseFromString(html, 'text/html');
 }
 
-it('renders a restored prompt with one answer form in the tray and a marker in the conversation', () => {
+it('keeps the activity rail and activity controls out of an idle conversation', () => {
+  const document = render(initialConversation);
+  expect(document.querySelector('.activity-rail')).toBeNull();
+  expect(document.querySelector('.chat-surface')?.classList.contains('has-rail')).toBe(false);
+  expect(document.querySelector('.chat-topbar-activity')).toBeNull();
+});
+
+it('renders a restored prompt with one answer form in the right rail and a marker in the conversation', () => {
   const document = render(open);
-  expect(document.querySelector('.inline-prompt')?.textContent).toBe('等待确认 · 见下方');
+  expect(document.querySelector('button.inline-prompt')?.textContent).toBe('等待确认 · 见右侧');
   expect(document.querySelectorAll('.prompt-card')).toHaveLength(1);
   expect(document.querySelectorAll('.prompt-answer')).toHaveLength(1);
-  const tray = document.querySelector('.prompt-tray');
-  expect(tray?.querySelector('.prompt-html')?.textContent).toBe('Shell 命令请求');
-  expect(tray?.querySelector('.prompt-options button')?.textContent).toBe('允许');
-  expect(tray?.querySelector('.prompt-answer input')?.getAttribute('aria-label')).toBe('文字答复');
-  expect(tray?.querySelector('.prompt-card > .badge')?.textContent).toBe('任务 #4');
-  expect(tray?.querySelector('.prompt-options button')?.className).toContain('primary');
+  const rail = document.querySelector('.activity-rail');
+  expect(rail?.querySelector('.prompt-html')?.textContent).toBe('Shell 命令请求');
+  expect(rail?.querySelector('.prompt-options button')?.textContent).toBe('允许');
+  expect(rail?.querySelector('.prompt-answer input')?.getAttribute('aria-label')).toBe('文字答复');
+  expect(rail?.querySelector('.prompt-card > .badge')?.textContent).toBe('任务 #4');
+  expect(rail?.querySelector('.prompt-options button')?.className).toContain('primary');
 });
 
 it.each([
@@ -57,7 +66,7 @@ it.each([
     type: 'event', event: { event: 'prompt_closed', prompt_id: prompt.prompt_id, html }, sequence: 1, at: 1700000000001,
   });
   const document = render(chat);
-  expect(document.querySelector('.prompt-tray')).toBeNull();
+  expect(document.querySelector('.activity-rail')).toBeNull();
   expect(document.querySelector('.inline-prompt summary')?.textContent).toBe(status);
   expect(document.querySelector('.inline-prompt .prompt-html')?.textContent).toBe(body);
   expect(document.querySelector('.prompt-answer')).toBeNull();
@@ -79,9 +88,16 @@ let container: HTMLDivElement;
 let receive: (update: DesktopUpdate) => void;
 let sequence: number;
 
-function DesktopChat() {
+function DesktopChat({ sleepPending = false, onTasks = () => {}, onMemory = () => {} }: {
+  sleepPending?: boolean; onTasks?: () => void; onMemory?: () => void;
+}) {
   const desktop = useDesktop();
-  return createElement(ChatScreen, { ...desktop, stop: () => void desktop.stop(), timezone: '+00:00' });
+  const { busy, queued } = desktop.chat.activity;
+  return createElement(ChatScreen, { ...desktop, timezone: '+00:00', menuButton: null, featureMenuOpen: false,
+    sleepPending, stopping: false,
+    canStop: busy || queued > 0 || desktop.chat.items.some((item) => item.type === 'owner' && item.state === 'queued'),
+    onStopAll: () => void desktop.stop(), onStopTurn: (turn) => void desktop.stop({ turn }), onTasks, onMemory,
+  });
 }
 
 beforeEach(() => {
@@ -109,6 +125,7 @@ beforeEach(() => {
 afterEach(async () => {
   await act(async () => root.unmount());
   container.remove();
+  vi.useRealTimers();
   vi.unstubAllGlobals();
 });
 
@@ -154,6 +171,133 @@ it('loads the unified history and displays concurrent streams in their original 
   expect(bridge.request).toHaveBeenLastCalledWith('stop');
   expect(timeline.textContent).not.toMatch(/话题|〔/);
   expect(timeline.querySelectorAll('.day-divider')).toHaveLength(2);
+});
+
+it('links concurrent replies and queued messages to the timeline and to their individual or global stop calls', async () => {
+  await act(async () => root.render(createElement(DesktopChat)));
+  await submit('核对备份\n更多细节');
+  const first = bridge.request.mock.lastCall![1].message_id;
+  await emit(
+    { event: 'turn_started', turn: first },
+    { event: 'step_started', turn: first, step: 1, at: Date.now() - 2000 },
+    { event: 'tool_started', turn: first, step: 1, call_id: 'lookup', name: 'memory_search', arguments: '{}' },
+    { event: 'activity', ...initialConversation.activity, busy: true, turns: [first, 'restored'] },
+    { event: 'text', turn: 'restored', delta: '正在核对。' },
+  );
+  await submit('排队摘要\n另一行');
+  const queued = bridge.request.mock.lastCall![1].message_id;
+  const rail = container.querySelector('.activity-rail')!;
+  expect(rail.querySelector('[aria-label="正在回复"]')?.textContent).toContain('2 条进行中 · 1 条排队');
+  expect([...rail.querySelectorAll('.activity-reply .activity-summary')].map((node) => node.textContent))
+    .toEqual(['核对备份', '进行中的回复']);
+  expect([...rail.querySelectorAll('.activity-state')].map((node) => node.textContent))
+    .toEqual(['第 1 步 · 正在运行 memory_search', '正在回复']);
+  expect(rail.querySelector('.activity-duration')?.textContent).toMatch(/\d+s$/);
+  expect(rail.querySelector('.activity-queued')?.textContent).toBe('排队摘要排队中');
+  const turn = document.getElementById(`turn:${first}`)!;
+  turn.scrollIntoView = vi.fn();
+  await act(async () => rail.querySelector<HTMLButtonElement>('.activity-jump')!.click());
+  expect(turn.scrollIntoView).toHaveBeenCalledWith({ block: 'nearest', behavior: 'smooth' });
+  await act(async () => rail.querySelector<HTMLButtonElement>('[aria-label="取消排队"]')!.click());
+  expect(bridge.request).toHaveBeenLastCalledWith('stop', { turn: queued });
+  await act(async () => rail.querySelector<HTMLButtonElement>('[aria-label="停止此回复"]')!.click());
+  expect(bridge.request).toHaveBeenLastCalledWith('stop', { turn: first });
+  expect(container.querySelectorAll('[aria-label="停止"]')).toHaveLength(1);
+  await act(async () => rail.querySelector<HTMLButtonElement>('[aria-label="停止"]')!.click());
+  expect(bridge.request).toHaveBeenLastCalledWith('stop');
+});
+
+it('reopens a narrow approval overlay for a new request and lets the composer consume Escape first', async () => {
+  vi.stubGlobal('innerWidth', 760);
+  await act(async () => root.render(createElement(DesktopChat)));
+  await emit({ event: 'activity', ...initialConversation.activity, queued: 2 });
+  const rail = () => container.querySelector('.activity-rail');
+  const capsule = () => container.querySelector<HTMLButtonElement>('.activity-pill');
+  const collapse = () => rail()!.querySelector<HTMLButtonElement>('[aria-label="收起活动栏"]')!;
+  expect(rail()).toBeNull();
+  expect(capsule()?.textContent).toBe('2 条排队');
+  expect(container.querySelectorAll('[aria-label="停止"]')).toHaveLength(1);
+  await act(async () => capsule()!.click());
+  expect(rail()?.textContent).toContain('2 条消息排队中');
+  expect(container.querySelectorAll('[aria-label="停止"]')).toHaveLength(1);
+  await act(async () => collapse().click());
+  await emit({ event: 'prompt', ...prompt });
+  expect(rail()?.querySelectorAll('.prompt-card')).toHaveLength(1);
+  expect(container.querySelector('.chat-surface.has-rail')).toBeNull();
+  expect(container.querySelector('.chat-surface.has-overlay')).not.toBeNull();
+  await act(async () => collapse().click());
+  expect(container.querySelector('.chat-surface.has-overlay')).toBeNull();
+  expect(capsule()?.classList.contains('warning')).toBe(true);
+  expect(document.activeElement).toBe(capsule());
+  await emit(
+    { event: 'prompt_closed', prompt_id: prompt.prompt_id, html: '<b>已处理</b>' },
+    { event: 'prompt', ...prompt, prompt_id: 'p-2' },
+  );
+  expect(rail()?.querySelectorAll('.prompt-card')).toHaveLength(1);
+
+  const input = await draft('/');
+  input.focus();
+  await key(input, 'Escape');
+  expect(container.querySelector('.command-menu')).toBeNull();
+  expect(rail()).not.toBeNull();
+  await key(input, 'Escape');
+  expect(rail()).toBeNull();
+  expect(document.activeElement).toBe(input);
+  await act(async () => container.querySelector<HTMLButtonElement>('.inline-prompt.waiting')!.click());
+  expect(document.activeElement).toBe(rail()?.querySelector('.activity-prompts'));
+});
+
+it('polls running tasks while the rail is collapsed, recovers from a failed request and shows memory work', async () => {
+  vi.useFakeTimers();
+  const request = bridge.request.getMockImplementation()!;
+  let fails = true;
+  bridge.request.mockImplementation(async (method: string) => {
+    if (method !== 'tasks') return request(method);
+    if (fails) throw new Error('任务列表暂时不可用');
+    return { tasks: [task, { ...task, id: 7, running: false }] };
+  });
+  const onTasks = vi.fn();
+  const onMemory = vi.fn();
+  const rail = () => container.querySelector('.activity-rail');
+  const taskRequests = () => bridge.request.mock.calls.filter(([method]) => method === 'tasks');
+  await act(async () => root.render(createElement(DesktopChat, { sleepPending: true, onTasks, onMemory })));
+  expect(rail()?.querySelector('[aria-label="记忆整理"]')?.textContent).toContain('正在整理记忆');
+  expect(taskRequests()).toHaveLength(0);
+
+  await emit({ event: 'activity', ...initialConversation.activity, sleeping: true, tasks_running: 1 });
+  expect(rail()?.querySelector('[aria-label="后台任务"]')?.textContent).toContain('1 项任务运行中');
+  expect(rail()?.querySelector('[role="alert"]')).toBeNull();
+  expect(taskRequests()).toHaveLength(1);
+  await act(async () => rail()!.querySelector<HTMLButtonElement>('[aria-label="收起活动栏"]')!.click());
+  expect(rail()).toBeNull();
+  fails = false;
+  await act(async () => vi.advanceTimersByTimeAsync(10_000));
+  expect(taskRequests()).toHaveLength(2);
+  await act(async () => container.querySelector<HTMLButtonElement>('.activity-pill')!.click());
+  const tasks = rail()!.querySelector('[aria-label="后台任务"]')!;
+  expect(tasks.querySelectorAll('.activity-task')).toHaveLength(1);
+  expect(tasks.textContent).toContain('任务 #4桌面 · 后台整理文件');
+  const memory = rail()!.querySelector('[aria-label="记忆整理"]')!;
+  expect(memory.textContent).toContain('核对近期记录并更新长期笔记');
+  await act(async () => {
+    tasks.querySelector('button')!.click();
+    memory.querySelector('button')!.click();
+  });
+  expect(onTasks).toHaveBeenCalledOnce();
+  expect(onMemory).toHaveBeenCalledOnce();
+
+  await act(async () => root.render(createElement(DesktopChat, { onTasks, onMemory })));
+  expect(rail()?.querySelector('.activity-memory')).not.toBeNull();
+  await act(async () => rail()!.querySelector<HTMLButtonElement>('[aria-label="收起活动栏"]')!.click());
+  await emit({ event: 'activity', ...initialConversation.activity });
+  expect(rail()).toBeNull();
+  await act(async () => vi.advanceTimersByTimeAsync(10_000));
+  expect(taskRequests()).toHaveLength(2);
+  await emit({ event: 'activity', ...initialConversation.activity, tasks_running: 1 });
+  expect(rail()?.querySelector('.activity-task')).not.toBeNull();
+  expect(taskRequests()).toHaveLength(3);
+  await emit({ event: 'activity', ...initialConversation.activity, tasks_running: 2 });
+  expect(taskRequests()).toHaveLength(4);
 });
 
 it('mounts live progress details only when opened and expands steps independently', async () => {
@@ -460,7 +604,7 @@ it('shows the loaded tools returned by a parameterless MCP status request', asyn
   expect([...container.querySelectorAll('.chip')].map((node) => node.textContent)).toEqual(['notes__backup_status', 'notes__search']);
 });
 
-it('keeps bottom stickiness when shrinking or opening a prompt tray and still shows jump-to-latest on upward scroll', async () => {
+it('keeps bottom stickiness when shrinking or docking the approval rail and still shows jump-to-latest on upward scroll', async () => {
   await act(async () => root.render(createElement(DesktopChat)));
   const timeline = container.querySelector('.chat-scroll') as HTMLElement;
   let width = 600;
@@ -482,6 +626,7 @@ it('keeps bottom stickiness when shrinking or opening a prompt tray and still sh
   await emit({ event: 'turn_started', turn: 't-1' }, { event: 'text', turn: 't-1', delta: '收到' });
   expect(scrollTop).toBe(600);
   expect(container.querySelector('.jump-latest')).toBeNull();
+  await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="收起活动栏"]')!.click());
 
   // Shrink the scroll viewport and fire onScroll before any ResizeObserver callback runs.
   height = 180;
@@ -489,11 +634,12 @@ it('keeps bottom stickiness when shrinking or opening a prompt tray and still sh
   expect(container.querySelector('.jump-latest')).toBeNull();
   expect(scrollTop).toBe(820);
 
-  // Opening a tall prompt tray that shrinks the viewport further keeps bottom stickiness.
-  height = 120;
+  // Docking the rail narrows the timeline and wraps more text without changing its height.
+  width = 296;
+  scrollHeight = 1060;
   await emit({ event: 'prompt', ...prompt });
   await act(async () => { timeline.dispatchEvent(new Event('scroll')); });
-  expect(container.querySelector('.prompt-tray')).not.toBeNull();
+  expect(container.querySelector('.chat-surface.has-rail .activity-prompts')).not.toBeNull();
   expect(container.querySelector('.jump-latest')).toBeNull();
   expect(scrollTop).toBe(880);
 
@@ -509,7 +655,7 @@ it('keeps bottom stickiness when shrinking or opening a prompt tray and still sh
   expect(container.querySelector('.jump-latest')).not.toBeNull();
 
   // Scrolling back down to bottom hides the button again.
-  scrollTop = 900;
+  scrollTop = 960;
   await act(async () => { timeline.dispatchEvent(new Event('scroll')); });
   expect(container.querySelector('.jump-latest')).toBeNull();
 });

@@ -4,8 +4,8 @@ import { api } from '../api';
 import { Badge, Confirm, CopyButton, Empty, ErrorLine, Fields, HeaderActions, Icon, Markdown, useResource, type Notify } from '../components';
 import { dateTime, errorText, originLabel, relativeTime, repeatInterval, shellQuote } from '../format';
 
-const taskKind = { at: '定时', delay: '延时', now: '后台' };
-const loadTasks = () => api.request('tasks');
+export const taskKind = { at: '定时', delay: '延时', now: '后台' };
+export const loadTasks = () => api.request('tasks');
 const loadSessions = () => api.request('claude_sessions');
 
 export function TasksScreen({ timezone, notify, actions }: { timezone: string; notify: Notify; actions: HTMLElement | null }) {

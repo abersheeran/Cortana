@@ -4,7 +4,6 @@ export interface Preferences {
   theme: 'system' | 'light' | 'dark';
   notifications: boolean;
   globalShortcut: boolean;
-  sidebarCollapsed: boolean;
   openAtLogin: boolean;
   confirmQuit: boolean;
 }
