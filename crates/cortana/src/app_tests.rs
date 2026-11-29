@@ -1087,70 +1087,32 @@ async fn only_apps_with_shell_settings_offer_the_shell_tool() {
     }
 }
 
-#[tokio::test]
-async fn auto_shell_uses_the_main_model_when_no_separate_judge_is_configured() {
-    let dir = Temp::new();
-    let model = Arc::new(Script {
-        tool_calls: vec![call("shell", json!({"command": r"printf 'ready\n'"}))],
-        reply: Some(Ok("allow")),
+#[test]
+fn auto_shell_uses_the_main_model_as_reviewer_when_no_separate_judge_is_configured() {
+    let main_model: Arc<dyn Model> = Arc::new(Script::default());
+    let main_config = cortana_provider_openai::OpenAiConfig {
+        model: "offline".into(),
+        base_url: "http://127.0.0.1:9".into(),
         ..Default::default()
-    });
-    let main_model: Arc<dyn Model> = model.clone();
+    };
     let shell_settings = crate::build_shell_config(
         crate::config::ShellSetup {
             program: "/bin/zsh".into(),
             args: vec!["-f".into(), "-c".into()],
             env: Default::default(),
-            home: dir.0.clone(),
+            home: PathBuf::from("/tmp"),
             approval: crate::config::ShellApproval::Auto(None),
             allow: Vec::new(),
         },
+        &main_config,
         &main_model,
     )
     .unwrap();
     assert!(matches!(
         &shell_settings.approval,
-        cortana_shell::ApprovalMode::Auto(judge) if Arc::ptr_eq(judge, &main_model)
-    ));
-    let app = App::new(
-        main_model.clone(),
-        main_model.clone(),
-        Arc::new(InMemoryTapeStore::default()),
-        Memory::open(&dir.0).unwrap(),
-        AppSettings {
-            data_dir: dir.0.clone(),
-            context_tokens: 64_000,
-            compact_model: main_model.clone(),
-            compact_timeout: Duration::from_secs(60),
-            judge_kind: cortana_topic::JudgeKind::OpenAi,
-            max_steps: None,
-            persona: "Persona".into(),
-            live: dir.live_config(),
-            claude_code: None,
-            file_delivery: None,
-            files: None,
-            shell: Some(Shell::new(
-                shell_settings,
-                Arc::new(crate::Owners::new(None, Some(crate::Terminal::default()))),
-            )),
-            mcp: None,
-            skills: dir.skills(main_model),
-            home: None,
-            ask: None,
-        },
-    )
-    .unwrap();
-    app.respond("cli", "Check tools", None, None).await.unwrap();
-
-    let requests = model.requests.lock().unwrap();
-    let [_, judgment, follow_up] = requests.as_slice() else {
-        panic!("expected two conversation steps and one judgment");
-    };
-    assert_eq!(judgment.system, cortana_shell::JUDGE_PROMPT);
-    assert!(matches!(
-        follow_up.messages.last(),
-        Some(Message::Tool(result))
-        if result.name == "shell" && !result.is_error && result.content == "exit code: 0\nstdout:\nready\n"
+        cortana_shell::ApprovalMode::Auto(judge)
+            if !Arc::ptr_eq(&judge.fast, &main_model)
+                && judge.review.as_ref().is_some_and(|review| Arc::ptr_eq(review, &main_model))
     ));
 }
 

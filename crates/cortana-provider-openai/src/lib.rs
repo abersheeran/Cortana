@@ -12,6 +12,7 @@ use reqwest::{Client, Response, StatusCode, Url, header};
 use serde_json::{Map, Value, json};
 
 /// Connection and request settings for an OpenAI-compatible endpoint.
+#[derive(Clone)]
 pub struct OpenAiConfig {
     /// API root, usually ending in `/v1`.
     ///

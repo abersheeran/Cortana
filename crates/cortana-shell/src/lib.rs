@@ -3,6 +3,7 @@
 
 mod auto;
 mod capture;
+mod judge_context;
 mod process;
 
 use std::{
@@ -20,7 +21,7 @@ use tokio::{runtime::Handle, task::JoinHandle};
 
 use process::Running;
 
-pub use auto::{JUDGE_CHOICES, JUDGE_PROMPT};
+pub use auto::{JUDGE_CHOICES, JUDGE_PROMPT, sanitize_review_reason};
 
 const DEFAULT_TIMEOUT: u64 = 60;
 const MAX_TIMEOUT: u64 = 600;
@@ -49,8 +50,35 @@ pub enum ApprovalMode {
     Ask,
     /// Allow all commands without asking.
     Allow,
-    /// Run routine commands directly and consult a judge model for the rest.
-    Auto(Arc<dyn Model>),
+    /// Run routine commands directly and consult the judge for the rest.
+    Auto(AutoJudge),
+}
+
+/// Automatic classification with an optional review of decisions to ask the owner.
+#[derive(Clone)]
+pub struct AutoJudge {
+    /// Fast classifier that answers `allow` or `ask`.
+    pub fast: Arc<dyn Model>,
+    /// Optional reviewer that can confirm or allow an initial `ask`.
+    pub review: Option<Arc<dyn Model>>,
+}
+
+impl AutoJudge {
+    /// Use a single classifier without a second review.
+    pub fn single(model: Arc<dyn Model>) -> Self {
+        Self {
+            fast: model,
+            review: None,
+        }
+    }
+
+    /// Use a fast classifier followed by a reviewer for `ask` decisions.
+    pub fn two_stage(fast: Arc<dyn Model>, review: Arc<dyn Model>) -> Self {
+        Self {
+            fast,
+            review: Some(review),
+        }
+    }
 }
 
 impl fmt::Debug for ApprovalMode {
@@ -64,13 +92,16 @@ impl fmt::Debug for ApprovalMode {
 }
 
 /// Why automatic approval referred a command to the owner.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Escalation {
     /// The command or directory contains hidden characters, or the directory is not valid
     /// UTF-8, so the judge was not consulted.
     Rule,
     /// The judge requested the owner's approval.
-    Judge,
+    Judge {
+        /// Concise explanation supplied by the reviewer, if available.
+        reason: Option<String>,
+    },
     /// The judge failed to return a valid decision in time.
     Failed,
 }
@@ -161,7 +192,7 @@ impl Inner {
             runtime: Handle::current(),
         };
         let data = audit.data.as_mut().expect("audit has not been written");
-        let result = match self.approval(&ctx.run, &mut request, data).await {
+        let result = match self.approval(ctx, &mut request, data).await {
             Ok(basis) => {
                 data["basis"] = json!(basis);
                 match Running::start(&self.config, &request) {
@@ -183,7 +214,7 @@ impl Inner {
 
     async fn approval(
         &self,
-        run: &RunContext,
+        ctx: &ToolContext,
         request: &mut ApprovalRequest<'_>,
         audit: &mut Value,
     ) -> Result<&'static str, ToolError> {
@@ -199,16 +230,21 @@ impl Inner {
         {
             return Ok("allow_list");
         }
-        if let ApprovalMode::Auto(model) = &self.config.approval {
+        if let ApprovalMode::Auto(judge) = &self.config.approval {
+            let home = self
+                .config
+                .env
+                .get("HOME")
+                .map_or(self.config.home.as_path(), Path::new);
             let (outcome, escalation) =
-                auto::decide(model.as_ref(), request.command, request.cwd).await;
+                auto::decide(judge, request.command, request.cwd, home, ctx).await;
             audit["auto"] = json!(outcome);
             request.escalation = escalation;
-            if escalation.is_none() {
+            if request.escalation.is_none() {
                 return Ok("auto");
             }
         }
-        match self.approver.approve(run, request).await {
+        match self.approver.approve(&ctx.run, request).await {
             Approval::Allow => Ok("owner"),
             Approval::Deny(reason) => {
                 let mut message =

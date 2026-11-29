@@ -53,7 +53,16 @@ fn auto_approval_cards_explain_escalation_after_the_heading_or_task_origin() {
     let task = run("cortana:task:1", Some("cli"));
     for (escalation, line) in [
         (Escalation::Rule, "自动审批：命令不在自动批准范围内"),
-        (Escalation::Judge, "自动审批：判断模型认为需要你确认"),
+        (
+            Escalation::Judge { reason: None },
+            "自动审批：判断模型认为需要你确认",
+        ),
+        (
+            Escalation::Judge {
+                reason: Some(" \u{202E}\u{200D}".into()),
+            },
+            "自动审批：判断模型认为需要你确认",
+        ),
         (Escalation::Failed, "自动审批：判断模型没有给出有效答复"),
     ] {
         request.escalation = Some(escalation);
@@ -68,6 +77,24 @@ fn auto_approval_cards_explain_escalation_after_the_heading_or_task_origin() {
             )
         );
     }
+}
+
+#[test]
+fn review_reason_is_one_safe_line_and_keeps_the_full_command() {
+    let request = ApprovalRequest {
+        command: "printf ready",
+        cwd: Path::new("/tmp"),
+        timeout: Duration::from_secs(60),
+        escalation: Some(Escalation::Judge {
+            reason: Some("  Sc\u{200B}ope\n  <unclear>&.\u{202E}\t".into()),
+        }),
+    };
+    let chat = run("desktop", None);
+    let html = card(Format::Html, &chat, &request).unwrap();
+    assert!(html.contains("自动审批：Scope &lt;unclear&gt;&amp;.\n目录：/tmp"));
+    assert!(html.ends_with("<pre>printf ready</pre>"));
+    let plain = card(Format::Plain, &chat, &request).unwrap();
+    assert!(plain.contains("自动审批：Scope <unclear>&.\n目录：/tmp"));
 }
 
 #[tokio::test]

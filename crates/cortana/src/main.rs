@@ -35,7 +35,7 @@ use cortana_mcp::Mcp;
 use cortana_memory::Memory;
 use cortana_provider_openai::{OpenAiConfig, OpenAiModel};
 use cortana_provider_typesafe::TypeSafeModel;
-use cortana_shell::{ApprovalMode, Shell, ShellConfig};
+use cortana_shell::{ApprovalMode, AutoJudge, Shell, ShellConfig};
 use cortana_skills::{Skills, SkillsConfig};
 use cortana_topic::{JudgeKind, RouteHint};
 use tokio::{
@@ -138,7 +138,7 @@ async fn run_command(
     };
     let resources = async {
         let judge = (command != Command::Dream).then(|| build_judge(config.judge, &config.openai));
-        let model: Arc<dyn Model> = Arc::new(OpenAiModel::new(config.openai)?);
+        let model: Arc<dyn Model> = Arc::new(OpenAiModel::new(config.openai.clone())?);
         let compact_model: Arc<dyn Model> = Arc::new(
             OpenAiModel::new(config.compact.openai)
                 .map_err(|error| format!("Invalid topic.compact configuration ({error})"))?,
@@ -196,7 +196,7 @@ async fn run_command(
         .map(|settings| Files::new(settings, owners.clone()));
     let shell = config
         .shell
-        .map(|settings| build_shell_config(settings, &model))
+        .map(|settings| build_shell_config(settings, &config.openai, &model))
         .transpose()?
         .map(|settings| Shell::new(settings, owners.clone()));
     let mcp = config
@@ -347,13 +347,25 @@ fn build_configured_judge(config: JudgeConfig) -> Result<Arc<dyn Model>, BoxErro
 
 fn build_shell_config(
     settings: ShellSetup,
+    main_config: &OpenAiConfig,
     main_model: &Arc<dyn Model>,
 ) -> Result<ShellConfig, BoxError> {
     let approval = match settings.approval {
         ShellApproval::Ask => ApprovalMode::Ask,
         ShellApproval::Allow => ApprovalMode::Allow,
-        ShellApproval::Auto(Some(judge)) => ApprovalMode::Auto(build_configured_judge(judge)?),
-        ShellApproval::Auto(None) => ApprovalMode::Auto(main_model.clone()),
+        ShellApproval::Auto(None) => ApprovalMode::Auto(AutoJudge::two_stage(
+            Arc::new(OpenAiModel::new(reused_non_reasoning_openai(main_config))?),
+            main_model.clone(),
+        )),
+        ShellApproval::Auto(Some(JudgeConfig::OpenAi(judge))) => {
+            ApprovalMode::Auto(AutoJudge::two_stage(
+                Arc::new(OpenAiModel::new(reused_non_reasoning_openai(&judge))?),
+                Arc::new(OpenAiModel::new(judge)?),
+            ))
+        }
+        ShellApproval::Auto(Some(JudgeConfig::TypeSafe(judge))) => {
+            ApprovalMode::Auto(AutoJudge::single(Arc::new(TypeSafeModel::new(judge)?)))
+        }
     };
     Ok(ShellConfig {
         program: settings.program,

@@ -16,10 +16,10 @@ use tokio::{io::AsyncWriteExt, process::Command, time};
 use super::*;
 use crate::capture::{Capture, PIPE_OPEN, Reader};
 
-struct Temp(PathBuf);
+pub(super) struct Temp(pub(super) PathBuf);
 
 impl Temp {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let path = std::env::temp_dir().join(format!(
             "cortana-shell-{}-{}",
@@ -69,7 +69,7 @@ impl Approver for Owner {
             request.command.to_owned(),
             request.cwd.to_owned(),
             request.timeout,
-            request.escalation,
+            request.escalation.clone(),
         ));
         match &self.denial {
             Some(reason) => Approval::Deny(Some(reason.clone())),
@@ -80,6 +80,7 @@ impl Approver for Owner {
 
 enum JudgeReply {
     Text(&'static str),
+    Delayed(Duration, &'static str),
     Error(&'static str),
     Pending,
 }
@@ -99,6 +100,10 @@ impl Model for Judge {
         self.requests.lock().unwrap().push(request.clone());
         let content = match self.reply {
             JudgeReply::Text(text) => text,
+            JudgeReply::Delayed(delay, text) => {
+                time::sleep(delay).await;
+                text
+            }
             JudgeReply::Error(error) => return Err(error.into()),
             JudgeReply::Pending => return std::future::pending().await,
         };
@@ -121,7 +126,7 @@ fn auto_tool(
         requests: Mutex::default(),
         reply,
     });
-    config.approval = ApprovalMode::Auto(judge.clone());
+    config.approval = ApprovalMode::Auto(AutoJudge::single(judge.clone()));
     (Shell::new(config, owner).tool(), judge)
 }
 
@@ -751,8 +756,132 @@ async fn empty_or_invalid_judge_answers_escalate_as_failures() {
 #[tokio::test]
 async fn the_judge_can_ask_the_owner() {
     for text in ["ask", " ASK ", "`ask`", "Ask."] {
-        assert_auto_escalation(JudgeReply::Text(text), "ask", Escalation::Judge).await;
+        assert_auto_escalation(
+            JudgeReply::Text(text),
+            "ask",
+            Escalation::Judge { reason: None },
+        )
+        .await;
     }
+}
+
+fn judge(reply: JudgeReply) -> Arc<Judge> {
+    Arc::new(Judge {
+        requests: Mutex::default(),
+        reply,
+    })
+}
+
+fn reviewed_shell(
+    dir: &Temp,
+    owner: Arc<Owner>,
+    fast: Arc<Judge>,
+    review: Arc<Judge>,
+) -> Arc<dyn Tool> {
+    let mut config = dir.config();
+    config.approval = ApprovalMode::Auto(AutoJudge::two_stage(fast, review));
+    Shell::new(config, owner).tool()
+}
+
+#[tokio::test]
+async fn fast_allow_skips_review_and_review_allow_reuses_the_exact_prefix() {
+    let dir = Temp::new();
+    let owner = Arc::new(Owner::default());
+    let review = judge(JudgeReply::Text(
+        "```json\n{\"decision\":\"allow\",\"reason\":\"Local check.\"}\n```",
+    ));
+    for (answer, audit) in [("ALLOW", "allow"), (" `Ask` ", "allow_reviewed")] {
+        let fast = judge(JudgeReply::Text(answer));
+        let tool = reviewed_shell(&dir, owner.clone(), fast.clone(), review.clone());
+        let ctx = context(json!({"command": "printf ready"}));
+        assert_eq!(
+            invoke(&*tool, &ctx).await.unwrap(),
+            "exit code: 0\nstdout:\nready"
+        );
+        let data = event(&ctx).await;
+        assert_eq!(data["basis"], "auto");
+        assert_eq!(data["auto"], audit);
+        let requests = review.requests.lock().unwrap();
+        if audit == "allow" {
+            assert!(requests.is_empty());
+        } else {
+            let [review] = requests.as_slice() else {
+                panic!("expected one review")
+            };
+            let fast = fast.requests.lock().unwrap();
+            assert_eq!(review.system, fast[0].system);
+            assert_eq!(review.messages[..1], fast[0].messages);
+            assert_eq!(
+                review.messages[1],
+                Message::Assistant(AssistantMessage {
+                    content: "ask".into(),
+                    ..Default::default()
+                })
+            );
+            assert!(
+                matches!(&review.messages[2], Message::User(text) if text.contains("single JSON object"))
+            );
+            assert_eq!(review.messages.len(), 3);
+        }
+    }
+    assert!(owner.seen.lock().unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn review_ask_sanitizes_its_reason_and_failures_keep_the_initial_ask() {
+    for (reply, expected_reason) in [
+        (
+            JudgeReply::Text(
+                r#"{"decision":"ask","reason":"  Scope\t is\u200B  unclear.\u202E\n"}"#,
+            ),
+            Some("Scope is unclear."),
+        ),
+        (
+            JudgeReply::Text(r#"{"decision":"ask","reason":"\u200D  "}"#),
+            None,
+        ),
+        (
+            JudgeReply::Text(r#"{"decision":"ALLOW","reason":"Invalid enum"}"#),
+            None,
+        ),
+        (JudgeReply::Text(r#"{"decision":"allow"}"#), None),
+        (JudgeReply::Text("ask"), None),
+        (JudgeReply::Error("sensitive provider error"), None),
+        (JudgeReply::Pending, None),
+    ] {
+        let timed_out = matches!(reply, JudgeReply::Pending);
+        let dir = Temp::new();
+        let owner = Arc::new(Owner {
+            denial: Some("Declined".into()),
+            ..Default::default()
+        });
+        let review = judge(reply);
+        let tool = reviewed_shell(
+            &dir,
+            owner.clone(),
+            judge(JudgeReply::Delayed(Duration::from_secs(53), "ask")),
+            review.clone(),
+        );
+        let ctx = context(json!({"command": "printf skipped"}));
+        let start = time::Instant::now();
+        assert!(invoke(&*tool, &ctx).await.is_err());
+        if timed_out {
+            assert_eq!(start.elapsed(), Duration::from_secs(60));
+        }
+        assert_eq!(review.requests.lock().unwrap().len(), 1);
+        assert_eq!(
+            owner.seen.lock().unwrap()[0].3,
+            Some(Escalation::Judge {
+                reason: expected_reason.map(str::to_owned)
+            })
+        );
+        assert_eq!(
+            event(&ctx).await,
+            json!({"basis":"denied", "auto":"ask", "call_id":"test-call"})
+        );
+    }
+    let reason = sanitize_review_reason(&"长".repeat(200)).unwrap();
+    assert_eq!(reason.chars().count(), 160);
 }
 
 #[tokio::test]
@@ -762,15 +891,6 @@ async fn the_judge_sees_only_the_exact_command_and_working_directory() {
     fs::create_dir(&cwd).unwrap();
     let command = r#"  printf '%s\n' 'quote " and \ slash'  "#;
     let ctx = context(json!({"command": command, "cwd": cwd, "timeout_seconds": 7}));
-    let marker = "private-conversation-marker";
-    ctx.run
-        .tape
-        .append(
-            EntryKind::Message(Message::User(marker.into())),
-            Value::Null,
-        )
-        .await
-        .unwrap();
     let (tool, judge) = auto_tool(
         dir.config(),
         Arc::new(Owner::default()),
@@ -791,7 +911,6 @@ async fn the_judge_sees_only_the_exact_command_and_working_directory() {
         serde_json::from_str::<Value>(text).unwrap(),
         json!({"cwd": cwd, "command": command})
     );
-    assert!(!format!("{request:?}").contains(marker));
 }
 
 #[tokio::test]
