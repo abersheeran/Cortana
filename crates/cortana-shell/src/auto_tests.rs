@@ -1,8 +1,4 @@
-use std::{
-    ffi::OsStr,
-    os::unix::ffi::OsStrExt,
-    sync::atomic::{AtomicUsize, Ordering},
-};
+use std::{ffi::OsStr, os::unix::ffi::OsStrExt, sync::Mutex};
 
 use async_trait::async_trait;
 use cortana_core::{AssistantMessage, BoxError, Delta, LlmResponse};
@@ -91,6 +87,11 @@ fn ordinary_commands_are_routine() {
         "git --no-optional-locks --no-pager -P -C /tmp",
         "mkdir -p /tmp/new-dir",
         "echo '|| ;'",
+        "ls ~",
+        "ls ~/Projects",
+        "ls ~; pwd",
+        "git -C /tmp -C notes diff --no-index a.txt b.txt",
+        "grep --color=never foo bar.txt",
     ] {
         assert!(is_routine(command, "/tmp"), "{command:?}");
     }
@@ -120,7 +121,6 @@ fn words_preserve_quoting_and_skip_only_exact_redirects() {
         "ls |& head",
         "ls |&& pwd",
         "ls & pwd",
-        "ls\nls",
         "ls\u{7f}",
         "ls\u{061c}",
         "ls\u{200f}",
@@ -150,6 +150,176 @@ fn words_preserve_quoting_and_skip_only_exact_redirects() {
         "ls 2>&1& pwd",
         "ls </dev/null",
     ] {
+        assert!(!is_routine(command, "/tmp"), "{command:?}");
+    }
+}
+
+#[test]
+fn newlines_separate_routine_commands_and_continue_lists() {
+    assert_eq!(
+        simple_commands("\nls\n\n  \npwd\n").unwrap(),
+        [vec!["ls"], vec!["pwd"]]
+    );
+    for command in [
+        "ls\npwd",
+        "ls\nls",
+        "\nls\n",
+        "ls\n\n  \npwd\n",
+        "ls -la /tmp |\n  head -5",
+        "git log --oneline -20 |\n  head -5",
+        "git status &&\n  git diff --stat",
+        "ls ||\n\n  pwd",
+        "ls;\n  pwd",
+        "du -sh /tmp 2>/dev/null\npwd",
+    ] {
+        assert!(is_routine(command, "/tmp"), "{command:?}");
+    }
+}
+
+#[test]
+fn incomplete_or_unsupported_newline_syntax_is_rejected() {
+    for command in [
+        "\n",
+        " \t\n ",
+        "ls\n| head",
+        "ls\n&& pwd",
+        "ls |\n",
+        "ls;\n",
+        "ls ||\n",
+        "ls &&\n",
+        "ls &&\n&& pwd",
+        "ls \\\n-la",
+        "2>/dev/null\nls",
+        "echo 'first\nsecond'",
+        "echo \"first\nsecond\"",
+        "ls\r\npwd",
+    ] {
+        assert!(simple_commands(command).is_none(), "{command:?}");
+    }
+}
+
+#[test]
+fn newline_separated_commands_are_all_checked() {
+    for command in [
+        "ls /tmp\ncat ~/.ssh/id_rsa",
+        "ls /tmp\ncat ~/.cortana/config.toml",
+        "ls /tmp\nrm -rf /tmp/x",
+    ] {
+        assert!(simple_commands(command).is_some(), "{command:?}");
+        assert!(!is_routine(command, "/tmp"), "{command:?}");
+    }
+}
+
+#[test]
+fn whitelisted_assignments_are_stripped_only_before_the_program() {
+    assert_eq!(
+        simple_commands(
+            "2>/dev/null LANG=C grep foo=bar /tmp/a\nGIT_OPTIONAL_LOCKS=0 git log --format=oneline"
+        )
+        .unwrap(),
+        [
+            vec!["grep", "foo=bar", "/tmp/a"],
+            vec!["git", "log", "--format=oneline"],
+        ]
+    );
+    for command in [
+        "GIT_OPTIONAL_LOCKS=0 git diff",
+        "GIT_OPTIONAL_LOCKS=false git status",
+        "GIT_OPTIONAL_LOCKS=TrUe git status",
+        "GIT_PAGER=cat git log -1",
+        "GIT_PAGER=\"\" git diff",
+        "GIT_PAGER= git diff",
+        "GIT_TERMINAL_PROMPT=0 git status",
+        "GIT_TERMINAL_PROMPT=FaLsE git status",
+        "LANG=en_US.UTF-8 ls",
+        "LANG=\"en_US.UTF-8\" ls",
+        "LANG=C LC_ALL=C sort /tmp/a",
+        "LC_CTYPE=C LC_COLLATE=C LC_MESSAGES=C LC_NUMERIC=C LC_TIME=C LC_MONETARY=C date",
+        "TZ=UTC date",
+        "TZ=Asia/Shanghai date",
+        "TZ=GMT-08:00 date",
+        "NO_COLOR=1 git diff",
+        "CLICOLOR=0 ls",
+        "CLICOLOR_FORCE=TrUe FORCE_COLOR= ls",
+        "LANG=C GIT_OPTIONAL_LOCKS=0 git diff",
+        "ls -la /tmp | LC_ALL=C sort -k 5",
+        "GIT_OPTIONAL_LOCKS=0 git status\nGIT_PAGER=cat git diff",
+        "2>/dev/null GIT_OPTIONAL_LOCKS=0 git diff",
+        "GIT_OPTIONAL_LOCKS=0 2>/dev/null git diff",
+        "LANG=C grep foo=bar /tmp/a",
+        "GIT_OPTIONAL_LOCKS=0 git log --format=oneline",
+    ] {
+        assert!(is_routine(command, "/tmp"), "{command:?}");
+    }
+}
+
+#[test]
+fn unsafe_or_disallowed_assignments_are_not_routine() {
+    for command in [
+        "'GIT_OPTIONAL_LOCKS=0' git diff",
+        "\"LANG\"=C ls",
+        "GIT_'OPTIONAL_LOCKS'=0 git diff",
+        "X=1 ls",
+        "TERM=dumb ls",
+        "COLUMNS=200 ps aux",
+        "LINES=50 ls",
+        "PAGER=cat git log",
+        "GIT_PAGER=sh git log",
+        "GIT_PAGER=CAT git log",
+        "GIT_PAGER=\"cat -n\" git log",
+        "EDITOR=vi git status",
+        "VISUAL=vi git status",
+        "GIT_EXTERNAL_DIFF=x git diff",
+        "GIT_CONFIG_COUNT=1 git status",
+        "GIT_CONFIG_PARAMETERS=x git status",
+        "LD_PRELOAD=/tmp/a.so ls",
+        "DYLD_INSERT_LIBRARIES=/tmp/a.dylib ls",
+        "PATH=/tmp ls",
+        "HOME=/tmp ls",
+        "TMPDIR=/tmp ls",
+        "PS4=x ls",
+        "BASH_ENV=/tmp/x ls",
+        "ENV=/tmp/x ls",
+        "IFS=: ls",
+        "GIT_DIR=/tmp git status",
+        "GIT_WORK_TREE=/tmp git status",
+        "HTTP_PROXY=http://x ls",
+        "TZ=:/etc/passwd date",
+        "TZ=/etc/passwd date",
+        "TZ=../UTC date",
+        "TZ=foo/.ssh/bar date",
+        "TZ=foo/credential/bar date",
+        "TZ= date",
+        "LANG= ls",
+        "LANG=en/US ls",
+        "LANG=.. ls",
+        "LANG=français ls",
+        "LANG=C* ls",
+        "LANG=C>/dev/null ls",
+        "LANG='C\nC' ls",
+        "FORCE_COLOR=2 ls",
+        "GIT_TERMINAL_PROMPT=1 git status",
+        "GIT_OPTIONAL_LOCKS=2 git status",
+        "GIT_OPTIONAL_LOCKS=$X git diff",
+        "GIT_OPTIONAL_LOCKS=`echo 0` git diff",
+        "GIT_OPTIONAL_LOCKS=0 cat ~/.ssh/id_rsa",
+        "GIT_OPTIONAL_LOCKS=0 cat ~/.cortana/config.toml",
+        "LANG=C cat .env",
+    ] {
+        assert!(!is_routine(command, "/tmp"), "{command:?}");
+    }
+}
+
+#[test]
+fn assignments_require_a_program_in_the_same_command() {
+    for command in [
+        "LANG=C",
+        "TZ=UTC",
+        "TZ=UTC; date",
+        "TZ=UTC\ndate",
+        "ls | LC_ALL=C",
+    ] {
+        assert!(simple_commands(command).is_none(), "{command:?}");
         assert!(!is_routine(command, "/tmp"), "{command:?}");
     }
 }
@@ -214,8 +384,17 @@ fn other_programs_and_options_are_not_routine() {
         "printenv",
         "jq -n env",
         "ps eww",
+        "ps aE",
+        "ps E",
+        "ps auxE",
         "ps -E -p 1",
         "ps -axEww",
+        "ls ~+",
+        "ls ~+0",
+        "ls ~0",
+        "ls ~-",
+        "ls ~root",
+        "ls ''~+",
         "tree -o x",
         "unknowncmd",
     ] {
@@ -237,6 +416,42 @@ fn sensitive_paths_use_the_working_directory_and_normalize_components() {
         ("cat Caches/../Messages/chat.db", "/Users/owner/Library"),
         ("cat ~/Library/Caches/../Messages/chat.db", "/tmp"),
         ("cat ../Messages/chat.db", "/Users/owner/Library/Caches"),
+        ("cat ~+/Messages/chat.db", "/Users/owner/Library"),
+        ("cat ~0/Messages/chat.db", "/Users/owner/Library"),
+        ("grep --file=Messages/chat.db foo", "/Users/owner/Library"),
+        (
+            "diff --from-file=Caches/../Messages/chat.db /dev/null",
+            "/Users/owner/Library",
+        ),
+        (
+            "git -C Library diff --no-index Messages/chat.db /dev/null",
+            "/Users/owner",
+        ),
+        (
+            "git -C ~/Library grep --no-index foo Messages/chat.db",
+            "/tmp",
+        ),
+        (
+            "git -C /Users/owner -C Library diff --no-index Messages/chat.db /dev/null",
+            "/tmp",
+        ),
+        (
+            "git -C Caches -C ../Messages status",
+            "/Users/owner/Library",
+        ),
+        (
+            "git -C Library blame --contents=Messages/chat.db HEAD -- file",
+            "/Users/owner",
+        ),
+        ("cat ~/Library/Accounts/Accounts4.sqlite", "/tmp"),
+        ("ls ~/Library/Group Containers/test", "/tmp"),
+        ("cat vault.kdbx", "/tmp"),
+        ("cat client.ovpn", "/tmp"),
+        ("cat store.jks", "/tmp"),
+        ("cat app.keystore", "/tmp"),
+        ("cat key4.db", "/tmp"),
+        ("cat logins.json", "/tmp"),
+        ("cat id_xmss", "/tmp"),
     ] {
         assert!(!is_routine(command, cwd), "{command:?} in {cwd}");
     }
@@ -254,19 +469,45 @@ fn the_command_limit_counts_utf8_bytes() {
     assert!(!is_routine(&format!("{command}b"), "/tmp"));
 }
 
+#[test]
+fn judge_prompt_and_choices_describe_local_reads_and_risky_scripts() {
+    assert!(!JUDGE_PROMPT.contains('\n'));
+    assert!(JUDGE_PROMPT.ends_with("Reply with exactly one word: allow or ask."));
+    for clause in [
+        "read Cortana's own configuration and data",
+        "outside Cortana's own configuration and data",
+        "downloading and running a script",
+        "downloading a script or executable to disk to run",
+        "When uncertain about a script in /tmp or another temporary directory, answer ask.",
+    ] {
+        assert!(JUDGE_PROMPT.contains(clause), "missing {clause:?}");
+    }
+    assert!(
+        !JUDGE_PROMPT
+            .contains("print secret values such as private keys, passwords, API keys, or tokens")
+    );
+
+    let [("allow", allow), ("ask", ask)] = JUDGE_CHOICES else {
+        panic!("expected allow and ask choices");
+    };
+    assert!(allow.contains("Cortana's own configuration and data"));
+    assert!(ask.contains("non-Cortana"));
+    assert!(!ask.contains("reveal secrets"));
+}
+
 #[derive(Default)]
 struct AllowJudge {
-    calls: AtomicUsize,
+    requests: Mutex<Vec<LlmRequest>>,
 }
 
 #[async_trait]
 impl Model for AllowJudge {
     async fn complete(
         &self,
-        _: &LlmRequest,
+        request: &LlmRequest,
         _: &mut (dyn FnMut(Delta) + Send),
     ) -> Result<LlmResponse, BoxError> {
-        self.calls.fetch_add(1, Ordering::Relaxed);
+        self.requests.lock().unwrap().push(request.clone());
         Ok(LlmResponse {
             message: AssistantMessage {
                 content: "allow".into(),
@@ -284,6 +525,7 @@ async fn hidden_characters_or_invalid_utf8_escalate_without_calling_the_judge() 
         ("echo 'a\u{202E}b'", Path::new("/tmp")),
         ("echo 'a\u{200B}b'", Path::new("/tmp")),
         ("ls\r", Path::new("/tmp")),
+        ("ls\r\npwd", Path::new("/tmp")),
         ("ls", Path::new("/tmp/a\u{200B}b")),
         ("ls", Path::new(OsStr::from_bytes(b"/tmp/\xff"))),
     ] {
@@ -293,20 +535,26 @@ async fn hidden_characters_or_invalid_utf8_escalate_without_calling_the_judge() 
             "{command:?} in {cwd:?}"
         );
     }
-    assert_eq!(judge.calls.load(Ordering::Relaxed), 0);
+    assert!(judge.requests.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
 async fn routine_commands_skip_the_judge() {
     let judge = AllowJudge::default();
-    for command in ["ls -la /tmp", "git status"] {
+    for command in [
+        "ls -la /tmp",
+        "git status",
+        "ls\npwd",
+        "GIT_OPTIONAL_LOCKS=0 git diff",
+        "ls -la /tmp | LC_ALL=C sort",
+    ] {
         assert_eq!(
             decide(&judge, command, Path::new("/tmp")).await,
             ("routine", None),
             "{command:?}"
         );
     }
-    assert_eq!(judge.calls.load(Ordering::Relaxed), 0);
+    assert!(judge.requests.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -318,7 +566,6 @@ async fn nonroutine_commands_follow_the_judges_decision() {
         "python3 -c 'print(1)'",
         "cat notes.txt |\n  sed -n '1,5p'",
         r#"grep -n "say \"hi\"" notes.txt"#,
-        "ls\npwd",
         "echo 'first\nsecond'",
     ] {
         let judge = AllowJudge::default();
@@ -327,6 +574,26 @@ async fn nonroutine_commands_follow_the_judges_decision() {
             ("allow", None),
             "{command:?}"
         );
-        assert_eq!(judge.calls.load(Ordering::Relaxed), 1, "{command:?}");
+        assert_eq!(judge.requests.lock().unwrap().len(), 1, "{command:?}");
     }
+}
+
+#[tokio::test]
+async fn cortana_config_read_sends_the_exact_command_and_prompt_to_the_judge() {
+    let judge = AllowJudge::default();
+    assert_eq!(
+        decide(&judge, "cat ~/.cortana/config.toml", Path::new("/tmp")).await,
+        ("allow", None)
+    );
+    let requests = judge.requests.lock().unwrap();
+    let [request] = requests.as_slice() else {
+        panic!("expected one judge request");
+    };
+    assert_eq!(request.system, JUDGE_PROMPT);
+    assert_eq!(
+        request.messages,
+        [Message::User(
+            json!({"cwd": "/tmp", "command": "cat ~/.cortana/config.toml"}).to_string()
+        )]
+    );
 }
