@@ -21,6 +21,9 @@ mod long_runs;
 #[path = "file_images_tests.rs"]
 mod file_images;
 
+#[path = "tool_policy_tests.rs"]
+mod tool_policy;
+
 #[path = "mcp_images_tests.rs"]
 mod mcp_images;
 
@@ -58,39 +61,45 @@ impl Temp {
         store: Arc<dyn TapeStore>,
         context_tokens: usize,
     ) -> App {
-        let skills = self.skills(model.clone());
         App::new(
             model.clone(),
             judge,
             store,
             Memory::open(&self.0).unwrap(),
             AppSettings {
-                data_dir: self.0.clone(),
                 context_tokens,
-                compact_model: model,
-                compact_timeout: Duration::from_secs(60),
-                judge_kind: cortana_topic::JudgeKind::OpenAi,
-                max_steps: None,
-                persona: "Persona".into(),
-                live: self.live_config(),
-                claude_code: None,
-                file_delivery: None,
-                files: Some(Files::new(
-                    cortana_files::FilesConfig {
-                        home: Some(self.0.clone()),
-                        images_dir: self.0.join("file-images"),
-                        ..Default::default()
-                    },
-                    Arc::new(crate::Owners::new(None, None)),
-                )),
-                shell: None,
-                mcp: None,
-                skills,
-                home: Some(self.0.clone()),
-                ask: None,
+                ..self.settings(model)
             },
         )
         .unwrap()
+    }
+
+    fn settings(&self, model: Arc<dyn Model>) -> AppSettings {
+        AppSettings {
+            skills: self.skills(model.clone()),
+            data_dir: self.0.clone(),
+            context_tokens: 64_000,
+            compact_model: model,
+            compact_timeout: Duration::from_secs(60),
+            judge_kind: cortana_topic::JudgeKind::OpenAi,
+            max_steps: None,
+            persona: "Persona".into(),
+            live: self.live_config(),
+            claude_code: None,
+            file_delivery: None,
+            files: Some(Files::new(
+                FilesConfig {
+                    home: Some(self.0.clone()),
+                    images_dir: self.0.join("file-images"),
+                    ..Default::default()
+                },
+                Arc::new(Owners::new(None, None)),
+            )),
+            shell: None,
+            mcp: None,
+            home: Some(self.0.clone()),
+            ask: None,
+        }
     }
 
     fn skills(&self, model: Arc<dyn Model>) -> Skills {
@@ -103,6 +112,39 @@ impl Temp {
             model,
         )
         .unwrap()
+    }
+
+    async fn install_test_skill(&self) {
+        let reviewer = Arc::new(Script {
+            reply: Some(Ok(r#"{"findings":[]}"#)),
+            ..Default::default()
+        });
+        let skills = self.skills(reviewer);
+        let source = self.0.join("source");
+        fs::create_dir(&source).unwrap();
+        fs::write(
+            source.join("SKILL.md"),
+            "---\nname: sample\ndescription: Test skill\n---\nBody",
+        )
+        .unwrap();
+        skills
+            .install(source.to_str().unwrap(), None, None)
+            .await
+            .unwrap();
+    }
+
+    fn shell(&self) -> Shell {
+        Shell::new(
+            cortana_shell::ShellConfig {
+                program: "/bin/sh".into(),
+                args: vec!["-c".into()],
+                env: Default::default(),
+                home: self.0.clone(),
+                approval: cortana_shell::ApprovalMode::Allow,
+                allow: Vec::new(),
+            },
+            Arc::new(Owners::new(None, None)),
+        )
     }
 }
 
@@ -255,9 +297,6 @@ async fn owner_commands_bypass_the_model_and_support_manual_dreaming() {
                 .map(|tool| tool.name.as_str())
                 .collect::<Vec<_>>(),
             [
-                "file_edit",
-                "file_read",
-                "file_write",
                 "memory",
                 "memory_search",
                 "reply",
@@ -265,7 +304,10 @@ async fn owner_commands_bypass_the_model_and_support_manual_dreaming() {
                 "task_create",
                 "task_list",
                 "transcript_read",
-                "transcript_search"
+                "transcript_search",
+                "file_read",
+                "file_write",
+                "file_edit",
             ]
         );
         assert!(matches!(&calls[1].messages[..],
@@ -865,6 +907,13 @@ async fn exposes_claude_code_tools_when_enabled() {
         .collect::<Vec<_>>();
     assert!(names.contains(&"claude_code"));
     assert!(names.contains(&"claude_code_sessions"));
+    let system = &requests[0].system;
+    assert!(system.contains("\n\n## Tools\n"));
+    assert!(
+        system.contains("to `claude_code` inside a background task created with `task_create`")
+    );
+    assert!(!system.contains("`shell`"));
+    assert!(!system.contains("`file_read`"));
 }
 
 #[tokio::test]
@@ -987,19 +1036,7 @@ async fn only_apps_with_shell_settings_offer_the_shell_tool() {
                 .collect(),
             ..Default::default()
         });
-        let shell = enabled.then(|| {
-            Shell::new(
-                cortana_shell::ShellConfig {
-                    program: "/bin/sh".into(),
-                    args: vec!["-c".into()],
-                    env: Default::default(),
-                    home: dir.0.clone(),
-                    approval: cortana_shell::ApprovalMode::Allow,
-                    allow: Vec::new(),
-                },
-                Arc::new(crate::Owners::new(None, Some(crate::Terminal::default()))),
-            )
-        });
+        let shell = enabled.then(|| dir.shell());
         let app = App::new(
             model.clone(),
             model.clone(),
@@ -1035,6 +1072,12 @@ async fn only_apps_with_shell_settings_offer_the_shell_tool() {
                 .count(),
             usize::from(enabled)
         );
+        let system = &requests[0].system;
+        assert_eq!(system.contains("\n\n## Tools\n"), enabled);
+        assert_eq!(system.contains("Use code mode with `shell`"), enabled);
+        assert!(!system.contains("`file_read`"));
+        assert!(!system.contains("`claude_code`"));
+        assert!(!system.contains("`mcp_call`"));
         if enabled {
             assert!(
                 matches!(requests[1].messages.last(), Some(Message::Tool(result))
@@ -1310,29 +1353,23 @@ async fn skill_usage_and_owner_management_bypass_the_conversation_turn() {
 }
 
 #[tokio::test]
-async fn skill_catalog_follows_mcp_and_dreaming_gets_no_skills() {
+async fn tool_guidance_follows_the_catalogs_and_is_omitted_during_dreaming() {
     let dir = Temp::new();
     let model = Arc::new(Script::default());
-    let app = dir.mcp_app(
+    dir.install_test_skill().await;
+    let app = App::new(
+        model.clone(),
         model.clone(),
         Arc::new(InMemoryTapeStore::default()),
-        Some(two_mcp_servers(&dir)),
-    );
-    let reviewer = Arc::new(Script {
-        reply: Some(Ok(r#"{"findings":[]}"#)),
-        ..Default::default()
-    });
-    let source = dir.0.join("source");
-    fs::create_dir(&source).unwrap();
-    fs::write(
-        source.join("SKILL.md"),
-        "---\nname: sample\ndescription: Test skill\n---\nBody",
+        Memory::open(&dir.0).unwrap(),
+        AppSettings {
+            persona: "Custom persona".into(),
+            mcp: Some(two_mcp_servers(&dir)),
+            shell: Some(dir.shell()),
+            ..dir.settings(model.clone())
+        },
     )
     .unwrap();
-    dir.skills(reviewer)
-        .install(source.to_str().unwrap(), None, None)
-        .await
-        .unwrap();
     app.respond("cli", "Check tools", None, None).await.unwrap();
     app.respond("cli", "/dream", None, None).await.unwrap();
 
@@ -1340,13 +1377,34 @@ async fn skill_catalog_follows_mcp_and_dreaming_gets_no_skills() {
     let [chat, dream] = &requests[..] else {
         panic!("expected chat and dreaming requests");
     };
-    let catalog = chat.system.find("\n\n## Skills\n").unwrap();
-    assert!(chat.system.find("\n\n## MCP servers\n").unwrap() < catalog);
-    assert!(catalog < chat.system.find("\n\n## Memory\n").unwrap());
-    assert!(catalog < chat.system.find("\n\nCurrent time is ").unwrap());
+    let system = &chat.system;
+    assert!(system.starts_with("Custom persona\n\n## MCP servers\n"));
+    let catalog = system.find("\n\n## Skills\n").unwrap();
+    let tools = system.find("\n\n## Tools\n").unwrap();
+    let memory = system.find("\n\n## Memory\n").unwrap();
+    let time = system.find("\n\nCurrent time is ").unwrap();
+    assert!(catalog < tools && tools < memory && memory < time);
+    let guidance = &system[tools..memory];
+    for clause in [
+        "Always pick the most specific tool for the job.",
+        "Use dedicated tools first.",
+        "`mcp_search`, `mcp_call`, and `mcp_read` for external services",
+        "Never use file tools to read or edit data managed by these tools.",
+        "Use code mode with `shell`",
+        "Print only the concise result you need.",
+        "File tools (`file_read`, `file_write`, `file_edit`) are lowest priority.",
+        "Never page through large files or loop over many files",
+    ] {
+        assert!(
+            guidance.contains(clause),
+            "{clause:?} missing from {guidance}"
+        );
+    }
+    assert!(!guidance.contains("`claude_code`"));
     assert!(chat.tools.iter().any(|tool| tool.name == "skill"));
     assert!(!dream.tools.iter().any(|tool| tool.name == "skill"));
     assert!(!dream.system.contains("## Skills"));
+    assert!(!dream.system.contains("## Tools"));
 }
 
 #[tokio::test]
@@ -1376,6 +1434,7 @@ async fn mcp_adds_its_catalog_before_memory_and_the_clock_and_its_three_tools() 
     );
     assert!(catalog < system.find("\n\n## Memory\n").unwrap());
     assert!(catalog < system.find("\n\nCurrent time is ").unwrap());
+    assert!(!system.contains("\n\n## Tools\n"));
     let names = requests[0]
         .tools
         .iter()
@@ -2091,8 +2150,22 @@ async fn mcp_tools_mount_for_the_topic_only_on_servers_that_set_mount() {
         });
         let store = Arc::new(InMemoryTapeStore::default());
         let mcp = notes_mcp(&dir, &fake.url, mount);
-        let app = dir.mcp_app(model.clone(), store.clone(), Some(mcp));
-        let reply = app.respond("cli", "Look it up", None, None).await.unwrap();
+        dir.install_test_skill().await;
+        let app = App::new(
+            model.clone(),
+            model.clone(),
+            store.clone(),
+            Memory::open(&dir.0).unwrap(),
+            AppSettings {
+                file_delivery: Some((Arc::new(Owners::new(None, None)), FilesConfig::default())),
+                shell: Some(dir.shell()),
+                mcp: Some(mcp),
+                ..dir.settings(model.clone())
+            },
+        )
+        .unwrap();
+        let tape = "telegram:7";
+        let reply = app.respond(tape, "Look it up", None, None).await.unwrap();
         assert_eq!(reply, "Scripted reply");
 
         let tables = model
@@ -2103,8 +2176,27 @@ async fn mcp_tools_mount_for_the_topic_only_on_servers_that_set_mount() {
             .map(|request| request.tools.clone())
             .collect::<Vec<_>>();
         assert_eq!(tables.len(), 3);
+        assert!(tables[0].iter().map(|tool| tool.name.as_str()).eq([
+            "mcp_call",
+            "mcp_read",
+            "mcp_search",
+            "memory",
+            "memory_search",
+            "reply",
+            "shell",
+            "task_cancel",
+            "task_create",
+            "task_list",
+            "transcript_read",
+            "transcript_search",
+            "send_file",
+            "skill",
+            "file_read",
+            "file_write",
+            "file_edit",
+        ]));
         let results = store
-            .read("cli")
+            .read(tape)
             .await
             .unwrap()
             .into_iter()
@@ -2113,7 +2205,7 @@ async fn mcp_tools_mount_for_the_topic_only_on_servers_that_set_mount() {
                 _ => None,
             })
             .collect::<Vec<_>>();
-        let status = app.respond("cli", "/mcp", None, None).await.unwrap();
+        let status = app.respond(tape, "/mcp", None, None).await.unwrap();
         if mount {
             let mounted = tables[1].last().unwrap();
             assert_eq!(mounted.name, "notes__lookup");
@@ -2182,4 +2274,8 @@ async fn cli_topics_route_to_distinct_tapes_with_one_permit() {
         requests[1].messages,
         [Message::User("a different subject".into())]
     );
+    let system = &requests[1].system;
+    let time = system.find("\n\nCurrent time is ").unwrap();
+    let topics = system.find("\n\nOther active topics:").unwrap();
+    assert!(time < topics);
 }

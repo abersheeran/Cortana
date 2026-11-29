@@ -79,6 +79,51 @@ struct Fixture {
     tape: Tape,
 }
 
+#[test]
+fn file_tools_describe_themselves_as_fallbacks() {
+    let specs = Fixture::new()
+        .files()
+        .tools()
+        .into_iter()
+        .map(|tool| tool.spec())
+        .collect::<Vec<_>>();
+    for spec in &specs {
+        assert!(
+            spec.description
+                .starts_with("Fallback tool (lowest priority)")
+        );
+        assert!(spec.description.contains("when no dedicated tool applies"));
+        assert!(spec.description.contains("Never use it for memory"));
+        assert!(spec.description.contains("script"));
+    }
+    let [read, write, edit] = specs.as_slice() else {
+        panic!("expected three file tools");
+    };
+    assert_eq!(read.name, "file_read");
+    assert!(
+        read.description
+            .contains("Only this tool attaches local images for vision")
+    );
+    assert!(read.description.contains("large files or many files"));
+    assert_eq!(write.name, "file_write");
+    assert!(
+        write
+            .description
+            .contains("Use file_edit for small targeted changes")
+    );
+    assert_eq!(edit.name, "file_edit");
+    assert!(
+        edit.description
+            .contains("context to match once or set replace_all")
+    );
+    for spec in [write, edit] {
+        assert!(
+            spec.description
+                .contains("Claude Code in a background task")
+        );
+    }
+}
+
 impl Fixture {
     fn new() -> Self {
         let dir = Temp::new();

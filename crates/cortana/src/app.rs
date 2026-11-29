@@ -34,6 +34,7 @@ use crate::{
     prompt_surface::PromptContext,
     send_file::SendFile,
     skill_commands,
+    tool_policy::{FileTools, ToolPolicy},
 };
 
 pub(super) struct App {
@@ -126,6 +127,7 @@ impl App {
         settings: AppSettings,
     ) -> Result<Self, BoxError> {
         let attachments = AttachmentStore::new(&settings.data_dir)?;
+        let tool_policy = ToolPolicy::new(&settings)?;
         let live = Live::open(
             settings.live,
             Arc::new(MemorySleeper {
@@ -169,7 +171,7 @@ impl App {
         if let Some(mcp) = &settings.mcp {
             // The catalog changes only with config and its cache, so it goes ahead of the
             // memory index and the clock to stay in the cached prompt prefix.
-            builder = builder.hook(mcp.hook()).tool_source(mcp.tool_source());
+            builder = builder.hook(mcp.hook());
         }
         if let Some(files) = &settings.files {
             builder = builder.hook(files.hook());
@@ -184,6 +186,7 @@ impl App {
         builder = builder
             .hook(settings.skills.hook())
             .tool_source(settings.skills.tool_source())
+            .hook(Arc::new(tool_policy))
             .hook(memory.hook())
             .hook(live.hook())
             .hook(Arc::new(TopicHooks {
@@ -201,12 +204,18 @@ impl App {
         if settings.claude_code.is_some() {
             builder = builder.hook(Arc::new(BackgroundClaudeCode));
         }
+        if let Some(files) = &settings.files {
+            builder = builder.tool_source(Arc::new(FileTools::new(files)));
+        }
+        if let Some(mcp) = &settings.mcp {
+            // Topic mounts append to the fixed tool list so its cached prefix stays stable.
+            builder = builder.tool_source(mcp.tool_source());
+        }
         for tool in memory
             .transcript_tools(store)
             .into_iter()
             .chain(live.tools())
             .chain(settings.claude_code.iter().flat_map(ClaudeCode::tools))
-            .chain(settings.files.iter().flat_map(Files::tools))
             .chain(settings.shell.iter().map(Shell::tool))
             .chain(settings.mcp.iter().flat_map(Mcp::tools))
         {

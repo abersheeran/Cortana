@@ -1,5 +1,5 @@
 use std::{
-    ffi::OsString,
+    ffi::OsStr,
     fs::{self, File, TryLockError},
     io::{self, BufReader},
     path::{Path, PathBuf},
@@ -25,8 +25,8 @@ const PREVIOUS: &str = "previous";
 
 pub(crate) struct Store {
     pub(crate) path: PathBuf,
-    records_path: PathBuf,
-    records_file: OsString,
+    /// Absolute records file path with a canonical parent.
+    pub(crate) records_path: PathBuf,
 }
 
 pub(crate) struct Stage {
@@ -63,12 +63,9 @@ impl Drop for PendingRecords {
 impl Store {
     pub(crate) fn open(dir: &Path, records: &Path) -> Result<Self, BoxError> {
         let records = std::path::absolute(records)?;
-        let records_file = records
-            .file_name()
-            .ok_or("skill 记录需要文件名")?
-            .to_owned();
-        let records_path = records.parent().expect("absolute file has a parent");
-        fs::create_dir_all(records_path)?;
+        let records_file = records.file_name().ok_or("skill 记录需要文件名")?;
+        let records_dir = records.parent().expect("absolute file has a parent");
+        fs::create_dir_all(records_dir)?;
         fs::create_dir_all(dir)?;
         let root = open_dir(&std::path::absolute(dir)?)?;
         match root.create_dir_with(STAGING, DirBuilder::new().mode(0o700)) {
@@ -79,8 +76,7 @@ impl Store {
         Self::clean_stages(&root)?;
         Ok(Self {
             path: dir.canonicalize()?,
-            records_path: records_path.canonicalize()?,
-            records_file,
+            records_path: records_dir.canonicalize()?.join(records_file),
         })
     }
 
@@ -142,11 +138,21 @@ impl Store {
     }
 
     fn records_dir(&self) -> io::Result<Dir> {
-        Dir::open_ambient_dir(&self.records_path, ambient_authority())
+        let dir = self
+            .records_path
+            .parent()
+            .expect("record file has a parent");
+        Dir::open_ambient_dir(dir, ambient_authority())
+    }
+
+    fn records_file(&self) -> &OsStr {
+        self.records_path
+            .file_name()
+            .expect("record path has a filename")
     }
 
     fn records_lock(&self) -> io::Result<File> {
-        let mut name = self.records_file.clone();
+        let mut name = self.records_file().to_os_string();
         name.push(".lock");
         let file = self.records_dir()?.open_with(
             name,
@@ -170,7 +176,7 @@ impl Store {
 
     pub(crate) fn load(&self) -> Result<Vec<SkillRecord>, BoxError> {
         let dir = self.records_dir()?;
-        let file = match open_regular(&dir, &self.records_file) {
+        let file = match open_regular(&dir, self.records_file()) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(error) => return Err(format!("无法读取 skills.json：{error}").into()),
@@ -214,7 +220,7 @@ impl Store {
     fn write_records(&self, pending: &PendingRecords) -> io::Result<()> {
         pending
             .dir
-            .rename(&pending.name, &pending.dir, &self.records_file)
+            .rename(&pending.name, &pending.dir, self.records_file())
     }
 
     pub(crate) fn snapshot(&self, name: &str) -> Result<Tree, BoxError> {

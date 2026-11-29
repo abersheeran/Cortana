@@ -156,6 +156,16 @@ impl Skills {
         })
     }
 
+    /// Directory containing installed skills and their staging area.
+    pub fn dir(&self) -> &Path {
+        &self.store.path
+    }
+
+    /// File containing the owner's skill installation records.
+    pub fn records_path(&self) -> &Path {
+        &self.store.records_path
+    }
+
     /// Append the enabled catalog at the start of each model step.
     pub fn hook(&self) -> Arc<dyn Hook> {
         Arc::new(access::Access(self.store.clone()))

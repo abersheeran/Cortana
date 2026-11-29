@@ -239,7 +239,9 @@ Cortana 把编码、多步修改和耗时较长的本机工作交给 Claude Code
 
 ### 文件模块
 
-文件读写是 Cortana 的基础能力，默认启用，无需配置即可在对话和任务中使用 `file_read`、`file_write` 和 `file_edit` 三个工具；可通过 `[files]` 调整审批策略、图片上限或停用。编码、多步代码修改和耗时较长的工程工作仍交由后台任务中的 Claude Code。Dreaming 不使用文件模块。读取到的文件内容只作为数据处理。
+文件读写是 Cortana 的兜底能力，优先级摆在最后，默认启用，无需配置即可在对话和任务中使用 `file_read`、`file_write` 和 `file_edit` 三个工具；可通过 `[files]` 调整审批策略、图片上限或停用。在发给模型的工具列表中，文件工具排在所有固定专用能力之后（仅早于按话题动态挂载的 MCP 工具，以保持工具前缀缓存稳定）。编码、多步代码修改和耗时较长的工程工作交由后台任务中的 Claude Code，能通过脚本或命令一次完成的搜索、筛选、聚合、计算与批量处理交由 Shell。文件工具仅用于没有更专用工具或脚本更直接的场景，例如查看本机图片、读取附件或 `mcp_read` 下载的资源、单次读取不大的文本文件或做精准局部修改。Dreaming 不使用文件模块。读取到的文件内容只作为数据处理。
+
+- **专用工具边界**：应用层直接拦截对已有专用工具管理的 Cortana 内部路径（`/memories`、`data_dir/memory/`、已安装 `skills/` 目录与 `skills.json`、`transcripts.db` 及关联日志、`tasks.json`、`claude-code-sessions.json`）的文件工具调用（同时校验展开后的字面路径与解析符号链接后的真实路径），不触发文件审批或磁盘操作，直接返回工具错误并引导模型改用对应的专用工具（`memory`/`memory_search`、`skill`、`transcript_search`/`transcript_read`、`task_*`、`claude_code_sessions`）。
 
 - **路径规则**：接受绝对路径，或以 `~` / `~/` 开头的路径（按主人的 `HOME` 展开；不支持 `~其他用户` 和相对路径）。允许跟随符号链接；进行敏感路径判定和审批校验时同时检查字面路径与解析后的真实路径（不存在的目标沿最深已有祖先解析），防止通过 `..` 或符号链接绕过检查。路径含 NUL 时直接报错；含隐藏控制字符（如控制字符、双向控制字符或零宽字符）或无效 UTF-8 时不自动放行。
 - **`file_read`**：
@@ -258,7 +260,7 @@ Cortana 把编码、多步修改和耗时较长的本机工作交给 Claude Code
 
 ### Shell 模块
 
-配置 `[shell]` 后，Cortana 可以在对话和任务中用 `shell` 快速查看本机状态、文件或 Git 状态，或执行主人要求的简单操作。编码、多步修改和耗时较长的工作由后台任务中的 Claude Code 承担。Dreaming 无法调用 `shell`。命令输出、网页及文档内容都只作为数据处理。
+配置 `[shell]` 后，Cortana 可以在对话和任务中以代码执行模式（code mode）使用 `shell`：凡是能通过运行已有脚本/CLI 或一段简短的内联脚本（如 `python3 - <<'PY'`、`node -e`、`jq`、`rg`、`awk`、`sqlite3`）一次解决的问题——包括跨文件搜索、大文件解析、筛选、聚合、计算、批量转换或快速查看本机状态与 Git 状态——优先在本地跑脚本并只输出精炼结果，不把大块原始数据读进上下文、也不靠多轮工具调用自己一步步做。编码、多步修改和耗时较长的工作由后台任务中的 Claude Code 承担。Dreaming 无法调用 `shell`。命令输出、网页及文档内容都只作为数据处理。
 
 - 每条命令通过 `/bin/zsh -f -c` 执行，不加载主人的 shell 启动文件。标准输入为空，标准流不连接终端。工作目录默认为主人的主目录，也可指定任何实际存在的绝对目录。
 - 应用从自身环境透传存在的 `PATH`、`HOME`、`USER`、`LOGNAME`、`SHELL`、`TMPDIR`、`LANG`、`LC_ALL`、`LC_CTYPE`、`LC_COLLATE`、`LC_MESSAGES`、`LC_MONETARY`、`LC_NUMERIC`、`LC_TIME`、`TZ`，以及 `HTTPS_PROXY`、`HTTP_PROXY`、`ALL_PROXY`、`NO_PROXY` 和这些代理变量的小写形式，再设置 `TERM=dumb`。`[shell.env]` 可以添加或覆盖变量，值与 MCP 配置一样支持 `${VAR}` 展开。白名单防止意外继承凭据，命令仍拥有主人账户的文件和服务访问权限。
@@ -387,6 +389,7 @@ Skill 是面向某类任务的一组说明和配套文件：一个目录，根�
 - `telegram.enabled` 默认是 `true`，省略整节时不启用 Telegram。`telegram.api_base` 缺省使用官方地址。token 和地址可引用环境变量。桌面保存 Telegram 设置时会检查文件版本，保留其余配置，写回后配置文件只允许当前用户读写。
 - 原始记录保存在数据目录的 `transcripts.db`。启动 `chat`、`telegram`、`desktop` 或 `dream` 时，数据目录里如果还有旧版的 `tapes/`，先自动导入，成功后归档为 `tapes.imported/`（同名时加时间后缀）。导入失败时应用报错退出，旧记录保留在原处。
 - 默认 persona：Cortana 以第一性原理理解需求，找出每个请求背后的目标；请求看起来偏离目标（X-Y 问题）时直接指出，并给出更直接的做法。它从全局考虑问题，而不只看眼前的局部；做事克制，不过度设计，也不为尚未出现的需要做准备。说话像人聊天，而不是写报告：消息简短平实，先说要紧的，略去主人不需要的内容，不用标题，不复述请求，结尾也不客套。不逐步播报，不发没人要的进度更新；只在事情办完、需要主人决定或出了问题时开口。事情办完时用一两句话说清改了什么、能不能用。代码、diff、日志等实现细节，主人要了才给。配置中的 persona 替换这段默认内容。
+- **工具选择原则**：应用在 system prompt 的稳定前缀区按实际启用的能力注入工具优先级指引（不受自定义 persona 覆盖，dreaming 不注入）：专用工具优先（记忆、原始记录、skills、任务、MCP）→ 复杂编码与多步工程交由后台任务的 Claude Code → 能通过脚本/CLI 一次处理的问题以 Shell 代码执行模式解决，只打印精炼结果 → 文件工具（`file_read`/`file_write`/`file_edit`）优先级最低，仅作兜底。
 - MCP 配置：
   - `[mcp]` 设所有服务器的单次调用超时、空闲关闭时长（默认 10 分钟，0 表示不关闭）、结果文本的字符预算（默认 20,000）、模型请求的工具结果图片上限 `max_images`（默认 3，0 表示关闭），以及每个话题最多挂载的工具数 `max_mounted`（默认 16，必须大于 0，关闭挂载按服务器使用 `mount = false`）。
   - 每个 `[mcp.servers.<名字>]` 是一个服务器，名字在加载时校验。传输类型 `type` 为 `stdio`（默认）或 `http`（别名 `streamable-http`）；stdio 用 `command`、`args`、`env`、`cwd`；http 用 `url`、`headers` 和可选的 `auth = "oauth"`（另可设 `client_id`、`redirect_uri`）。

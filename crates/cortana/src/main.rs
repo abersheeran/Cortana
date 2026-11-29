@@ -16,6 +16,7 @@ mod send_file;
 mod shell_prompts;
 mod skill_commands;
 mod terminal;
+mod tool_policy;
 mod transcripts;
 
 use std::{
