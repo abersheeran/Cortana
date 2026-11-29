@@ -79,8 +79,9 @@ async function complete(request, response, plain, mediaHold, requests, attachmen
 
   const system = messages[0]?.role === 'system' ? messages[0].content : '';
   const newInput = textOf(messages.at(-1)?.content).split('New message:\n').at(-1)?.trim();
-  const independent = [turns.parallel, turns.third, turns.waiting].includes(newInput);
-  if (system.startsWith("Decide whether the owner's new message")) {
+  const independent = [turns.parallel, turns.third, turns.waiting, turns.queued, turns.replyProgress].includes(newInput);
+  if (system.startsWith("Decide whether the owner's new message") ||
+      system.startsWith('The owner sent a new message while Cortana is working')) {
     requests.push('topic');
     return reply(response, independent ? 'new' : 'continue');
   }
@@ -100,11 +101,23 @@ async function complete(request, response, plain, mediaHold, requests, attachmen
     return reply(response, 'The owner is exercising the Cortana desktop conversation.');
   }
   if (system.startsWith('Write a checkpoint')) {
-    requests.push('compact-in-run');
+    requests.push('compact');
     const content = messages.at(-1).content;
-    if (content.includes(turns.replyProgress)) return reply(response, shellCheckpoint + turns.replyFinal);
-    const result = content.split(/\nTool (?:result|error) shell: /).at(-1);
-    return reply(response, shellCheckpoint + shellReply(result));
+    const records = content.split(/\n(?=\[[^\]\n]+#\d+\] |## )/);
+    const shellResults = records.flatMap((record) => {
+      const result = /^\[[^\]\n]+#(\d+)\] Tool (?:result|error) shell: ([\s\S]*)/.exec(record);
+      return result ? [{ id: Number(result[1]), text: result[2] }] : [];
+    });
+    const latest = shellResults.sort((left, right) => right.id - left.id)[0];
+    const next = content.includes(turns.replyProgress) && content.includes('Tool result memory_search:')
+      ? turns.replyFinal : latest ? shellReply(latest.text) : '';
+    return reply(response, JSON.stringify({
+      goal_update: null,
+      pinned_add: { directives: [], facts: [] },
+      pinned_supersede: [],
+      pinned_retire: [],
+      progress: { completed: [], ruled_out: [], open_questions: [], next_step: next ? shellCheckpoint + next : '' },
+    }));
   }
   if (system.startsWith('You are consolidating your own long-term memory')) {
     requests.push('dream');
@@ -134,6 +147,17 @@ async function complete(request, response, plain, mediaHold, requests, attachmen
       finish(response, 'tool_calls');
     }
     return;
+  }
+  if (input.startsWith('[handoff: compact |')) {
+    const result = messages.at(-1);
+    if (result?.role === 'tool' && ['call-allow', 'call-deny', 'call-telegram'].includes(result.tool_call_id)) {
+      return reply(response, shellReply(result.content), { prompt_tokens: 35, completion_tokens: 9 });
+    }
+    if (result?.role === 'tool' && result.tool_call_id === 'call-memory') {
+      return reply(response, turns.replyFinal, { prompt_tokens: 42, completion_tokens: 11 });
+    }
+    const next = input.split('Next step: ' + shellCheckpoint)[1]?.split('\n')[0];
+    if (next) return reply(response, next, { prompt_tokens: 35, completion_tokens: 9 });
   }
   if (input.startsWith('[handoff: compact]\n')) {
     const summary = JSON.parse(input.slice(input.indexOf('\n') + 1));

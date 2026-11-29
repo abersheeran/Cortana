@@ -55,7 +55,8 @@ base_url = "${mock.baseUrl}"
 api_key = "placeholder"
 
 [topic]
-context_tokens = 40
+# Fit the opening exchange and trigger compaction after the shell tool step.
+context_tokens = 64
 
 [shell]
 approval = "ask"
