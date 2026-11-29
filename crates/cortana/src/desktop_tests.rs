@@ -13,7 +13,7 @@ use cortana_core::{
     ToolCall, ToolContext, Usage,
 };
 use cortana_memory::Memory;
-use cortana_shell::{ApprovalMode, Shell, ShellConfig};
+use cortana_shell::{ApprovalMode, AutoJudge, Shell, ShellConfig};
 use cortana_skills::{Skills, SkillsConfig};
 use tokio::{
     io::{BufReader, DuplexStream, Lines, ReadHalf, WriteHalf},
@@ -28,6 +28,9 @@ use crate::{
     claude_prompts::Owners,
     test_support::{BotApi, BotReply, TOKEN, Temp, USER, no_processes},
 };
+
+#[path = "desktop_approval_tests.rs"]
+mod approvals;
 
 enum Step {
     Calls(Vec<ToolCall>),
@@ -169,18 +172,49 @@ impl Gui {
         processes: fn() -> io::Result<String>,
         shutdown: impl Future<Output = ()> + Send + 'static,
     ) -> (Self, Value) {
+        Self::start_with_shell(
+            temp,
+            model,
+            shell.then_some(ApprovalMode::Ask),
+            processes,
+            shutdown,
+        )
+        .await
+    }
+
+    async fn start_auto(temp: &Temp, model: Arc<dyn Model>) -> (Self, Value) {
+        let fast = Script::new((0..16).map(|_| Step::Reply("ask")));
+        let review = Script::new(
+            (0..16).map(|_| Step::Reply(r#"{"decision":"ask","reason":"Confirm the target."}"#)),
+        );
+        let shell = ApprovalMode::Auto(AutoJudge::two_stage(fast, review));
+        Self::start_with_shell(temp, model, Some(shell), no_processes, pending()).await
+    }
+
+    async fn start_with_shell(
+        temp: &Temp,
+        model: Arc<dyn Model>,
+        shell: Option<ApprovalMode>,
+        processes: fn() -> io::Result<String>,
+        shutdown: impl Future<Output = ()> + Send + 'static,
+    ) -> (Self, Value) {
         let (desktop, frames) = Desktop::channel();
         let owner = Arc::new(Owners::new(Some(desktop.clone()), None));
         let home = temp.0.join("home");
         fs::create_dir(&home).unwrap();
-        let shell = shell.then(|| {
+        let shell_status = shell.as_ref().map(|mode| match mode {
+            ApprovalMode::Auto(_) => "auto",
+            ApprovalMode::Ask => "ask",
+            ApprovalMode::Allow => "allow",
+        });
+        let shell = shell.map(|approval| {
             Shell::new(
                 ShellConfig {
                     program: "/bin/zsh".into(),
                     args: vec!["-f".into(), "-c".into()],
                     env: [("HOME".into(), home.display().to_string())].into(),
                     home,
-                    approval: ApprovalMode::Ask,
+                    approval,
                     allow: Vec::new(),
                 },
                 owner.clone(),
@@ -197,8 +231,8 @@ impl Gui {
         }
         let config = Config::load(&config_path, false).unwrap();
         let mut status = status(&config_path, &config).unwrap();
-        if shell.is_some() {
-            status["features"]["shell"] = json!("ask");
+        if let Some(mode) = shell_status {
+            status["features"]["shell"] = json!(mode);
         }
         let claude_code = config
             .claude_code
@@ -246,7 +280,7 @@ impl Gui {
             )
             .unwrap(),
         );
-        owner.bind_topics(&app);
+        owner.bind_app(&app);
         let channels = Channels::new(
             app.clone(),
             owner.clone(),
@@ -399,8 +433,13 @@ fn reports_configured_file_approval_modes_and_disablement() {
 }
 
 #[tokio::test]
-async fn file_write_uses_the_originating_desktop_prompt_and_waits_to_create_the_file() {
+async fn ask_mode_file_write_uses_the_originating_desktop_prompt_and_waits_to_create_the_file() {
     let temp = Temp::new();
+    fs::write(
+        temp.0.join("config.toml"),
+        "[model]\nname = \"scripted\"\n[sleep]\nidle_minutes = 0\n[files]\napproval = \"ask\"\n",
+    )
+    .unwrap();
     let path = temp.0.join("new-parent/file.txt");
     let script = Script::new([
         Step::Calls(vec![call(
@@ -410,7 +449,7 @@ async fn file_write_uses_the_originating_desktop_prompt_and_waits_to_create_the_
         Step::Reply("Written"),
     ]);
     let (mut gui, ready) = Gui::start(&temp, script, false).await;
-    assert_eq!(ready["features"]["files"], "auto");
+    assert_eq!(ready["features"]["files"], "ask");
     gui.send("write", "Write a note").await;
     let prompt = gui.event("prompt").await;
     assert_eq!(prompt["source"], json!({"turn":"write"}));

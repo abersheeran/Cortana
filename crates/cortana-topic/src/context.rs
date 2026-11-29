@@ -322,7 +322,8 @@ pub(super) fn topic_entries(entries: &[TapeEntry]) -> &[TapeEntry] {
 pub(super) fn real_owner(entry: &TapeEntry) -> Option<&str> {
     match &entry.kind {
         EntryKind::Message(Message::User(text))
-            if entry.meta["source"] != "retopic" && text != MOVE_IGNORE_FRAME =>
+            if !matches!(entry.meta["source"].as_str(), Some("retopic" | "approval"))
+                && text != MOVE_IGNORE_FRAME =>
         {
             Some(strip_interjection_frame(text))
         }

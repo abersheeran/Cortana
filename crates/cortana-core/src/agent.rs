@@ -176,6 +176,18 @@ impl Agent {
         &self,
         tape: &Tape,
         prompt: &str,
+        options: RunOptions<'_>,
+    ) -> Result<RunOutput, Error> {
+        self.run_with_meta(tape, prompt, Map::new(), options).await
+    }
+
+    /// Process a user prompt with caller metadata on its initial tape entry.
+    /// The generated run ID takes precedence over a caller-supplied `run_id`.
+    pub async fn run_with_meta(
+        &self,
+        tape: &Tape,
+        prompt: &str,
+        mut input_meta: Map<String, Value>,
         mut options: RunOptions<'_>,
     ) -> Result<RunOutput, Error> {
         let mut run = RunContext {
@@ -190,7 +202,13 @@ impl Agent {
                 .map_err(hook_error("on_run_start"))?;
         }
 
-        record(&run, EntryKind::Message(Message::User(prompt.to_owned()))).await?;
+        input_meta.insert("run_id".into(), json!(run.run_id));
+        tape.append(
+            EntryKind::Message(Message::User(prompt.to_owned())),
+            Value::Object(input_meta),
+        )
+        .await
+        .map_err(Error::Store)?;
         let mut usage = Usage::default();
         let mut last_input_tokens = None;
         let outcome = self

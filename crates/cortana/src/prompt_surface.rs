@@ -2,7 +2,10 @@ use cortana_channel_telegram::{Asking, Client, Prompt, Reply, escape_html};
 use cortana_core::BoxError;
 use serde::Serialize;
 
-use crate::desktop::{Desktop, DesktopPrompt};
+use crate::{
+    desktop::{Desktop, DesktopPrompt},
+    hub::Surface,
+};
 
 /// User-visible source of an owner prompt.
 #[derive(Clone, Debug, Serialize)]
@@ -37,6 +40,15 @@ pub(super) enum HtmlAsking {
 }
 
 impl HtmlSurface<'_> {
+    pub(super) fn follow_up_surface(&self) -> Surface {
+        match self {
+            Self::Telegram(client, chat_id) => {
+                Surface::telegram(client.chat(*chat_id), *chat_id > 0)
+            }
+            Self::Desktop(desktop) => Surface::Desktop((*desktop).clone()),
+        }
+    }
+
     pub(super) async fn ask(
         self,
         prompt: &Prompt,

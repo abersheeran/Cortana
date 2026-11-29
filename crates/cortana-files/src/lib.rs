@@ -16,7 +16,7 @@ use async_trait::async_trait;
 use cortana_core::{Hook, LlmRequest, RunContext, Tape, Tool, ToolContext, ToolError, tool};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::{runtime::Handle, task::JoinHandle};
+use tokio::{runtime::Handle, sync::oneshot, task::JoinHandle};
 
 const MAX_BYTES: usize = 10 * 1024 * 1024;
 const MAX_TEXT_LINES: usize = 2_000;
@@ -147,6 +147,8 @@ pub struct ApprovalRequest<'a> {
     pub action: FileAction<'a>,
     /// Reason this operation needs approval.
     pub reason: ApprovalReason,
+    /// Whether the configured approval policy is automatic.
+    pub auto: bool,
 }
 
 impl ApprovalRequest<'_> {
@@ -158,13 +160,53 @@ impl ApprovalRequest<'_> {
     }
 }
 
-/// The owner's decision for a single operation.
+/// The owner's response to a deferred file operation.
+#[derive(Debug)]
+pub enum Decision {
+    /// Perform the approved operation once.
+    Allow,
+    /// Deny the operation, optionally with directions for Cortana.
+    Deny(Option<String>),
+}
+
+/// Result produced after the owner responds to a deferred file operation.
 #[derive(Debug, PartialEq, Eq)]
+pub struct DeferredResult {
+    /// Whether the owner approved the operation.
+    pub approved: bool,
+    /// The owner's directions when declining, if provided.
+    pub owner_note: Option<String>,
+    /// File tool output or a denial or execution error.
+    pub output: String,
+    /// Whether the operation failed or was denied.
+    pub is_error: bool,
+}
+
+/// Channels for an approval card the owner can answer after the tool call returns.
+#[derive(Debug)]
+pub struct DeferredApproval {
+    /// Identifier to include in the tool's pending response.
+    pub id: String,
+    /// Owner decision. Dropping its sender cancels the request.
+    pub decision: oneshot::Receiver<Decision>,
+    /// Where to return the outcome of the operation.
+    pub result: oneshot::Sender<DeferredResult>,
+}
+
+/// The decision or pending approval for a single operation.
+#[derive(Debug)]
 pub enum Approval {
     /// Perform this operation once.
     Allow,
     /// Deny this operation and optionally give the model directions.
     Deny(Option<String>),
+    /// Leave a card open and perform the operation only once the owner allows it.
+    Pending(DeferredApproval),
+    /// The same file operation already has an open request.
+    AlreadyPending {
+        /// Identifier of the existing approval.
+        id: String,
+    },
 }
 
 /// The application surface that requests an owner's approval.
@@ -222,6 +264,11 @@ impl Files {
         ]
         .into_iter()
         .map(|(kind, description, schema)| {
+            let description = if self.0.config.approval == ApprovalMode::Auto {
+                format!("{description} If the result says `Approval pending`, continue independent work or report progress. The operation runs automatically if approved. Do not wait or repeat it.")
+            } else {
+                description.to_owned()
+            };
             let files = self.clone();
             tool(kind.name(), description, schema, move |ctx, value| {
                 let files = files.clone();
@@ -247,47 +294,52 @@ impl Files {
             })),
             runtime: Handle::current(),
         };
-        let result = self.run(ctx, &mut audit, args, display).await;
-        if let Some(append) = audit.write(false) {
-            let _ = append.await;
-        }
-        result
-    }
-
-    async fn run(
-        &self,
-        ctx: &ToolContext,
-        audit: &mut Audit,
-        args: Arguments,
-        display: PathBuf,
-    ) -> Result<String, ToolError> {
         let inner = self.0.clone();
         let read = matches!(args, Arguments::Read(_));
-        let (display, resolved, reason) = tokio::task::spawn_blocking(move || {
+        let prepared = tokio::task::spawn_blocking(move || {
             let resolved = paths::resolve(&display);
             let reason = paths::approval(&inner.config, &display, resolved.as_deref().ok(), read);
-            (display, resolved, reason)
+            (
+                Operation {
+                    args,
+                    display,
+                    resolved,
+                },
+                reason,
+            )
         })
-        .await?;
+        .await;
+        let (operation, reason) = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                audit.finish().await;
+                return Err(error.into());
+            }
+        };
 
-        let data = audit.data.as_mut().expect("audit has not been written");
         let basis = if let Some(reason) = reason {
             let request = ApprovalRequest {
-                path: args.path(),
-                display_path: &display,
-                resolved_path: resolved.as_deref().unwrap_or(&display),
-                action: args.action(),
+                path: operation.args.path(),
+                display_path: &operation.display,
+                resolved_path: operation.resolved.as_deref().unwrap_or(&operation.display),
+                action: operation.args.action(),
                 reason,
+                auto: self.0.config.approval == ApprovalMode::Auto,
             };
             match self.0.approver.approve(&ctx.run, &request).await {
                 Approval::Allow => "owner",
-                Approval::Deny(reason) => {
-                    let mut message = String::from("File approval was denied.");
-                    if let Some(reason) = reason {
-                        message.push(' ');
-                        message.push_str(&reason);
-                    }
-                    return Err(message.into());
+                Approval::Deny(note) => {
+                    audit.finish().await;
+                    return Err(denied(note.as_deref()).into());
+                }
+                Approval::Pending(deferred) => {
+                    let message = operation.pending_message(&deferred.id, kind, false);
+                    self.clone().defer(operation, audit, deferred);
+                    return Ok(message);
+                }
+                Approval::AlreadyPending { id } => {
+                    audit.data = None;
+                    return Ok(operation.pending_message(&id, kind, true));
                 }
             }
         } else if self.0.config.approval == ApprovalMode::Allow {
@@ -295,12 +347,27 @@ impl Files {
         } else {
             "auto"
         };
-        data["basis"] = json!(basis);
+        audit.data()["basis"] = json!(basis);
+        let result = self.execute(operation, &mut audit, None).await;
+        audit.finish().await;
+        result
+    }
 
+    async fn execute(
+        &self,
+        operation: Operation,
+        audit: &mut Audit,
+        approval_id: Option<&str>,
+    ) -> Result<String, ToolError> {
+        let Operation {
+            args,
+            display,
+            resolved,
+        } = operation;
         let inner = self.0.clone();
         let result = tokio::task::spawn_blocking(move || {
             // Serialize mutations from this handle so concurrent edits read the latest file.
-            let _write = if read {
+            let _write = if matches!(args, Arguments::Read(_)) {
                 None
             } else {
                 Some(inner.writes.lock().map_err(|_| "File write lock failed.")?)
@@ -324,26 +391,87 @@ impl Files {
         })
         .await??;
 
-        if let Some(image) = result.image
-            && let Err(error) = ctx
-                .run
-                .tape
-                .event(
-                    images::EVENT,
-                    json!({
-                        "call_id": ctx.call.id, "path": data["path"], "file": image.file,
-                        "mime_type": image.mime_type, "sha256": image.sha256, "bytes": image.bytes,
-                    }),
-                )
-                .await
-        {
-            tracing::warn!(%error, "Could not record the file image");
+        if let Some(image) = result.image {
+            let data = audit.data();
+            let mut event = json!({
+                "call_id": data["call_id"], "path": data["path"], "file": image.file,
+                "mime_type": image.mime_type, "sha256": image.sha256, "bytes": image.bytes,
+            });
+            if let Some(id) = approval_id {
+                event["approval_id"] = json!(id);
+            }
+            if let Err(error) = audit.tape.event(images::EVENT, event).await {
+                tracing::warn!(%error, "Could not record the file image");
+            }
         }
+        let data = audit.data();
         data["is_error"] = json!(false);
         for (key, value) in result.stats {
             data[key] = value;
         }
         Ok(result.text)
+    }
+
+    fn defer(self, operation: Operation, mut audit: Audit, deferred: DeferredApproval) {
+        tokio::spawn(async move {
+            let (approved, owner_note, result) = match deferred.decision.await {
+                Ok(Decision::Allow) => {
+                    audit.data()["basis"] = json!("owner");
+                    (
+                        true,
+                        None,
+                        self.execute(operation, &mut audit, Some(&deferred.id))
+                            .await,
+                    )
+                }
+                Ok(Decision::Deny(note)) => {
+                    let output = denied(note.as_deref());
+                    (false, note, Err(output.into()))
+                }
+                Err(_) => {
+                    audit.data()["interrupted"] = json!(true);
+                    return;
+                }
+            };
+            audit.finish().await;
+            let is_error = result.is_err();
+            let output = result.unwrap_or_else(|error| error.to_string());
+            let _ = deferred.result.send(DeferredResult {
+                approved,
+                owner_note,
+                output,
+                is_error,
+            });
+        });
+    }
+}
+
+fn denied(note: Option<&str>) -> String {
+    match note {
+        Some(note) => format!("File approval was denied. {note}"),
+        None => "File approval was denied.".into(),
+    }
+}
+
+struct Operation {
+    args: Arguments,
+    display: PathBuf,
+    resolved: std::io::Result<PathBuf>,
+}
+
+impl Operation {
+    fn pending_message(&self, id: &str, kind: Kind, duplicate: bool) -> String {
+        let path = paths::shown(&self.display);
+        let path = &path[..path.floor_char_boundary(600)];
+        let pending = if duplicate {
+            "Same request is already pending."
+        } else {
+            "The owner has been asked."
+        };
+        format!(
+            "Approval pending ({id}) for {}: {path}\n{pending} The operation will run automatically if approved. Continue independent work now. If nothing else can proceed, briefly report completed work and pending approvals. Do not wait or repeat this call.",
+            kind.name()
+        )
     }
 }
 
@@ -504,6 +632,16 @@ struct Audit {
 }
 
 impl Audit {
+    fn data(&mut self) -> &mut Value {
+        self.data.as_mut().expect("audit has not been written")
+    }
+
+    async fn finish(&mut self) {
+        if let Some(append) = self.write(false) {
+            let _ = append.await;
+        }
+    }
+
     fn write(&mut self, cancelled: bool) -> Option<JoinHandle<()>> {
         let mut data = self.data.take()?;
         if cancelled {

@@ -17,7 +17,7 @@ use std::{
 use async_trait::async_trait;
 use cortana_core::{Model, RunContext, Tape, Tool, ToolContext, ToolError, tool};
 use serde_json::{Value, json};
-use tokio::{runtime::Handle, task::JoinHandle};
+use tokio::{runtime::Handle, sync::oneshot, task::JoinHandle};
 
 use process::Running;
 
@@ -116,15 +116,57 @@ pub struct ApprovalRequest<'a> {
     pub timeout: Duration,
     /// Reason automatic approval referred this command to the owner, when applicable.
     pub escalation: Option<Escalation>,
+    /// Whether the configured approval policy is automatic.
+    pub auto: bool,
 }
 
-/// The owner's decision for one command.
+/// The owner's response to a deferred request.
+#[derive(Debug)]
+pub enum Decision {
+    /// Execute the approved command once.
+    Allow,
+    /// Deny the command, optionally with directions for Cortana.
+    Deny(Option<String>),
+}
+
+/// Result produced after the owner responds to a deferred command.
 #[derive(Debug, PartialEq, Eq)]
+pub struct DeferredResult {
+    /// Whether the owner approved the command.
+    pub approved: bool,
+    /// The owner's directions when declining, if provided.
+    pub owner_note: Option<String>,
+    /// Command output or a denial or execution error.
+    pub output: String,
+    /// Whether the operation failed or was denied.
+    pub is_error: bool,
+}
+
+/// Channels for an approval card the owner can answer after the tool call returns.
+#[derive(Debug)]
+pub struct DeferredApproval {
+    /// Identifier to include in the tool's pending response.
+    pub id: String,
+    /// Owner decision. Dropping its sender cancels the request.
+    pub decision: oneshot::Receiver<Decision>,
+    /// Where to return the outcome of the approved or denied command.
+    pub result: oneshot::Sender<DeferredResult>,
+}
+
+/// The decision or pending approval for one command.
+#[derive(Debug)]
 pub enum Approval {
     /// Run this command once.
     Allow,
     /// Deny this command and optionally tell Cortana why or what to do next.
     Deny(Option<String>),
+    /// Leave a card open and execute the command only once the owner allows it.
+    Pending(DeferredApproval),
+    /// The same command and directory already have an open request.
+    AlreadyPending {
+        /// Identifier of the existing approval.
+        id: String,
+    },
 }
 
 /// The application's channel for requesting permission to run a command.
@@ -157,7 +199,7 @@ impl Shell {
             .collect::<Vec<_>>()
             .join(" ");
         let approval = if matches!(config.approval, ApprovalMode::Auto(_)) {
-            "Routine commands run without asking, but commands that could change or delete sensitive files, run untrusted code, spend money, or send data elsewhere wait for the owner: run one clear command the owner's request needs, and pass `cwd` instead of changing directories."
+            "Routine commands run without asking. Use one clear command the owner's request needs and pass `cwd` instead of changing directories. If the result says `Approval pending`, continue independent work or report progress. The command runs automatically if approved. Do not wait or repeat it."
         } else {
             "The owner usually approves each command: run one clear command the owner's request needs."
         };
@@ -182,8 +224,9 @@ impl Shell {
 }
 
 impl Inner {
-    async fn call(&self, ctx: &ToolContext, args: Value) -> Result<String, ToolError> {
+    async fn call(self: &Arc<Self>, ctx: &ToolContext, args: Value) -> Result<String, ToolError> {
         let mut request = validate(&args, &self.config.home)?;
+        request.auto = matches!(self.config.approval, ApprovalMode::Auto(_));
         let mut audit = Audit {
             tape: ctx.run.tape.clone(),
             // A call cancelled before the owner responds leaves the command unapproved.
@@ -191,35 +234,36 @@ impl Inner {
             running: None,
             runtime: Handle::current(),
         };
-        let data = audit.data.as_mut().expect("audit has not been written");
-        let result = match self.approval(ctx, &mut request, data).await {
-            Ok(basis) => {
-                data["basis"] = json!(basis);
-                match Running::start(&self.config, &request) {
-                    Ok(running) => audit.running.insert(running).finish(request.timeout).await,
-                    Err(error) => {
-                        let message = format!("Could not start the shell ({error}).");
-                        data["error"] = json!(message);
-                        Err(message.into())
-                    }
+        let result = if let Some(basis) = self.automatic_basis(ctx, &mut request, &mut audit).await
+        {
+            self.execute(&request, &mut audit, basis).await
+        } else {
+            match self.approver.approve(&ctx.run, &request).await {
+                Approval::Allow => self.execute(&request, &mut audit, "owner").await,
+                Approval::Deny(note) => Err(denied(note.as_deref()).into()),
+                Approval::Pending(deferred) => {
+                    let message = pending_message(&deferred.id, &request, false);
+                    self.clone().defer(request, audit, deferred);
+                    return Ok(message);
+                }
+                Approval::AlreadyPending { id } => {
+                    audit.data = None;
+                    return Ok(pending_message(&id, &request, true));
                 }
             }
-            Err(denial) => Err(denial),
         };
-        if let Some(write) = audit.write(false) {
-            let _ = write.await;
-        }
+        audit.finish().await;
         result
     }
 
-    async fn approval(
+    async fn automatic_basis(
         &self,
         ctx: &ToolContext,
         request: &mut ApprovalRequest<'_>,
-        audit: &mut Value,
-    ) -> Result<&'static str, ToolError> {
+        audit: &mut Audit,
+    ) -> Option<&'static str> {
         if matches!(self.config.approval, ApprovalMode::Allow) {
-            return Ok("allow_all");
+            return Some("allow_all");
         }
         let command = request.command.trim();
         if self
@@ -228,35 +272,106 @@ impl Inner {
             .iter()
             .any(|entry| entry.trim() == command)
         {
-            return Ok("allow_list");
+            return Some("allow_list");
         }
-        if let ApprovalMode::Auto(judge) = &self.config.approval {
-            let home = self
-                .config
-                .env
-                .get("HOME")
-                .map_or(self.config.home.as_path(), Path::new);
-            let (outcome, escalation) =
-                auto::decide(judge, request.command, request.cwd, home, ctx).await;
-            audit["auto"] = json!(outcome);
-            request.escalation = escalation;
-            if request.escalation.is_none() {
-                return Ok("auto");
-            }
-        }
-        match self.approver.approve(&ctx.run, request).await {
-            Approval::Allow => Ok("owner"),
-            Approval::Deny(reason) => {
-                let mut message =
-                    String::from("Shell approval was denied. The command did not run.");
-                if let Some(reason) = reason {
-                    message.push_str(" Reason: ");
-                    message.push_str(&reason);
-                }
+        let ApprovalMode::Auto(judge) = &self.config.approval else {
+            return None;
+        };
+        let home = self
+            .config
+            .env
+            .get("HOME")
+            .map_or(self.config.home.as_path(), Path::new);
+        let (outcome, escalation) =
+            auto::decide(judge, request.command, request.cwd, home, ctx).await;
+        audit.data()["auto"] = json!(outcome);
+        request.escalation = escalation;
+        request.escalation.is_none().then_some("auto")
+    }
+
+    async fn execute(
+        &self,
+        request: &ApprovalRequest<'_>,
+        audit: &mut Audit,
+        basis: &'static str,
+    ) -> Result<String, ToolError> {
+        audit.data()["basis"] = json!(basis);
+        match Running::start(&self.config, request) {
+            Ok(running) => audit.running.insert(running).finish(request.timeout).await,
+            Err(error) => {
+                let message = format!("Could not start the shell ({error}).");
+                audit.data()["error"] = json!(message);
                 Err(message.into())
             }
         }
     }
+
+    fn defer(
+        self: Arc<Self>,
+        request: ApprovalRequest<'_>,
+        mut audit: Audit,
+        deferred: DeferredApproval,
+    ) {
+        let command = request.command.to_owned();
+        let cwd = request.cwd.to_owned();
+        let timeout = request.timeout;
+        tokio::spawn(async move {
+            let (approved, owner_note, result) = match deferred.decision.await {
+                Ok(Decision::Allow) => {
+                    let request = ApprovalRequest {
+                        command: &command,
+                        cwd: &cwd,
+                        timeout,
+                        escalation: None,
+                        auto: true,
+                    };
+                    (
+                        true,
+                        None,
+                        self.execute(&request, &mut audit, "owner").await,
+                    )
+                }
+                Ok(Decision::Deny(note)) => {
+                    let message = denied(note.as_deref());
+                    (false, note, Err(message.into()))
+                }
+                Err(_) => {
+                    audit.data()["interrupted"] = json!(true);
+                    return;
+                }
+            };
+            audit.finish().await;
+            let is_error = result.is_err();
+            let output = result.unwrap_or_else(|error| error.to_string());
+            let _ = deferred.result.send(DeferredResult {
+                approved,
+                owner_note,
+                output,
+                is_error,
+            });
+        });
+    }
+}
+
+fn denied(note: Option<&str>) -> String {
+    let message = "Shell approval was denied. The command did not run.";
+    match note {
+        Some(note) => format!("{message} Reason: {note}"),
+        None => message.into(),
+    }
+}
+
+fn pending_message(id: &str, request: &ApprovalRequest<'_>, duplicate: bool) -> String {
+    let cwd = judge_context::visible_excerpt(&request.cwd.to_string_lossy(), 240);
+    let command = judge_context::visible_excerpt(request.command, 240);
+    let pending = if duplicate {
+        "Same request is already pending."
+    } else {
+        "The owner has been asked."
+    };
+    format!(
+        "Approval pending ({id}) for shell in {cwd}: {command}\n{pending} The command will run automatically if approved. Continue independent work now. If nothing else can proceed, briefly report completed work and pending approvals. Do not wait or repeat this call."
+    )
 }
 
 fn validate<'a>(args: &'a Value, home: &'a Path) -> Result<ApprovalRequest<'a>, ToolError> {
@@ -300,6 +415,7 @@ fn validate<'a>(args: &'a Value, home: &'a Path) -> Result<ApprovalRequest<'a>, 
         cwd,
         timeout: Duration::from_secs(seconds),
         escalation: None,
+        auto: false,
     })
 }
 
@@ -311,6 +427,16 @@ struct Audit {
 }
 
 impl Audit {
+    fn data(&mut self) -> &mut Value {
+        self.data.as_mut().expect("audit has not been written")
+    }
+
+    async fn finish(&mut self) {
+        if let Some(write) = self.write(false) {
+            let _ = write.await;
+        }
+    }
+
     fn write(&mut self, cancelled: bool) -> Option<JoinHandle<()>> {
         let mut data = self.data.take()?;
         if cancelled {

@@ -168,7 +168,10 @@ struct Bot {
 
 impl Bot {
     async fn start(model: Arc<dyn Model>) -> Self {
-        let temp = Temp::new();
+        Self::start_with_files(Temp::new(), model, false).await
+    }
+
+    async fn start_with_files(temp: Temp, model: Arc<dyn Model>, files: bool) -> Self {
         let updates = Arc::new(Mutex::new(Vec::<Value>::new()));
         let feed = updates.clone();
         let next_sent = AtomicI64::new(100);
@@ -243,7 +246,12 @@ impl Bot {
                             ..Default::default()
                         },
                     )),
-                    files: None,
+                    files: files.then(|| {
+                        cortana_files::Files::new(
+                            cortana_files::FilesConfig::default(),
+                            owners.clone(),
+                        )
+                    }),
                     shell: None,
                     mcp: None,
                     skills,
@@ -258,7 +266,7 @@ impl Bot {
         let client = Client::new(&config).unwrap();
         let identity = client.get_me().await.unwrap();
         let channel = Arc::new(Telegram { client, identity });
-        owners.bind_topics(&app);
+        owners.bind_app(&app);
         owners.set_telegram(Some(channel.clone()));
         let scheduler = tokio::spawn(
             app.live
@@ -305,6 +313,17 @@ impl Bot {
         }
         self.updates.lock().unwrap().push(update);
         id
+    }
+
+    fn approve(&self, prompt: i64) {
+        let id = self.next.fetch_add(1, SeqCst);
+        self.updates
+            .lock()
+            .unwrap()
+            .push(json!({"update_id":id, "callback_query":{
+                "id":id.to_string(), "data":"allow", "from":{"id":USER},
+                "message":{"message_id":prompt,"chat":{"id":USER,"type":"private"}},
+            }}));
     }
 
     async fn sent(&self, predicate: impl Fn(&Call) -> bool) -> (i64, Value) {
@@ -723,6 +742,92 @@ async fn telegram_task_result_quotes_its_topic_trigger_and_maps_every_reply() {
     );
     model.gates["busy"].notify_one();
     bot.eyes(busy, false).await;
+    bot.close().await;
+}
+
+struct DeferredFileModel(std::path::PathBuf);
+
+#[async_trait]
+impl Model for DeferredFileModel {
+    async fn complete(
+        &self,
+        request: &LlmRequest,
+        _: &mut (dyn FnMut(Delta) + Send),
+    ) -> Result<LlmResponse, BoxError> {
+        match request.messages.last() {
+            Some(Message::Tool(result)) => {
+                assert!(!result.is_error && result.content.starts_with("Approval pending"));
+                Ok(answer("File write pending"))
+            }
+            Some(Message::User(text)) if text.starts_with("[Approval update: ") => {
+                assert!(text.contains("Decision: approved by owner\nStatus: ok"));
+                Ok(answer("Approved file write finished"))
+            }
+            Some(Message::User(text)) if text.starts_with("[Scheduled task") => {
+                let mut response = answer("");
+                response.message.tool_calls.push(ToolCall {
+                    id: "telegram-write".into(),
+                    name: "file_write".into(),
+                    arguments: json!({"path":self.0, "content":"approved via Telegram"}),
+                });
+                Ok(response)
+            }
+            _ => panic!("unexpected Telegram model request"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn telegram_task_card_can_be_approved_after_completion_without_an_inbound_message() {
+    let temp = Temp::new();
+    let time = now();
+    let origin = format!("telegram:{USER}");
+    std::fs::write(
+        temp.0.join("tasks.json"),
+        json!({
+            "next_id":2,
+            "tasks":[{"id":1, "origin":origin, "prompt":"Write a local test file", "created":time,
+            "start":"now", "next":time, "every_minutes":null}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let path = temp.0.join("approved.txt");
+    let bot = Bot::start_with_files(temp, Arc::new(DeferredFileModel(path.clone())), true).await;
+    let (prompt, card) = bot
+        .sent(|call| {
+            call.body["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("文件写入请求"))
+        })
+        .await;
+    assert!(card["text"].as_str().unwrap().contains("来源：后台任务"));
+    bot.sent(|call| call.body["text"] == "[Task #1] File write pending")
+        .await;
+    assert!(!path.exists());
+    bot.approve(prompt);
+    bot.api
+        .wait("editMessageText", |call| {
+            call.body["message_id"] == prompt
+                && call.body["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("已允许"))
+        })
+        .await;
+    bot.sent(|call| call.body["text"] == "Approved file write finished")
+        .await;
+    assert_eq!(
+        std::fs::read_to_string(path).unwrap(),
+        "approved via Telegram"
+    );
+    let entries = bot.app.agent.tape(origin).entries().await.unwrap();
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|entry| entry.meta["source"] == "approval")
+            .count(),
+        1
+    );
     bot.close().await;
 }
 

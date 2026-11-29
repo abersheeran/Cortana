@@ -304,6 +304,21 @@ fn tape_history(
         };
         let visible = match &entry.kind {
             EntryKind::Message(Message::User(text)) if text == MOVE_IGNORE_FRAME => None,
+            EntryKind::Message(Message::User(_))
+                if entry.meta["source"] == crate::approvals::SOURCE =>
+            {
+                if !same_run {
+                    progress = Progress {
+                        run: entry_run,
+                        started_at: entry.at,
+                        ..Default::default()
+                    };
+                } else if progress.started_at == 0 {
+                    progress.started_at = entry.at;
+                }
+                progress.next_step_at = entry.at;
+                None
+            }
             EntryKind::Message(Message::User(text)) => {
                 let text = if let Some(text) = strip_interjection_frame(text) {
                     progress.next_step_at = entry.at;
@@ -423,7 +438,9 @@ fn after_step<'a>(entries: &[&'a SequencedEntry], run: Option<&str>) -> Followin
                 return Following::Step;
             }
             EntryKind::Message(Message::User(text))
-                if text != MOVE_IGNORE_FRAME && strip_interjection_frame(text).is_none() =>
+                if entry.meta["source"] != crate::approvals::SOURCE
+                    && text != MOVE_IGNORE_FRAME
+                    && strip_interjection_frame(text).is_none() =>
             {
                 break;
             }
@@ -822,6 +839,41 @@ mod tests {
         ]);
         let page = history(&entries, None, 10);
         let trace = &page["items"][1]["trace"];
+        assert_eq!(trace["steps"][0]["compacted"], true);
+        assert_eq!(trace["steps"][0]["duration_ms"], 250);
+    }
+
+    #[test]
+    fn preserves_pre_run_compaction_and_start_time_for_approval_follow_ups() {
+        let meta = json!({"run_id":"approval-precompact"});
+        let approval_meta = json!({"run_id":"approval-precompact", "source":"approval"});
+        let entries = rows([
+            (
+                900,
+                EntryKind::Anchor {
+                    name: "compact".into(),
+                    state: json!("earlier context"),
+                },
+                meta.clone(),
+            ),
+            (
+                1_000,
+                EntryKind::Message(Message::User("[Approval update: r1-1]".into())),
+                approval_meta,
+            ),
+            (
+                1_250,
+                assistant("Approved command finished", None, vec![]),
+                meta,
+            ),
+        ]);
+        let page = history(&entries, None, 10);
+        let items = page["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["role"], "cortana");
+        let trace = &items[0]["trace"];
+        assert_eq!(trace["started_at"], 1_000);
+        assert_eq!(trace["duration_ms"], 250);
         assert_eq!(trace["steps"][0]["compacted"], true);
         assert_eq!(trace["steps"][0]["duration_ms"], 250);
     }

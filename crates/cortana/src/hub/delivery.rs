@@ -337,19 +337,20 @@ impl TurnDelivery {
             ),
             (TURN_STATE_KEY.into(), json!(self.job.id)),
         ]));
-        let _conversation = app.register(self.tape.name(), self.clone());
         let mut typer = Typer::default();
-        let output = app
-            .agent
-            .run(
-                &self.tape,
-                input,
-                RunOptions {
-                    state,
-                    on_event: Some(&mut |event| self.run_event(event, stream, &mut typer)),
-                },
-            )
-            .await;
+        let mut on_event = |event| self.run_event(event, stream, &mut typer);
+        let options = RunOptions {
+            state,
+            on_event: Some(&mut on_event),
+        };
+        let output = match &self.job.internal_approval {
+            Some(meta) => {
+                app.agent
+                    .run_with_meta(&self.tape, input, meta.clone(), options)
+                    .await
+            }
+            None => app.agent.run(&self.tape, input, options).await,
+        };
         typer.flush().await;
         Ok(output?.text)
     }
@@ -450,7 +451,8 @@ impl TurnDelivery {
                     (turn.reply_epoch, turn.max_absorbed_seq)
                 })
         };
-        let should_quote = !telegram.private
+        let should_quote = self.job.internal_approval.is_some()
+            || !telegram.private
             || self.conv.owner_seq.load(SeqCst) > absorbed
             || clock.interleaved(self.topic.id, epoch, self.conv.reply_seq.load(SeqCst));
         self.job.tg_message_id.filter(|_| should_quote)

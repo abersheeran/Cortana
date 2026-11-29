@@ -4,9 +4,12 @@ use std::borrow::Cow;
 
 use async_trait::async_trait;
 use cortana_core::RunContext;
-use cortana_files::{Approval, ApprovalReason, ApprovalRequest, Approver, FileAction};
+use cortana_files::{
+    Approval, ApprovalReason, ApprovalRequest, Approver, DeferredApproval, FileAction,
+};
 use cortana_live::is_task;
 
+use crate::approvals::{Card, Key, Pending};
 use crate::claude_prompts::{
     ApprovalChoice, ApprovalOptions, Destination, Owners,
     format::{BODY_LIMIT, Body, Format},
@@ -33,6 +36,38 @@ impl Approver for Owners {
         };
         let options = ApprovalOptions::Once;
         let decision = match destination {
+            Destination::Html(surface) if request.auto => {
+                let Some(app) = self.app() else {
+                    return Approval::Deny(Some(unavailable(run)));
+                };
+                let action = match request.action {
+                    FileAction::Read { .. } => "file_read",
+                    FileAction::Write { .. } => "file_write",
+                    FileAction::Edit { .. } => "file_edit",
+                };
+                let path = Format::Plain.excerpt(&request.resolved_path.to_string_lossy(), 600);
+                let card = Card {
+                    key: Key::file(request),
+                    summary: format!("{action}: {path}"),
+                    surface,
+                    body,
+                    hint: TELEGRAM_HINT,
+                    context: self.prompt_context(run).await,
+                };
+                return match app.approvals.request(&app, run, card).await {
+                    Ok(Pending::New {
+                        id,
+                        decision,
+                        result,
+                    }) => Approval::Pending(DeferredApproval {
+                        id,
+                        decision,
+                        result,
+                    }),
+                    Ok(Pending::Existing(id)) => Approval::AlreadyPending { id },
+                    Err(error) => Approval::Deny(Some(error)),
+                };
+            }
             Destination::Html(surface) => {
                 let context = self.prompt_context(run).await;
                 html_approval(surface, &body, TELEGRAM_HINT, options, &context).await

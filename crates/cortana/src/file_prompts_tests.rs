@@ -34,6 +34,7 @@ fn request<'a>(path: &'a str, action: FileAction<'a>) -> ApprovalRequest<'a> {
         resolved_path: Path::new(path),
         action,
         reason: ApprovalReason::Policy,
+        auto: false,
     }
 }
 
@@ -153,10 +154,10 @@ async fn hidden_invalid_or_overlong_paths_are_denied_instead_of_prompting() {
             .contains("verbatim")
     );
     request.resolved_path = Path::new(&long);
-    assert_eq!(
+    assert!(matches!(
         owner.approve(&chat, &request).await,
-        Approval::Deny(Some(TOO_LONG.into()))
-    );
+        Approval::Deny(Some(reason)) if reason == TOO_LONG
+    ));
     request.resolved_path = Path::new(&escaped);
     assert!(card(Format::Plain, &chat, &request).is_ok());
     assert_eq!(card(Format::Html, &chat, &request), Err(TOO_LONG));
@@ -173,26 +174,26 @@ async fn unavailable_origins_and_typed_replies_deny_the_operation() {
             limit: None,
         },
     );
-    assert_eq!(
+    assert!(matches!(
         owner.approve(&run, &request).await,
-        Approval::Deny(Some(unavailable(&run)))
-    );
+        Approval::Deny(Some(reason)) if reason == unavailable(&run)
+    ));
     let options = ApprovalOptions::Once;
     let reason = "  请改用公开文件  ";
-    assert_eq!(
+    assert!(matches!(
         approval(options.reply(Reply::Text(reason.into())).unwrap()),
-        Approval::Deny(Some(reason.into()))
-    );
-    assert_eq!(
+        Approval::Deny(Some(note)) if note == reason
+    ));
+    assert!(matches!(
         approval(options.terminal_reply(reason.into())),
-        Approval::Deny(Some(reason.into()))
-    );
-    assert_eq!(
+        Approval::Deny(Some(note)) if note == reason
+    ));
+    assert!(matches!(
         approval(options.terminal_reply("1".into())),
         Approval::Allow
-    );
-    assert_eq!(
+    ));
+    assert!(matches!(
         approval(options.terminal_reply("2".into())),
         Approval::Deny(None)
-    );
+    ));
 }

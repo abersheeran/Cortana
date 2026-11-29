@@ -3,8 +3,11 @@
 use async_trait::async_trait;
 use cortana_core::RunContext;
 use cortana_live::is_task;
-use cortana_shell::{Approval, ApprovalRequest, Approver, Escalation, sanitize_review_reason};
+use cortana_shell::{
+    Approval, ApprovalRequest, Approver, DeferredApproval, Escalation, sanitize_review_reason,
+};
 
+use crate::approvals::{Card, Key, Pending};
 use crate::claude_prompts::{
     ApprovalChoice, ApprovalOptions, Destination, Owners,
     format::{BODY_LIMIT, Body, Format},
@@ -31,6 +34,39 @@ impl Approver for Owners {
         };
         let options = ApprovalOptions::Once;
         let decision = match destination {
+            Destination::Html(surface) if request.auto => {
+                let Some(app) = self.app() else {
+                    return Approval::Deny(Some(unavailable(run)));
+                };
+                let card = Card {
+                    key: Key::Shell {
+                        cwd: request.cwd.to_owned(),
+                        command: request.command.to_owned(),
+                    },
+                    summary: format!(
+                        "shell in {}: {}",
+                        Format::Plain.excerpt(&request.cwd.to_string_lossy(), 240),
+                        Format::Plain.excerpt(&request.command.replace('\n', " "), 240)
+                    ),
+                    surface,
+                    body,
+                    hint: TELEGRAM_HINT,
+                    context,
+                };
+                return match app.approvals.request(&app, run, card).await {
+                    Ok(Pending::New {
+                        id,
+                        decision,
+                        result,
+                    }) => Approval::Pending(DeferredApproval {
+                        id,
+                        decision,
+                        result,
+                    }),
+                    Ok(Pending::Existing(id)) => Approval::AlreadyPending { id },
+                    Err(error) => Approval::Deny(Some(error)),
+                };
+            }
             Destination::Html(surface) => {
                 html_approval(surface, &body, TELEGRAM_HINT, options, &context).await
             }
@@ -107,13 +143,8 @@ fn hides_text(ch: char) -> bool {
     (ch.is_control() && !matches!(ch, '\n' | '\t'))
         || matches!(
             ch,
-            '\u{00AD}'
-                | '\u{061C}'
-                | '\u{180E}'
-                | '\u{200B}'..='\u{200F}'
-                | '\u{202A}'..='\u{202E}'
-                | '\u{2060}'..='\u{206F}'
-                | '\u{FEFF}'
+            '\u{00AD}' | '\u{061C}' | '\u{180E}' | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}'
         )
 }
 

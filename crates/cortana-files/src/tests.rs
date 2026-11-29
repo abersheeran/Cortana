@@ -1075,3 +1075,193 @@ async fn cancelled_approval_still_emits_one_audit_event() {
     );
     assert!(!test.dir.0.join("new-parent").exists());
 }
+
+struct DeferredOwner(Mutex<Option<DeferredApproval>>);
+
+#[async_trait]
+impl Approver for DeferredOwner {
+    async fn approve(&self, _: &RunContext, request: &ApprovalRequest<'_>) -> Approval {
+        assert!(request.auto);
+        self.0.lock().unwrap().take().map_or_else(
+            || Approval::AlreadyPending {
+                id: "file-approval".into(),
+            },
+            Approval::Pending,
+        )
+    }
+}
+
+fn deferred_files(
+    test: &Fixture,
+) -> (
+    Files,
+    oneshot::Sender<Decision>,
+    oneshot::Receiver<DeferredResult>,
+) {
+    let (answer, decision) = oneshot::channel();
+    let (result, received) = oneshot::channel();
+    let owner = DeferredOwner(Mutex::new(Some(DeferredApproval {
+        id: "file-approval".into(),
+        decision,
+        result,
+    })));
+    (
+        Files::new(test.config.clone(), Arc::new(owner)),
+        answer,
+        received,
+    )
+}
+
+async fn pending(files: &Files, tape: &Tape, tool: &str, args: Value) -> String {
+    let output = timeout(
+        Duration::from_secs(2),
+        invoke(files, tape, tool, "pending", args),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(
+        output.starts_with(&format!("Approval pending (file-approval) for {tool}")),
+        "{output}"
+    );
+    output
+}
+
+#[tokio::test]
+async fn deferred_write_edit_and_sensitive_read_wait_for_allow_and_audit_once_each() {
+    let test = Fixture::new();
+    let path = test.dir.0.join(".ssh/local-note.txt");
+    for (tool, args) in [
+        (
+            "file_write",
+            json!({"path":path, "content":"original draft"}),
+        ),
+        (
+            "file_edit",
+            json!({"path":path, "old_text":"original", "new_text":"edited"}),
+        ),
+        ("file_read", json!({"path":path})),
+    ] {
+        let (files, answer, result) = deferred_files(&test);
+        let before = fs::read_to_string(&path).ok();
+        let count = test.events("file").await.len();
+        pending(&files, &test.tape, tool, args.clone()).await;
+        let duplicate = invoke(&files, &test.tape, tool, "duplicate", args)
+            .await
+            .unwrap();
+        assert!(duplicate.contains("Same request is already pending."));
+        assert_eq!(fs::read_to_string(&path).ok(), before);
+        assert_eq!(test.events("file").await.len(), count);
+        answer.send(Decision::Allow).unwrap();
+        let result = timeout(Duration::from_secs(2), result)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(result.approved && !result.is_error);
+        assert_eq!(result.owner_note, None);
+        if tool == "file_read" {
+            assert!(result.output.contains("edited draft"));
+        }
+        let audit = test.events("file").await;
+        assert_eq!(audit.len(), count + 1);
+        assert_eq!(audit[count]["basis"], "owner");
+        assert_eq!(audit[count]["call_id"], "pending");
+        assert_eq!(audit[count]["is_error"], false);
+    }
+    assert_eq!(fs::read_to_string(path).unwrap(), "edited draft");
+}
+
+#[tokio::test]
+async fn deferred_image_read_records_the_image_for_its_approval() {
+    let test = Fixture::new();
+    let png = b"\x89PNG\r\n\x1a\nfixture";
+    let image = test.dir.write(".ssh/local-image.png", png);
+    let (files, answer, result) = deferred_files(&test);
+    pending(&files, &test.tape, "file_read", json!({"path":image})).await;
+    assert!(!test.config.images_dir.exists());
+    answer.send(Decision::Allow).unwrap();
+    let result = result.await.unwrap();
+    assert!(result.approved && !result.is_error && result.output.contains("[image image/png"));
+    let recorded = test.events("file_image").await;
+    assert_eq!(recorded.len(), 1);
+    let data = &recorded[0];
+    assert_eq!(data["approval_id"], "file-approval");
+    assert_eq!(data["call_id"], "pending");
+    assert_eq!(
+        fs::read(test.config.images_dir.join(data["file"].as_str().unwrap())).unwrap(),
+        png
+    );
+}
+
+#[tokio::test]
+async fn deferred_mutation_rechecks_symlinks_and_reports_an_execution_error() {
+    let test = Fixture::new();
+    let original = test.dir.write("original.txt", "original");
+    let other = test.dir.write("other.txt", "other");
+    let alias = test.dir.0.join("alias.txt");
+    symlink(&original, &alias).unwrap();
+    let (files, answer, result) = deferred_files(&test);
+    pending(
+        &files,
+        &test.tape,
+        "file_write",
+        json!({"path":alias, "content":"new"}),
+    )
+    .await;
+    fs::remove_file(&alias).unwrap();
+    symlink(&other, &alias).unwrap();
+    answer.send(Decision::Allow).unwrap();
+    let result = result.await.unwrap();
+    assert!(result.approved && result.is_error && result.output.contains("path changed"));
+    assert_eq!(fs::read_to_string(original).unwrap(), "original");
+    assert_eq!(fs::read_to_string(other).unwrap(), "other");
+    let event = &test.events("file").await[0];
+    assert_eq!(event["basis"], "owner");
+    assert_eq!(event["is_error"], true);
+}
+
+#[tokio::test]
+async fn deferred_file_denial_and_cancellation_audit_once_without_writing() {
+    let test = Fixture::new();
+    let path = test.dir.0.join("new/file.txt");
+    for (index, denied) in [true, false].into_iter().enumerate() {
+        let (files, answer, result) = deferred_files(&test);
+        pending(
+            &files,
+            &test.tape,
+            "file_write",
+            json!({"path":path, "content":"held"}),
+        )
+        .await;
+        if denied {
+            answer
+                .send(Decision::Deny(Some("Keep the original".into())))
+                .unwrap();
+            let result = result.await.unwrap();
+            assert!(!result.approved && result.is_error);
+            assert_eq!(result.owner_note.as_deref(), Some("Keep the original"));
+            assert_eq!(result.output, "File approval was denied. Keep the original");
+        } else {
+            drop(answer);
+            assert!(result.await.is_err());
+        }
+        let events = timeout(Duration::from_secs(2), async {
+            loop {
+                let events = test.events("file").await;
+                if events.len() > index {
+                    break events;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(events.len(), index + 1);
+        assert_eq!(events[index]["basis"], "denied");
+        assert_eq!(
+            events[index]["interrupted"].as_bool(),
+            (!denied).then_some(true)
+        );
+        assert!(!path.parent().unwrap().exists());
+    }
+}

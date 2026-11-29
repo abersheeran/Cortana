@@ -257,7 +257,7 @@ fn the_description_names_the_configured_shell_and_explains_code_mode() {
     let (tool, _) = auto_tool(dir.config(), owner, JudgeReply::Pending);
     let description = tool.spec().description;
     check_description(&description);
-    assert!(description.contains("Routine commands run without asking, but commands that could change or delete sensitive files, run untrusted code, spend money, or send data elsewhere wait for the owner: run one clear command the owner's request needs, and pass `cwd` instead of changing directories."));
+    assert!(description.contains("Routine commands run without asking. Use one clear command the owner's request needs and pass `cwd` instead of changing directories. If the result says `Approval pending`, continue independent work or report progress. The command runs automatically if approved. Do not wait or repeat it."));
 }
 
 #[tokio::test]
@@ -882,6 +882,119 @@ async fn review_ask_sanitizes_its_reason_and_failures_keep_the_initial_ask() {
     }
     let reason = sanitize_review_reason(&"长".repeat(200)).unwrap();
     assert_eq!(reason.chars().count(), 160);
+}
+
+struct DeferredOwner(Mutex<Option<DeferredApproval>>);
+
+#[async_trait]
+impl Approver for DeferredOwner {
+    async fn approve(&self, _: &RunContext, request: &ApprovalRequest<'_>) -> Approval {
+        assert!(request.auto);
+        self.0.lock().unwrap().take().map_or_else(
+            || Approval::AlreadyPending {
+                id: "approval-1".into(),
+            },
+            Approval::Pending,
+        )
+    }
+}
+
+fn deferred_shell(
+    dir: &Temp,
+) -> (
+    Arc<dyn Tool>,
+    oneshot::Sender<Decision>,
+    oneshot::Receiver<DeferredResult>,
+) {
+    let (answer, decision) = oneshot::channel();
+    let (result, received) = oneshot::channel();
+    let owner = DeferredOwner(Mutex::new(Some(DeferredApproval {
+        id: "approval-1".into(),
+        decision,
+        result,
+    })));
+    let mut config = dir.config();
+    config.approval = ApprovalMode::Auto(AutoJudge::single(judge(JudgeReply::Text("ask"))));
+    (Shell::new(config, Arc::new(owner)).tool(), answer, received)
+}
+
+#[tokio::test]
+async fn deferred_shell_returns_pending_deduplicates_and_runs_the_snapshot_once() {
+    let dir = Temp::new();
+    let (tool, answer, received) = deferred_shell(&dir);
+    let mut ctx =
+        context(json!({"command":"printf snapshot >> marker", "cwd": dir.0, "timeout_seconds": 5}));
+    let pending = time::timeout(Duration::from_secs(2), invoke(&*tool, &ctx))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(pending.contains("Approval pending (approval-1)"));
+    assert!(pending.contains("Continue independent work now"));
+    let duplicate = invoke(&*tool, &ctx).await.unwrap();
+    assert!(duplicate.contains("Same request is already pending."));
+    assert!(!dir.0.join("marker").exists());
+    assert!(ctx.run.tape.entries().await.unwrap().is_empty());
+    ctx.call.arguments["command"] = json!("printf changed >> marker");
+    answer.send(Decision::Allow).unwrap();
+    let result = time::timeout(Duration::from_secs(3), received)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        result,
+        DeferredResult {
+            approved: true,
+            owner_note: None,
+            output: "exit code: 0\n(no output)".into(),
+            is_error: false
+        }
+    );
+    assert_eq!(
+        fs::read_to_string(dir.0.join("marker")).unwrap(),
+        "snapshot"
+    );
+    let data = event(&ctx).await;
+    assert_eq!(data["basis"], "owner");
+    assert_eq!(data["auto"], "ask");
+    assert!(!data.to_string().contains("snapshot"));
+}
+
+#[tokio::test]
+async fn deferred_shell_denial_forwards_the_note_and_cancellation_audits_once() {
+    let dir = Temp::new();
+    for denied in [true, false] {
+        let (tool, answer, received) = deferred_shell(&dir);
+        let ctx = context(json!({"command":"printf forbidden > marker"}));
+        assert!(
+            invoke(&*tool, &ctx)
+                .await
+                .unwrap()
+                .starts_with("Approval pending")
+        );
+        if denied {
+            answer
+                .send(Decision::Deny(Some("Try a read-only check".into())))
+                .unwrap();
+            let result = received.await.unwrap();
+            assert!(!result.approved && result.is_error);
+            assert_eq!(result.owner_note.as_deref(), Some("Try a read-only check"));
+            assert!(result.output.contains("The command did not run"));
+        } else {
+            drop(answer);
+            assert!(received.await.is_err());
+        }
+        time::timeout(Duration::from_secs(2), async {
+            while ctx.run.tape.entries().await.unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let audit = event(&ctx).await;
+        assert_eq!(audit["basis"], "denied");
+        assert_eq!(audit["interrupted"].as_bool(), (!denied).then_some(true));
+        assert!(!dir.0.join("marker").exists());
+    }
 }
 
 #[tokio::test]

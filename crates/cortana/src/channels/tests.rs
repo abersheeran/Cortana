@@ -444,7 +444,7 @@ async fn shutdown_closes_pending_telegram_approval_before_draining_turns() {
         )
         .unwrap(),
     );
-    owners.bind_topics(&app);
+    owners.bind_app(&app);
 
     let config_path = temp.0.join("config.toml");
     fs::write(

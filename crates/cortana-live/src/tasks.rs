@@ -184,6 +184,14 @@ impl Tasks {
             .count()
     }
 
+    pub(super) fn is_running(&self, id: u64) -> bool {
+        self.running
+            .lock()
+            .unwrap()
+            .get(&id)
+            .is_some_and(|task| task.active)
+    }
+
     async fn edit<T: Send + 'static>(
         &self,
         edit: impl FnOnce(&Path, &mut TaskFile) -> Result<T, BoxError> + Send + 'static,
@@ -667,14 +675,7 @@ impl Live {
         let mut tasks = Vec::with_capacity(file.tasks.len());
         for task in file.tasks {
             let history = TaskHistory::read(&agent.tape(task_tape(task.id)), task.id, true).await?;
-            let running = self
-                .0
-                .tasks
-                .running
-                .lock()
-                .unwrap()
-                .get(&task.id)
-                .is_some_and(|task| task.active);
+            let running = self.is_task_running(task.id);
             tasks.push(TaskSnapshot {
                 id: task.id,
                 cancellable: outbox.accepts(&task.origin),
@@ -712,11 +713,11 @@ impl Live {
     ) -> Result<bool, BoxError> {
         let live = self.clone();
         self.0.tasks.edit(move |path, file| {
-            let running = live.0.tasks.running.lock().unwrap();
-            let run = running.get(&id);
+            let mut running = live.0.tasks.running.lock().unwrap();
+            let run = running.get_mut(&id);
             let origin = file.tasks.iter().find(|task| task.id == id)
                 .map(|task| task.origin.as_str())
-                .or(run.map(|task| task.origin.as_str()));
+                .or(run.as_deref().map(|task| task.origin.as_str()));
             if let (Some(outbox), Some(origin)) = (&outbox, origin)
                 && !outbox.accepts(origin)
             {
@@ -728,8 +729,13 @@ impl Live {
                 live.0.tasks.failed_delivery.lock().unwrap().remove(&id);
             }
             if abort && let Some(run) = run {
+                run.active = false;
                 run.stop.send_replace(true);
                 cancelled = true;
+            }
+            drop(running);
+            if cancelled && abort && let Some(callback) = live.0.task_cancelled.get() {
+                callback(id);
             }
             Ok(cancelled)
         }).await

@@ -2,7 +2,7 @@ pub(super) mod format;
 
 use std::{
     fmt::Write,
-    sync::{Arc, OnceLock, RwLock},
+    sync::{Arc, OnceLock, RwLock, Weak},
 };
 
 use async_trait::async_trait;
@@ -16,6 +16,7 @@ use serde_json::Value;
 use self::format::Format;
 use crate::{
     CLI_TAPE,
+    app::App,
     channels::{Channel, origin_name},
     desktop::{DESKTOP_TAPE, Desktop},
     hub::{Hub, TURN_STATE_KEY},
@@ -32,6 +33,7 @@ pub(super) struct Owners {
     pub terminal: Option<Terminal>,
     telegram: RwLock<Option<Arc<dyn Channel>>>,
     topics: OnceLock<(Topics, Hub)>,
+    app: OnceLock<Weak<App>>,
 }
 
 pub(super) enum Destination<'a> {
@@ -59,8 +61,13 @@ impl Owners {
         self.telegram.read().unwrap().clone()
     }
 
-    pub(super) fn bind_topics(&self, app: &crate::app::App) {
+    pub(super) fn bind_app(&self, app: &Arc<App>) {
         let _ = self.topics.set((app.topics.clone(), app.hub.clone()));
+        let _ = self.app.set(Arc::downgrade(app));
+    }
+
+    pub(super) fn app(&self) -> Option<Arc<App>> {
+        self.app.get()?.upgrade()
     }
 
     pub(super) fn topic_services(&self) -> Option<&(Topics, Hub)> {

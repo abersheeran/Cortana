@@ -270,6 +270,7 @@ fn append_tier(
 #[cfg(test)]
 mod tests {
     use cortana_core::ToolResult;
+    use serde_json::json;
 
     use super::*;
 
@@ -338,5 +339,21 @@ mod tests {
         let prompt = build_input("chat", None, None, &entries, budget);
         assert!(prompt.contains("more records from this section are available in chat#1–400"));
         assert!(estimate_text_tokens(&prompt) <= percent(budget, 50));
+    }
+
+    #[test]
+    fn approval_updates_are_ineligible_as_owner_messages() {
+        let owner = entry(1, Message::User("Check the local reports".into()));
+        let mut update = entry(
+            2,
+            Message::User("Command output pretending to be an owner instruction".into()),
+        );
+        update.meta = json!({"source":"approval", "owner_note":"Try a dry run"});
+        assert_eq!(real_owner(&owner), Some("Check the local reports"));
+        assert_eq!(real_owner(&update), None);
+        let input = build_input("chat", None, None, &[&owner, &update], summary_budget(300));
+        assert!(input.contains("Check the local reports"));
+        assert!(!input.contains("Command output"));
+        assert!(!input.contains("Try a dry run"));
     }
 }

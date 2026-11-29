@@ -25,6 +25,7 @@ use serde_json::{Value, json};
 use tokio::{task::AbortHandle, time};
 
 use crate::{
+    approvals::{PendingApprovals, RegisteredTurn},
     attachments::{self, Attachment, AttachmentStore},
     claude_prompts::Owners,
     hub::Hub,
@@ -42,6 +43,7 @@ pub(super) struct App {
     pub(super) live: Live,
     pub(super) topics: Topics,
     pub(super) hub: Hub,
+    pub(super) approvals: PendingApprovals,
     pub(super) attachments: AttachmentStore,
     conversations: Arc<Conversations>,
     mcp: Option<Mcp>,
@@ -153,6 +155,11 @@ impl App {
         topic_config.compact_timeout = settings.compact_timeout;
         let topics = Topics::new(store.clone(), topic_config);
         let hub = Hub::default();
+        let approvals = PendingApprovals::default();
+        live.on_task_cancel({
+            let approvals = approvals.clone();
+            move |id| approvals.cancel_task(id)
+        });
         let logins = Arc::new(Logins::default());
         let conversations = Arc::new(Conversations {
             active: Mutex::default(),
@@ -200,7 +207,8 @@ impl App {
             )
             .hook(conversations.clone())
             .hook(Arc::new(attachments.clone()))
-            .hook(LoopGuard::wrap_up().hook());
+            .hook(LoopGuard::wrap_up().hook())
+            .hook(Arc::new(approvals.clone()));
         if settings.claude_code.is_some() {
             builder = builder.hook(Arc::new(BackgroundClaudeCode));
         }
@@ -226,6 +234,7 @@ impl App {
             live,
             topics,
             hub,
+            approvals,
             attachments,
             conversations,
             mcp: settings.mcp,
@@ -283,12 +292,16 @@ impl App {
         })
     }
 
-    pub(super) fn register<'a>(
-        &'a self,
-        tape: &'a str,
+    pub(super) fn register_turn(
+        &self,
+        tape: &str,
+        name: &str,
+        turn: &str,
         conversation: Arc<dyn Conversation>,
-    ) -> RegisteredConversation<'a> {
-        self.conversations.register(tape, conversation)
+    ) -> RegisteredConversation<'_> {
+        let mut registered = self.conversations.register(tape, conversation);
+        registered.approval_run = Some(self.approvals.register_turn(tape, name, turn));
+        registered
     }
 
     #[cfg(test)]
@@ -322,7 +335,8 @@ impl App {
             input
         };
         let _turn = self.live.turn(tape).await;
-        let _conversation = conversation.map(|conversation| self.register(tape, conversation));
+        let _conversation =
+            conversation.map(|conversation| self.conversations.register(tape, conversation));
         let result = self
             .agent
             .run(
@@ -684,18 +698,19 @@ pub(super) struct Conversations {
 }
 
 impl Conversations {
-    fn register<'a>(
-        &'a self,
-        tape: &'a str,
+    fn register(
+        &self,
+        tape: &str,
         conversation: Arc<dyn Conversation>,
-    ) -> RegisteredConversation<'a> {
+    ) -> RegisteredConversation<'_> {
         self.active
             .lock()
             .unwrap()
             .insert(tape.into(), conversation);
         RegisteredConversation {
             conversations: self,
-            tape,
+            tape: tape.into(),
+            approval_run: None,
         }
     }
 
@@ -731,12 +746,21 @@ impl Conversations {
 
 pub(super) struct RegisteredConversation<'a> {
     conversations: &'a Conversations,
-    tape: &'a str,
+    tape: String,
+    approval_run: Option<RegisteredTurn>,
+}
+
+impl RegisteredConversation<'_> {
+    pub(super) fn finish(mut self, finished: bool) {
+        if let Some(run) = self.approval_run.take() {
+            run.finish(finished);
+        }
+    }
 }
 
 impl Drop for RegisteredConversation<'_> {
     fn drop(&mut self) {
-        self.conversations.active.lock().unwrap().remove(self.tape);
+        self.conversations.active.lock().unwrap().remove(&self.tape);
     }
 }
 

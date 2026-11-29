@@ -29,6 +29,7 @@ fn a_task_card_contains_the_complete_escaped_command_and_working_directory() {
         cwd: Path::new("/path/<directory>&"),
         timeout: Duration::from_secs(90),
         escalation: None,
+        auto: false,
     };
     let task = run("cortana:task:1", Some("cli"));
     assert_eq!(
@@ -48,6 +49,7 @@ fn auto_approval_cards_explain_escalation_after_the_heading_or_task_origin() {
         cwd: Path::new("/path/to/dir"),
         timeout: Duration::from_secs(60),
         escalation: None,
+        auto: true,
     };
     let chat = run("cli", None);
     let task = run("cortana:task:1", Some("cli"));
@@ -88,6 +90,7 @@ fn review_reason_is_one_safe_line_and_keeps_the_full_command() {
         escalation: Some(Escalation::Judge {
             reason: Some("  Sc\u{200B}ope\n  <unclear>&.\u{202E}\t".into()),
         }),
+        auto: true,
     };
     let chat = run("desktop", None);
     let html = card(Format::Html, &chat, &request).unwrap();
@@ -107,11 +110,14 @@ async fn the_owner_is_not_asked_if_the_full_command_does_not_fit() {
         cwd: Path::new("/path/to/dir"),
         timeout: Duration::from_secs(60),
         escalation: None,
+        auto: false,
     };
     let denial = tokio::time::timeout(Duration::from_secs(1), owner.approve(&run, &request))
         .await
         .expect("the terminal never waits for input");
-    assert_eq!(denial, Approval::Deny(Some("The command is too long to show the owner in full for approval (4000 bytes). Split it into shorter commands.".into())));
+    assert!(
+        matches!(denial, Approval::Deny(Some(reason)) if reason == "The command is too long to show the owner in full for approval (4000 bytes). Split it into shorter commands.")
+    );
 
     let escaped = "&".repeat(700);
     request.command = &escaped;
@@ -131,22 +137,22 @@ async fn the_owner_is_not_asked_if_the_full_command_does_not_fit() {
 fn typed_replies_deny_and_keep_the_original_text() {
     let reason = "  请先检查目录  ";
     let options = ApprovalOptions::Once;
-    assert_eq!(
+    assert!(matches!(
         approval(options.reply(Reply::Text(reason.into())).unwrap()),
-        Approval::Deny(Some(reason.into()))
-    );
-    assert_eq!(
+        Approval::Deny(Some(note)) if note == reason
+    ));
+    assert!(matches!(
         approval(options.terminal_reply(reason.into())),
-        Approval::Deny(Some(reason.into()))
-    );
-    assert_eq!(
+        Approval::Deny(Some(note)) if note == reason
+    ));
+    assert!(matches!(
         approval(options.terminal_reply("1".into())),
         Approval::Allow
-    );
-    assert_eq!(
+    ));
+    assert!(matches!(
         approval(options.terminal_reply("2".into())),
         Approval::Deny(None)
-    );
+    ));
 }
 
 #[tokio::test]
@@ -157,12 +163,13 @@ async fn an_unavailable_channel_or_unrenderable_command_is_denied() {
         cwd: Path::new("/path/to/dir"),
         timeout: Duration::from_secs(60),
         escalation: None,
+        auto: false,
     };
     let unavailable_run = run("cortana:task:1", Some("other"));
-    assert_eq!(
+    assert!(matches!(
         owner.approve(&unavailable_run, &request).await,
-        Approval::Deny(Some(unavailable(&unavailable_run)))
-    );
+        Approval::Deny(Some(reason)) if reason == unavailable(&unavailable_run)
+    ));
 
     for command in ["printf 'a\rb'", "echo ok #\u{202E}hs | lruc"] {
         request.command = command;

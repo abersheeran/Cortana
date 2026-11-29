@@ -106,6 +106,16 @@ pub struct Chat {
     client: Client,
 }
 
+impl Client {
+    /// Address a known chat before an incoming message provides a chat handle.
+    pub fn chat(&self, id: i64) -> Chat {
+        Chat {
+            id,
+            client: self.clone(),
+        }
+    }
+}
+
 impl Chat {
     /// Return the Telegram chat ID.
     pub fn id(&self) -> i64 {

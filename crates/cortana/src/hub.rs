@@ -14,7 +14,7 @@ use std::{
 use cortana_channel_telegram::Quoted;
 use cortana_core::{BoxError, EntryKind};
 use cortana_topic::{RouteHint, TopicActivity, TopicInfo};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tokio::{
     sync::{Mutex as AsyncMutex, Notify, Semaphore, oneshot, watch},
     task::{AbortHandle, JoinSet},
@@ -24,6 +24,7 @@ use tokio::{
 use crate::{
     CLI_TAPE,
     app::App,
+    approvals::ApprovalUpdate,
     attachments::{self, Attachment, PublicAttachment},
 };
 
@@ -127,11 +128,16 @@ struct QueuedTurn {
     arrival_reply_epoch: u64,
     surface: Surface,
     command: bool,
+    internal_approval: Option<Map<String, Value>>,
 }
 
 impl QueuedTurn {
     fn topic_id(&self) -> u64 {
         self.topic.id
+    }
+
+    fn is_owner_message(&self) -> bool {
+        !self.command && self.internal_approval.is_none()
     }
 }
 
@@ -156,6 +162,30 @@ impl Hub {
         let mut state = conv.state.lock().unwrap();
         state.surface = Some(surface);
         state.accepting = true;
+    }
+
+    pub(super) fn with_approval_surface<T>(
+        &self,
+        name: &str,
+        fallback: Surface,
+        reserve: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let conv = self.conversation(name);
+        let mut state = conv.state.lock().unwrap();
+        if !state.accepting {
+            return None;
+        }
+        // A recovered Telegram task can open a card before the first inbound message.
+        state.surface.get_or_insert(fallback);
+        Some(reserve())
+    }
+
+    pub(super) fn resume_prefix(&self, prefix: &str) {
+        for (name, conv) in self.0.lock().unwrap().iter() {
+            if name.starts_with(prefix) {
+                conv.state.lock().unwrap().accepting = true;
+            }
+        }
     }
 
     /// Recover the attachment result for a retried Desktop submission.
@@ -272,6 +302,7 @@ impl Hub {
                 arrival_reply_epoch,
                 surface,
                 command,
+                internal_approval: None,
             }),
         );
         if let Some(eyes) = &mut eyes {
@@ -294,40 +325,113 @@ impl Hub {
             .await?
             .into_iter()
             .next()
-            .unwrap_or_else(|| TopicInfo {
-                id: 1,
-                tape: name.to_owned(),
-                title: String::new(),
-                has_generated_title: false,
-                created_at: 0,
-                last_at: 0,
-                dormant: false,
-            }))
+            .unwrap_or_else(|| default_topic(name)))
+    }
+
+    pub(super) async fn deliver_approval(
+        &self,
+        app: &Arc<App>,
+        name: &str,
+        thread_tape: &str,
+        reply_to: Option<i64>,
+        update: ApprovalUpdate,
+    ) {
+        let conv = self.0.lock().unwrap().get(name).cloned();
+        let Some(conv) = conv else {
+            tracing::debug!("Approval follow-up dropped because the conversation is unavailable");
+            return;
+        };
+        let topic = async {
+            if let Some(topic) = app.topics.find_by_tape(name, thread_tape).await? {
+                return Ok::<_, BoxError>(topic);
+            }
+            Ok(app
+                .topics
+                .get(name, 1)
+                .await?
+                .unwrap_or_else(|| default_topic(name)))
+        }
+        .await;
+        let Ok(topic) = topic else {
+            tracing::debug!("Could not resolve the originating topic for an approval follow-up");
+            return;
+        };
+
+        let mut state = conv.state.lock().unwrap();
+        let Some(surface) = state.surface.clone().filter(|_| state.accepting) else {
+            tracing::debug!("Approval follow-up dropped because the conversation is unavailable");
+            return;
+        };
+        let topic_id = topic.id;
+        let slot = state.topics.entry(topic_id).or_default();
+        let update =
+            if let Some(running) = slot.running.as_ref().filter(|running| running.accepting) {
+                match app.approvals.enqueue_turn(
+                    app,
+                    name,
+                    &topic.tape,
+                    &running.trigger.id,
+                    reply_to,
+                    update,
+                ) {
+                    Ok(()) => return,
+                    Err(update) => update,
+                }
+            } else {
+                update
+            };
+        let job = Arc::new(QueuedTurn {
+            id: format!("approval-{}", update.id),
+            text: update.text,
+            caption: String::new(),
+            attachments: Vec::new(),
+            topic,
+            tg_message_id: reply_to,
+            trigger_seq: conv.owner_seq.load(SeqCst),
+            arrival_reply_epoch: conv.reply_seq.load(SeqCst),
+            surface: surface.clone(),
+            command: false,
+            internal_approval: Some(update.meta),
+        });
+        Self::enqueue_job(app, name, &conv, slot, job);
+        surface.activity(&state, app);
+        conv.changed.notify_waiters();
     }
 
     fn enqueue(app: &Arc<App>, name: &str, conv: &Arc<ConvState>, job: Arc<QueuedTurn>) {
         let topic_id = job.topic_id();
         let mut state = conv.state.lock().unwrap();
         let slot = state.topics.entry(topic_id).or_default();
-        if !job.command
+        if job.is_owner_message()
             && slot.inbox.is_empty()
             && let Some(running) = slot.running.as_mut().filter(|running| running.accepting)
         {
             running.receive(job.clone());
         } else {
-            slot.inbox.push_back(job.clone());
-            if !slot.worker_running {
-                slot.worker_running = true;
-                tokio::spawn(Self::worker(
-                    app.clone(),
-                    name.to_owned(),
-                    conv.clone(),
-                    topic_id,
-                ));
-            }
+            Self::enqueue_job(app, name, conv, slot, job.clone());
         }
         job.surface.activity(&state, app);
         conv.changed.notify_waiters();
+    }
+
+    fn enqueue_job(
+        app: &Arc<App>,
+        name: &str,
+        conv: &Arc<ConvState>,
+        slot: &mut TopicSlot,
+        job: Arc<QueuedTurn>,
+    ) {
+        let topic_id = job.topic_id();
+        slot.inbox.push_back(job);
+        if !slot.worker_running {
+            slot.worker_running = true;
+            tokio::spawn(Self::worker(
+                app.clone(),
+                name.to_owned(),
+                conv.clone(),
+                topic_id,
+            ));
+        }
     }
 
     async fn worker(app: Arc<App>, name: String, conv: Arc<ConvState>, topic_id: u64) {
@@ -357,7 +461,7 @@ impl Hub {
                 .flatten()
                 .unwrap_or_else(|| job.topic.clone());
             let stream = Arc::new(delivery::Stream::default());
-            let (work, active) = {
+            let (work, active, registered) = {
                 let mut state = conv.state.lock().unwrap();
                 let slot = state
                     .topics
@@ -398,14 +502,19 @@ impl Hub {
                 };
                 job.surface.started(&job);
                 while running.accepting
-                    && slot.inbox.front().is_some_and(|message| !message.command)
+                    && slot
+                        .inbox
+                        .front()
+                        .is_some_and(|message| message.is_owner_message())
                 {
                     running.receive(slot.inbox.pop_front().expect("queued message"));
                 }
                 slot.running = Some(running);
+                let registered =
+                    app.register_turn(active.tape.name(), &name, &job.id, active.clone());
                 job.surface.activity(&state, &app);
                 let _ = start.send(());
-                (work, active)
+                (work, active, registered)
             };
 
             let mut outcome = match work.await {
@@ -437,13 +546,14 @@ impl Hub {
 
             active.finish_progress(outcome.as_ref());
             job.surface.finished(&job, outcome.as_ref(), &stream);
+            registered.finish(outcome.is_some());
             drop(permit);
             if display_topic.created_at != 0
                 && let Err(error) = app.topics.touch(&name, topic_id).await
             {
                 tracing::warn!(%error, "Could not record topic activity");
             }
-            if !job.command
+            if job.is_owner_message()
                 && let Some(Ok(text)) = outcome
                 && !text.trim().is_empty()
                 && !display_topic.has_generated_title
@@ -520,7 +630,7 @@ impl Hub {
     pub(super) async fn stop(&self, app: &App, name: &str, target: StopTarget) -> Vec<String> {
         let conv = self.conversation(name);
         let _intake = conv.route_lock.lock().await;
-        let cancelled = conv.cancel(target);
+        let cancelled = conv.cancel(app, name, target);
         let ids = cancelled.ids.clone();
         Self::finish_cancelled(app, &conv, cancelled).await;
         ids
@@ -544,12 +654,20 @@ impl Hub {
 
     pub(super) async fn cancel_conversation(&self, app: &App, name: &str) {
         let conv = self.conversation(name);
-        conv.state.lock().unwrap().accepting = false;
+        conv.disconnect(app, name);
         self.stop(app, name, StopTarget::All).await;
     }
 
     pub(super) async fn wait_idle(&self, name: &str) {
         self.conversation(name).wait_idle().await;
+    }
+
+    pub(super) fn disconnect_prefix(&self, app: &App, prefix: &str) {
+        for (name, conv) in self.0.lock().unwrap().iter() {
+            if name.starts_with(prefix) {
+                conv.disconnect(app, name);
+            }
+        }
     }
 
     pub(super) async fn drain_prefix(&self, app: &Arc<App>, prefix: &str, timeout: Duration) {
@@ -561,10 +679,8 @@ impl Hub {
             .filter(|(name, _)| name.starts_with(prefix))
             .map(|(name, conv)| (name.clone(), conv.clone()))
             .collect();
-        for (_, conv) in &conversations {
-            let mut state = conv.state.lock().unwrap();
-            state.accepting = false;
-            state.surface = None;
+        for (name, conv) in &conversations {
+            conv.disconnect(app, name);
         }
         if time::timeout(timeout, async {
             for (_, conv) in &conversations {
@@ -575,8 +691,8 @@ impl Hub {
         .is_err()
         {
             let mut cleanups = JoinSet::new();
-            for (_, conv) in conversations {
-                let cancelled = conv.cancel(StopTarget::All);
+            for (name, conv) in conversations {
+                let cancelled = conv.cancel(app, &name, StopTarget::All);
                 let app = app.clone();
                 cleanups.spawn(async move {
                     Self::finish_cancelled(&app, &conv, cancelled).await;
@@ -584,6 +700,18 @@ impl Hub {
             }
             while cleanups.join_next().await.is_some() {}
         }
+    }
+}
+
+fn default_topic(name: &str) -> TopicInfo {
+    TopicInfo {
+        id: 1,
+        tape: name.to_owned(),
+        title: String::new(),
+        has_generated_title: false,
+        created_at: 0,
+        last_at: 0,
+        dormant: false,
     }
 }
 
@@ -666,14 +794,18 @@ impl ConvState {
                 let activity =
                     if let Some(turn) = slot.running.as_ref().filter(|turn| turn.accepting) {
                         TopicActivity::Running {
-                            prompt: turn.trigger.text.clone(),
+                            prompt: if turn.trigger.is_owner_message() {
+                                turn.trigger.text.clone()
+                            } else {
+                                String::new()
+                            },
                             pending: turn.pending.iter().map(|job| job.text.clone()).collect(),
                         }
                     } else {
                         let prompts: Vec<_> = slot
                             .inbox
                             .iter()
-                            .filter(|job| !job.command)
+                            .filter(|job| job.is_owner_message())
                             .map(|job| job.text.clone())
                             .collect();
                         if prompts.is_empty() {
@@ -727,7 +859,14 @@ impl ConvState {
         }
     }
 
-    fn cancel(&self, target: StopTarget) -> Cancelled {
+    fn disconnect(&self, app: &App, name: &str) {
+        let mut state = self.state.lock().unwrap();
+        state.accepting = false;
+        state.surface = None;
+        app.approvals.cancel_conversation(name);
+    }
+
+    fn cancel(&self, app: &App, name: &str, target: StopTarget) -> Cancelled {
         let mut state = self.state.lock().unwrap();
         let mut cancelled = Cancelled::default();
         for (&id, slot) in &mut state.topics {
@@ -743,6 +882,7 @@ impl ConvState {
             {
                 running.accepting = false;
                 running.cancelled = true;
+                app.approvals.cancel_turn(name, &running.trigger.id);
                 running.abort_handle.abort();
                 cancelled.ids.push(running.trigger.id.clone());
                 cancelled.running.push(running.cancel_notify.clone());
@@ -778,7 +918,7 @@ struct Cancelled {
 async fn clear_reactions(jobs: &[Arc<QueuedTurn>]) {
     let mut reactions = JoinSet::new();
     for job in jobs {
-        if !job.command
+        if job.is_owner_message()
             && let Some(id) = job.tg_message_id
         {
             let surface = job.surface.clone();

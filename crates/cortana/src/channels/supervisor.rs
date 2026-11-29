@@ -678,6 +678,7 @@ impl Supervisor {
         };
         let channel = Arc::new(Telegram { client, identity });
         debug_assert_eq!(channel.name(), TELEGRAM);
+        self.app.hub.resume_prefix("telegram:");
         self.slot.connected(&channel, holder);
         self.app.live.reconcile().await;
 
@@ -707,6 +708,7 @@ impl Supervisor {
             result = &mut poll => (false, Some(result)),
         };
         let healthy = self.slot.unmount(&channel, holder);
+        self.app.hub.disconnect_prefix(&self.app, "telegram:");
         self.app.live.reconcile().await;
         if shutdown {
             let _ = poll_stop.send(());

@@ -192,9 +192,24 @@ fn prune(dir: &Path, now: SystemTime) {
 }
 
 struct Candidate {
-    msg_index: usize,
+    target: Target,
     file: PathBuf,
     format: Format,
+}
+
+enum Target {
+    Tool(usize),
+    User(usize),
+}
+
+fn candidate(data: &serde_json::Value, target: Target) -> Option<Candidate> {
+    let file = data["file"].as_str().filter(|file| safe_file_name(file))?;
+    let format = Format::parse(data["mime_type"].as_str()?)?;
+    Some(Candidate {
+        target,
+        file: file.into(),
+        format,
+    })
 }
 
 pub(super) async fn hydrate(config: &FilesConfig, run: &RunContext, request: &mut LlmRequest) {
@@ -202,12 +217,17 @@ pub(super) async fn hydrate(config: &FilesConfig, run: &RunContext, request: &mu
         return;
     }
     let mut messages = HashMap::<&str, Vec<usize>>::new();
+    let mut approval_messages = HashMap::new();
     for (index, message) in request.messages.iter().enumerate() {
-        if let Message::Tool(result) = message {
-            messages.entry(&result.call_id).or_default().push(index);
+        match message {
+            Message::Tool(result) => messages.entry(&result.call_id).or_default().push(index),
+            Message::User(text) if text.starts_with("[Approval update: ") => {
+                approval_messages.insert(text.as_str(), index);
+            }
+            _ => (),
         }
     }
-    if messages.is_empty() {
+    if messages.is_empty() && approval_messages.is_empty() {
         return;
     }
     let entries = match run.tape.entries().await {
@@ -221,7 +241,17 @@ pub(super) async fn hydrate(config: &FilesConfig, run: &RunContext, request: &mu
     for entry in entries.iter().rev() {
         let data = match &entry.kind {
             EntryKind::Anchor { .. } => break,
-            EntryKind::Event { name, data } if name == EVENT => data,
+            EntryKind::Event { name, data } if name == EVENT && data["approval_id"].is_null() => {
+                data
+            }
+            EntryKind::Message(Message::User(text)) if entry.meta["source"] == "approval" => {
+                if let Some(&index) = approval_messages.get(text.as_str())
+                    && let Some(image) = candidate(&entry.meta["file_image"], Target::User(index))
+                {
+                    candidates.push(image);
+                }
+                continue;
+            }
             EntryKind::Message(Message::Assistant(message)) => {
                 // Events belong to the most recent use of this call ID in the current turn.
                 for call in &message.tool_calls {
@@ -244,14 +274,8 @@ pub(super) async fn hydrate(config: &FilesConfig, run: &RunContext, request: &mu
         {
             continue;
         }
-        if let Some(file) = data["file"].as_str().filter(|file| safe_file_name(file))
-            && let Some(format) = data["mime_type"].as_str().and_then(Format::parse)
-        {
-            candidates.push(Candidate {
-                msg_index,
-                file: file.into(),
-                format,
-            });
+        if let Some(image) = candidate(data, Target::Tool(msg_index)) {
+            candidates.push(image);
         }
     }
     drop(entries);
@@ -262,9 +286,16 @@ pub(super) async fn hydrate(config: &FilesConfig, run: &RunContext, request: &mu
     let limit = config.max_images;
     match tokio::task::spawn_blocking(move || load(&dir, candidates, limit)).await {
         Ok(images) => {
-            for (index, image) in images.into_iter().rev() {
-                if let Message::Tool(result) = &mut request.messages[index] {
-                    result.images.push(image);
+            for (target, image) in images.into_iter().rev() {
+                match target {
+                    Target::Tool(index) => {
+                        if let Message::Tool(result) = &mut request.messages[index] {
+                            result.images.push(image);
+                        }
+                    }
+                    Target::User(index) => {
+                        request.user_images.entry(index).or_default().push(image)
+                    }
                 }
             }
         }
@@ -281,7 +312,7 @@ fn safe_file_name(file: &str) -> bool {
         )
 }
 
-fn load(dir: &Path, candidates: Vec<Candidate>, limit: usize) -> Vec<(usize, Image)> {
+fn load(dir: &Path, candidates: Vec<Candidate>, limit: usize) -> Vec<(Target, Image)> {
     let Ok(_directory) = open_directory(dir) else {
         return Vec::new();
     };
@@ -289,7 +320,7 @@ fn load(dir: &Path, candidates: Vec<Candidate>, limit: usize) -> Vec<(usize, Ima
         .into_iter()
         .filter_map(|candidate| match read_cached(&dir.join(&candidate.file), candidate.format) {
             Ok(data) => Some((
-                candidate.msg_index,
+                candidate.target,
                 Image { mime_type: candidate.format.mime_type.into(), data },
             )),
             Err(error) => {

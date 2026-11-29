@@ -85,6 +85,35 @@ fn call(id: &str, name: &str, arguments: Value) -> ToolCall {
     }
 }
 
+#[tokio::test]
+async fn run_with_meta_records_caller_metadata_only_on_the_initial_message() {
+    let agent = Agent::builder(ScriptedModel::new([reply("Done", Vec::new())])).build();
+    let tape = agent.tape("chat");
+    let input_meta = Map::from_iter([
+        ("source".into(), json!("approval")),
+        ("owner_note".into(), json!("Inspect first")),
+        ("run_id".into(), json!("caller id")),
+    ]);
+    let output = agent
+        .run_with_meta(&tape, "Internal update", input_meta, RunOptions::default())
+        .await
+        .unwrap();
+    let entries = tape.entries().await.unwrap();
+    assert_eq!(
+        entries[0].kind,
+        EntryKind::Message(Message::User("Internal update".into()))
+    );
+    assert_eq!(
+        entries[0].meta,
+        json!({"source":"approval", "owner_note":"Inspect first", "run_id": output.run_id})
+    );
+    assert!(
+        entries[1..]
+            .iter()
+            .all(|entry| entry.meta == json!({"run_id": output.run_id}))
+    );
+}
+
 fn result(call: &ToolCall, content: &str, is_error: bool) -> ToolResult {
     ToolResult {
         call_id: call.id.clone(),

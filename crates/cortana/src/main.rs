@@ -1,4 +1,5 @@
 mod app;
+mod approvals;
 mod attachments;
 mod channels;
 mod claude_prompts;
@@ -247,7 +248,7 @@ async fn run_command(
             let Some(app) = input.during_startup(assemble).await? else {
                 return Ok(());
             };
-            owners.bind_topics(&app);
+            owners.bind_app(&app);
             let channels = Channels::new(
                 app.clone(),
                 owners,
@@ -281,7 +282,7 @@ async fn run_command(
                 .await
         } else {
             let app = assemble.await?;
-            owners.bind_topics(&app);
+            owners.bind_app(&app);
             let (stop, stopped) = oneshot::channel();
             let scheduler = tokio::spawn(app.live.clone().run_until(
                 app.agent.clone(),

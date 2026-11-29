@@ -5,7 +5,11 @@ mod activity;
 mod clock;
 mod tasks;
 
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    path::PathBuf,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use cortana_core::{Agent, BoxError, Hook, Tool};
@@ -55,6 +59,7 @@ struct Inner {
     activity: Arc<Activity>,
     idle: Duration,
     sleeper: Arc<dyn Sleeper>,
+    task_cancelled: OnceLock<Box<dyn Fn(u64) + Send + Sync>>,
 }
 
 impl Live {
@@ -66,6 +71,7 @@ impl Live {
             activity: Arc::new(Activity::new()),
             idle: config.idle,
             sleeper,
+            task_cancelled: OnceLock::new(),
         })))
     }
 
@@ -96,6 +102,18 @@ impl Live {
     /// Whether this process is sleeping and how many task occurrences it is running.
     pub fn activity(&self) -> (bool, usize) {
         (self.0.activity.sleeping(), self.0.tasks.running_count())
+    }
+
+    /// Whether the task has an active occurrence in this process.
+    pub fn is_task_running(&self, id: u64) -> bool {
+        self.0.tasks.is_running(id)
+    }
+
+    /// Register the host callback for explicit cancellation of a task.
+    /// Register once before starting the scheduler. Cancelling from within the
+    /// same task only removes future occurrences and leaves the running one alone.
+    pub fn on_task_cancel(&self, callback: impl Fn(u64) + Send + Sync + 'static) {
+        let _ = self.0.task_cancelled.set(Box::new(callback));
     }
 
     /// Recheck the outbox after a change in delivery routes. Wait for any workers
