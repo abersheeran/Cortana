@@ -413,6 +413,91 @@ async fn another_run_can_abort_a_task_that_already_removed_its_own_schedule() {
 }
 
 #[tokio::test]
+async fn running_tasks_report_only_active_occurrences_in_id_order() {
+    let queue = Queue::new();
+    let live = queue.live();
+    assert!(live.running_tasks().is_empty());
+    create(&live, ORIGIN, json!({"prompt":"later", "delay_minutes":5})).await;
+    assert!(live.running_tasks().is_empty());
+
+    let topic = "chat~t2";
+    invoke_on(
+        &live,
+        topic,
+        Arc::new(serde_json::Map::from_iter([
+            (crate::ORIGIN.into(), json!(ORIGIN)),
+            (crate::THREAD.into(), json!(topic)),
+        ])),
+        "task_create",
+        json!({"prompt":"Check reports"}),
+    )
+    .await
+    .unwrap();
+    create(&live, ORIGIN, json!({"prompt":"Review notes"})).await;
+    let mut file = queue.document();
+    file["tasks"][2].as_object_mut().unwrap().remove("thread");
+    fs::write(queue.path(), file.to_string()).unwrap();
+
+    let (started, mut starts) = mpsc::unbounded_channel();
+    let finish = Arc::new(Notify::new());
+    let script = Script({
+        let finish = finish.clone();
+        move |request: LlmRequest| {
+            let (started, finish) = (started.clone(), finish.clone());
+            async move {
+                let prompt = task_prompt(&request);
+                started.send(prompt.to_owned()).unwrap();
+                match prompt {
+                    "Check reports" => finish.notified().await,
+                    "Review notes" => pending().await,
+                    _ => panic!("Unexpected task prompt: {prompt}"),
+                }
+                say("Checked")
+            }
+        }
+    });
+    let agent = agent(&live, Arc::default(), script);
+    let (runner, mut replies) = Runner::start(&live, &agent);
+    let mut started = [reply(&mut starts).await, reply(&mut starts).await];
+    started.sort();
+    assert_eq!(started, ["Check reports", "Review notes"]);
+    let expected = [
+        RunningTaskSummary {
+            id: 2,
+            tape: "cortana:task:2".into(),
+            origin: ORIGIN.into(),
+            thread: Some(topic.into()),
+            prompt: "Check reports".into(),
+        },
+        RunningTaskSummary {
+            id: 3,
+            tape: "cortana:task:3".into(),
+            origin: ORIGIN.into(),
+            thread: None,
+            prompt: "Review notes".into(),
+        },
+    ];
+    assert_eq!(live.running_tasks(), expected);
+    assert_eq!(live.activity().1, 2);
+
+    finish.notify_one();
+    assert_eq!(reply(&mut replies).await, "[Task #2] Checked");
+    wait(async {
+        while live.is_task_running(2) {
+            time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert_eq!(live.running_tasks().as_slice(), &expected[1..]);
+    invoke(&live, ORIGIN, "task_cancel", json!({"id":3}))
+        .await
+        .unwrap();
+    assert!(live.running_tasks().is_empty());
+    assert_eq!(live.activity().1, 0);
+    runner.stop().await;
+}
+
+#[tokio::test]
 async fn an_interrupted_one_shot_resumes_on_restart_with_its_tool_history() {
     let queue = Queue::new();
     let live = queue.live();

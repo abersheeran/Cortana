@@ -6,4 +6,6 @@ The model can create, list, and cancel tasks during conversation. A task starts 
 
 A transport failure keeps the result pending. The scheduler retries it on startup or reconciliation and keeps a single copy on the destination tape. A one-shot task remains in the queue until delivery succeeds or the task is cancelled. `TaskSnapshot.pending_delivery` exposes a saved result that is still waiting.
 
+`Live::running_tasks()` snapshots active task occurrences in this process without reading the task file.
+
 Hold a `Turn` while using a topic tape. Distinct topic tapes can have concurrent turns. Live runs the supplied sleep job once the owner has been idle for the configured time and no turn or task is running. Conversation turns restart the idle timer. Task runs keep Cortana awake without restarting it. New turns and due tasks interrupt automatic sleep. Manual `Live::sleep` waits for active turns and finishes before new ones can begin. An idle duration of zero disables automatic sleep.

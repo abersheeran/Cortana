@@ -1,6 +1,9 @@
 //! Per-conversation routing, turn scheduling, and cancellation.
 
 mod delivery;
+#[cfg(test)]
+#[path = "hub_tests.rs"]
+mod tests;
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -38,6 +41,23 @@ const CLEANUP_GRACE: Duration = Duration::from_millis(750);
 #[derive(Clone, Default)]
 pub(super) struct Hub(Arc<Mutex<HashMap<String, Arc<ConvState>>>>);
 
+/// A conversation topic with a running or queued turn in this process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ActiveConversationWork {
+    /// Conversation containing the topic.
+    pub conversation: String,
+    /// Topic ID within the conversation.
+    pub topic_id: u64,
+    /// Tape that records the topic's turns.
+    pub tape: String,
+    /// Topic title captured when the turn started or was queued.
+    pub title: String,
+    /// Whether the turn is `running` or `queued`.
+    pub status: &'static str,
+    /// Owner caption or input text, empty when no owner message is available.
+    pub request: String,
+}
+
 pub(super) struct ConvState {
     route_lock: AsyncMutex<()>,
     permits: Option<Arc<Semaphore>>,
@@ -72,6 +92,7 @@ struct TopicSlot {
 
 struct RunningTurn {
     trigger: Arc<QueuedTurn>,
+    title: String,
     pending: VecDeque<Arc<QueuedTurn>>,
     absorbed: Vec<Arc<QueuedTurn>>,
     max_absorbed_seq: u64,
@@ -83,6 +104,16 @@ struct RunningTurn {
 }
 
 impl RunningTurn {
+    fn owner_request(&self) -> Option<&str> {
+        self.trigger.owner_request().or_else(|| {
+            self.pending
+                .iter()
+                .rev()
+                .chain(self.absorbed.iter().rev())
+                .find_map(|job| job.owner_request())
+        })
+    }
+
     fn receive(&mut self, job: Arc<QueuedTurn>) {
         job.surface.interjected(&self.trigger.id, &job);
         self.max_absorbed_seq = self.max_absorbed_seq.max(job.trigger_seq);
@@ -137,6 +168,17 @@ impl QueuedTurn {
 
     fn is_owner_message(&self) -> bool {
         !self.command && self.internal_approval.is_none()
+    }
+
+    fn owner_request(&self) -> Option<&str> {
+        if !self.is_owner_message() {
+            return None;
+        }
+        Some(if self.caption.trim().is_empty() {
+            &self.text
+        } else {
+            &self.caption
+        })
     }
 }
 
@@ -494,6 +536,7 @@ impl Hub {
                 });
                 let mut running = RunningTurn {
                     trigger: job.clone(),
+                    title: display_topic.title.clone(),
                     pending: VecDeque::new(),
                     absorbed: Vec::new(),
                     max_absorbed_seq: job.trigger_seq,
@@ -605,6 +648,51 @@ impl Hub {
                 slot.generating_title = false;
             }
         });
+    }
+
+    /// Snapshot active conversation work by conversation and topic ID from memory.
+    pub(super) fn active_work(&self) -> Vec<ActiveConversationWork> {
+        let conversations: Vec<_> = self
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(name, conv)| (name.clone(), conv.clone()))
+            .collect();
+        let mut work = Vec::new();
+        for (conversation, conv) in conversations {
+            let state = conv.state.lock().unwrap();
+            for (&topic_id, slot) in &state.topics {
+                let (status, job, title, request) = if let Some(running) = slot
+                    .running
+                    .as_ref()
+                    .filter(|run| !run.cancelled && !run.trigger.command)
+                {
+                    (
+                        "running",
+                        &running.trigger,
+                        &running.title,
+                        running.owner_request(),
+                    )
+                } else if let Some(job) = slot.inbox.iter().find(|job| !job.command) {
+                    ("queued", job, &job.topic.title, job.owner_request())
+                } else {
+                    continue;
+                };
+                work.push(ActiveConversationWork {
+                    conversation: conversation.clone(),
+                    topic_id,
+                    tape: job.topic.tape.clone(),
+                    title: title.clone(),
+                    status,
+                    request: request.unwrap_or_default().to_owned(),
+                });
+            }
+        }
+        work.sort_unstable_by(|a, b| {
+            (&a.conversation, a.topic_id).cmp(&(&b.conversation, b.topic_id))
+        });
+        work
     }
 
     pub(super) fn statuses(&self, name: &str) -> HashMap<u64, &'static str> {

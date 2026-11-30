@@ -10,10 +10,12 @@ use std::{
 };
 
 use cortana_core::{AssistantMessage, Delta, InMemoryTapeStore, LlmRequest, LlmResponse};
+use cortana_topic::RouteHint;
 use serde_json::json;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, mpsc, oneshot};
 
 use super::*;
+use crate::hub::{Submission, Surface};
 
 #[path = "long_run_tests.rs"]
 mod long_runs;
@@ -2240,4 +2242,356 @@ async fn cli_topics_route_to_distinct_tapes_with_one_permit() {
     let time = system.find("\n\nCurrent time is ").unwrap();
     let topics = system.find("\n\nOther active topics:").unwrap();
     assert!(time < topics);
+}
+
+struct WorkCall {
+    request: LlmRequest,
+    finish: oneshot::Sender<LlmResponse>,
+}
+
+impl WorkCall {
+    fn finish(self) {
+        self.finish.send(LlmResponse::default()).unwrap();
+    }
+}
+
+struct WorkModel(mpsc::UnboundedSender<WorkCall>);
+
+#[async_trait]
+impl Model for WorkModel {
+    async fn complete(
+        &self,
+        request: &LlmRequest,
+        _: &mut (dyn FnMut(Delta) + Send),
+    ) -> Result<LlmResponse, BoxError> {
+        let (finish, finished) = oneshot::channel();
+        self.0.send(WorkCall {
+            request: request.clone(),
+            finish,
+        })?;
+        Ok(finished.await?)
+    }
+}
+
+const WORK_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn work_app(dir: &Temp) -> (Arc<App>, mpsc::UnboundedReceiver<WorkCall>) {
+    let (send, requests) = mpsc::unbounded_channel();
+    let judge = Arc::new(Script {
+        reply: Some(Ok("new")),
+        ..Default::default()
+    });
+    let app = dir.app(
+        Arc::new(WorkModel(send)),
+        judge,
+        Arc::new(InMemoryTapeStore::default()),
+    );
+    (Arc::new(app), requests)
+}
+
+async fn submit_work(app: &Arc<App>, conversation: &str, id: &str, text: &str) {
+    app.hub
+        .submit(
+            app,
+            conversation,
+            Submission::new(id.into(), text.into(), RouteHint::Auto),
+        )
+        .await
+        .unwrap();
+}
+
+async fn next_work_call(requests: &mut mpsc::UnboundedReceiver<WorkCall>) -> WorkCall {
+    time::timeout(WORK_TIMEOUT, requests.recv())
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+fn active_work_block(request: &LlmRequest) -> &str {
+    let (prefix, work) = request.system.split_once(ACTIVE_WORK_HEADER).unwrap();
+    assert!(prefix.contains("\n\nCurrent time is "), "{prefix}");
+    work
+}
+
+#[tokio::test]
+async fn conversations_see_active_work_from_other_topics_and_channels() {
+    let dir = Temp::new();
+    let (app, mut requests) = work_app(&dir);
+    for name in ["desktop", "telegram:42", "cli"] {
+        app.hub.attach(name, Surface::Terminal);
+    }
+
+    submit_work(&app, "desktop", "first", "Check orders").await;
+    let first = next_work_call(&mut requests).await;
+    assert!(
+        !first
+            .request
+            .system
+            .contains("Other active work in this process")
+    );
+
+    submit_work(&app, "desktop", "second", "Check cache").await;
+    let second = next_work_call(&mut requests).await;
+    let (prefix, _) = second
+        .request
+        .system
+        .split_once(ACTIVE_WORK_HEADER)
+        .unwrap();
+    let clock = prefix.find("\n\nCurrent time is ").unwrap();
+    let topics = prefix.find("\n\nOther active topics:").unwrap();
+    assert!(clock < topics);
+    assert_eq!(
+        active_work_block(&second.request),
+        "\n- [conversation desktop, tape desktop] (running) Check orders"
+    );
+
+    let cli_turn = app.live.turn("cli").await;
+    submit_work(&app, "cli", "queued", "Review notes").await;
+    submit_work(&app, "telegram:42", "observer", "Any updates?").await;
+    let observer = next_work_call(&mut requests).await;
+    assert_eq!(
+        active_work_block(&observer.request),
+        "\n- [conversation cli, tape cli] (queued) Review notes\n\
+         - [conversation desktop, tape desktop] (running) Check orders\n\
+         - [conversation desktop, tape desktop~t2] (running) Check cache"
+    );
+
+    first.finish();
+    second.finish();
+    observer.finish();
+    drop(cli_turn);
+    next_work_call(&mut requests).await.finish();
+    time::timeout(WORK_TIMEOUT, async {
+        for name in ["desktop", "telegram:42", "cli"] {
+            app.hub.wait_idle(name).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+struct WorkOutbox;
+
+#[async_trait]
+impl cortana_live::Outbox for WorkOutbox {
+    fn accepts(&self, origin: &str) -> bool {
+        origin == "desktop"
+    }
+
+    async fn send(&self, _: &str, _: &str, _: &str) -> Result<(), BoxError> {
+        Ok(())
+    }
+}
+
+async fn schedule_work(app: &App, prompt: &str) {
+    let tool = app
+        .live
+        .tools()
+        .into_iter()
+        .find(|tool| tool.spec().name == "task_create")
+        .unwrap();
+    let args = json!({"prompt": prompt});
+    tool.call(
+        &cortana_core::ToolContext {
+            run: RunContext {
+                run_id: "schedule-work".into(),
+                tape: app.agent.tape("desktop"),
+                state: Arc::default(),
+                step: 1,
+            },
+            call: call("task_create", args.clone()),
+        },
+        args,
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn conversations_and_tasks_see_other_work_through_task_completion() {
+    let dir = Temp::new();
+    let (app, mut requests) = work_app(&dir);
+    app.hub.attach("desktop", Surface::Terminal);
+    schedule_work(&app, "Reconcile invoices").await;
+    let (stop, stopping) = oneshot::channel();
+    let scheduler = tokio::spawn(app.live.clone().run_until(
+        app.agent.clone(),
+        Arc::new(WorkOutbox),
+        async {
+            let _ = stopping.await;
+        },
+    ));
+    let first = next_work_call(&mut requests).await;
+    assert!(
+        !first
+            .request
+            .system
+            .contains("Other active work in this process")
+    );
+
+    submit_work(&app, "desktop", "first", "Check orders").await;
+    let desktop = next_work_call(&mut requests).await;
+    assert_eq!(
+        active_work_block(&desktop.request),
+        "\n- [task #1, tape cortana:task:1, origin desktop] (running) Reconcile invoices"
+    );
+
+    schedule_work(&app, "Review payments").await;
+    let second = next_work_call(&mut requests).await;
+    assert_eq!(
+        active_work_block(&second.request),
+        "\n- [conversation desktop, tape desktop] (running) Check orders\n\
+         - [task #1, tape cortana:task:1, origin desktop] (running) Reconcile invoices"
+    );
+
+    first.finish();
+    second.finish();
+    time::timeout(WORK_TIMEOUT, async {
+        while !app.live.running_tasks().is_empty() {
+            time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    desktop
+        .finish
+        .send(LlmResponse {
+            message: AssistantMessage {
+                tool_calls: vec![call("task_list", json!({}))],
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .unwrap();
+    let next_step = next_work_call(&mut requests).await;
+    assert!(
+        !next_step
+            .request
+            .system
+            .contains("Other active work in this process")
+    );
+    next_step.finish();
+    time::timeout(WORK_TIMEOUT, app.hub.wait_idle("desktop"))
+        .await
+        .unwrap();
+
+    submit_work(&app, "desktop", "later", "Follow up").await;
+    let later = next_work_call(&mut requests).await;
+    assert!(
+        !later
+            .request
+            .system
+            .contains("Other active work in this process")
+    );
+    later.finish();
+    time::timeout(WORK_TIMEOUT, app.hub.wait_idle("desktop"))
+        .await
+        .unwrap();
+    stop.send(()).unwrap();
+    time::timeout(WORK_TIMEOUT, scheduler)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[test]
+fn active_work_folds_and_truncates_descriptions() {
+    let mut item = ActiveConversationWork {
+        conversation: "desktop".into(),
+        topic_id: 1,
+        tape: "desktop".into(),
+        title: String::new(),
+        status: "running",
+        request: String::new(),
+    };
+    let row = "\n- [conversation desktop, tape desktop] (running)";
+    for (title, request, suffix) in [
+        (" \n\t", " \u{3000}", ""),
+        ("  Topic\n title  ", " \t", " Topic title"),
+        ("", " Check\n\t invoices ", " Check invoices"),
+        (
+            "Check  invoices",
+            " Check\u{3000}invoices ",
+            " Check invoices",
+        ),
+        (
+            "  Topic\n title  ",
+            "Check\tinvoices",
+            " Topic title: Check invoices",
+        ),
+    ] {
+        item.title = title.into();
+        item.request = request.into();
+        assert_eq!(conversation_work_line(&item), format!("{row}{suffix}"));
+    }
+
+    let title = "题".repeat(40);
+    let request = "🙂".repeat(120);
+    item.title = format!(" {title}字\n");
+    item.request = format!("\t{request}\n Next");
+    assert_eq!(
+        conversation_work_line(&item),
+        format!("{row} {title}...: {request}...")
+    );
+    assert_eq!(work_preview("  ab\n ", 2), "ab");
+    assert_eq!(work_preview("ab\n cd", 3), "ab...");
+
+    let mut task = RunningTaskSummary {
+        id: 1,
+        tape: "cortana:task:1".into(),
+        origin: "desktop".into(),
+        thread: None,
+        prompt: " \n\t".into(),
+    };
+    let row = "\n- [task #1, tape cortana:task:1, origin desktop] (running)";
+    assert_eq!(task_work_line(&task), row);
+    task.prompt = format!(" {request}🙂\n");
+    assert_eq!(task_work_line(&task), format!("{row} {request}..."));
+}
+
+#[test]
+fn active_work_caps_each_kind_and_shares_the_byte_budget() {
+    let mut conversations: Vec<_> = (1..=10)
+        .map(|id| ActiveConversationWork {
+            conversation: "desktop".into(),
+            topic_id: id,
+            tape: format!("desktop~t{id}"),
+            title: "Topic".into(),
+            status: "queued",
+            request: "Check data".into(),
+        })
+        .collect();
+    let mut tasks: Vec<_> = (1..=10)
+        .map(|id| RunningTaskSummary {
+            id,
+            tape: format!("cortana:task:{id}"),
+            origin: "desktop".into(),
+            thread: None,
+            prompt: "Check data".into(),
+        })
+        .collect();
+    let prompt = active_work_prompt(&conversations, &tasks).unwrap();
+    assert_eq!(prompt.matches("\n- [conversation ").count(), 8);
+    assert_eq!(prompt.matches("\n- [task #").count(), 8);
+    assert!(prompt.ends_with("\n- ... (4 more)"));
+
+    for item in &mut conversations {
+        item.title = "🙂".repeat(80);
+        item.request = "🧾".repeat(160);
+    }
+    conversations[7].title = "short".into();
+    conversations[7].request = "short".into();
+    for task in &mut tasks {
+        task.prompt = "🔎".repeat(160);
+    }
+    let prompt = active_work_prompt(&conversations, &tasks).unwrap();
+    let conversations_shown = prompt.matches("\n- [conversation ").count();
+    let tasks_shown = prompt.matches("\n- [task #").count();
+    assert!(prompt.len() <= 2400);
+    assert!((1..8).contains(&conversations_shown));
+    assert!((1..8).contains(&tasks_shown));
+    assert!(!prompt.contains("desktop~t8"));
+    let omitted = 20 - conversations_shown - tasks_shown;
+    assert!(prompt.ends_with(&format!("\n- ... ({omitted} more)")));
 }

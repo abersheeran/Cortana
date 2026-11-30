@@ -103,6 +103,8 @@ pub(super) struct Tasks {
 
 struct RunningTask {
     origin: String,
+    thread: Option<String>,
+    prompt: String,
     stop: watch::Sender<bool>,
     done: watch::Receiver<()>,
     active: bool,
@@ -290,6 +292,21 @@ enum Start {
     Now,
     At(i64),
     Delay(NonZeroU64),
+}
+
+/// A task occurrence active in this process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunningTaskSummary {
+    /// Task ID in the shared schedule.
+    pub id: u64,
+    /// Tape that records the task's execution.
+    pub tape: String,
+    /// Conversation that receives the task result.
+    pub origin: String,
+    /// Topic tape that receives the result, or `None` if it uses the origin tape.
+    pub thread: Option<String>,
+    /// The task's saved instructions.
+    pub prompt: String,
 }
 
 /// A scheduled task and its status relative to the process reading it.
@@ -665,6 +682,28 @@ impl Occurrence {
 }
 
 impl Live {
+    /// Snapshot active task occurrences in this process by task ID without reading disk.
+    pub fn running_tasks(&self) -> Vec<RunningTaskSummary> {
+        let mut tasks: Vec<_> = self
+            .0
+            .tasks
+            .running
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, run)| run.active)
+            .map(|(&id, run)| RunningTaskSummary {
+                id,
+                tape: task_tape(id),
+                origin: run.origin.clone(),
+                thread: run.thread.clone(),
+                prompt: run.prompt.clone(),
+            })
+            .collect();
+        tasks.sort_unstable_by_key(|task| task.id);
+        tasks
+    }
+
     /// List tasks for all origins, ordered by next run and then ID.
     pub async fn tasks(
         &self,
@@ -787,7 +826,14 @@ impl Live {
                             _finished: finished,
                         };
                         let (agent, outbox) = (agent.clone(), outbox.clone());
-                        let origin = task.origin.clone();
+                        entry.insert(RunningTask {
+                            origin: task.origin.clone(),
+                            thread: task.thread.clone(),
+                            prompt: task.prompt.clone(),
+                            stop,
+                            done,
+                            active: false,
+                        });
                         workers.spawn(async move {
                             let flight = flight;
                             let channel = channel(&task.origin).to_owned();
@@ -808,12 +854,6 @@ impl Live {
                                     _ = time::sleep(RECHECK) => (),
                                 }
                             }
-                        });
-                        entry.insert(RunningTask {
-                            origin,
-                            stop,
-                            done,
-                            active: false,
                         });
                     }
                     recover_when_idle.retain(|id| running.contains_key(id));
@@ -879,11 +919,21 @@ impl Live {
         else {
             return Ok(());
         };
-        if *stopping.borrow() || !outbox.accepts(&task.origin) {
+        if !outbox.accepts(&task.origin) {
             return Ok(());
         }
-        if let Some(run) = self.0.tasks.running.lock().unwrap().get_mut(&id) {
-            run.active = true;
+        {
+            // Cancellation clears the active flag and signals stop under this lock.
+            let mut running = self.0.tasks.running.lock().unwrap();
+            if *stopping.borrow() {
+                return Ok(());
+            }
+            if let Some(run) = running.get_mut(&id) {
+                run.origin.clone_from(&task.origin);
+                run.thread.clone_from(&task.thread);
+                run.prompt.clone_from(&task.prompt);
+                run.active = true;
+            }
         }
         for pending in history.earlier_replies {
             self.deliver(&task, agent, outbox, stopping, pending, false)

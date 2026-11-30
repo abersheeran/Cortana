@@ -20,7 +20,9 @@ use tasks::Tasks;
 
 pub use activity::Turn;
 pub use clock::UtcOffset;
-pub use tasks::{ORIGIN, TASK_ID, THREAD, TaskSnapshot, is_task, origin, task_id, thread};
+pub use tasks::{
+    ORIGIN, RunningTaskSummary, TASK_ID, THREAD, TaskSnapshot, is_task, origin, task_id, thread,
+};
 
 /// Settings supplied by the application.
 pub struct LiveConfig {
