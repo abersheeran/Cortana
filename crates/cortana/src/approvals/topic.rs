@@ -1,0 +1,225 @@
+use std::{
+    collections::VecDeque,
+    fs::{self, File},
+    io::{self, Read},
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    path::{Path, PathBuf},
+};
+
+use cortana_files::{ApprovalRequest, FileAction};
+use sha2::{Digest, Sha256};
+
+use super::{ApprovalOptions, State};
+
+const MAX_TAPES: usize = 64;
+const MAX_SCOPES: usize = 64;
+
+pub(super) struct TopicAllows {
+    pub(super) conversation: String,
+    sequence: u64,
+    scopes: VecDeque<TopicScope>,
+}
+
+#[derive(PartialEq, Eq)]
+pub(crate) enum TopicScope {
+    Shell(ShellTopicScope),
+    File(FileTopicScope),
+}
+
+impl TopicScope {
+    pub(crate) fn at_approval(mut self) -> Option<Self> {
+        if let Self::Shell(ShellTopicScope::Script {
+            interpreter,
+            resolved,
+            sha256,
+        }) = &mut self
+        {
+            // Bind the grant to the bytes on disk when the owner makes the choice.
+            *sha256 = script_digest(resolved, interpreter.is_none()).ok()??;
+        }
+        Some(self)
+    }
+}
+
+#[derive(PartialEq, Eq)]
+pub(crate) enum ShellTopicScope {
+    Script {
+        interpreter: Option<String>,
+        resolved: PathBuf,
+        sha256: [u8; 32],
+    },
+    ExactCommand {
+        cwd: PathBuf,
+        command: String,
+    },
+}
+
+impl ShellTopicScope {
+    pub(crate) fn for_command(cwd: &Path, command: &str) -> Option<Self> {
+        if let Some((interpreter, resolved)) = cortana_shell::local_script(cwd, command)
+            && let Some(sha256) = script_digest(&resolved, interpreter.is_none()).ok()?
+        {
+            return Some(Self::Script {
+                interpreter: interpreter.map(str::to_owned),
+                resolved,
+                sha256,
+            });
+        }
+        Some(Self::ExactCommand {
+            cwd: cwd.canonicalize().ok()?,
+            command: command.trim().to_owned(),
+        })
+    }
+
+    pub(crate) fn description(&self) -> &'static str {
+        match self {
+            Self::Script { .. } => "本话题允许：此脚本（内容不变时）",
+            Self::ExactCommand { .. } => "本话题允许：此目录中的相同命令",
+        }
+    }
+}
+
+fn script_digest(path: &Path, require_shebang: bool) -> io::Result<Option<[u8; 32]>> {
+    let mut file = File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let before = file.metadata()?;
+    if !before.is_file() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let mut digest = Sha256::new();
+    if require_shebang {
+        // A direct executable could be a general-purpose binary. Its arguments need an exact grant.
+        let mut marker = [0; 2];
+        match file.read_exact(&mut marker) {
+            Ok(()) if &marker == b"#!" => digest.update(marker),
+            Ok(()) => return Ok(None),
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+            Err(error) => return Err(error),
+        }
+    }
+    let mut buffer = [0; 16_384];
+    loop {
+        let len = file.read(&mut buffer)?;
+        if len == 0 {
+            break;
+        }
+        digest.update(&buffer[..len]);
+    }
+    let after = fs::symlink_metadata(path)?;
+    if !after.is_file()
+        || before.dev() != after.dev()
+        || before.ino() != after.ino()
+        || before.mtime() != after.mtime()
+        || before.mtime_nsec() != after.mtime_nsec()
+        || before.ctime() != after.ctime()
+        || before.ctime_nsec() != after.ctime_nsec()
+    {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok(Some(digest.finalize().into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    #[test]
+    fn only_direct_scripts_can_grant_subsequent_invocations_with_other_arguments() {
+        let dir = crate::test_support::Temp::new();
+        let command = "./fixture first";
+        let file = dir.0.join("fixture");
+        fs::write(&file, b"\x7fELFfixture").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(matches!(
+            ShellTopicScope::for_command(&dir.0, command),
+            Some(ShellTopicScope::ExactCommand { .. })
+        ));
+        let script = b"#!/bin/sh\nprintf safe\n";
+        fs::write(&file, script).unwrap();
+        let expected: [u8; 32] = Sha256::digest(script).into();
+        assert!(
+            matches!(ShellTopicScope::for_command(&dir.0, command), Some(ShellTopicScope::Script {
+            interpreter: None, sha256, ..
+        }) if sha256 == expected)
+        );
+    }
+}
+
+#[derive(PartialEq, Eq)]
+pub(crate) enum FileTopicScope {
+    Directory(PathBuf),
+}
+
+impl FileTopicScope {
+    pub(crate) fn for_request(request: &ApprovalRequest<'_>) -> Option<Self> {
+        if !request.topic_allowable {
+            return None;
+        }
+        let path = request.resolved_path;
+        let dir = if matches!(request.action, FileAction::Read { .. })
+            && fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir())
+        {
+            path
+        } else {
+            path.parent()?
+        };
+        Some(Self::Directory(dir.to_owned()))
+    }
+
+    pub(crate) fn description(&self) -> String {
+        let Self::Directory(dir) = self;
+        format!(
+            "本话题允许：目录 {} 内的非敏感文件操作",
+            cortana_files::shown_path(dir)
+        )
+    }
+}
+
+pub(crate) fn options<T>(scope: Option<&T>) -> ApprovalOptions {
+    if scope.is_some() {
+        ApprovalOptions::Topic
+    } else {
+        ApprovalOptions::Once
+    }
+}
+
+impl State {
+    pub(super) fn grant(&mut self, tape: &str, conversation: &str, scope: TopicScope) {
+        if self.topic_allows.len() == MAX_TAPES
+            && !self.topic_allows.contains_key(tape)
+            && let Some(oldest) = self
+                .topic_allows
+                .iter()
+                .min_by_key(|(_, allows)| allows.sequence)
+                .map(|(tape, _)| tape.clone())
+        {
+            self.topic_allows.remove(&oldest);
+        }
+        self.grant_sequence += 1;
+        let grants = self
+            .topic_allows
+            .entry(tape.to_owned())
+            .or_insert_with(|| TopicAllows {
+                conversation: conversation.to_owned(),
+                sequence: self.grant_sequence,
+                scopes: VecDeque::new(),
+            });
+        grants.sequence = self.grant_sequence;
+        if !grants.scopes.contains(&scope) {
+            if grants.scopes.len() == MAX_SCOPES {
+                grants.scopes.pop_front();
+            }
+            grants.scopes.push_back(scope);
+        }
+    }
+
+    pub(super) fn allows(&self, tape: &str, conversation: &str, scope: &TopicScope) -> bool {
+        self.topic_allows.get(tape).is_some_and(|grants| {
+            grants.conversation == conversation && grants.scopes.contains(scope)
+        })
+    }
+}

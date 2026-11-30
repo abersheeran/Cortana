@@ -297,3 +297,42 @@ async fn skips_unsafe_or_missing_cached_images_and_refills_the_limit() {
     assert!(attached(&test, messages).await.iter().all(Vec::is_empty));
     assert!(test.read(&good).await.is_err());
 }
+
+#[tokio::test]
+async fn coalesced_approval_images_attach_to_the_user_update_with_the_recent_limit() {
+    let mut test = Fixture::new();
+    let inputs = [("png", PNG), ("gif", GIF), ("jpeg", JPEG)];
+    for (name, bytes) in inputs {
+        test.read(&test.dir.write(name, bytes)).await.unwrap();
+    }
+    let images = test.events(crate::images::EVENT).await;
+    let text = "[Approval update: first]\n\n[Approval update: second]";
+    test.tape.event(crate::images::EVENT, json!({
+        "call_id":"pending", "file":images[2]["file"], "mime_type":"image/jpeg", "approval_id":"second",
+    })).await.unwrap();
+    test.tape.append(EntryKind::Message(Message::User(text.into())), json!({
+        "source":"approval", "approval_id":"first", "approval_ids":["first","second"], "file_images":images,
+    })).await.unwrap();
+    test.config.max_images = 2;
+    let pending = Message::Tool(ToolResult {
+        call_id: "pending".into(),
+        name: "file_read".into(),
+        content: "Approval pending".into(),
+        is_error: false,
+        images: Vec::new(),
+    });
+    let mut request = LlmRequest {
+        messages: vec![pending.clone(), Message::User(text.into())],
+        ..Default::default()
+    };
+    test.files()
+        .hook()
+        .before_llm_call(&run_context(&test.tape), &mut request)
+        .await
+        .unwrap();
+    assert_eq!(request.messages[0], pending);
+    assert_eq!(
+        request.user_images[&1],
+        [image("image/gif", GIF), image("image/jpeg", JPEG)]
+    );
+}

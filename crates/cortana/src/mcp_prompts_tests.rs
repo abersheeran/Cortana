@@ -220,21 +220,19 @@ fn arguments_are_cut_to_fifteen_hundred_characters() {
 #[test]
 fn terminal_replies_choose_by_number_or_deny_with_text() {
     let decide = |line: &str| approval(ApprovalOptions::Always.terminal_reply(line.into()));
-    assert_eq!(decide("1"), Approval::Allow);
-    assert_eq!(decide(" 2 "), Approval::AllowAlways);
-    assert_eq!(decide("3"), Approval::Deny(None));
-    assert_eq!(
-        decide("Use the other repo"),
-        Approval::Deny(Some("Use the other repo".into()))
-    );
-    assert_eq!(decide(""), Approval::Deny(None));
-    assert_eq!(decide("   "), Approval::Deny(None));
-    assert_eq!(decide("4"), Approval::Deny(Some("4".into())));
+    assert!(matches!(decide("1"), Approval::Allow));
+    assert!(matches!(decide(" 2 "), Approval::AllowAlways));
+    for line in ["3", "", "   "] {
+        assert!(matches!(decide(line), Approval::Deny(None)));
+    }
+    for line in ["Use the other repo", "4"] {
+        assert!(matches!(decide(line), Approval::Deny(Some(note)) if note == line));
+    }
 }
 
 #[test]
 fn site_choices_use_two_telegram_rows_and_number_the_terminal_choices_in_order() {
-    let site = ApprovalOptions::Site("x.com");
+    let site = ApprovalOptions::Site("x.com".into());
     let buttons = site.buttons();
     let rows = buttons
         .iter()
@@ -253,7 +251,7 @@ fn site_choices_use_two_telegram_rows_and_number_the_terminal_choices_in_order()
     );
     assert_eq!(
         site.reply(Reply::Button("site".into())),
-        Some(ApprovalChoice::AllowSite("x.com"))
+        Some(ApprovalChoice::AllowSite("x.com".into()))
     );
     assert_eq!(
         ApprovalOptions::Always.reply(Reply::Button("site".into())),
@@ -276,26 +274,28 @@ fn site_choices_use_two_telegram_rows_and_number_the_terminal_choices_in_order()
             "MCP 工具请求\n1. 允许\n2. 允许此网站\n3. 始终允许此工具\n4. 拒绝\n{TERMINAL_HINT}"
         )
     );
-    assert_eq!(approval(site.terminal_reply("1".into())), Approval::Allow);
+    assert!(matches!(
+        approval(site.terminal_reply("1".into())),
+        Approval::Allow
+    ));
     assert_eq!(
         site.terminal_reply(" 2 ".into()).outcome(),
         "已允许此网站：x.com"
     );
-    assert_eq!(
+    assert!(matches!(
         approval(site.terminal_reply("2".into())),
         Approval::AllowSite
-    );
-    assert_eq!(
+    ));
+    assert!(matches!(
         approval(site.terminal_reply("3".into())),
         Approval::AllowAlways
-    );
-    assert_eq!(
+    ));
+    assert!(matches!(
         approval(site.terminal_reply("4".into())),
         Approval::Deny(None)
-    );
-    assert_eq!(
-        approval(site.terminal_reply("请用另一个页面".into())),
-        Approval::Deny(Some("请用另一个页面".into()))
+    ));
+    assert!(
+        matches!(approval(site.terminal_reply("请用另一个页面".into())), Approval::Deny(Some(note)) if note == "请用另一个页面")
     );
 }
 
@@ -326,12 +326,10 @@ async fn approvals_and_notices_without_an_owner_channel_are_refused() {
             "No owner prompt channel is available for {}.",
             crate::channels::origin_name(tape)
         );
-        assert_eq!(
-            owner
-                .approve(&run, &request(None, target("create_issue", "", &arguments)))
-                .await,
-            Approval::Deny(Some(reason.clone()))
-        );
+        assert!(matches!(
+            owner.approve(&run, &request(None, target("create_issue", "", &arguments))).await,
+            Approval::Deny(Some(note)) if note == reason
+        ));
         assert_eq!(
             owner
                 .notify(&run, "Open the link")

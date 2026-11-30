@@ -22,13 +22,15 @@ use rmcp::{
     },
 };
 use serde_json::{Map, Value, json};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, oneshot};
 
 use crate::{
     config::{McpConfig, ServerConfig, Transport},
     connect::{Changes, ConnectError, Connection, Connector, Fetched, PeerInfo, ResourcePage},
     gateway::Mcp,
-    policy::{Approval, ApprovalRequest, Owner},
+    policy::{
+        Approval, ApprovalRequest, DeferredApproval, DeferredDecision, DeferredResult, Owner,
+    },
 };
 
 /// A per-test directory under the system temp directory, removed on drop. Not created up
@@ -446,6 +448,23 @@ impl FakeOwner {
 
     pub(crate) fn answer(&self, approval: Approval) {
         self.answers.lock().unwrap().push_back(approval);
+    }
+
+    pub(crate) fn defer(
+        &self,
+        id: &str,
+    ) -> (
+        oneshot::Sender<DeferredDecision>,
+        oneshot::Receiver<DeferredResult>,
+    ) {
+        let (answer, decision) = oneshot::channel();
+        let (result, receive) = oneshot::channel();
+        self.answer(Approval::Pending(DeferredApproval {
+            id: id.to_owned(),
+            decision,
+            result,
+        }));
+        (answer, receive)
     }
 
     pub(crate) fn asked(&self) -> Vec<String> {

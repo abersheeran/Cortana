@@ -864,3 +864,73 @@ async fn status_counts_always_loaded_tools_and_change_notices() {
     harness.search(json!({"server": "github"})).await.unwrap();
     assert!(!harness.mcp.status().servers[0].changed);
 }
+
+#[tokio::test]
+async fn deferred_current_page_approval_checks_the_page_and_site_grants_persist() {
+    use crate::DeferredDecision;
+
+    let connector = FakeConnector::new(&["browser_navigate", "browser_click", "browser_snapshot"]);
+    connector.offer(|offer| {
+        for (tool, page) in [
+            ("browser_navigate", "https://example.test/a"),
+            ("browser_snapshot", "https://example.test/b"),
+        ] {
+            let text = format!("### Page\n- Page URL: {page}\n### Snapshot\n-");
+            offer.results.insert(
+                tool.into(),
+                CallToolResult::success(vec![ContentBlock::text(text)]),
+            );
+        }
+    });
+    let mut config = server("edge");
+    config.sites = true;
+    config.policy.allow = vec!["browser_navigate".into(), "browser_snapshot".into()];
+    let harness = Harness::new(vec![config.clone()], connector.clone());
+    let nav = json!({"name":"edge__browser_navigate","arguments":{"url":"https://example.test/a"}});
+    let click = json!({"name":"edge__browser_click"});
+    harness.call(nav.clone()).await.unwrap();
+
+    let (answer, result) = harness.owner.defer("page-a");
+    assert!(
+        harness
+            .call(click.clone())
+            .await
+            .unwrap()
+            .starts_with("Approval pending (page-a)")
+    );
+    assert_eq!(
+        harness.owner.requests()[0].page.as_deref(),
+        Some("https://example.test/a")
+    );
+    harness
+        .call(json!({"name":"edge__browser_snapshot"}))
+        .await
+        .unwrap();
+    answer.send(DeferredDecision::Allow).unwrap();
+    let result = result.await.unwrap();
+    assert!(result.approved && result.is_error);
+    assert!(result.output.contains("changed while waiting"));
+    assert!(
+        connector
+            .link(0)
+            .calls()
+            .iter()
+            .all(|(name, _)| name != "browser_click")
+    );
+
+    let (answer, result) = harness.owner.defer("page-b");
+    harness.call(click.clone()).await.unwrap();
+    answer.send(DeferredDecision::AllowSite).unwrap();
+    assert!(!result.await.unwrap().is_error);
+    assert_eq!(
+        harness.events("mcp_call").await.last().unwrap()["approval"],
+        "owner_site"
+    );
+    harness.mcp.shutdown().await;
+
+    let reopened = harness.reopen(vec![config], connector);
+    reopened.call(nav).await.unwrap();
+    reopened.call(click).await.unwrap();
+    assert!(reopened.owner.asked().is_empty());
+    assert_eq!(reopened.events("mcp_call").await[1]["approval"], "site");
+}

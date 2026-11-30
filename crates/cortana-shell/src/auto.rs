@@ -1,5 +1,6 @@
 use std::{
     fs, io,
+    os::unix::fs::PermissionsExt,
     path::{Component, Path, PathBuf},
     time::Duration,
 };
@@ -8,7 +9,10 @@ use cortana_core::{AssistantMessage, LlmRequest, Message, ToolContext};
 use serde::Deserialize;
 use tokio::time::{Instant, timeout_at};
 
-use crate::{AutoJudge, Escalation, judge_context};
+use crate::{
+    AutoJudge, Escalation, judge_context,
+    options::{self, Search},
+};
 
 /// System prompt for the model that reviews shell commands for automatic approval.
 pub const JUDGE_PROMPT: &str = concat!(
@@ -49,12 +53,12 @@ const SAFE_REDIRECTS: &[&str] = &["2>/dev/null", ">/dev/null", "2>&1"];
 const ROUTINE_PROGRAMS: &[&str] = &[
     // List and read files.
     "ls", "cat", "head", "tail", "wc", "stat", "du", "df", "grep", "egrep", "fgrep", "find",
-    "diff", "cmp", "md5", "shasum", "cksum", "strings", "od", "hexdump", "mdls", "mdfind",
+    "rg", "fd", "file", "tree", "diff", "cmp", "md5", "shasum", "cksum", "strings", "od", "hexdump", "mdls", "mdfind",
     // Process text in pipelines.
     "sort", "cut", "tr", "paste", "join", "comm", "nl", "fold", "column", "expand", "unexpand",
-    "rev", "basename", "dirname", "realpath", "readlink",
+    "jq", "uniq", "rev", "basename", "dirname", "realpath", "readlink",
     // Shell builtins without side effects.
-    "echo", "pwd", "true", "false", "which", "type",
+    "echo", "printf", "pwd", "true", "false", "which", "type",
     // Inspect system state.
     "date", "cal", "uptime", "whoami", "id", "groups", "uname", "sw_vers", "hostname", "sysctl",
     "vm_stat", "iostat", "ioreg", "system_profiler", "ps", "pgrep", "lsof", "top",
@@ -79,19 +83,12 @@ const FIND_ACTIONS: &[&str] = &[
     "-files0-from",
 ];
 
-#[rustfmt::skip]
-const SENSITIVE_PATHS: &[&str] = &[
-    // Credentials and private data.
-    ".env", ".ssh", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", "id_xmss", ".pem", ".p12",
-    ".pfx", ".key", ".jks", ".keystore", ".kdbx", ".ovpn", ".gnupg", ".aws", ".azure", ".kube",
-    ".docker", ".netrc", ".npmrc", ".pypirc", ".git-credentials", ".config", ".cortana", ".claude",
-    ".codex", "keychain", "credential", "secret", "password", "passwd", "token", "apikey",
-    "api_key", "cookies", "login data", "key4.db", "logins.json", "application support",
-    "group containers", "1password", "bitwarden", "library/messages", "library/mail",
-    "library/safari", "library/accounts", "history", ".pgpass", ".my.cnf", "wallet",
-    // Startup files and persistence.
-    ".zshrc", ".zshenv", ".zprofile", ".zlogin", ".zlogout", ".bashrc", ".bash_profile",
-    ".bash_login", ".profile", ".inputrc", ".gitconfig", "config.fish", "launchagents", "launchdaemons",
+const SPACED_NAMES: &[(&str, &str)] = &[
+    ("login", "data"),
+    ("web", "data"),
+    ("local", "state"),
+    ("application", "support"),
+    ("group", "containers"),
 ];
 
 /// Returns the audit value and the reason to ask the owner, if approval is needed.
@@ -100,16 +97,17 @@ pub(super) async fn decide(
     command: &str,
     cwd: &Path,
     home: &Path,
+    ripgrep_configured: bool,
     ctx: &ToolContext,
 ) -> (&'static str, Option<Escalation>) {
     // The judge must see the exact directory. A non-UTF-8 path cannot be sent as JSON text.
     let Some(cwd) = cwd.to_str() else {
         return ("rule", Some(Escalation::Rule));
     };
-    if command.chars().any(hides_text) || cwd.chars().any(hides_text) {
+    if command.chars().any(hides_text) || path_hides_text(Path::new(cwd)) {
         return ("rule", Some(Escalation::Rule));
     }
-    if is_routine(command, cwd, home) {
+    if is_routine(command, cwd, home, ripgrep_configured) {
         return ("routine", None);
     }
 
@@ -231,26 +229,27 @@ pub fn sanitize_review_reason(reason: &str) -> Option<String> {
     (!reason.is_empty()).then_some(reason.trim_end().to_owned())
 }
 
-fn is_routine(command: &str, cwd: &str, home: &Path) -> bool {
+fn is_routine(command: &str, cwd: &str, home: &Path, ripgrep_configured: bool) -> bool {
     let Some(commands) = simple_commands(command) else {
         return false;
     };
     let cwd = Path::new(cwd);
     !resolved_path_needs_review(cwd)
-        && commands.iter().all(|words| {
-            !program_needs_review(words, cwd, home) && !paths_need_review(words, cwd, home)
-        })
+        && commands
+            .iter()
+            .all(|words| !program_needs_review(words, cwd, home, ripgrep_configured))
 }
 
-fn paths_need_review(words: &[String], cwd: &Path, home: &Path) -> bool {
-    if words.iter().any(|word| word_needs_review(word, cwd, home)) {
-        return true;
-    }
-    // An unquoted phrase such as "Login Data" can span adjacent words.
-    let text = words.join(" ").to_lowercase();
-    SENSITIVE_PATHS
-        .iter()
-        .any(|&pattern| pattern.contains(' ') && text.contains(pattern))
+fn paths_need_review(words: &[&str], cwd: &Path, home: &Path) -> bool {
+    words.iter().any(|word| word_needs_review(word, cwd, home))
+        || words.windows(2).any(|pair| {
+            // An unquoted sensitive name such as "Login Data" can span adjacent operands.
+            let first = pair[0].rsplit(['/', '=']).next().unwrap_or_default();
+            let second = pair[1].split('/').next().unwrap_or_default();
+            SPACED_NAMES.iter().any(|(left, right)| {
+                first.eq_ignore_ascii_case(left) && second.eq_ignore_ascii_case(right)
+            })
+        })
 }
 
 fn word_needs_review(word: &str, base: &Path, home: &Path) -> bool {
@@ -361,10 +360,146 @@ fn path_needs_review(path: &Path) -> bool {
     for component in path.components() {
         push_normalized(&mut normalized, component);
     }
-    let text = normalized.to_string_lossy().to_lowercase();
-    SENSITIVE_PATHS
-        .iter()
-        .any(|&pattern| text.contains(pattern))
+    if path_hides_text(&normalized) {
+        return true;
+    }
+    let parts = normalized
+        .components()
+        .filter_map(|part| match part {
+            Component::Normal(part) => Some(part.to_string_lossy().to_lowercase()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let names = parts.iter().map(String::as_str).collect::<Vec<_>>();
+    names.iter().any(|part| sensitive_component(part))
+        || names.windows(2).any(|pair| {
+            matches!(
+                pair,
+                [
+                    "library",
+                    "messages"
+                        | "mail"
+                        | "safari"
+                        | "cookies"
+                        | "accounts"
+                        | "group containers"
+                        | "launchagents"
+                        | "launchdaemons"
+                        | "keychains"
+                        | "application support"
+                ]
+            )
+        })
+        || (normalized.is_absolute()
+            && matches!(
+                names.as_slice(),
+                [
+                    "etc",
+                    "shadow" | "master.passwd" | "sudoers" | "sudoers.d" | "passwd",
+                    ..
+                ] | [
+                    "private",
+                    "etc",
+                    "shadow" | "master.passwd" | "sudoers" | "sudoers.d" | "passwd",
+                    ..
+                ]
+            ))
+}
+
+fn sensitive_component(name: &str) -> bool {
+    if matches!(
+        name,
+        ".ssh"
+            | ".gnupg"
+            | ".aws"
+            | ".azure"
+            | ".kube"
+            | ".docker"
+            | ".config"
+            | ".cortana"
+            | ".claude"
+            | ".codex"
+            | ".password-store"
+            | ".1password"
+            | "1password"
+            | "bitwarden"
+            | "keychains"
+            | "keychain"
+            | "launchagents"
+            | "launchdaemons"
+            | "application support"
+            | "group containers"
+            | ".env"
+            | ".envrc"
+            | ".netrc"
+            | ".npmrc"
+            | ".pypirc"
+            | ".git-credentials"
+            | ".pgpass"
+            | ".my.cnf"
+            | ".htpasswd"
+            | ".dockercfg"
+            | "key4.db"
+            | "logins.json"
+            | "login data"
+            | "web data"
+            | "local state"
+            | "cookies"
+            | "cookies.sqlite"
+            | "cookies.binarycookies"
+            | ".history"
+            | ".lesshst"
+            | ".zshrc"
+            | ".zshenv"
+            | ".zprofile"
+            | ".zlogin"
+            | ".zlogout"
+            | ".bashrc"
+            | ".bash_profile"
+            | ".bash_login"
+            | ".profile"
+            | ".inputrc"
+            | ".gitconfig"
+            | "config.fish"
+    ) || name.starts_with(".env.")
+        || name.ends_with("_history")
+        || matches!(
+            name.split('.').next(),
+            Some("id_rsa" | "id_ed25519" | "id_ecdsa" | "id_dsa" | "id_xmss")
+        )
+        || name.rsplit_once('.').is_some_and(|(_, ext)| {
+            matches!(
+                ext,
+                "pem" | "p12" | "pfx" | "key" | "jks" | "keystore" | "kdbx" | "ovpn"
+            )
+        })
+    {
+        return true;
+    }
+    let mut tokens = name.split(['-', '_', '.']).peekable();
+    while let Some(token) = tokens.next() {
+        if matches!(
+            token,
+            "credential"
+                | "credentials"
+                | "secret"
+                | "secrets"
+                | "password"
+                | "passwords"
+                | "passwd"
+                | "token"
+                | "tokens"
+                | "apikey"
+                | "apikeys"
+                | "keychain"
+                | "wallet"
+                | "cookies"
+        ) || (token == "api" && matches!(tokens.peek(), Some(&"key" | &"keys")))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn simple_commands(mut input: &str) -> Option<Vec<Vec<String>>> {
@@ -485,6 +620,11 @@ pub(super) fn hides_text(ch: char) -> bool {
         )
 }
 
+pub(super) fn path_hides_text(path: &Path) -> bool {
+    path.to_str()
+        .is_none_or(|path| path.chars().any(|ch| ch.is_control() || hides_text(ch)))
+}
+
 fn safe_redirect(input: &str) -> Option<&str> {
     SAFE_REDIRECTS
         .iter()
@@ -533,14 +673,59 @@ fn read_word(mut input: &str) -> Option<(String, &str)> {
     Some((word, input))
 }
 
-fn program_needs_review(words: &[String], cwd: &Path, home: &Path) -> bool {
+fn program_needs_review(
+    words: &[String],
+    cwd: &Path,
+    home: &Path,
+    ripgrep_configured: bool,
+) -> bool {
     let (program, args) = words.split_first().expect("simple commands have a program");
     let program = program.to_lowercase();
     if !ROUTINE_PROGRAMS.contains(&program.as_str()) {
         return true;
     }
-    match program.as_str() {
-        "git" => git_needs_review(args, cwd, home),
+    let unsafe_options = match program.as_str() {
+        "git" => return git_needs_review(args, cwd, home),
+        "grep" | "egrep" | "fgrep" => return search_needs_review(args, Search::Grep, cwd, home),
+        // A configured ripgrep startup file can silently enable preprocessing or hidden files.
+        "rg" => return ripgrep_configured || search_needs_review(args, Search::Ripgrep, cwd, home),
+        "jq" => {
+            return options::jq_input(args).is_none_or(|(paths, safe_filter)| {
+                paths_need_review(&paths, cwd, home)
+                    || !safe_filter
+                    || jq_has_startup_file(&cwd.join(home))
+            });
+        }
+        "fd" => options::blocked(
+            args,
+            "xXHIuL",
+            &[
+                "exec",
+                "exec-batch",
+                "hidden",
+                "no-ignore",
+                "unrestricted",
+                "base-directory",
+                "follow",
+            ],
+        ),
+        "file" => options::blocked(
+            args,
+            "CfmzZS",
+            &[
+                "compile",
+                "files-from",
+                "magic-file",
+                "uncompress",
+                "uncompress-noreport",
+                "no-sandbox",
+            ],
+        ),
+        "tree" => options::blocked(args, "aolR", &["fromfile", "fromtabfile", "fflinks"]),
+        "printf" => args
+            .first()
+            .is_some_and(|format| format.starts_with('-') && format != "--"),
+        "uniq" => options::uniq_has_output(args),
         "find" => args.iter().any(|arg| {
             let flag = arg.split_once('=').map_or(arg.as_str(), |(flag, _)| flag);
             let flag = flag.strip_prefix("--").map_or(flag, |_| &flag[1..]);
@@ -558,7 +743,28 @@ fn program_needs_review(words: &[String], cwd: &Path, home: &Path) -> bool {
                 || args.iter().any(|arg| has_short_option(arg, 'E'))
         }
         _ => false,
+    };
+    unsafe_options
+        || paths_need_review(
+            &args.iter().map(String::as_str).collect::<Vec<_>>(),
+            cwd,
+            home,
+        )
+}
+
+fn jq_has_startup_file(home: &Path) -> bool {
+    // jq can source a program from this path, which can call env or import other modules.
+    match fs::symlink_metadata(home.join(".jq")) {
+        Ok(metadata) => !metadata.is_dir(),
+        Err(error) => error.kind() != io::ErrorKind::NotFound,
     }
+}
+
+fn search_needs_review(args: &[String], search: Search, cwd: &Path, home: &Path) -> bool {
+    options::search_paths(args, search).is_none_or(|paths| {
+        paths_need_review(&paths, cwd, home)
+            || (matches!(search, Search::Git) && paths.iter().any(|path| path.contains(':')))
+    })
 }
 
 fn has_short_option(arg: &str, option: char) -> bool {
@@ -575,7 +781,6 @@ fn git_needs_review(args: &[String], cwd: &Path, home: &Path) -> bool {
         return true;
     }
     let mut base = cwd.to_path_buf();
-    let mut changed_dir = false;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -596,28 +801,78 @@ fn git_needs_review(args: &[String], cwd: &Path, home: &Path) -> bool {
                 if resolved_path_needs_review(&base) {
                     return true;
                 }
-                changed_dir = true;
             }
             "--no-pager" | "-P" | "--no-optional-locks" => (),
             option if option.starts_with('-') => return true,
             subcommand => {
                 let subcommand = subcommand.to_lowercase();
-                if !GIT_READ_ONLY.contains(&subcommand.as_str()) {
-                    return true;
-                }
                 let rest = args.as_slice();
-                if subcommand == "grep"
-                    && rest
-                        .iter()
-                        .any(|arg| arg.starts_with("--o") || has_short_option(arg, 'O'))
-                {
-                    return true;
-                }
-                return changed_dir && paths_need_review(rest, &base, home);
+                let safe = match subcommand.as_str() {
+                    "grep" => return search_needs_review(rest, Search::Git, &base, home),
+                    "branch" => options::git_listing(rest, true),
+                    "tag" => options::git_listing(rest, false),
+                    "remote" => options::git_remote(rest),
+                    "config" => options::git_config(rest),
+                    other => GIT_READ_ONLY.contains(&other),
+                };
+                return !safe
+                    || paths_need_review(
+                        &rest.iter().map(String::as_str).collect::<Vec<_>>(),
+                        &base,
+                        home,
+                    );
             }
         }
     }
     false
+}
+
+/// Resolve the regular, non-sensitive candidate script path in a simple local invocation.
+pub fn local_script(cwd: &Path, command: &str) -> Option<(Option<&'static str>, PathBuf)> {
+    const INTERPRETERS: &[&str] = &[
+        "sh", "bash", "zsh", "python", "python3", "node", "ruby", "perl", "bun", "deno",
+    ];
+    if command.contains(['|', ';', '&', '>', '<', '$', '`', '\n']) {
+        return None;
+    }
+    // The routine lexer strips environment prefixes. Those commands must use exact grants.
+    if env_assignment(command.trim_start()).is_some() {
+        return None;
+    }
+    let commands = simple_commands(command)?;
+    let [words] = commands.as_slice() else {
+        return None;
+    };
+    let program = words.first()?;
+    let (interpreter, script) =
+        if let Some(&interpreter) = INTERPRETERS.iter().find(|&&name| name == program) {
+            let script = words.get(1)?;
+            // bun and deno can interpret a bare name as a subcommand.
+            if matches!(interpreter, "bun" | "deno") && !script.contains('/') {
+                return None;
+            }
+            (Some(interpreter), script)
+        } else if program.contains('/') {
+            (None, program)
+        } else {
+            return None;
+        };
+    if script.is_empty() || script.starts_with(['-', '~']) {
+        return None;
+    }
+    let path = cwd.join(script);
+    if path_needs_review(&path) || resolved_path_needs_review(cwd) {
+        return None;
+    }
+    let resolved = path.canonicalize().ok()?;
+    let metadata = resolved.metadata().ok()?;
+    if path_needs_review(&resolved)
+        || !metadata.is_file()
+        || (interpreter.is_none() && metadata.permissions().mode() & 0o111 == 0)
+    {
+        return None;
+    }
+    Some((interpreter, resolved))
 }
 
 #[cfg(test)]

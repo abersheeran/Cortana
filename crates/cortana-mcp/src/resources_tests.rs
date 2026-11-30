@@ -753,3 +753,88 @@ async fn templates_list_again_after_a_change_notice() {
     assert_eq!(harness.mcp.status().approvals, ["notes@notes://month/{n}"]);
     assert_eq!(connector.connects(), 1);
 }
+
+#[tokio::test]
+async fn deferred_resources_resume_once_and_persist_template_or_uri_approvals() {
+    let (harness, connector) = notes();
+    let uri = "notes://week/42";
+    let (answer, result) = harness.owner.defer("week-1");
+    assert!(
+        harness
+            .read(read(uri))
+            .await
+            .unwrap()
+            .starts_with("Approval pending (week-1)")
+    );
+    assert!(connector.link(0).reads().is_empty());
+    harness.owner.answer(Approval::AlreadyPending {
+        id: "week-1".into(),
+    });
+    assert!(
+        harness
+            .read(read(uri))
+            .await
+            .unwrap()
+            .contains("already pending")
+    );
+    assert!(reads(&harness).await.is_empty());
+
+    answer.send(DeferredDecision::Allow).unwrap();
+    assert_eq!(result.await.unwrap().output, "week 42");
+
+    let (answer, result) = harness.owner.defer("week-2");
+    harness.read(read(uri)).await.unwrap();
+    answer
+        .send(DeferredDecision::Deny(Some("skip this week".into())))
+        .unwrap();
+    let denied = result.await.unwrap();
+    assert!(!denied.approved && denied.is_error);
+    assert_eq!(denied.owner_note.as_deref(), Some("skip this week"));
+
+    let (answer, result) = harness.owner.defer("week-3");
+    harness.read(read(uri)).await.unwrap();
+    drop(answer);
+    assert!(result.await.is_err());
+    assert_eq!(connector.link(0).reads(), [uri]);
+
+    for (id, uri, expected) in [
+        ("week-4", uri, "week 42"),
+        ("other-1", "notes://other/x", "other"),
+    ] {
+        let (answer, result) = harness.owner.defer(id);
+        harness.read(read(uri)).await.unwrap();
+        answer.send(DeferredDecision::AllowAlways).unwrap();
+        let result = result.await.unwrap();
+        assert!(result.approved && !result.is_error);
+        assert_eq!(result.output, expected);
+    }
+    let events = reads(&harness).await;
+    assert_eq!(
+        events
+            .iter()
+            .map(|event| event["approval"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        [
+            "owner",
+            "denied",
+            "cancelled",
+            "owner_always",
+            "owner_always"
+        ],
+    );
+    assert_eq!(events[2]["is_error"], true);
+    assert_eq!(events[3]["template"], WEEK);
+    assert!(events[4]["template"].is_null());
+    harness.mcp.shutdown().await;
+
+    let reopened = harness.reopen(vec![server("notes")], connector);
+    assert_eq!(
+        reopened.read(read("notes://week/43")).await.unwrap(),
+        "week 43"
+    );
+    assert_eq!(
+        reopened.read(read("notes://other/x")).await.unwrap(),
+        "other"
+    );
+    assert!(reopened.owner.asked().is_empty());
+}

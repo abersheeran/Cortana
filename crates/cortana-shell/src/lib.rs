@@ -4,6 +4,7 @@
 mod auto;
 mod capture;
 mod judge_context;
+mod options;
 mod process;
 
 use std::{
@@ -21,7 +22,7 @@ use tokio::{runtime::Handle, sync::oneshot, task::JoinHandle};
 
 use process::Running;
 
-pub use auto::{JUDGE_CHOICES, JUDGE_PROMPT, sanitize_review_reason};
+pub use auto::{JUDGE_CHOICES, JUDGE_PROMPT, local_script, sanitize_review_reason};
 
 const DEFAULT_TIMEOUT: u64 = 60;
 const MAX_TIMEOUT: u64 = 600;
@@ -172,6 +173,11 @@ pub enum Approval {
 /// The application's channel for requesting permission to run a command.
 #[async_trait]
 pub trait Approver: Send + Sync {
+    /// Check an existing topic-scoped grant for this directory and command.
+    fn is_topic_allowed(&self, _run: &RunContext, _cwd: &Path, _command: &str) -> bool {
+        false
+    }
+
     /// Ask the owner for a decision in the conversation associated with `run`.
     async fn approve(&self, run: &RunContext, request: &ApprovalRequest<'_>) -> Approval;
 }
@@ -274,6 +280,14 @@ impl Inner {
         {
             return Some("allow_list");
         }
+        if !request.command.chars().any(auto::hides_text)
+            && !auto::path_hides_text(request.cwd)
+            && self
+                .approver
+                .is_topic_allowed(&ctx.run, request.cwd, request.command)
+        {
+            return Some("owner_topic");
+        }
         let ApprovalMode::Auto(judge) = &self.config.approval else {
             return None;
         };
@@ -282,8 +296,15 @@ impl Inner {
             .env
             .get("HOME")
             .map_or(self.config.home.as_path(), Path::new);
-        let (outcome, escalation) =
-            auto::decide(judge, request.command, request.cwd, home, ctx).await;
+        let (outcome, escalation) = auto::decide(
+            judge,
+            request.command,
+            request.cwd,
+            home,
+            self.config.env.contains_key("RIPGREP_CONFIG_PATH"),
+            ctx,
+        )
+        .await;
         audit.data()["auto"] = json!(outcome);
         request.escalation = escalation;
         request.escalation.is_none().then_some("auto")

@@ -245,10 +245,22 @@ pub(super) async fn hydrate(config: &FilesConfig, run: &RunContext, request: &mu
                 data
             }
             EntryKind::Message(Message::User(text)) if entry.meta["source"] == "approval" => {
-                if let Some(&index) = approval_messages.get(text.as_str())
-                    && let Some(image) = candidate(&entry.meta["file_image"], Target::User(index))
-                {
-                    candidates.push(image);
+                if let Some(index) = approval_messages.remove(text.as_str()) {
+                    if let Some(images) = entry.meta["file_images"]
+                        .as_array()
+                        .filter(|images| !images.is_empty())
+                    {
+                        candidates.extend(
+                            images
+                                .iter()
+                                .rev()
+                                .filter_map(|image| candidate(image, Target::User(index))),
+                        );
+                    } else if let Some(image) =
+                        candidate(&entry.meta["file_image"], Target::User(index))
+                    {
+                        candidates.push(image);
+                    }
                 }
                 continue;
             }

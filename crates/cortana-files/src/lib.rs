@@ -1,22 +1,27 @@
 //! Local text, directory, and image tools with application-supplied approval.
 #![warn(missing_docs)]
 
+mod auto;
 mod disk;
 mod images;
+mod judge_context;
 mod paths;
 mod read;
 
 use std::{
+    fmt,
     num::NonZeroUsize,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
 use async_trait::async_trait;
-use cortana_core::{Hook, LlmRequest, RunContext, Tape, Tool, ToolContext, ToolError, tool};
+use cortana_core::{Hook, LlmRequest, Model, RunContext, Tape, Tool, ToolContext, ToolError, tool};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::{runtime::Handle, sync::oneshot, task::JoinHandle};
+
+pub use auto::sanitize_review_reason;
 
 const MAX_BYTES: usize = 10 * 1024 * 1024;
 const MAX_TEXT_LINES: usize = 2_000;
@@ -27,8 +32,10 @@ const MAX_DIR_ENTRIES: usize = 200;
 pub struct FilesConfig {
     /// Absolute home directory used to expand `~`.
     pub home: Option<PathBuf>,
-    /// Approval policy. Defaults to automatic approval of ordinary reads.
+    /// Approval policy. Defaults to automatic approval of ordinary reads and judged writes.
     pub approval: ApprovalMode,
+    /// Optional judge for ordinary writes and edits in auto mode.
+    pub judge: Option<AutoJudge>,
     /// Directory for private image copies. Defaults to `file-images`.
     pub images_dir: PathBuf,
     /// Number of recent images per request. Zero disables image storage and attachment.
@@ -44,6 +51,7 @@ impl Default for FilesConfig {
         Self {
             home: None,
             approval: ApprovalMode::Auto,
+            judge: None,
             images_dir: "file-images".into(),
             max_images: 3,
             protected_paths: Vec::new(),
@@ -55,7 +63,7 @@ impl Default for FilesConfig {
 /// Decides which file operations require the owner's approval.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ApprovalMode {
-    /// Allow ordinary reads and ask before sensitive reads and all mutations.
+    /// Allow ordinary reads and consult the judge for ordinary writes and edits if configured.
     #[default]
     Auto,
     /// Ask the owner for each operation.
@@ -75,6 +83,50 @@ pub enum ApprovalReason {
     Write,
     /// The configured policy requires approval for every operation.
     Policy,
+}
+
+/// Automatic classification with optional review before escalating a write or edit.
+#[derive(Clone)]
+pub struct AutoJudge {
+    /// Fast classifier that answers `allow` or `ask`.
+    pub fast: Arc<dyn Model>,
+    /// Optional reviewer of initial `ask` decisions.
+    pub review: Option<Arc<dyn Model>>,
+}
+
+impl AutoJudge {
+    /// Use one model for classification without review.
+    pub fn single(fast: Arc<dyn Model>) -> Self {
+        Self { fast, review: None }
+    }
+
+    /// Use the reviewer when the fast classifier answers `ask`.
+    pub fn two_stage(fast: Arc<dyn Model>, review: Arc<dyn Model>) -> Self {
+        Self {
+            fast,
+            review: Some(review),
+        }
+    }
+}
+
+impl fmt::Debug for AutoJudge {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AutoJudge")
+            .field("has_review", &self.review.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Why automatic approval referred an operation to the owner.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Escalation {
+    /// The judge requested the owner's approval.
+    Judge {
+        /// A short explanation from the reviewer, if available.
+        reason: Option<String>,
+    },
+    /// The judge failed to return a valid decision in time.
+    Failed,
 }
 
 /// A path inspected using the file tools' read policy.
@@ -149,6 +201,10 @@ pub struct ApprovalRequest<'a> {
     pub reason: ApprovalReason,
     /// Whether the configured approval policy is automatic.
     pub auto: bool,
+    /// Why the judge asked the owner, when it was consulted.
+    pub escalation: Option<Escalation>,
+    /// Whether this operation can be approved for the current topic.
+    pub topic_allowable: bool,
 }
 
 impl ApprovalRequest<'_> {
@@ -212,6 +268,11 @@ pub enum Approval {
 /// The application surface that requests an owner's approval.
 #[async_trait]
 pub trait Approver: Send + Sync {
+    /// Check an existing topic-scoped grant for this operation.
+    fn is_topic_allowed(&self, _run: &RunContext, _request: &ApprovalRequest<'_>) -> bool {
+        false
+    }
+
     /// Ask the owner in the originating conversation. No file contents have been read yet.
     async fn approve(&self, run: &RunContext, request: &ApprovalRequest<'_>) -> Approval;
 }
@@ -298,7 +359,16 @@ impl Files {
         let read = matches!(args, Arguments::Read(_));
         let prepared = tokio::task::spawn_blocking(move || {
             let resolved = paths::resolve(&display);
-            let reason = paths::approval(&inner.config, &display, resolved.as_deref().ok(), read);
+            let target = resolved.as_deref().ok();
+            let reason = paths::approval(&inner.config, &display, target, read);
+            let topic_allowable = target.is_some()
+                && match reason {
+                    Some(ApprovalReason::Write) => true,
+                    Some(ApprovalReason::Policy) => {
+                        paths::restriction(&inner.config, &display, target, false).is_none()
+                    }
+                    _ => false,
+                };
             (
                 Operation {
                     args,
@@ -306,10 +376,11 @@ impl Files {
                     resolved,
                 },
                 reason,
+                topic_allowable,
             )
         })
         .await;
-        let (operation, reason) = match prepared {
+        let (operation, reason, topic_allowable) = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
                 audit.finish().await;
@@ -318,28 +389,34 @@ impl Files {
         };
 
         let basis = if let Some(reason) = reason {
-            let request = ApprovalRequest {
+            let mut request = ApprovalRequest {
                 path: operation.args.path(),
                 display_path: &operation.display,
                 resolved_path: operation.resolved.as_deref().unwrap_or(&operation.display),
                 action: operation.args.action(),
                 reason,
                 auto: self.0.config.approval == ApprovalMode::Auto,
+                escalation: None,
+                topic_allowable,
             };
-            match self.0.approver.approve(&ctx.run, &request).await {
-                Approval::Allow => "owner",
-                Approval::Deny(note) => {
-                    audit.finish().await;
-                    return Err(denied(note.as_deref()).into());
-                }
-                Approval::Pending(deferred) => {
-                    let message = operation.pending_message(&deferred.id, kind, false);
-                    self.clone().defer(operation, audit, deferred);
-                    return Ok(message);
-                }
-                Approval::AlreadyPending { id } => {
-                    audit.data = None;
-                    return Ok(operation.pending_message(&id, kind, true));
+            if let Some(basis) = self.automatic_basis(ctx, &mut request, &mut audit).await {
+                basis
+            } else {
+                match self.0.approver.approve(&ctx.run, &request).await {
+                    Approval::Allow => "owner",
+                    Approval::Deny(note) => {
+                        audit.finish().await;
+                        return Err(denied(note.as_deref()).into());
+                    }
+                    Approval::Pending(deferred) => {
+                        let message = operation.pending_message(&deferred.id, kind, false);
+                        self.clone().defer(operation, audit, deferred);
+                        return Ok(message);
+                    }
+                    Approval::AlreadyPending { id } => {
+                        audit.data = None;
+                        return Ok(operation.pending_message(&id, kind, true));
+                    }
                 }
             }
         } else if self.0.config.approval == ApprovalMode::Allow {
@@ -351,6 +428,31 @@ impl Files {
         let result = self.execute(operation, &mut audit, None).await;
         audit.finish().await;
         result
+    }
+
+    async fn automatic_basis(
+        &self,
+        ctx: &ToolContext,
+        request: &mut ApprovalRequest<'_>,
+        audit: &mut Audit,
+    ) -> Option<&'static str> {
+        if !request.topic_allowable {
+            return None;
+        }
+        if self.0.approver.is_topic_allowed(&ctx.run, request) {
+            return Some("owner_topic");
+        }
+        if !request.auto || request.reason != ApprovalReason::Write {
+            return None;
+        }
+        let judge = self.0.config.judge.as_ref()?;
+        let display = request.display_path.to_str()?;
+        let resolved = request.resolved_path.to_str()?;
+        let (outcome, escalation) =
+            auto::decide(judge, ctx, display, resolved, request.action).await;
+        audit.data()["auto"] = json!(outcome);
+        request.escalation = escalation;
+        request.escalation.is_none().then_some("auto")
     }
 
     async fn execute(

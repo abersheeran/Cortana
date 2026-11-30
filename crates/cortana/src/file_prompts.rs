@@ -5,15 +5,16 @@ use std::borrow::Cow;
 use async_trait::async_trait;
 use cortana_core::RunContext;
 use cortana_files::{
-    Approval, ApprovalReason, ApprovalRequest, Approver, DeferredApproval, FileAction,
+    Approval, ApprovalReason, ApprovalRequest, Approver, DeferredApproval, Escalation, FileAction,
+    sanitize_review_reason,
 };
 use cortana_live::is_task;
 
-use crate::approvals::{Card, Key, Pending};
+use crate::approvals::{Card, FileTopicScope, Key, Pending, TopicScope, topic_options};
 use crate::claude_prompts::{
-    ApprovalChoice, ApprovalOptions, Destination, Owners,
+    ApprovalChoice, Destination, Owners,
     format::{BODY_LIMIT, Body, Format},
-    html_approval, terminal_approval, unavailable,
+    html_approval_with, terminal_approval, unavailable,
 };
 
 const TELEGRAM_HINT: &str = "回复这条消息：拒绝，并告诉 Cortana 应该怎么做。";
@@ -22,6 +23,11 @@ const TOO_LONG: &str = "The file path is too long to show in full for approval."
 
 #[async_trait]
 impl Approver for Owners {
+    fn is_topic_allowed(&self, run: &RunContext, request: &ApprovalRequest<'_>) -> bool {
+        self.app()
+            .is_some_and(|app| app.approvals.file_allowed(run, request))
+    }
+
     async fn approve(&self, run: &RunContext, request: &ApprovalRequest<'_>) -> Approval {
         let Some(destination) = self.destination(run) else {
             return Approval::Deny(Some(unavailable(run)));
@@ -30,11 +36,20 @@ impl Approver for Owners {
             Destination::Html(_) => Format::Html,
             Destination::Terminal(_) => Format::Plain,
         };
-        let body = match card(format, run, request) {
+        let mut scope = FileTopicScope::for_request(request);
+        let body = match card(format, run, request, scope.as_ref()) {
             Ok(body) => body,
+            Err(TOO_LONG) if scope.is_some() => {
+                scope = None;
+                match card(format, run, request, None) {
+                    Ok(body) => body,
+                    Err(reason) => return Approval::Deny(Some(reason.into())),
+                }
+            }
             Err(reason) => return Approval::Deny(Some(reason.into())),
         };
-        let options = ApprovalOptions::Once;
+        let options = topic_options(scope.as_ref());
+        let topic_scope = scope.map(TopicScope::File);
         let decision = match destination {
             Destination::Html(surface) if request.auto => {
                 let Some(app) = self.app() else {
@@ -52,6 +67,8 @@ impl Approver for Owners {
                     surface,
                     body,
                     hint: TELEGRAM_HINT,
+                    options,
+                    topic_scope,
                     context: self.prompt_context(run).await,
                 };
                 return match app.approvals.request(&app, run, card).await {
@@ -70,10 +87,17 @@ impl Approver for Owners {
             }
             Destination::Html(surface) => {
                 let context = self.prompt_context(run).await;
-                html_approval(surface, &body, TELEGRAM_HINT, options, &context).await
+                html_approval_with(surface, &body, TELEGRAM_HINT, options, &context, |choice| {
+                    self.record_topic_choice(run, choice, topic_scope);
+                })
+                .await
             }
             Destination::Terminal(terminal) => {
-                terminal_approval(terminal, body, TERMINAL_HINT, options).await
+                let decision = terminal_approval(terminal, body, TERMINAL_HINT, options).await;
+                if let Ok(choice) = &decision {
+                    self.record_topic_choice(run, choice, topic_scope);
+                }
+                decision
             }
         };
         match decision {
@@ -85,9 +109,9 @@ impl Approver for Owners {
     }
 }
 
-fn approval(decision: ApprovalChoice<'_>) -> Approval {
+fn approval(decision: ApprovalChoice) -> Approval {
     match decision {
-        ApprovalChoice::Allow => Approval::Allow,
+        ApprovalChoice::Allow | ApprovalChoice::AllowTopic => Approval::Allow,
         ApprovalChoice::Deny(reason) => Approval::Deny(reason),
         ApprovalChoice::AllowAlways | ApprovalChoice::AllowSite(_) => Approval::Deny(None),
     }
@@ -97,6 +121,7 @@ fn card(
     format: Format,
     run: &RunContext,
     request: &ApprovalRequest<'_>,
+    scope: Option<&FileTopicScope>,
 ) -> Result<String, &'static str> {
     if request.has_hidden_path() {
         return Err(
@@ -112,16 +137,32 @@ fn card(
     if is_task(run) {
         body.line("来源：后台任务", 80);
     }
-    let reason = match request.reason {
-        ApprovalReason::SensitivePath => "原因：敏感路径",
-        ApprovalReason::HiddenChars => "原因：路径中有不可见字符",
-        ApprovalReason::Write => "原因：文件写入或修改需要确认",
-        ApprovalReason::Policy => "原因：当前设置为每次询问",
+    let reason = match &request.escalation {
+        Some(Escalation::Judge { reason }) => reason
+            .as_deref()
+            .and_then(sanitize_review_reason)
+            .map_or_else(
+                || "自动审批：判断模型认为需要你确认".into(),
+                |reason| format!("自动审批：{reason}"),
+            ),
+        Some(Escalation::Failed) => "自动审批：判断模型没有给出有效答复".into(),
+        None => match request.reason {
+            ApprovalReason::SensitivePath => "原因：敏感路径",
+            ApprovalReason::HiddenChars => "原因：路径中有不可见字符",
+            ApprovalReason::Write => "原因：文件写入或修改需要确认",
+            ApprovalReason::Policy => "原因：当前设置为每次询问",
+        }
+        .to_owned(),
     };
-    body.line(reason, reason.len());
+    body.line(&reason, 900);
     if !body.line_whole(&format!("路径：{}", request.display_path.display()))
         || (request.display_path != request.resolved_path
             && !body.line_whole(&format!("实际路径：{}", request.resolved_path.display())))
+    {
+        return Err(TOO_LONG);
+    }
+    if let Some(scope) = scope
+        && !body.line_whole(&scope.description())
     {
         return Err(TOO_LONG);
     }

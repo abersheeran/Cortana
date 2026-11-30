@@ -683,7 +683,7 @@ async fn always_load_registers_cached_tools_natively() {
     let create = named(&harness, "github__create_issue").unwrap().spec();
     assert_eq!(
         create.description,
-        "Create a new issue in a GitHub repository."
+        format!("Create a new issue in a GitHub repository. {PENDING_GUIDANCE}")
     );
     assert_eq!(
         create.parameters,
@@ -793,4 +793,83 @@ fn native_descriptions_are_one_line_within_the_limit() {
     let long = native_description(&"a ".repeat(NATIVE_DESCRIPTION_CHARS));
     assert_eq!(long.chars().count(), NATIVE_DESCRIPTION_CHARS);
     assert!(long.ends_with('…'), "{long}");
+}
+
+#[tokio::test]
+async fn deferred_tools_handle_allow_always_deny_cancel_and_dedup_without_duplicate_audits() {
+    let connector = FakeConnector::with_tools(github_tools());
+    let mut config = server("github");
+    config.mount = true;
+    let harness = Harness::new(vec![config.clone()], connector.clone());
+    let args = json!({"name":"github__create_issue","arguments":{"repo":"fixtures/local"}});
+    let (answer, result) = harness.owner.defer("local-1");
+    assert!(
+        harness
+            .call(args.clone())
+            .await
+            .unwrap()
+            .starts_with("Approval pending (local-1)")
+    );
+    assert!(connector.link(0).calls().is_empty());
+    harness.owner.answer(Approval::AlreadyPending {
+        id: "local-1".into(),
+    });
+    assert!(
+        harness
+            .call(args.clone())
+            .await
+            .unwrap()
+            .contains("already pending")
+    );
+    assert!(harness.events("mcp_call").await.is_empty());
+
+    answer.send(DeferredDecision::Allow).unwrap();
+    let output = result.await.unwrap();
+    assert!(output.approved && !output.is_error);
+    assert!(
+        output
+            .output
+            .contains("Loaded for the current context: github__create_issue")
+    );
+    assert_eq!(harness.events("mcp_mount").await.len(), 1);
+
+    let (answer, result) = harness.owner.defer("local-2");
+    harness.call(args.clone()).await.unwrap();
+    answer
+        .send(DeferredDecision::Deny(Some("  use a local draft  ".into())))
+        .unwrap();
+    let result = result.await.unwrap();
+    assert!(!result.approved && result.is_error);
+    assert_eq!(result.owner_note.as_deref(), Some("use a local draft"));
+    assert!(result.output.contains("Reason: use a local draft"));
+
+    let (answer, result) = harness.owner.defer("local-3");
+    harness.call(args.clone()).await.unwrap();
+    drop(answer);
+    assert!(result.await.is_err());
+    assert_eq!(connector.link(0).calls().len(), 1);
+
+    let (answer, result) = harness.owner.defer("local-4");
+    harness.call(args.clone()).await.unwrap();
+    answer.send(DeferredDecision::AllowAlways).unwrap();
+    assert!(result.await.unwrap().approved);
+    let events = harness.events("mcp_call").await;
+    let approvals = events
+        .iter()
+        .map(|event| event["approval"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(approvals, ["owner", "denied", "cancelled", "owner_always"]);
+    assert_eq!(events[2]["is_error"], true);
+    assert_eq!(connector.link(0).calls().len(), 2);
+    harness.mcp.shutdown().await;
+
+    let reopened = harness.reopen(vec![config], connector);
+    assert!(
+        reopened
+            .call(args)
+            .await
+            .unwrap()
+            .contains("called create_issue")
+    );
+    assert!(reopened.owner.asked().is_empty());
 }

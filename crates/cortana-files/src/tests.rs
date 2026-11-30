@@ -5,7 +5,7 @@ use std::{
         ffi::OsStringExt,
         fs::{PermissionsExt, symlink},
     },
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
     time::Duration,
 };
 
@@ -13,6 +13,9 @@ use cortana_core::{EntryKind, InMemoryTapeStore, ToolCall};
 use tokio::{sync::Notify, time::timeout};
 
 use super::*;
+
+#[path = "auto_tests.rs"]
+mod auto_tests;
 
 #[path = "images_tests.rs"]
 mod image_tests;
@@ -46,6 +49,8 @@ impl Drop for Temp {
 #[derive(Debug)]
 struct Asked {
     reason: ApprovalReason,
+    escalation: Option<Escalation>,
+    topic_allowable: bool,
     display: PathBuf,
     resolved: PathBuf,
 }
@@ -53,14 +58,24 @@ struct Asked {
 #[derive(Default)]
 struct Owner {
     allow: bool,
+    topic_allowed: bool,
+    topic_checks: AtomicUsize,
     asked: Mutex<Vec<Asked>>,
 }
 
 #[async_trait]
 impl Approver for Owner {
+    fn is_topic_allowed(&self, _run: &RunContext, request: &ApprovalRequest<'_>) -> bool {
+        assert!(request.topic_allowable);
+        self.topic_checks.fetch_add(1, Ordering::Relaxed);
+        self.topic_allowed
+    }
+
     async fn approve(&self, _run: &RunContext, request: &ApprovalRequest<'_>) -> Approval {
         self.asked.lock().unwrap().push(Asked {
             reason: request.reason,
+            escalation: request.escalation.clone(),
+            topic_allowable: request.topic_allowable,
             display: request.display_path.into(),
             resolved: request.resolved_path.into(),
         });

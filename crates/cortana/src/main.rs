@@ -1,3 +1,6 @@
+//! Cortana's application assembly and command-line entry point.
+#![warn(missing_docs)]
+
 mod app;
 mod approvals;
 mod attachments;
@@ -31,7 +34,7 @@ use std::{
 
 use cortana_claude_code::ClaudeCode;
 use cortana_core::{BoxError, Model};
-use cortana_files::Files;
+use cortana_files::{ApprovalMode as FilesApprovalMode, Files};
 use cortana_mcp::Mcp;
 use cortana_memory::Memory;
 use cortana_provider_openai::{OpenAiConfig, OpenAiModel};
@@ -192,9 +195,19 @@ async fn run_command(
             approval: cortana_files::ApprovalMode::Ask,
             ..Default::default()
         });
-    let files = config
-        .files
-        .map(|settings| Files::new(settings, owners.clone()));
+    let files = if let Some(mut settings) = config.files {
+        if settings.approval == FilesApprovalMode::Auto {
+            settings.judge = Some(cortana_files::AutoJudge::two_stage(
+                Arc::new(OpenAiModel::new(reused_non_reasoning_openai(
+                    &config.openai,
+                ))?),
+                model.clone(),
+            ));
+        }
+        Some(Files::new(settings, owners.clone()))
+    } else {
+        None
+    };
     let shell = config
         .shell
         .map(|settings| build_shell_config(settings, &config.openai, &model))
@@ -361,7 +374,7 @@ fn build_shell_config(
         ShellApproval::Auto(Some(JudgeConfig::OpenAi(judge))) => {
             ApprovalMode::Auto(AutoJudge::two_stage(
                 Arc::new(OpenAiModel::new(reused_non_reasoning_openai(&judge))?),
-                Arc::new(OpenAiModel::new(judge)?),
+                main_model.clone(),
             ))
         }
         ShellApproval::Auto(Some(JudgeConfig::TypeSafe(judge))) => {

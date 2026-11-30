@@ -2173,7 +2173,8 @@ async fn mcp_tools_mount_for_the_topic_only_on_servers_that_set_mount() {
         if mount {
             let mounted = tables[1].last().unwrap();
             assert_eq!(mounted.name, "notes__lookup");
-            assert_eq!(mounted.description, "Look up a note.");
+            assert!(mounted.description.starts_with("Look up a note. "));
+            assert!(mounted.description.contains("Approval pending"));
             assert_eq!(tables[1][..tables[0].len()], tables[0][..]);
             assert_eq!(tables[1].len(), tables[0].len() + 1);
             assert_eq!(tables[2], tables[1], "unchanged without a new mount");
@@ -2594,4 +2595,115 @@ fn active_work_caps_each_kind_and_shares_the_byte_budget() {
     assert!(!prompt.contains("desktop~t8"));
     let omitted = 20 - conversations_shown - tasks_shown;
     assert!(prompt.ends_with(&format!("\n- ... ({omitted} more)")));
+}
+
+#[tokio::test]
+async fn configured_shell_model_fast_screen_escalates_to_the_main_reviewer() {
+    use cortana_core::{ToolCall, ToolContext};
+    use cortana_provider_openai::OpenAiConfig;
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+        net::TcpListener,
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+    let fast_request = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut input = BufReader::new(stream);
+        let mut line = String::new();
+        input.read_line(&mut line).await.unwrap();
+        assert!(line.starts_with("POST /v1/chat/completions "));
+        let mut length = None;
+        loop {
+            line.clear();
+            input.read_line(&mut line).await.unwrap();
+            if line.trim().is_empty() {
+                break;
+            }
+            if let Some((key, value)) = line.split_once(':')
+                && key.eq_ignore_ascii_case("content-length")
+            {
+                length = Some(value.trim().parse().unwrap());
+            }
+        }
+        let mut data = vec![0; length.unwrap()];
+        input.read_exact(&mut data).await.unwrap();
+        let body: Value = serde_json::from_slice(&data).unwrap();
+        let sse = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ask\"}}]}\n\ndata: [DONE]\n\n";
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+            sse.len()
+        );
+        input
+            .into_inner()
+            .write_all(response.as_bytes())
+            .await
+            .unwrap();
+        body
+    });
+
+    let main = Arc::new(Script {
+        reply: Some(Ok(r#"{"decision":"allow","reason":"Local fixture"}"#)),
+        ..Default::default()
+    });
+    let main_model: Arc<dyn Model> = main.clone();
+    let main_config = OpenAiConfig {
+        model: "main".into(),
+        base_url: "http://127.0.0.1:9/v1".into(),
+        ..Default::default()
+    };
+    let config = crate::build_shell_config(
+        crate::config::ShellSetup {
+            program: "/bin/zsh".into(),
+            args: vec!["-f".into(), "-c".into()],
+            env: Default::default(),
+            home: "/tmp".into(),
+            allow: Vec::new(),
+            approval: crate::config::ShellApproval::Auto(Some(crate::config::JudgeConfig::OpenAi(
+                OpenAiConfig {
+                    model: "shell-fast".into(),
+                    base_url: endpoint,
+                    read_timeout: Duration::from_secs(3),
+                    extra: serde_json::Map::from_iter([("reasoning_effort".into(), json!("high"))]),
+                    ..Default::default()
+                },
+            ))),
+        },
+        &main_config,
+        &main_model,
+    )
+    .unwrap();
+    let tool = cortana_shell::Shell::new(config, Arc::new(Owners::default())).tool();
+    let args = json!({"command":"printf checked; :"});
+    let ctx = ToolContext {
+        run: RunContext {
+            run_id: "offline".into(),
+            tape: cortana_core::Tape::new("fixture", Arc::new(InMemoryTapeStore::default())),
+            state: Arc::default(),
+            step: 1,
+        },
+        call: ToolCall {
+            id: "command".into(),
+            name: "shell".into(),
+            arguments: args.clone(),
+        },
+    };
+    let output = tool.call(&ctx, args).await.unwrap();
+    assert!(output.ends_with("checked"));
+    let body = fast_request.await.unwrap();
+    assert_eq!(body["model"], "shell-fast");
+    assert!(body.get("reasoning_effort").is_none());
+    let review = main.requests.lock().unwrap();
+    assert_eq!(review.len(), 1);
+    let [
+        Message::User(payload),
+        Message::Assistant(fast),
+        Message::User(_),
+    ] = review[0].messages.as_slice()
+    else {
+        panic!("expected review to extend the fast-screen prefix")
+    };
+    assert_eq!(payload, body["messages"][1]["content"].as_str().unwrap());
+    assert_eq!(fast.content, "ask");
 }

@@ -51,6 +51,13 @@ async fn auto_shell_continues_independent_tools_and_injects_mid_turn_output() {
                 "shell",
                 json!({"command":"printf done > marker; printf 'approved result'"}),
             ),
+            ToolCall {
+                id: "remaining".into(),
+                ..call(
+                    "file_write",
+                    json!({"path": temp.0.join("remaining.txt"), "content": "skip"}),
+                )
+            },
             // A simple deterministic shell call succeeds independently in the same tool batch.
             ToolCall {
                 id: "independent".into(),
@@ -64,7 +71,17 @@ async fn auto_shell_continues_independent_tools_and_injects_mid_turn_output() {
     assert_eq!(ready["features"]["shell"], "auto");
     gui.send("mid-turn", "Check and write the local marker")
         .await;
-    let prompt = gui.event("prompt").await;
+    let prompt = gui
+        .find(|frame| {
+            frame["event"] == "prompt" && frame["html"].as_str().unwrap().contains("Shell 命令请求")
+        })
+        .await;
+    let remaining = gui
+        .find(|frame| {
+            frame["event"] == "prompt" && frame["html"].as_str().unwrap().contains("remaining.txt")
+        })
+        .await;
+
     assert!(
         prompt["html"]
             .as_str()
@@ -106,6 +123,7 @@ async fn auto_shell_continues_independent_tools_and_injects_mid_turn_output() {
         let update = update(&requests[2].messages);
         assert!(update.starts_with(&format!("[Approval update: {id}]")));
         assert!(update.contains("Decision: approved by owner\nStatus: ok\nOutput:\nexit code: 0\nstdout:\napproved result"));
+        assert!(update.contains("Remaining pending approvals in this topic: 1"));
         assert!(!update.contains(INTERJECTION_FRAME));
     }
     let entries = gui
@@ -141,6 +159,7 @@ async fn auto_shell_continues_independent_tools_and_injects_mid_turn_output() {
             .iter()
             .all(|frame| frame["event"] != "interjected")
     );
+    answer(&mut gui, &remaining, "deny").await;
     gui.close().await;
 }
 
@@ -161,6 +180,10 @@ async fn post_turn_allow_reuses_a_single_card_and_follows_up_in_the_original_top
         Step::Reply("The file is ready."),
     ]);
     let (mut gui, _) = Gui::start_auto(&temp, script.clone()).await;
+    gui.server
+        .app
+        .approvals
+        .batch_window(Duration::from_secs(20), Duration::from_secs(50));
     gui.send("other", "Set up the first topic").await;
     assert_eq!(gui.event("turn_finished").await["turn"], "other");
     gui.send("pending", "fourth prompt").await;
@@ -169,11 +192,17 @@ async fn post_turn_allow_reuses_a_single_card_and_follows_up_in_the_original_top
     let second = gui.event("tool_finished").await;
     let id = pending_id(first["output"].as_str().unwrap());
     assert_eq!(pending_id(second["output"].as_str().unwrap()), id);
-    assert!(
-        second["output"]
-            .as_str()
-            .unwrap()
-            .contains("already pending")
+    assert_eq!(
+        [&first, &second]
+            .into_iter()
+            .filter(|frame| {
+                frame["output"]
+                    .as_str()
+                    .unwrap()
+                    .contains("already pending")
+            })
+            .count(),
+        1
     );
     assert_eq!(
         gui.event("turn_finished").await["text"],
@@ -271,7 +300,7 @@ async fn approval_arriving_during_the_final_step_is_forwarded_after_the_turn() {
     let temp = Temp::new();
     let gate = Arc::new(Notify::new());
     let script = Script::new([
-        shell_call("printf approved-on-final-step"),
+        shell_call("printf approved-on-final-step; :"),
         Step::Stream(gate.clone(), "Still working on the status reply."),
         Step::Reply("Approval result received."),
     ]);
@@ -550,7 +579,7 @@ async fn auto_task_card_survives_completion_and_delivers_to_its_conversation() {
     let temp = Temp::new();
     add_background_task(&temp);
     let script = Script::new([
-        shell_call("printf confirmed-task-output"),
+        shell_call("printf confirmed-task-output; :"),
         Step::Reply("The background check is pending approval."),
         Step::Reply("The approved background check completed."),
     ]);
@@ -586,5 +615,463 @@ async fn auto_task_card_survives_completion_and_delivers_to_its_conversation() {
             .count(),
         1
     );
+    gui.close().await;
+}
+
+#[tokio::test]
+async fn synchronous_topic_shell_and_file_grants_are_used_by_later_calls() {
+    let temp = Temp::new();
+    let work = Temp::new();
+    fs::write(
+        temp.0.join("config.toml"),
+        "[model]\nname = \"scripted\"\n[sleep]\nidle_minutes = 0\n[files]\napproval = \"ask\"\n",
+    )
+    .unwrap();
+    let first = work.0.join("first.txt");
+    let second = work.0.join("second.txt");
+    let nested = work.0.join("nested/draft.txt");
+    let secret = work.0.join(".env");
+    let command = "printf approved >> marker";
+    let writes = |path: &std::path::Path| {
+        Step::Calls(vec![call(
+            "file_write",
+            json!({"path":path, "content":"done"}),
+        )])
+    };
+    let script = Script::new([
+        shell_call(command),
+        shell_call(&format!("  {command}  ")),
+        writes(&first),
+        writes(&second),
+        writes(&nested),
+        writes(&secret),
+        Step::Reply("Handled the local work."),
+    ]);
+    let (mut gui, _) = Gui::start(&temp, script, true).await;
+    gui.send("topic-fixture", "Prepare the local files").await;
+    let shell = gui.event("prompt").await;
+    assert!(
+        shell["html"]
+            .as_str()
+            .unwrap()
+            .contains("此目录中的相同命令")
+    );
+    assert_eq!(shell["buttons"][0][1]["data"], "topic");
+    answer(&mut gui, &shell, "topic").await;
+    let closed = gui.event("prompt_closed").await;
+    assert!(
+        closed["html"]
+            .as_str()
+            .unwrap()
+            .contains("已允许（本话题）")
+    );
+
+    let file = gui.event("prompt").await;
+    assert!(
+        file["html"]
+            .as_str()
+            .unwrap()
+            .contains("内的非敏感文件操作")
+    );
+    assert_eq!(file["buttons"][0][1]["data"], "topic");
+    answer(&mut gui, &file, "topic").await;
+    let nested_prompt = gui.event("prompt").await;
+    assert!(
+        nested_prompt["html"]
+            .as_str()
+            .unwrap()
+            .contains("nested/draft.txt")
+    );
+    answer(&mut gui, &nested_prompt, "deny").await;
+    let sensitive = gui.event("prompt").await;
+    assert!(sensitive["html"].as_str().unwrap().contains(".env"));
+    assert_eq!(sensitive["buttons"][0].as_array().unwrap().len(), 2);
+    answer(&mut gui, &sensitive, "deny").await;
+
+    assert_eq!(
+        gui.event("turn_finished").await["text"],
+        "Handled the local work."
+    );
+    assert_eq!(
+        fs::read_to_string(temp.0.join("home/marker")).unwrap(),
+        "approvedapproved"
+    );
+    assert!(first.exists() && second.exists() && !nested.exists() && !secret.exists());
+    let entries = gui
+        .server
+        .app
+        .agent
+        .tape(DESKTOP_TAPE)
+        .entries()
+        .await
+        .unwrap();
+    for event in ["shell", "file"] {
+        assert_eq!(
+            entries
+                .iter()
+                .filter(
+                    |entry| matches!(&entry.kind, EntryKind::Event { name, data }
+            if name == event && data["basis"] == "owner_topic")
+                )
+                .count(),
+            1
+        );
+    }
+    gui.close().await;
+}
+
+#[tokio::test]
+async fn deferred_script_topic_grants_match_the_digest_on_every_call() {
+    let temp = Temp::new();
+    let command = "sh ./check.sh";
+    let script = Script::new([
+        shell_call(command),
+        Step::Reply("Waiting for approval."),
+        Step::Reply("First run approved."),
+        shell_call("sh ./check.sh more"),
+        Step::Reply("The script ran again."),
+        shell_call("sh ./check.sh more"),
+        Step::Reply("The changed script needs approval."),
+    ]);
+    let (mut gui, _) = Gui::start_auto(&temp, script).await;
+    let file = temp.0.join("home/check.sh");
+    fs::write(&file, "printf draft >> marker\n").unwrap();
+    gui.send("script-1", "Run the script").await;
+    let prompt = gui.event("prompt").await;
+    assert!(
+        prompt["html"]
+            .as_str()
+            .unwrap()
+            .contains("此脚本（内容不变时）")
+    );
+    assert_eq!(
+        gui.event("turn_finished").await["text"],
+        "Waiting for approval."
+    );
+    fs::write(&file, "printf run >> marker\n").unwrap();
+    answer(&mut gui, &prompt, "topic").await;
+    assert_eq!(
+        gui.event("turn_finished").await["text"],
+        "First run approved."
+    );
+
+    gui.send("script-2", "Run the script again").await;
+    assert_eq!(
+        gui.event("turn_finished").await["text"],
+        "The script ran again."
+    );
+    assert_eq!(
+        fs::read_to_string(temp.0.join("home/marker")).unwrap(),
+        "runrun"
+    );
+
+    fs::write(&file, "printf changed >> marker\n").unwrap();
+    gui.send("script-3", "Check the changed script").await;
+    let changed = gui.event("prompt").await;
+    assert_eq!(changed["buttons"][0][1]["data"], "topic");
+    assert_eq!(
+        gui.event("turn_finished").await["text"],
+        "The changed script needs approval."
+    );
+    assert_eq!(
+        fs::read_to_string(temp.0.join("home/marker")).unwrap(),
+        "runrun"
+    );
+    answer(&mut gui, &changed, "deny").await;
+    gui.close().await;
+}
+
+async fn wait_for_buffer(gui: &Gui, count: usize) {
+    time::timeout(Duration::from_secs(3), async {
+        while gui.server.app.approvals.buffered_updates(DESKTOP_TAPE) != count {
+            time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn post_turn_batch_flushes_when_the_last_card_closes_and_keeps_both_images() {
+    let temp = Temp::new();
+    let fixtures = [
+        ("png", b"\x89PNG\r\n\x1a\nimage".as_slice()),
+        ("gif", b"GIF89a_image".as_slice()),
+    ];
+    let mut calls = Vec::new();
+    for (index, (ext, data)) in fixtures.into_iter().enumerate() {
+        let path = temp.0.join(format!("file-{index}.{ext}"));
+        fs::write(&path, data).unwrap();
+        calls.push(ToolCall {
+            id: format!("file-{index}"),
+            ..call("file_read", json!({"path":path}))
+        });
+    }
+    calls.push(call(
+        "file_write",
+        json!({"path": temp.0.join("no-write"), "content":"skip"}),
+    ));
+    let script = Script::new([
+        Step::Calls(calls),
+        Step::Reply("The three operations need approval."),
+        Step::Reply("Two images received."),
+    ]);
+    let (mut gui, _) = Gui::start(&temp, script.clone(), false).await;
+    gui.server
+        .app
+        .approvals
+        .batch_window(Duration::from_secs(20), Duration::from_secs(50));
+    gui.send("batch", "Check two images and prepare a draft")
+        .await;
+    let png = gui
+        .find(|frame| {
+            frame["event"] == "prompt" && frame["html"].as_str().unwrap().contains("file-0.png")
+        })
+        .await;
+    let gif = gui
+        .find(|frame| {
+            frame["event"] == "prompt" && frame["html"].as_str().unwrap().contains("file-1.gif")
+        })
+        .await;
+    let draft = gui
+        .find(|frame| {
+            frame["event"] == "prompt" && frame["html"].as_str().unwrap().contains("no-write")
+        })
+        .await;
+    assert_eq!(
+        gui.event("turn_finished").await["text"],
+        "The three operations need approval."
+    );
+    gui.server.app.hub.wait_idle(DESKTOP_TAPE).await;
+
+    answer(&mut gui, &png, "allow").await;
+    wait_for_buffer(&gui, 1).await;
+    answer(&mut gui, &gif, "allow").await;
+    wait_for_buffer(&gui, 2).await;
+    assert_eq!(script.requests.lock().unwrap().len(), 2);
+
+    answer(&mut gui, &draft, "deny").await;
+    assert_eq!(
+        gui.event("turn_finished").await["text"],
+        "Two images received."
+    );
+    {
+        let requests = script.requests.lock().unwrap();
+        let text = update(&requests[2].messages);
+        assert_eq!(text.matches("[Approval update: ").count(), 2);
+        assert!(!text.contains("Remaining pending approvals"));
+        let images = requests[2]
+            .user_images
+            .values()
+            .flatten()
+            .map(|image| image.mime_type.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(images, ["image/png", "image/gif"]);
+    }
+    let entries = gui
+        .server
+        .app
+        .agent
+        .tape(DESKTOP_TAPE)
+        .entries()
+        .await
+        .unwrap();
+    let updates = entries
+        .iter()
+        .filter(|entry| entry.meta["source"] == "approval")
+        .collect::<Vec<_>>();
+    assert_eq!(updates.len(), 1);
+    assert_eq!(updates[0].meta["approval_ids"].as_array().unwrap().len(), 2);
+    assert_eq!(updates[0].meta["file_images"].as_array().unwrap().len(), 2);
+    assert!(updates[0].meta["file_image"].is_null());
+    let history = gui.result("history", None).await;
+    assert_eq!(
+        history["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["role"] == "owner")
+            .count(),
+        1
+    );
+    assert!(!history.to_string().contains("[Approval update:"));
+    gui.close().await;
+}
+
+#[tokio::test]
+async fn new_owner_input_flushes_a_batch_and_explicit_stop_discards_an_idle_batch() {
+    for stop in [false, true] {
+        let temp = Temp::new();
+        let script = Script::new([
+            Step::Calls(
+                ["first", "second"]
+                    .map(|name| ToolCall {
+                        id: name.to_owned(),
+                        ..call(
+                            "file_write",
+                            json!({"path":temp.0.join(name),"content":"draft"}),
+                        )
+                    })
+                    .into(),
+            ),
+            Step::Reply("Awaiting two approvals."),
+            Step::Reply("Follow-up."),
+            Step::Reply("Read the owner's update."),
+        ]);
+        let (mut gui, _) = Gui::start(&temp, script.clone(), false).await;
+        gui.server
+            .app
+            .approvals
+            .batch_window(Duration::from_secs(20), Duration::from_secs(60));
+        gui.send("before", "Prepare two drafts").await;
+        let first = gui
+            .find(|frame| {
+                frame["event"] == "prompt" && frame["html"].as_str().unwrap().contains("/first")
+            })
+            .await;
+        let second = gui
+            .find(|frame| {
+                frame["event"] == "prompt" && frame["html"].as_str().unwrap().contains("/second")
+            })
+            .await;
+        assert_eq!(
+            gui.event("turn_finished").await["text"],
+            "Awaiting two approvals."
+        );
+        gui.server.app.hub.wait_idle(DESKTOP_TAPE).await;
+        answer(&mut gui, &first, "allow").await;
+        wait_for_buffer(&gui, 1).await;
+        if stop {
+            gui.result("stop", None).await;
+            assert_eq!(gui.server.app.approvals.buffered_updates(DESKTOP_TAPE), 0);
+            assert_eq!(script.requests.lock().unwrap().len(), 2);
+        } else {
+            gui.send("after", "I have a follow-up").await;
+            assert_eq!(gui.event("turn_finished").await["text"], "Follow-up.");
+            let requests = script.requests.lock().unwrap();
+            assert!(
+                update(&requests[2].messages)
+                    .contains("Remaining pending approvals in this topic: 1")
+            );
+        }
+        answer(&mut gui, &second, "deny").await;
+        gui.close().await;
+    }
+}
+
+#[tokio::test]
+async fn desktop_mcp_cards_return_pending_and_deduplicate_only_the_same_subject() {
+    use cortana_mcp::{
+        Approval, ApprovalRequest, DeferredDecision, DeferredResult, Owner, ResourceTarget, Target,
+    };
+
+    let temp = Temp::new();
+    let (mut gui, _) = Gui::start(&temp, Script::new([]), false).await;
+    let app = gui.server.app.clone();
+    let owners = gui.server.outbox.0.clone();
+    let registered = app
+        .approvals
+        .register_turn(DESKTOP_TAPE, DESKTOP_TAPE, "mcp-fixture");
+    let run = RunContext {
+        run_id: "mcp-fixture".into(),
+        tape: app.agent.tape(DESKTOP_TAPE),
+        state: Arc::new(serde_json::Map::from_iter([(
+            crate::hub::TURN_STATE_KEY.into(),
+            json!("mcp-fixture"),
+        )])),
+        step: 1,
+    };
+    let args = json!({"element":"fixture"});
+    let mut request = ApprovalRequest {
+        server: "offline",
+        server_description: None,
+        target: Target {
+            name: "inspect",
+            title: None,
+            description: "Mock browser reader",
+            arguments: &args,
+            site: Some("example.test"),
+            page: Some("https://example.test/a"),
+            read_only: true,
+            destructive: false,
+            open_world: true,
+            resource: None,
+        },
+    };
+    let Approval::Pending(site) = time::timeout(
+        Duration::from_secs(2),
+        Owner::approve(&*owners, &run, &request),
+    )
+    .await
+    .unwrap() else {
+        panic!("tool must return pending")
+    };
+    let card = gui.event("prompt").await;
+    assert_eq!(card["buttons"][0][1]["data"], "site");
+    assert!(
+        matches!(Owner::approve(&*owners, &run, &request).await, Approval::AlreadyPending { id } if id == site.id)
+    );
+    request.target.page = Some("https://example.test/b");
+    let Approval::Pending(second) = Owner::approve(&*owners, &run, &request).await else {
+        panic!("different page needs a separate card")
+    };
+    let second_card = gui.event("prompt").await;
+    assert_ne!(second.id, site.id);
+
+    let uri = "notes://sample";
+    request.target.site = None;
+    request.target.page = None;
+    request.target.resource = Some(ResourceTarget {
+        uri,
+        template: None,
+        size: None,
+        truncated: false,
+    });
+    let Approval::Pending(read) = Owner::approve(&*owners, &run, &request).await else {
+        panic!("resource must return pending")
+    };
+    let read_card = gui.event("prompt").await;
+    assert_eq!(read_card["buttons"][0][1]["data"], "always");
+    assert!(
+        matches!(Owner::approve(&*owners, &run, &request).await, Approval::AlreadyPending { id } if id == read.id)
+    );
+
+    answer(&mut gui, &card, "site").await;
+    assert!(matches!(
+        site.decision.await.unwrap(),
+        DeferredDecision::AllowSite
+    ));
+    answer(&mut gui, &second_card, "deny").await;
+    assert!(matches!(
+        second.decision.await.unwrap(),
+        DeferredDecision::Deny(None)
+    ));
+    answer(&mut gui, &read_card, "always").await;
+    assert!(matches!(
+        read.decision.await.unwrap(),
+        DeferredDecision::AllowAlways
+    ));
+    for (result, approved) in [
+        (site.result, true),
+        (second.result, false),
+        (read.result, true),
+    ] {
+        result
+            .send(DeferredResult {
+                approved,
+                owner_note: None,
+                output: "offline fixture".into(),
+                is_error: !approved,
+            })
+            .unwrap();
+    }
+    time::timeout(Duration::from_secs(3), async {
+        while app.approvals.queued_updates(DESKTOP_TAPE) < 3 {
+            time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    registered.finish(false);
     gui.close().await;
 }

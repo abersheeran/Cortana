@@ -136,6 +136,18 @@ async fn structured_replay_keeps_owner_intent_and_actions_without_reasoning_or_t
     user(&ctx, "EXCLUDE_LATER_MESSAGE", Value::Null).await;
 
     let payload = payload(&ctx, "/tmp", "printf test").await.unwrap();
+    let fields = [
+        "is_background_task",
+        "owner_goal",
+        "owner_directives",
+        "owner_messages",
+        "recent_actions",
+        "cwd",
+    ];
+    let positions = fields.map(|field| payload.find(&format!("\"{field}\":")).unwrap());
+    // A prior action also has a command field, so inspect the current command separately.
+    assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
+    assert!(payload.ends_with(r#","cwd":"/tmp","command":"printf test"}"#));
     assert!(!payload.contains("EXCLUDE_"), "{payload}");
     assert!(!payload.contains("Sent while you were working"));
     assert!(!payload.contains(MOVE_IGNORE_FRAME));
@@ -164,7 +176,7 @@ async fn structured_replay_keeps_owner_intent_and_actions_without_reasoning_or_t
     );
 
     // Even an earlier tail marker must stop at the preceding anchor.
-    let mut data = json!({});
+    let mut context = OwnerContext::default();
     let mut entries = ctx.run.tape.entries().await.unwrap();
     let anchor = entries
         .iter_mut()
@@ -175,7 +187,8 @@ async fn structured_replay_keeps_owner_intent_and_actions_without_reasoning_or_t
         })
         .unwrap();
     anchor["coverage"]["tail_from_id"] = json!(stale);
-    enrich(&mut data, &entries, "current");
+    enrich(&mut context, &entries, "current");
+    let data = serde_json::to_value(context).unwrap();
     assert!(!data.to_string().contains("EXCLUDE_BEFORE_TOPIC"));
     assert_eq!(data["owner_messages"][0], "EXCLUDE_BEFORE_TAIL");
 }

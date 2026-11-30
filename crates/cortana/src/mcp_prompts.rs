@@ -4,10 +4,12 @@
 use async_trait::async_trait;
 use cortana_channel_telegram::{Prompt, Reply};
 use cortana_core::{BoxError, RunContext};
-use cortana_mcp::{Approval, ApprovalRequest, Owner, ResourceTarget, Warning};
+use cortana_mcp::{Approval, ApprovalRequest, DeferredApproval, Owner, ResourceTarget, Warning};
+use sha2::{Digest, Sha256};
 
 use crate::{
     app::Ask,
+    approvals::{Card, Key, Pending},
     claude_prompts::{
         ApprovalChoice, ApprovalOptions, Destination, Owners, button, close,
         format::{BODY_LIMIT, Body, Format},
@@ -28,11 +30,38 @@ impl Owner for Owners {
         let options = request
             .target
             .site
+            .map(str::to_owned)
             .map_or(ApprovalOptions::Always, ApprovalOptions::Site);
         let context = self.prompt_context(run).await;
         let decision = match self.destination(run) {
             Some(Destination::Html(surface)) => {
                 let body = card(Format::Html, request);
+                if let Some(app) = self.app() {
+                    let (key, summary) = approval_key(request);
+                    let card = Card {
+                        key,
+                        summary,
+                        surface,
+                        body,
+                        hint: TELEGRAM_HINT,
+                        options,
+                        topic_scope: None,
+                        context,
+                    };
+                    return match app.approvals.request(&app, run, card).await {
+                        Ok(Pending::New {
+                            id,
+                            decision,
+                            result,
+                        }) => Approval::Pending(DeferredApproval {
+                            id,
+                            decision,
+                            result,
+                        }),
+                        Ok(Pending::Existing(id)) => Approval::AlreadyPending { id },
+                        Err(error) => Approval::Deny(Some(error)),
+                    };
+                }
                 html_approval(surface, &body, TELEGRAM_HINT, options, &context).await
             }
             Some(Destination::Terminal(terminal)) => {
@@ -110,12 +139,34 @@ impl Ask for Owners {
     }
 }
 
-fn approval(decision: ApprovalChoice<'_>) -> Approval {
+fn approval(decision: ApprovalChoice) -> Approval {
     match decision {
         ApprovalChoice::Allow => Approval::Allow,
         ApprovalChoice::AllowAlways => Approval::AllowAlways,
         ApprovalChoice::AllowSite(_) => Approval::AllowSite,
+        ApprovalChoice::AllowTopic => Approval::Deny(None),
         ApprovalChoice::Deny(reason) => Approval::Deny(reason),
+    }
+}
+
+fn approval_key(request: &ApprovalRequest<'_>) -> (Key, String) {
+    let server = request.server.to_owned();
+    let target = &request.target;
+    if let Some(resource) = target.resource {
+        let uri = resource.uri.to_owned();
+        let summary = format!("mcp_read {server}: {}", clip(&uri, 400));
+        (Key::McpResource { server, uri }, summary)
+    } else {
+        let tool = target.name.to_owned();
+        let summary = format!("MCP tool {server}__{}", clip(&tool, 240));
+        let key = Key::McpTool {
+            server,
+            tool,
+            site: target.site.map(str::to_owned),
+            page: target.page.map(str::to_owned),
+            args_hash: Sha256::digest(target.arguments.to_string()).into(),
+        };
+        (key, summary)
     }
 }
 

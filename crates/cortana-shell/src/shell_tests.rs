@@ -595,7 +595,7 @@ async fn auto_executes_each_allowed_command_without_asking_the_owner() {
         let (tool, judge) = auto_tool(dir.config(), owner.clone(), JudgeReply::Text(reply));
         // Repeating the same command still requires another decision.
         for _ in 0..calls {
-            let ctx = context(json!({"command": "printf approved"}));
+            let ctx = context(json!({"command": "printf approved; :"}));
             assert_eq!(
                 invoke(&*tool, &ctx).await.unwrap(),
                 "exit code: 0\nstdout:\napproved"
@@ -793,7 +793,7 @@ async fn fast_allow_skips_review_and_review_allow_reuses_the_exact_prefix() {
     for (answer, audit) in [("ALLOW", "allow"), (" `Ask` ", "allow_reviewed")] {
         let fast = judge(JudgeReply::Text(answer));
         let tool = reviewed_shell(&dir, owner.clone(), fast.clone(), review.clone());
-        let ctx = context(json!({"command": "printf ready"}));
+        let ctx = context(json!({"command": "printf ready; :"}));
         assert_eq!(
             invoke(&*tool, &ctx).await.unwrap(),
             "exit code: 0\nstdout:\nready"
@@ -862,7 +862,7 @@ async fn review_ask_sanitizes_its_reason_and_failures_keep_the_initial_ask() {
             judge(JudgeReply::Delayed(Duration::from_secs(53), "ask")),
             review.clone(),
         );
-        let ctx = context(json!({"command": "printf skipped"}));
+        let ctx = context(json!({"command": "printf skipped; :"}));
         let start = time::Instant::now();
         assert!(invoke(&*tool, &ctx).await.is_err());
         if timed_out {
@@ -1002,7 +1002,7 @@ async fn the_judge_sees_only_the_exact_command_and_working_directory() {
     let dir = Temp::new();
     let cwd = dir.0.join("working \"directory\"");
     fs::create_dir(&cwd).unwrap();
-    let command = r#"  printf '%s\n' 'quote " and \ slash'  "#;
+    let command = r#"  printf '%s\n' 'quote " and \ slash'; :  "#;
     let ctx = context(json!({"command": command, "cwd": cwd, "timeout_seconds": 7}));
     let (tool, judge) = auto_tool(
         dir.config(),

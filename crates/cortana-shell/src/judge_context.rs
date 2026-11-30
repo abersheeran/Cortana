@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 
 use cortana_core::{BoxError, EntryKind, Message, TapeEntry, ToolCall, ToolContext};
+use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 use crate::auto::hides_text;
@@ -12,22 +13,52 @@ const LEGACY_INTERJECTION_FRAME: &str = "[Sent while you were working. Answer wi
 const ARG_CHARS: usize = 240;
 const GROUP_CHARS: usize = 2_400;
 
+#[derive(Default, Serialize)]
+struct OwnerContext {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    is_background_task: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    owner_goal: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    owner_directives: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    owner_messages: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    recent_actions: Vec<Value>,
+}
+
+#[derive(Serialize)]
+struct Payload<'a> {
+    #[serde(flatten)]
+    context: OwnerContext,
+    cwd: &'a str,
+    command: &'a str,
+}
+
 pub(super) async fn payload(
     ctx: &ToolContext,
     cwd: &str,
     command: &str,
 ) -> Result<String, BoxError> {
     let entries = ctx.run.tape.entries().await?;
-    let mut payload = json!({"cwd": cwd, "command": command});
-    if ctx.run.state.contains_key("cortana.live.task") {
-        payload["is_background_task"] = json!(true);
-    }
-    enrich(&mut payload, &entries, &ctx.call.id);
-    Ok(payload.to_string())
+    let mut context = OwnerContext {
+        is_background_task: ctx
+            .run
+            .state
+            .contains_key("cortana.live.task")
+            .then_some(true),
+        ..Default::default()
+    };
+    enrich(&mut context, &entries, &ctx.call.id);
+    Ok(serde_json::to_string(&Payload {
+        context,
+        cwd,
+        command,
+    })?)
 }
 
-fn enrich(payload: &mut Value, entries: &[TapeEntry], current_call_id: &str) {
-    let replay = replay_window(payload, entries);
+fn enrich(context: &mut OwnerContext, entries: &[TapeEntry], current_call_id: &str) {
+    let replay = replay_window(context, entries);
     // Providers can reuse call IDs in later steps. The current call is in the latest batch.
     let current_batch = replay.iter().rposition(|entry| {
         matches!(&entry.kind, EntryKind::Message(Message::Assistant(message))
@@ -75,25 +106,14 @@ fn enrich(payload: &mut Value, entries: &[TapeEntry], current_call_id: &str) {
             _ => (),
         }
     }
-    if !owner_messages.is_empty() {
-        payload["owner_messages"] = json!(
-            owner_messages
-                .into_iter()
-                .map(|(text, _)| text)
-                .collect::<Vec<_>>()
-        );
-    }
-    if !recent_actions.is_empty() {
-        payload["recent_actions"] = json!(
-            recent_actions
-                .into_iter()
-                .map(|(action, _)| action)
-                .collect::<Vec<_>>()
-        );
-    }
+    context.owner_messages = owner_messages.into_iter().map(|(text, _)| text).collect();
+    context.recent_actions = recent_actions
+        .into_iter()
+        .map(|(action, _)| action)
+        .collect();
 }
 
-fn replay_window<'a>(payload: &mut Value, entries: &'a [TapeEntry]) -> &'a [TapeEntry] {
+fn replay_window<'a>(context: &mut OwnerContext, entries: &'a [TapeEntry]) -> &'a [TapeEntry] {
     let anchor = |entry: &TapeEntry| matches!(entry.kind, EntryKind::Anchor { .. });
     let Some(index) = entries.iter().rposition(anchor) else {
         return entries;
@@ -106,10 +126,10 @@ fn replay_window<'a>(payload: &mut Value, entries: &'a [TapeEntry]) -> &'a [Tape
         if let Some(goal) = pinned["goal"].as_str() {
             let goal = visible_excerpt(goal, 600);
             if !goal.is_empty() {
-                payload["owner_goal"] = json!(goal);
+                context.owner_goal = Some(goal);
             }
         }
-        let directives = pinned["directives"]
+        context.owner_directives = pinned["directives"]
             .as_array()
             .into_iter()
             .flatten()
@@ -117,10 +137,7 @@ fn replay_window<'a>(payload: &mut Value, entries: &'a [TapeEntry]) -> &'a [Tape
             .map(|text| visible_excerpt(text, 300))
             .filter(|text| !text.is_empty())
             .take(8)
-            .collect::<Vec<_>>();
-        if !directives.is_empty() {
-            payload["owner_directives"] = json!(directives);
-        }
+            .collect();
         if let Some(id) = state["coverage"]["tail_from_id"].as_u64() {
             let start = entries[..index]
                 .iter()

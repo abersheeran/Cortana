@@ -459,6 +459,7 @@ impl FilesSettings {
                 .map(PathBuf::from)
                 .filter(|home| home.is_absolute()),
             approval,
+            judge: None,
             images_dir: data_dir.join("file-images"),
             max_images: self.max_images.unwrap_or(FilesConfig::default().max_images),
             allowed_read_dirs: vec![

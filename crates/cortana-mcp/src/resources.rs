@@ -24,7 +24,10 @@ use crate::{
     connect, files,
     gateway::{self, Inner},
     names::resource_key,
-    policy::{self, Decision, ResourceTarget, Target, size_text},
+    policy::{
+        self, Approval, Decision, DeferredDecision, DeferredResult, ResourceTarget, Target,
+        size_text,
+    },
     render::{self, clip, one_line},
     server::{MAX_RESOURCES, ResourceListing, Server},
     tools::{self, Subject},
@@ -606,49 +609,94 @@ pub(crate) async fn read(
     let recorded = inner.approvals.get(&key);
     let decision =
         policy::decide_resource(config, uri, listed.is_some(), recorded.as_deref(), &hash);
-    let template_text = template.map(|template| template.uri_template.clone());
-    let approval = match decision {
-        Decision::Allow(basis) => tools::allowed(basis),
-        Decision::Deny => {
-            return Err(format!("Resources are turned off for MCP server '{name}'.").into());
-        }
-        Decision::Ask => match tools::ask(inner, ctx, config, target, &key, hash, "read").await {
-            Ok(approval) => approval,
-            Err(refusal) => {
-                let read = Read {
-                    server: name,
-                    uri,
-                    template: template_text.as_deref(),
-                };
-                audit(ctx, &read, "denied", Duration::ZERO, true, None).await;
-                return Err(refusal.into());
+    let operation = Read {
+        uri: uri.to_owned(),
+        template: template.map(|template| template.uri_template.clone()),
+    };
+    match decision {
+        Decision::Allow(basis) => operation
+            .execute(inner, ctx, server, tools::allowed(basis))
+            .await
+            .map_err(Into::into),
+        Decision::Deny => Err(format!("Resources are turned off for MCP server '{name}'.").into()),
+        Decision::Ask => match tools::ask(inner, ctx, config, target).await {
+            Approval::AlreadyPending { id } => Ok(tools::pending_message(&id, READ, true)),
+            Approval::Pending(deferred) => {
+                let message = tools::pending_message(&deferred.id, READ, false);
+                let (inner, ctx, server) = (inner.clone(), ctx.clone(), server.clone());
+                tokio::spawn(async move {
+                    let Ok(decision) = deferred.decision.await else {
+                        operation
+                            .audit(&ctx, &server, "cancelled", Duration::ZERO, true, None)
+                            .await;
+                        return;
+                    };
+                    let result = operation
+                        .after_approval(&inner, &ctx, &server, (&key, hash), decision)
+                        .await;
+                    let _ = deferred.result.send(result);
+                });
+                Ok(message)
             }
+            answer => operation
+                .after_approval(inner, ctx, server, (&key, hash), answer.immediate())
+                .await
+                .into_output(),
         },
-    };
+    }
+}
 
-    let started = Instant::now();
-    let response = server.read_resource(uri).await;
-    let duration = started.elapsed();
-    let error_code = response.as_ref().err().and_then(connect::error_code);
-    let result = match response {
-        Ok(ReadResourceResponse::Complete(result)) => {
-            render_contents(inner, name, uri, result.contents).await
+impl Read {
+    async fn after_approval(
+        &self,
+        inner: &Inner,
+        ctx: &ToolContext,
+        server: &Server,
+        key: (&str, String),
+        decision: DeferredDecision,
+    ) -> DeferredResult {
+        match tools::owner_basis(inner, &server.config, decision, key, None).await {
+            Ok(basis) => DeferredResult::from_output(self.execute(inner, ctx, server, basis).await),
+            Err(note) => {
+                self.audit(ctx, server, "denied", Duration::ZERO, true, None)
+                    .await;
+                DeferredResult::denied(note, "read")
+            }
         }
-        Ok(ReadResourceResponse::InputRequired(request)) => {
-            Err(tools::input_required(inner, ctx, server, Subject::Resource(uri), &request).await)
-        }
-        Ok(_) => Err(format!(
-            "Server '{name}' answered reading {uri} in a form Cortana does not support."
-        )),
-        Err(error) => Err(render::truncate(&error.to_string(), inner.max_result_chars)),
-    };
-    let read = Read {
-        server: name,
-        uri,
-        template: template_text.as_deref(),
-    };
-    audit(ctx, &read, approval, duration, result.is_err(), error_code).await;
-    result.map_err(Into::into)
+    }
+
+    async fn execute(
+        &self,
+        inner: &Inner,
+        ctx: &ToolContext,
+        server: &Server,
+        approval: &str,
+    ) -> Result<String, String> {
+        let uri = &self.uri;
+        let name = server.config.name.as_ref();
+        let started = Instant::now();
+        let response = server.read_resource(uri).await;
+        let duration = started.elapsed();
+        let error_code = response.as_ref().err().and_then(connect::error_code);
+        let result = match response {
+            Ok(ReadResourceResponse::Complete(result)) => {
+                render_contents(inner, name, uri, result.contents).await
+            }
+            Ok(ReadResourceResponse::InputRequired(request)) => {
+                Err(
+                    tools::input_required(inner, ctx, server, Subject::Resource(uri), &request)
+                        .await,
+                )
+            }
+            Ok(_) => Err(format!(
+                "Server '{name}' answered reading {uri} in a form Cortana does not support."
+            )),
+            Err(error) => Err(render::truncate(&error.to_string(), inner.max_result_chars)),
+        };
+        self.audit(ctx, server, approval, duration, result.is_err(), error_code)
+            .await;
+        result
+    }
 }
 
 /// The listed resource with `uri`: from the server's latest listing in this process, or else
@@ -799,42 +847,45 @@ fn decode(blob: &str) -> Result<Vec<u8>, base64::DecodeError> {
     STANDARD.decode(compact)
 }
 
-/// What an `mcp_read` audit event names.
-struct Read<'a> {
-    server: &'a str,
-    uri: &'a str,
-    template: Option<&'a str>,
+/// The URI and template as they were resolved before approval.
+struct Read {
+    uri: String,
+    template: Option<String>,
 }
 
-/// Logs the read and appends the `mcp_read` audit event. A tape failure is only logged.
-async fn audit(
-    ctx: &ToolContext,
-    read: &Read<'_>,
-    approval: &str,
-    duration: Duration,
-    is_error: bool,
-    error_code: Option<i32>,
-) {
-    let duration_ms = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
-    tracing::info!(
-        server = read.server,
-        uri = read.uri,
-        approval,
-        duration_ms,
-        ok = !is_error,
-        "MCP resource read"
-    );
-    let data = json!({
-        "server": read.server,
-        "uri": read.uri,
-        "template": read.template,
-        "approval": approval,
-        "duration_ms": duration_ms,
-        "is_error": is_error,
-        "error_code": error_code,
-    });
-    if let Err(error) = ctx.run.tape.event("mcp_read", data).await {
-        tracing::warn!(server = read.server, %error, "cannot record an MCP read");
+impl Read {
+    /// Logs the read and appends the audit event. A tape failure is only logged.
+    async fn audit(
+        &self,
+        ctx: &ToolContext,
+        server: &Server,
+        approval: &str,
+        duration: Duration,
+        is_error: bool,
+        error_code: Option<i32>,
+    ) {
+        let name = server.config.name.as_ref();
+        let duration_ms = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
+        tracing::info!(
+            server = name,
+            uri = self.uri,
+            approval,
+            duration_ms,
+            ok = !is_error,
+            "MCP resource read"
+        );
+        let data = json!({
+            "server": name,
+            "uri": self.uri,
+            "template": self.template,
+            "approval": approval,
+            "duration_ms": duration_ms,
+            "is_error": is_error,
+            "error_code": error_code,
+        });
+        if let Err(error) = ctx.run.tape.event("mcp_read", data).await {
+            tracing::warn!(server = name, %error, "cannot record an MCP read");
+        }
     }
 }
 

@@ -1,8 +1,11 @@
-//! Deferred shell and file approvals and delivery to their originating run or topic.
+//! Owner approvals and delivery to their originating run or topic.
+
+mod batch;
+mod topic;
 
 use std::{
     collections::HashMap,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, Weak},
 };
 
@@ -13,7 +16,10 @@ use cortana_files::{ApprovalRequest, FileAction};
 use cortana_live::{origin, task_id, thread};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
-use tokio::sync::{oneshot, watch};
+use tokio::{
+    sync::{oneshot, watch},
+    time::{Instant, sleep_until},
+};
 
 use crate::{
     app::App,
@@ -22,6 +28,10 @@ use crate::{
     mcp_prompts::clip,
     prompt_surface::{HtmlAsking, HtmlSurface, PromptContext},
 };
+
+use batch::{Batches, Flush};
+use topic::TopicAllows;
+pub(super) use topic::{FileTopicScope, ShellTopicScope, TopicScope, options as topic_options};
 
 const MAX_PENDING_PER_CONVERSATION: usize = 8;
 pub(super) const SOURCE: &str = "approval";
@@ -34,6 +44,9 @@ struct State {
     next: u64,
     active: HashMap<String, ActiveRun>,
     open: HashMap<String, OpenApproval>,
+    topic_allows: HashMap<String, TopicAllows>,
+    grant_sequence: u64,
+    batches: Batches,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -73,8 +86,30 @@ struct OpenApproval {
 
 #[derive(PartialEq, Eq)]
 pub(super) enum Key {
-    Shell { cwd: PathBuf, command: String },
-    File { resolved: PathBuf, action: FileKey },
+    Shell {
+        cwd: PathBuf,
+        command: String,
+    },
+    File {
+        resolved: PathBuf,
+        action: FileKey,
+    },
+    McpTool {
+        server: String,
+        tool: String,
+        site: Option<String>,
+        page: Option<String>,
+        args_hash: [u8; 32],
+    },
+    McpResource {
+        server: String,
+        uri: String,
+    },
+    SendFile {
+        resolved: PathBuf,
+        as_document: bool,
+        caption_hash: [u8; 32],
+    },
 }
 
 #[derive(PartialEq, Eq)]
@@ -130,6 +165,8 @@ pub(super) struct Card<'a> {
     pub surface: HtmlSurface<'a>,
     pub body: String,
     pub hint: &'a str,
+    pub options: ApprovalOptions,
+    pub topic_scope: Option<TopicScope>,
     pub context: PromptContext,
 }
 
@@ -144,6 +181,8 @@ pub(super) enum Pending<D, R> {
 
 pub(super) enum Decision {
     Allow,
+    AllowAlways,
+    AllowSite,
     Deny(Option<String>),
 }
 
@@ -158,6 +197,7 @@ impl From<Decision> for cortana_shell::Decision {
     fn from(decision: Decision) -> Self {
         match decision {
             Decision::Allow => Self::Allow,
+            Decision::AllowAlways | Decision::AllowSite => Self::Deny(None),
             Decision::Deny(note) => Self::Deny(note),
         }
     }
@@ -167,6 +207,18 @@ impl From<Decision> for cortana_files::Decision {
     fn from(decision: Decision) -> Self {
         match decision {
             Decision::Allow => Self::Allow,
+            Decision::AllowAlways | Decision::AllowSite => Self::Deny(None),
+            Decision::Deny(note) => Self::Deny(note),
+        }
+    }
+}
+
+impl From<Decision> for cortana_mcp::DeferredDecision {
+    fn from(decision: Decision) -> Self {
+        match decision {
+            Decision::Allow => Self::Allow,
+            Decision::AllowAlways => Self::AllowAlways,
+            Decision::AllowSite => Self::AllowSite,
             Decision::Deny(note) => Self::Deny(note),
         }
     }
@@ -194,15 +246,27 @@ impl From<cortana_files::DeferredResult> for ResultData {
     }
 }
 
+impl From<cortana_mcp::DeferredResult> for ResultData {
+    fn from(result: cortana_mcp::DeferredResult) -> Self {
+        Self {
+            approved: result.approved,
+            owner_note: result.owner_note,
+            output: result.output,
+            is_error: result.is_error,
+        }
+    }
+}
+
 pub(super) struct ApprovalUpdate {
     pub id: String,
     pub text: String,
     pub meta: Map<String, Value>,
     follow_up: bool,
+    pending_tape: String,
 }
 
 impl ApprovalUpdate {
-    fn new(id: String, summary: &str, result: ResultData) -> Self {
+    fn new(id: String, summary: &str, result: ResultData, tape: &Tape) -> Self {
         let mut meta = Map::from_iter([
             ("source".into(), json!(SOURCE)),
             ("approval_id".into(), json!(&id)),
@@ -216,9 +280,14 @@ impl ApprovalUpdate {
         let mut text = format!(
             "[Approval update: {id}]\nAction: {summary}\nDecision: {decision} by owner\nStatus: {status}"
         );
-        let follow_up = result.approved || result.owner_note.is_some();
-        if let Some(note) = result.owner_note {
-            let note = clip(&note, 2_000);
+        let owner_note = result
+            .owner_note
+            .as_deref()
+            .map(str::trim)
+            .filter(|note| !note.is_empty());
+        let follow_up = result.approved || owner_note.is_some();
+        if let Some(note) = owner_note {
+            let note = clip(note, 2_000);
             text.push_str(&format!("\nOwner note: {note}"));
             meta.insert("owner_note".into(), json!(note));
         }
@@ -231,10 +300,78 @@ impl ApprovalUpdate {
             text,
             meta,
             follow_up,
+            pending_tape: tape.name().to_owned(),
         }
+    }
+
+    pub(super) fn add_pending_count(&mut self, approvals: &PendingApprovals) {
+        let remaining = approvals.0.lock().unwrap().remaining(&self.pending_tape);
+        if remaining > 0 {
+            self.text.push_str(&format!(
+                "\nRemaining pending approvals in this topic: {remaining}"
+            ));
+        }
+    }
+
+    fn merge(mut updates: impl Iterator<Item = Self>) -> Self {
+        let mut merged = updates.next().expect("approval batch contains an update");
+        let mut ids = vec![merged.id.clone()];
+        let mut notes = Vec::new();
+        let mut files = Vec::new();
+        let mut mcp = Vec::new();
+        take_metadata(&mut merged.meta, &mut notes, &mut files, &mut mcp);
+        for mut update in updates {
+            ids.push(update.id);
+            merged.text.push_str("\n\n");
+            merged.text.push_str(&update.text);
+            take_metadata(&mut update.meta, &mut notes, &mut files, &mut mcp);
+        }
+        if ids.len() > 1 {
+            merged.meta.insert("approval_ids".into(), json!(ids));
+        }
+        if !notes.is_empty() {
+            merged
+                .meta
+                .insert("owner_note".into(), json!(notes.join("\n")));
+        }
+        put_images(&mut merged.meta, files, mcp);
+        merged
     }
 }
 
+fn take_metadata(
+    meta: &mut Map<String, Value>,
+    notes: &mut Vec<String>,
+    files: &mut Vec<Value>,
+    mcp: &mut Vec<Value>,
+) {
+    if let Some(Value::String(note)) = meta.remove("owner_note") {
+        notes.push(note);
+    }
+    let file = meta.remove("file_image");
+    if let Some(Value::Array(images)) = meta.remove("file_images") {
+        files.extend(images);
+    } else {
+        files.extend(file);
+    }
+    if let Some(Value::Array(images)) = meta.remove("mcp_images") {
+        mcp.extend(images);
+    }
+}
+
+fn put_images(meta: &mut Map<String, Value>, files: Vec<Value>, mcp: Vec<Value>) {
+    if files.len() == 1 {
+        meta.insert("file_image".into(), files[0].clone());
+    }
+    if !files.is_empty() {
+        meta.insert("file_images".into(), Value::Array(files));
+    }
+    if !mcp.is_empty() {
+        meta.insert("mcp_images".into(), Value::Array(mcp));
+    }
+}
+
+#[derive(Clone)]
 struct Target {
     app: Weak<App>,
     conversation: String,
@@ -244,24 +381,13 @@ struct Target {
 
 struct Delivery {
     target: Target,
+    source: RunSource,
     update: ApprovalUpdate,
 }
 
-impl Delivery {
-    async fn forward(self) {
-        if self.update.follow_up
-            && let Some(app) = self.target.app.upgrade()
-        {
-            app.hub
-                .deliver_approval(
-                    &app,
-                    &self.target.conversation,
-                    &self.target.thread,
-                    self.target.reply_to,
-                    self.update,
-                )
-                .await;
-        }
+impl State {
+    fn remaining(&self, tape: &str) -> usize {
+        self.open.values().filter(|open| open.tape == tape).count()
     }
 }
 
@@ -285,6 +411,7 @@ impl PendingApprovals {
             reply_to: card.context.reply_to,
         };
         let file_read = card.key.file_read();
+        let mcp_tool = matches!(card.key, Key::McpTool { .. });
         let tape = run.tape.clone();
         let reserved = app
             .hub
@@ -297,7 +424,7 @@ impl PendingApprovals {
                         target.conversation.clone(),
                         &tape,
                         &run.run_id,
-                        source,
+                        source.clone(),
                         card.key,
                     )
                 },
@@ -318,7 +445,7 @@ impl PendingApprovals {
                 return Ok(Pending::Existing(id));
             }
         };
-        let options = ApprovalOptions::Once;
+        let options = card.options;
         let prompt = Prompt {
             html: card.body,
             buttons: options.buttons(),
@@ -338,42 +465,59 @@ impl PendingApprovals {
             let choice = tokio::select! {
                 biased;
                 _ = cancelled => return,
-                choice = wait_for_choice(&mut asking) => match choice {
+                choice = wait_for_choice(&mut asking, &options) => match choice {
                     Ok(choice) => choice,
                     Err(_) => return,
                 },
             };
-            if !entry.mark_answered() {
+            let scope = if matches!(&choice, ApprovalChoice::AllowTopic)
+                && let Some(scope) = card.topic_scope
+            {
+                tokio::task::spawn_blocking(move || scope.at_approval())
+                    .await
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            };
+            if !entry.mark_answered(scope) {
                 return;
             }
-            close(asking, &prompt.html, &choice.outcome()).await;
+            let outcome = choice.outcome();
             let decision = match choice {
-                ApprovalChoice::Allow => Decision::Allow,
+                ApprovalChoice::Allow | ApprovalChoice::AllowTopic => Decision::Allow,
+                ApprovalChoice::AllowAlways => Decision::AllowAlways,
+                ApprovalChoice::AllowSite(_) => Decision::AllowSite,
                 ApprovalChoice::Deny(note) => Decision::Deny(note),
-                ApprovalChoice::AllowAlways | ApprovalChoice::AllowSite(_) => {
-                    unreachable!("one-time approval options")
-                }
             };
-            if decision_tx.send(decision.into()).is_err() {
+            // Record the owner's decision before awaiting the channel's card edit.
+            let sent = decision_tx.send(decision.into());
+            close(asking, &prompt.html, &outcome).await;
+            if sent.is_err() {
                 return;
             }
             let Ok(result) = result_rx.await else {
                 return;
             };
             let result = result.into();
-            let image = if file_read && result.approved && !result.is_error {
-                file_image(&tape, &entry.id).await
+            let (files, mcp) = if result.approved && (file_read || mcp_tool) {
+                result_images(&tape, &entry.id, file_read, mcp_tool).await
             } else {
-                None
+                (Vec::new(), Vec::new())
             };
-            let mut update = ApprovalUpdate::new(entry.id.clone(), &card.summary, result);
-            if let Some(image) = image {
-                update.meta.insert("file_image".into(), image);
-            }
+            let mut update = ApprovalUpdate::new(entry.id.clone(), &card.summary, result, &tape);
+            put_images(&mut update.meta, files, mcp);
             let approvals = entry.approvals.clone();
-            drop(entry);
             approvals
-                .deliver(tape.name(), Delivery { target, update })
+                .finish_delivery(
+                    tape.name(),
+                    &entry.id,
+                    Delivery {
+                        target,
+                        source,
+                        update,
+                    },
+                )
                 .await;
         });
         shown.send_replace(true);
@@ -474,7 +618,7 @@ impl PendingApprovals {
     }
 
     fn unregister(&self, tape: &str, source: &RunSource, finished: bool) {
-        let updates = {
+        let flush = {
             let mut state = self.0.lock().unwrap();
             if !state
                 .active
@@ -483,38 +627,173 @@ impl PendingApprovals {
             {
                 return;
             }
-            state
+            if matches!(source, RunSource::Task { .. }) {
+                state.topic_allows.remove(tape);
+            }
+            let updates = state
                 .active
                 .remove(tape)
                 .expect("matching active run")
-                .updates
+                .updates;
+            if !finished {
+                return;
+            }
+            let remaining = state.remaining(tape);
+            state
+                .batches
+                .stage(tape, updates, remaining, Instant::now())
         };
-        if finished && updates.iter().any(|delivery| delivery.update.follow_up) {
-            tokio::spawn(async move {
-                for delivery in updates {
-                    delivery.forward().await;
-                }
-            });
+        if let Some(flush) = flush {
+            let (approvals, tape) = (self.clone(), tape.to_owned());
+            tokio::spawn(async move { approvals.flush_when_ready(&tape, flush).await });
         }
     }
 
-    async fn deliver(&self, run_tape: &str, delivery: Delivery) {
+    async fn finish_delivery(&self, tape: &str, id: &str, delivery: Delivery) {
         let Some(app) = delivery.target.app.upgrade() else {
             return;
         };
-        {
+        let flush = {
             let mut state = self.0.lock().unwrap();
-            if let Some(run) = state.active.get_mut(run_tape)
+            // Removing the completed card and adding its update are one operation. In particular
+            // two simultaneous completions cannot each see an empty set of other pending cards.
+            if state.open.remove(id).is_none() {
+                return;
+            }
+            if let Some(run) = state.active.get_mut(tape)
                 && match run.source {
                     RunSource::Turn(_) => true,
                     RunSource::Task { id, .. } => app.live.is_task_running(id),
                 }
             {
                 run.updates.push(delivery);
-                return;
+                state.ready_batch(tape)
+            } else {
+                let remaining = state.remaining(tape);
+                state
+                    .batches
+                    .stage(tape, [delivery], remaining, Instant::now())
             }
+        };
+        if let Some(flush) = flush {
+            self.flush_when_ready(tape, flush).await;
         }
-        delivery.forward().await;
+    }
+
+    async fn flush_when_ready(&self, tape: &str, flush: Flush) {
+        let target = loop {
+            let deadline = {
+                let state = self.0.lock().unwrap();
+                let Some(batch) = state
+                    .batches
+                    .entries
+                    .get(tape)
+                    .filter(|batch| batch.id == flush.id)
+                else {
+                    return;
+                };
+                if flush.immediate || batch.deadline <= Instant::now() {
+                    break batch.target().clone();
+                }
+                batch.deadline
+            };
+            sleep_until(deadline).await;
+        };
+        if let Some(app) = target.app.upgrade() {
+            app.hub
+                .deliver_approval(
+                    &app,
+                    &target.conversation,
+                    &target.thread,
+                    target.reply_to,
+                    || self.take_batch(tape, flush.id),
+                )
+                .await;
+        }
+        // The destination may have gone offline or failed to resolve before taking the batch.
+        drop(self.take_batch(tape, flush.id));
+    }
+
+    fn spawn_flush(&self, tape: String, flush: Flush) {
+        let approvals = self.clone();
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move { approvals.flush_when_ready(&tape, flush).await });
+        }
+    }
+
+    fn take_batch(&self, tape: &str, id: u64) -> Option<ApprovalUpdate> {
+        let batch = {
+            let mut state = self.0.lock().unwrap();
+            if state.batches.entries.get(tape)?.id != id {
+                return None;
+            }
+            state.batches.entries.remove(tape)?
+        };
+        Some(batch.update())
+    }
+
+    pub(super) async fn flush_topic(&self, conversation: &str, thread: &str) {
+        let batches = self
+            .0
+            .lock()
+            .unwrap()
+            .batches
+            .entries
+            .iter()
+            .filter_map(|(tape, batch)| {
+                let target = batch.target();
+                (target.conversation == conversation && target.thread == thread).then(|| {
+                    (
+                        tape.clone(),
+                        Flush {
+                            id: batch.id,
+                            immediate: true,
+                        },
+                    )
+                })
+            })
+            .collect::<Vec<_>>();
+        for (tape, flush) in batches {
+            self.flush_when_ready(&tape, flush).await;
+        }
+    }
+
+    pub(super) fn grant_topic(&self, run: &RunContext, scope: TopicScope) {
+        let Some(source) = RunSource::from_run(run) else {
+            return;
+        };
+        let tape = run.tape.name();
+        let mut state = self.0.lock().unwrap();
+        if state
+            .active
+            .get(tape)
+            .is_some_and(|active| active.source == source)
+        {
+            state.grant(tape, origin(run), scope);
+        }
+    }
+
+    pub(super) fn shell_allowed(&self, run: &RunContext, cwd: &Path, command: &str) -> bool {
+        let tape = run.tape.name();
+        // Avoid opening scripts for topics that have never received a grant.
+        if !self.0.lock().unwrap().topic_allows.contains_key(tape) {
+            return false;
+        }
+        ShellTopicScope::for_command(cwd, command).is_some_and(|scope| {
+            self.0
+                .lock()
+                .unwrap()
+                .allows(tape, origin(run), &TopicScope::Shell(scope))
+        })
+    }
+
+    pub(super) fn file_allowed(&self, run: &RunContext, request: &ApprovalRequest<'_>) -> bool {
+        FileTopicScope::for_request(request).is_some_and(|scope| {
+            self.0
+                .lock()
+                .unwrap()
+                .allows(run.tape.name(), origin(run), &TopicScope::File(scope))
+        })
     }
 
     pub(super) fn enqueue_turn(
@@ -535,6 +814,7 @@ impl PendingApprovals {
             return Err(update);
         };
         run.updates.push(Delivery {
+            source: run.source.clone(),
             target: Target {
                 app: Arc::downgrade(app),
                 conversation: conversation.to_owned(),
@@ -557,17 +837,51 @@ impl PendingApprovals {
     }
 
     pub(super) fn cancel_conversation(&self, conversation: &str) {
-        self.cancel(|name, _| name == conversation);
+        let mut state = self.0.lock().unwrap();
+        state
+            .topic_allows
+            .retain(|_, allows| allows.conversation != conversation);
+        state.cancel(|name, _| name == conversation);
+    }
+
+    pub(super) fn discard_batches(&self, conversation: &str, thread: Option<&str>) {
+        self.0.lock().unwrap().batches.entries.retain(|_, batch| {
+            let target = batch.target();
+            target.conversation != conversation
+                || thread.is_some_and(|thread| thread != target.thread)
+        });
     }
 
     fn cancel(&self, matches: impl Fn(&str, &RunSource) -> bool) {
-        let mut state = self.0.lock().unwrap();
-        state
-            .active
-            .retain(|_, run| !matches(&run.conversation, &run.source));
-        state
-            .open
-            .retain(|_, open| open.cancel.is_none() || !matches(&open.conversation, &open.source));
+        let ready = {
+            let mut state = self.0.lock().unwrap();
+            state.cancel(matches);
+            state
+                .batches
+                .entries
+                .keys()
+                .filter_map(|tape| state.ready_batch(tape).map(|flush| (tape.clone(), flush)))
+                .collect::<Vec<_>>()
+        };
+        for (tape, flush) in ready {
+            self.spawn_flush(tape, flush);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn batch_window(&self, slide: std::time::Duration, limit: std::time::Duration) {
+        self.0.lock().unwrap().batches.window = batch::Window { slide, limit };
+    }
+
+    #[cfg(test)]
+    pub(super) fn buffered_updates(&self, tape: &str) -> usize {
+        self.0
+            .lock()
+            .unwrap()
+            .batches
+            .entries
+            .get(tape)
+            .map_or(0, |batch| batch.deliveries.len())
     }
 
     #[cfg(test)]
@@ -581,28 +895,73 @@ impl PendingApprovals {
     }
 }
 
-async fn wait_for_choice(asking: &mut HtmlAsking) -> Result<ApprovalChoice<'static>, BoxError> {
+impl State {
+    fn ready_batch(&self, tape: &str) -> Option<Flush> {
+        let batch = self.batches.entries.get(tape)?;
+        (self.remaining(tape) == 0).then_some(Flush {
+            id: batch.id,
+            immediate: true,
+        })
+    }
+
+    fn cancel(&mut self, matches: impl Fn(&str, &RunSource) -> bool) {
+        self.active.retain(|tape, run| {
+            let cancel = matches(&run.conversation, &run.source);
+            if cancel && matches!(run.source, RunSource::Task { .. }) {
+                self.topic_allows.remove(tape);
+            }
+            !cancel
+        });
+        self.open
+            .retain(|_, open| !matches(&open.conversation, &open.source));
+        self.batches.entries.retain(|_, batch| {
+            batch
+                .deliveries
+                .retain(|delivery| !matches(&delivery.target.conversation, &delivery.source));
+            !batch.deliveries.is_empty()
+        });
+    }
+}
+
+async fn wait_for_choice(
+    asking: &mut HtmlAsking,
+    options: &ApprovalOptions,
+) -> Result<ApprovalChoice, BoxError> {
     loop {
-        if let Some(choice) = ApprovalOptions::Once.reply(asking.reply().await?) {
+        if let Some(choice) = options.reply(asking.reply().await?) {
             return Ok(choice);
         }
     }
 }
 
-async fn file_image(tape: &Tape, approval_id: &str) -> Option<Value> {
-    tape.entries()
-        .await
-        .ok()?
-        .into_iter()
-        .rev()
-        .find_map(|entry| match entry.kind {
-            EntryKind::Event { name, data }
-                if name == "file_image" && data["approval_id"] == approval_id =>
-            {
-                Some(json!({"file": data["file"], "mime_type": data["mime_type"]}))
+async fn result_images(
+    tape: &Tape,
+    approval_id: &str,
+    file_read: bool,
+    mcp_tool: bool,
+) -> (Vec<Value>, Vec<Value>) {
+    let Ok(entries) = tape.entries().await else {
+        return (Vec::new(), Vec::new());
+    };
+    for entry in entries.into_iter().rev() {
+        if let EntryKind::Event { name, mut data } = entry.kind
+            && data["approval_id"] == approval_id
+        {
+            if file_read && name == "file_image" {
+                return (
+                    vec![json!({"file": data["file"], "mime_type": data["mime_type"]})],
+                    Vec::new(),
+                );
             }
-            _ => None,
-        })
+            if mcp_tool
+                && name == "mcp_image"
+                && let Value::Array(images) = data["images"].take()
+            {
+                return (Vec::new(), images);
+            }
+        }
+    }
+    (Vec::new(), Vec::new())
 }
 
 enum Reserved {
@@ -623,21 +982,47 @@ struct Reservation {
 }
 
 impl Reservation {
-    fn mark_answered(&self) -> bool {
-        self.approvals
-            .0
-            .lock()
-            .unwrap()
-            .open
-            .get_mut(&self.id)
-            .and_then(|open| open.cancel.take())
-            .is_some()
+    fn mark_answered(&self, scope: Option<TopicScope>) -> bool {
+        let mut state = self.approvals.0.lock().unwrap();
+        let Some(open) = state.open.get_mut(&self.id) else {
+            return false;
+        };
+        if open.cancel.take().is_none() {
+            return false;
+        }
+        if let Some(scope) = scope {
+            let (tape, conversation, source) = (
+                open.tape.clone(),
+                open.conversation.clone(),
+                open.source.clone(),
+            );
+            // A finished task's pending action may still execute, but its topic grants have ended.
+            if matches!(source, RunSource::Turn(_))
+                || state
+                    .active
+                    .get(&tape)
+                    .is_some_and(|active| active.source == source)
+            {
+                state.grant(&tape, &conversation, scope);
+            }
+        }
+        true
     }
 }
 
 impl Drop for Reservation {
     fn drop(&mut self) {
-        self.approvals.0.lock().unwrap().open.remove(&self.id);
+        let ready = {
+            let mut state = self.approvals.0.lock().unwrap();
+            state.open.remove(&self.id).and_then(|open| {
+                state
+                    .ready_batch(&open.tape)
+                    .map(|flush| (open.tape, flush))
+            })
+        };
+        if let Some((tape, flush)) = ready {
+            self.approvals.spawn_flush(tape, flush);
+        }
     }
 }
 
@@ -684,6 +1069,7 @@ impl Hook for PendingApprovals {
             .map(|active| std::mem::take(&mut active.updates))
             .unwrap_or_default();
         for Delivery { mut update, .. } in updates {
+            update.add_pending_count(self);
             update.meta.insert("run_id".into(), json!(run.run_id));
             run.tape
                 .append(
@@ -704,5 +1090,53 @@ impl Hook for PendingApprovals {
             self.unregister(run.tape.name(), &source, true);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use cortana_core::InMemoryTapeStore;
+
+    use super::*;
+
+    fn turn(tape: &str, origin: &str) -> RunContext {
+        RunContext {
+            run_id: "run".into(),
+            tape: Tape::new(tape, Arc::new(InMemoryTapeStore::default())),
+            state: Arc::new(Map::from_iter([
+                (TURN_STATE_KEY.into(), json!("turn")),
+                (cortana_live::ORIGIN.into(), json!(origin)),
+            ])),
+            step: 1,
+        }
+    }
+
+    #[test]
+    fn topic_grants_use_tape_and_origin_and_clear_on_task_end_and_disconnect() {
+        let approvals = PendingApprovals::default();
+        let dir = crate::test_support::Temp::new();
+        let interactive = turn("desktop~t2", "desktop");
+        let other = turn("desktop~t3", "desktop");
+        let command = "printf note; :";
+        let grant = || TopicScope::Shell(ShellTopicScope::for_command(&dir.0, command).unwrap());
+        let registered = approvals.register_turn(interactive.tape.name(), "desktop", "turn");
+        approvals.grant_topic(&interactive, grant());
+        registered.finish(true);
+        assert!(approvals.shell_allowed(&interactive, &dir.0, &format!("  {command}  ")));
+        assert!(!approvals.shell_allowed(&interactive, &dir.0, "printf other; :"));
+        assert!(!approvals.shell_allowed(&other, &dir.0, command));
+        assert!(!PendingApprovals::default().shell_allowed(&interactive, &dir.0, command));
+
+        let mut task = turn("cortana:task:22", "desktop");
+        Arc::make_mut(&mut task.state).insert(cortana_live::TASK_ID.into(), json!(22));
+        let source = RunSource::from_run(&task).unwrap();
+        approvals.register(task.tape.name(), "desktop", source.clone());
+        approvals.grant_topic(&task, grant());
+        assert!(approvals.shell_allowed(&task, &dir.0, command));
+        approvals.unregister(task.tape.name(), &source, true);
+        assert!(!approvals.shell_allowed(&task, &dir.0, command));
+        assert!(approvals.shell_allowed(&interactive, &dir.0, command));
+        approvals.cancel_conversation("desktop");
+        assert!(!approvals.shell_allowed(&interactive, &dir.0, command));
     }
 }

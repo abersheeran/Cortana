@@ -10,13 +10,13 @@ use cortana_core::{
     AssistantMessage, BoxError, Delta, InMemoryTapeStore, LlmResponse, Model, RunContext, Tape,
     ToolCall,
 };
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use super::*;
 use crate::tests::Temp;
 
 fn is_routine(command: &str, cwd: &str) -> bool {
-    super::is_routine(command, cwd, Path::new("/home/owner"))
+    super::is_routine(command, cwd, Path::new("/home/owner"), false)
 }
 
 #[test]
@@ -60,12 +60,14 @@ fn routine_paths_check_symlinks_in_cwd_arguments_and_git_directories() {
         assert!(!super::is_routine(
             &format!("cat ~/{link}/note"),
             "/tmp",
-            &dir.0
+            &dir.0,
+            false,
         ));
         assert!(!super::is_routine(
             &format!("mkdir ~/{link}/newdir"),
             "/tmp",
-            &dir.0
+            &dir.0,
+            false,
         ));
     }
     let normal = dir.0.join("ordinary");
@@ -622,6 +624,7 @@ async fn decide(
         command,
         cwd,
         Path::new("/home/owner"),
+        false,
         &ctx,
     )
     .await
@@ -693,8 +696,6 @@ async fn nonroutine_commands_follow_the_judges_decision() {
         "python3 -c 'print(1)'",
         "python3 - <<'PY'\nprint(1)\nPY",
         "node -e 'console.log(1)'",
-        "rg -c pattern notes.txt",
-        "jq -r '.count' notes.json",
         "awk '{ print $1 }' notes.txt",
         "cat notes.txt |\n  sed -n '1,5p'",
         r#"grep -n "say \"hi\"" notes.txt"#,
@@ -725,7 +726,238 @@ async fn cortana_config_read_sends_the_exact_command_and_prompt_to_the_judge() {
     assert_eq!(
         request.messages,
         [Message::User(
-            json!({"cwd": "/tmp", "command": "cat ~/.cortana/config.toml"}).to_string()
+            r#"{"cwd":"/tmp","command":"cat ~/.cortana/config.toml"}"#.to_owned()
         )]
     );
+}
+
+#[test]
+fn token_boundaries_and_search_operands_distinguish_source_names_from_credentials() {
+    for command in [
+        "cat src/history.rs history/lib.rs tokenize.rs",
+        "cat src/history.ts mysecret.txt tokenization.txt",
+        "grep -n token src/auth.rs",
+        "egrep -e secret -e password src/auth.rs",
+        "fgrep --regexp secret src/",
+        "fgrep --regexp=password src/",
+        "rg secret crates/foo/src/",
+        "rg -inepassword src/",
+        "rg -n -- token src/",
+        "git grep -n password src/",
+        "git grep --regexp=token -- src/",
+    ] {
+        assert!(is_routine(command, "/tmp"), "{command}");
+    }
+    for command in [
+        "cat .history .zsh_history",
+        "cat bash_history",
+        "cat .env",
+        "cat .env.local",
+        "cat auth_token.json",
+        "cat my-secret.txt",
+        "cat credentials.toml",
+        "cat api_key.txt",
+        "cat id_ed25519.pub",
+        "cat /private/etc/sudoers.d/rules",
+        "cat /etc/passwd",
+        "cat Login Data",
+        "cat Web Data",
+        "cat Local State",
+        r#"ls Library/"Application Support""#,
+        "grep -f .env foo",
+        "grep -nf.env src/",
+        "grep --file=.env foo",
+        "grep --exclude-from .env token src/",
+        "grep -e token auth_token.json",
+        "grep --mystery secret src/",
+        "rg --ignore-file=.env hello src/",
+        "rg --files .env",
+        "rg --config .env hello src/",
+        "rg secret auth_token.json",
+        "git grep -f .env foo",
+        "git grep -e password HEAD -- .env",
+        "git grep password ':(literal).env'",
+    ] {
+        assert!(!is_routine(command, "/tmp"), "{command}");
+    }
+}
+
+#[test]
+fn read_only_arguments_are_allowed_for_new_routine_programs() {
+    for command in [
+        "rg -n needle src/",
+        "rg --files src/",
+        "rg -f patterns.txt source.txt",
+        "jq -r .records data.json",
+        "jq .env data.json",
+        r#"jq -nc '{env:"safe"}'"#,
+        r#"jq '.[] | select(.env == "test")' data.json"#,
+        "jq -L lib --slurpfile set sample.json . data.json",
+        "fd -e rs tokenize src/",
+        "file -ib data.json",
+        "printf -- '-n'",
+        "tree -L 2 src/",
+        "uniq -c",
+        "uniq -cf1 -s 2 --check-chars=4 input.txt",
+        "uniq -- -input.txt",
+        "git branch",
+        "git branch --show-current",
+        "git branch -a -vv",
+        "git branch --list 'feature/*' --format='%(refname)'",
+        "git branch --list --points-at HEAD",
+        "git tag",
+        "git tag -l -n4 'v1.*'",
+        "git remote",
+        "git remote -v",
+        "git remote get-url --push --all origin",
+        "git config --get user.email",
+        "git config --get init.defaultBranch",
+        "git config --get core.ignoreCase",
+        "git config --global --show-origin --get-all pull.rebase",
+    ] {
+        assert!(is_routine(command, "/tmp"), "{command}");
+    }
+}
+
+#[test]
+fn write_exec_network_and_hidden_input_options_need_review() {
+    for command in [
+        "rg --pre cat needle .",
+        "rg --pre=cat needle .",
+        "rg --pre-glob='*.txt' needle .",
+        "rg --pre-glob '*.txt' needle .",
+        "rg -z needle .",
+        "rg --search-zip needle .",
+        "rg -nu needle .",
+        "rg --unrestricted needle .",
+        "rg --hidden needle .",
+        "rg -. needle .",
+        "rg --no-ignore needle .",
+        "rg --no-ignore-vcs needle .",
+        "rg --follow needle .",
+        "rg -nL needle .",
+        "rg -g '**/.env' needle .",
+        "jq -n env",
+        "jq env.foo",
+        "jq 'env | keys' data.json",
+        r#"jq -n '"\(env)"'"#,
+        r#"jq 'include "foreign"; .'"#,
+        "jq -f .env",
+        "jq --from-file query.jq data.json",
+        "jq --argfile a .env . data.json",
+        "jq --rawfile a .env . data.json",
+        "jq --slurpfile a .env . data.json",
+        "jq -L.ssh . data.json",
+        "jq . .env",
+        "fd -x echo",
+        "fd -Hx echo",
+        "fd -X echo",
+        "fd --exec=echo",
+        "fd --exec-batch echo",
+        "fd -H pattern .",
+        "fd -I pattern .",
+        "fd -u pattern .",
+        "fd --hidden pattern .",
+        "fd --no-ignore-vcs pattern .",
+        "fd --unrestricted pattern .",
+        "fd --base-directory=.ssh pattern",
+        "fd --follow pattern .",
+        "file -C",
+        "file -bC",
+        "file --compile",
+        "file --comp",
+        "file -F -- -C",
+        "file -bf list",
+        "file --files-from=list",
+        "file -z data.gz",
+        "printf -v text value",
+        "printf -s value",
+        "printf -z value",
+        "tree -o result.html",
+        "tree -P -- -o result.html",
+        "tree -Lo out",
+        "tree --fromfile output.txt",
+        "tree -Al",
+        "tree -R -L 2 src/",
+        "uniq input.txt output.txt",
+        "uniq -f1 input.txt output.txt",
+        "uniq --skip-chars 2 input.txt output.txt",
+        "uniq --check-chars=2 input.txt output.txt",
+        "uniq -- --one --two",
+        "uniq --mystery input.txt",
+        "git branch new-branch",
+        "git branch -D old",
+        "git branch --show-current new-branch",
+        "git branch --format='%(refname)' new-branch",
+        "git tag v2.0",
+        "git tag -n4 v2.0",
+        "git tag -l -d v2.0",
+        "git remote show origin",
+        "git remote set-url origin other",
+        "git remote get-url --unknown origin",
+        "git remote get-url --push origin other",
+        "git config --get credential.helper",
+        "git config --get http.proxy",
+        "git config --get url.example.insteadOf",
+        "git config --list",
+        "git config -f profile --get user.email",
+        "git config --file=profile --get user.email",
+        "git config --global user.email another",
+    ] {
+        assert!(!is_routine(command, "/tmp"), "{command}");
+    }
+}
+
+#[test]
+fn shell_config_options_cannot_load_an_unchecked_routine_program() {
+    let temp = Temp::new();
+    let cwd = temp.0.to_str().unwrap();
+    assert!(super::is_routine("rg query sample", cwd, &temp.0, false));
+    assert!(!super::is_routine("rg query sample", cwd, &temp.0, true));
+    assert!(super::is_routine("jq . data.json", cwd, &temp.0, false));
+    fs::write(temp.0.join(".jq"), "def loaded: env;").unwrap();
+    assert!(!super::is_routine(
+        "jq loaded data.json",
+        cwd,
+        &temp.0,
+        false
+    ));
+}
+
+#[test]
+fn script_scopes_only_recognize_regular_visible_local_invocations() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = Temp::new();
+    let script = temp.0.join("check.sh");
+    fs::write(&script, "#!/bin/sh\nprintf checked\n").unwrap();
+    assert_eq!(
+        local_script(&temp.0, "sh check.sh a"),
+        Some((Some("sh"), script.clone()))
+    );
+    assert!(local_script(&temp.0, "./check.sh").is_none());
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(
+        local_script(&temp.0, "./check.sh"),
+        Some((None, script.clone()))
+    );
+    for command in [
+        "sh -x check.sh",
+        "sh check.sh | cat",
+        "sh check.sh > out",
+        "sh check.sh\n",
+        "sh check.sh $arg",
+        "LANG=C sh check.sh",
+        "sh .env",
+        "sh ./directory",
+        "sh ./outside",
+    ] {
+        assert!(local_script(&temp.0, command).is_none(), "{command}");
+    }
+    fs::write(temp.0.join(".env"), "fixture").unwrap();
+    fs::create_dir(temp.0.join("directory")).unwrap();
+    symlink(temp.0.join(".env"), temp.0.join("outside")).unwrap();
+    assert!(local_script(&temp.0, "sh .env").is_none());
+    assert!(local_script(&temp.0, "sh ./outside").is_none());
+    assert!(local_script(&temp.0, "sh ./directory").is_none());
 }

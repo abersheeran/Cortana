@@ -510,3 +510,70 @@ async fn a_save_failure_leaves_the_tool_result_and_records_no_image() {
     );
     assert!(harness.events(EVENT).await.is_empty());
 }
+
+#[tokio::test]
+async fn deferred_mcp_images_attach_to_the_approval_message_and_never_to_the_pending_result() {
+    use crate::DeferredDecision;
+
+    let connector = FakeConnector::new(&["capture"]);
+    connector.offer(|offer| {
+        offer.results.insert(
+            "capture".into(),
+            CallToolResult::success(vec![
+                ContentBlock::image(PNG, "image/png"),
+                ContentBlock::image(GIF, "image/gif"),
+            ]),
+        );
+    });
+    let fixture = Harness::with_config(vec![server("camera")], connector, |config| {
+        config.max_images = 2
+    });
+    let (answer, result) = fixture.owner.defer("pending-camera");
+    assert!(
+        capture(&fixture, "camera-call")
+            .await
+            .unwrap()
+            .starts_with("Approval pending")
+    );
+    answer.send(DeferredDecision::Allow).unwrap();
+    assert!(!result.await.unwrap().is_error);
+
+    let events = fixture.events(EVENT).await;
+    assert_eq!(events[0]["approval_id"], "pending-camera");
+    assert_eq!(events[0]["images"].as_array().unwrap().len(), 2);
+    let pending = tool_message("camera-call");
+    let mut images = events[0]["images"].as_array().unwrap().clone();
+    images.insert(0, images[0].clone());
+    let update =
+        Message::User("[Approval update: pending-camera]\n\n[Approval update: next]".into());
+    fixture
+        .ctx
+        .run
+        .tape
+        .append(
+            EntryKind::Message(update.clone()),
+            json!({
+                "source":"approval", "approval_ids":["pending-camera","next"], "mcp_images":images,
+            }),
+        )
+        .await
+        .unwrap();
+    let mut request = LlmRequest {
+        messages: vec![pending.clone(), update],
+        ..Default::default()
+    };
+    fixture
+        .mcp
+        .hook()
+        .before_llm_call(&fixture.ctx.run, &mut request)
+        .await
+        .unwrap();
+    assert_eq!(request.messages[0], pending);
+    assert_eq!(
+        request.user_images[&1]
+            .iter()
+            .map(|image| image.data.as_str())
+            .collect::<Vec<_>>(),
+        [PNG, GIF]
+    );
+}

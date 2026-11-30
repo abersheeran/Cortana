@@ -74,6 +74,22 @@ impl Owners {
         self.topics.get()
     }
 
+    pub(super) fn record_topic_choice(
+        &self,
+        run: &RunContext,
+        choice: &ApprovalChoice,
+        scope: Option<crate::approvals::TopicScope>,
+    ) {
+        if matches!(choice, ApprovalChoice::AllowTopic)
+            && let (Some(app), Some(scope)) = (
+                self.app(),
+                scope.and_then(crate::approvals::TopicScope::at_approval),
+            )
+        {
+            app.approvals.grant_topic(run, scope);
+        }
+    }
+
     pub(super) async fn prompt_context(&self, run: &RunContext) -> PromptContext {
         let mut context = PromptContext {
             source: if is_task(run) {
@@ -169,6 +185,7 @@ impl Approver for Owners {
         match decision {
             Ok(ApprovalChoice::Allow | ApprovalChoice::AllowSite(_)) => Approval::Allow,
             Ok(ApprovalChoice::AllowAlways) => Approval::AllowAlways,
+            Ok(ApprovalChoice::AllowTopic) => Approval::Deny(None),
             Ok(ApprovalChoice::Deny(reason)) => Approval::Deny(reason),
             Err(error) => Approval::Deny(Some(format!(
                 "Could not ask the owner for permission ({error})."
@@ -229,28 +246,30 @@ pub(super) fn button(label: impl Into<String>, data: impl Into<String>) -> Butto
     }
 }
 
-/// Approval choices shared by Claude Code and MCP owner prompts.
-#[derive(Clone, Copy)]
-pub(super) enum ApprovalOptions<'a> {
+/// Approval choices shared by owner prompts.
+pub(super) enum ApprovalOptions {
     Once,
+    Topic,
     Always,
-    Site(&'a str),
+    Site(String),
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum ApprovalChoice<'a> {
+pub(super) enum ApprovalChoice {
     Allow,
+    AllowTopic,
     AllowAlways,
-    AllowSite(&'a str),
+    AllowSite(String),
     Deny(Option<String>),
 }
 
-impl<'a> ApprovalOptions<'a> {
-    pub(super) fn buttons(self) -> Vec<Vec<Button>> {
+impl ApprovalOptions {
+    pub(super) fn buttons(&self) -> Vec<Vec<Button>> {
         let allow = button("允许", "allow");
         let deny = button("拒绝", "deny");
         match self {
             Self::Once => vec![vec![allow, deny]],
+            Self::Topic => vec![vec![allow, button("本话题允许", "topic"), deny]],
             Self::Always => vec![vec![allow, button("始终允许", "always"), deny]],
             Self::Site(_) => vec![
                 vec![allow, button("允许此网站", "site")],
@@ -259,13 +278,16 @@ impl<'a> ApprovalOptions<'a> {
         }
     }
 
-    pub(super) fn reply(self, reply: Reply) -> Option<ApprovalChoice<'a>> {
+    pub(super) fn reply(&self, reply: Reply) -> Option<ApprovalChoice> {
         match reply {
             Reply::Button(data) => match data.as_str() {
                 "allow" => Some(ApprovalChoice::Allow),
-                "always" if !matches!(self, Self::Once) => Some(ApprovalChoice::AllowAlways),
+                "topic" if matches!(self, Self::Topic) => Some(ApprovalChoice::AllowTopic),
+                "always" if matches!(self, Self::Always | Self::Site(_)) => {
+                    Some(ApprovalChoice::AllowAlways)
+                }
                 "site" => match self {
-                    Self::Site(site) => Some(ApprovalChoice::AllowSite(site)),
+                    Self::Site(site) => Some(ApprovalChoice::AllowSite(site.clone())),
                     _ => None,
                 },
                 "deny" => Some(ApprovalChoice::Deny(None)),
@@ -276,7 +298,7 @@ impl<'a> ApprovalOptions<'a> {
         }
     }
 
-    pub(super) fn terminal_prompt(self, mut body: String, hint: &str) -> String {
+    pub(super) fn terminal_prompt(&self, mut body: String, hint: &str) -> String {
         for (index, button) in self.buttons().iter().flatten().enumerate() {
             let _ = write!(body, "\n{}. {}", index + 1, button.label);
         }
@@ -286,7 +308,7 @@ impl<'a> ApprovalOptions<'a> {
     }
 
     /// The decision for a terminal line: a choice number, or text that denies with a reason.
-    pub(super) fn terminal_reply(self, line: String) -> ApprovalChoice<'a> {
+    pub(super) fn terminal_reply(&self, line: String) -> ApprovalChoice {
         let buttons = self.buttons().into_iter().flatten().collect::<Vec<_>>();
         let reply = match choice_index(&line, buttons.len()) {
             Some(index) => Reply::Button(buttons[index].data.clone()),
@@ -296,10 +318,11 @@ impl<'a> ApprovalOptions<'a> {
     }
 }
 
-impl ApprovalChoice<'_> {
+impl ApprovalChoice {
     pub(super) fn outcome(&self) -> String {
         match self {
             Self::Allow => "已允许".to_owned(),
+            Self::AllowTopic => "已允许（本话题）".to_owned(),
             Self::AllowAlways => "已始终允许".to_owned(),
             Self::AllowSite(site) => format!("已允许此网站：{site}"),
             Self::Deny(None) => "已拒绝".to_owned(),
@@ -312,13 +335,24 @@ impl ApprovalChoice<'_> {
 ///
 /// `body` is Telegram HTML and `hint` plain text shown under it. A text reply denies with
 /// that text as the reason.
-pub(super) async fn html_approval<'a>(
+pub(super) async fn html_approval(
     surface: HtmlSurface<'_>,
     body: &str,
     hint: &str,
-    options: ApprovalOptions<'a>,
+    options: ApprovalOptions,
     context: &PromptContext,
-) -> Result<ApprovalChoice<'a>, BoxError> {
+) -> Result<ApprovalChoice, BoxError> {
+    html_approval_with(surface, body, hint, options, context, |_| {}).await
+}
+
+pub(super) async fn html_approval_with(
+    surface: HtmlSurface<'_>,
+    body: &str,
+    hint: &str,
+    options: ApprovalOptions,
+    context: &PromptContext,
+    on_choice: impl FnOnce(&ApprovalChoice),
+) -> Result<ApprovalChoice, BoxError> {
     let prompt = Prompt {
         html: body.into(),
         buttons: options.buttons(),
@@ -329,6 +363,7 @@ pub(super) async fn html_approval<'a>(
             break approval;
         }
     };
+    on_choice(&approval);
     close(asking, body, &approval.outcome()).await;
     Ok(approval)
 }
@@ -336,12 +371,12 @@ pub(super) async fn html_approval<'a>(
 /// Asks for a decision in the terminal with numbered approval choices.
 ///
 /// `body` is plain text and `hint` follows the choices.
-pub(super) async fn terminal_approval<'a>(
+pub(super) async fn terminal_approval(
     terminal: &Terminal,
     body: String,
     hint: &str,
-    options: ApprovalOptions<'a>,
-) -> Result<ApprovalChoice<'a>, BoxError> {
+    options: ApprovalOptions,
+) -> Result<ApprovalChoice, BoxError> {
     let line = terminal.ask(&options.terminal_prompt(body, hint)).await?;
     Ok(options.terminal_reply(line))
 }

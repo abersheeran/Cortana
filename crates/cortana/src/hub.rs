@@ -328,6 +328,9 @@ impl Hub {
                 .await?
                 .ok_or("Routed topic is missing")?
         };
+        if !command {
+            app.approvals.flush_topic(name, &topic.tape).await;
+        }
         Self::enqueue(
             app,
             name,
@@ -375,7 +378,7 @@ impl Hub {
         name: &str,
         thread_tape: &str,
         reply_to: Option<i64>,
-        update: ApprovalUpdate,
+        take_update: impl FnOnce() -> Option<ApprovalUpdate>,
     ) {
         let conv = self.0.lock().unwrap().get(name).cloned();
         let Some(conv) = conv else {
@@ -403,9 +406,11 @@ impl Hub {
             tracing::debug!("Approval follow-up dropped because the conversation is unavailable");
             return;
         };
+        // Take the batch under the conversation lock so a concurrent stop can drop it.
+        let Some(update) = take_update() else { return };
         let topic_id = topic.id;
         let slot = state.topics.entry(topic_id).or_default();
-        let update =
+        let mut update =
             if let Some(running) = slot.running.as_ref().filter(|running| running.accepting) {
                 match app.approvals.enqueue_turn(
                     app,
@@ -421,6 +426,7 @@ impl Hub {
             } else {
                 update
             };
+        update.add_pending_count(&app.approvals);
         let job = Arc::new(QueuedTurn {
             id: format!("approval-{}", update.id),
             text: update.text,
@@ -721,7 +727,17 @@ impl Hub {
     pub(super) async fn stop(&self, app: &App, name: &str, target: StopTarget) -> Vec<String> {
         let conv = self.conversation(name);
         let _intake = conv.route_lock.lock().await;
-        let cancelled = conv.cancel(app, name, target);
+        let thread = if let StopTarget::Topic(id) = &target {
+            app.topics
+                .get(name, *id)
+                .await
+                .ok()
+                .flatten()
+                .map(|topic| topic.tape)
+        } else {
+            None
+        };
+        let cancelled = conv.cancel(app, name, target, thread.as_deref());
         let ids = cancelled.ids.clone();
         Self::finish_cancelled(app, &conv, cancelled).await;
         ids
@@ -783,7 +799,7 @@ impl Hub {
         {
             let mut cleanups = JoinSet::new();
             for (name, conv) in conversations {
-                let cancelled = conv.cancel(app, &name, StopTarget::All);
+                let cancelled = conv.cancel(app, &name, StopTarget::All, None);
                 let app = app.clone();
                 cleanups.spawn(async move {
                     Self::finish_cancelled(&app, &conv, cancelled).await;
@@ -953,8 +969,14 @@ impl ConvState {
         app.approvals.cancel_conversation(name);
     }
 
-    fn cancel(&self, app: &App, name: &str, target: StopTarget) -> Cancelled {
+    fn cancel(&self, app: &App, name: &str, target: StopTarget, thread: Option<&str>) -> Cancelled {
         let mut state = self.state.lock().unwrap();
+        match &target {
+            StopTarget::All => app.approvals.discard_batches(name, None),
+            StopTarget::Turn(turn) => app.approvals.cancel_turn(name, turn),
+            StopTarget::Topic(_) if thread.is_some() => app.approvals.discard_batches(name, thread),
+            StopTarget::Topic(_) => (),
+        }
         let mut cancelled = Cancelled::default();
         for (&id, slot) in &mut state.topics {
             if matches!(target, StopTarget::Topic(topic) if id != topic) {

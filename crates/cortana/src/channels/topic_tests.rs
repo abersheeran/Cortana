@@ -559,6 +559,9 @@ async fn telegram_group_attachment_send_requires_owner_approval_and_text_denies(
         body["reply_markup"]["inline_keyboard"][0][1]["text"],
         "拒绝"
     );
+    bot.sent(|call| call.body["text"] == "handled attachment")
+        .await;
+    bot.app.hub.wait_idle(&format!("telegram:{group}")).await;
     let update = bot.next.fetch_add(1, SeqCst);
     bot.updates
         .lock()
@@ -567,7 +570,7 @@ async fn telegram_group_attachment_send_requires_owner_approval_and_text_denies(
             "message_id":update,"chat":{"id":group,"type":"group"},"from":{"id":USER},
             "text":"改在私聊发送","reply_to_message":{"message_id":prompt, "from":{"id":BOT}},
         }}));
-    bot.sent(|call| call.body["text"] == "handled attachment")
+    bot.sent(|call| call.body["text"] == "handled failure note")
         .await;
     assert!(bot.api.records("sendPhoto").is_empty());
     let entries = bot
@@ -583,8 +586,14 @@ async fn telegram_group_attachment_send_requires_owner_approval_and_text_denies(
     ));
     assert!(entries.iter().any(
         |entry| matches!(&entry.kind, EntryKind::Message(Message::Tool(result))
-        if result.is_error && result.content.contains("改在私聊发送"))
+        if !result.is_error && result.content.starts_with("Approval pending"))
     ));
+    assert!(
+        entries
+            .iter()
+            .any(|entry| entry.meta["source"] == "approval"
+                && entry.meta["owner_note"] == "改在私聊发送")
+    );
     bot.close().await;
 }
 
@@ -909,5 +918,238 @@ async fn telegram_removed_commands_arrive_as_normal_messages() {
             .await;
         bot.eyes(message, false).await;
     }
+    bot.close().await;
+}
+
+struct DeferredSendModel {
+    path: std::path::PathBuf,
+    active_gate: Option<Arc<Notify>>,
+    saw_pending: Notify,
+}
+
+#[async_trait]
+impl Model for DeferredSendModel {
+    async fn complete(
+        &self,
+        request: &LlmRequest,
+        _: &mut (dyn FnMut(Delta) + Send),
+    ) -> Result<LlmResponse, BoxError> {
+        if let Some(update) = request
+            .messages
+            .iter()
+            .rev()
+            .find_map(|message| match message {
+                Message::User(text) if text.starts_with("[Approval update: ") => Some(text),
+                _ => None,
+            })
+        {
+            return Ok(answer(if update.contains("file changed before delivery") {
+                "File changed before delivery."
+            } else {
+                assert!(update.contains("Sent as document"));
+                "File approval completed."
+            }));
+        }
+        if let Some(Message::Tool(_)) = request.messages.last() {
+            let pending = request
+                .messages
+                .iter()
+                .rev()
+                .take(2)
+                .map(|message| match message {
+                    Message::Tool(result) => {
+                        assert!(
+                            !result.is_error && result.content.starts_with("Approval pending (")
+                        );
+                        result.content.split_once(')').unwrap().0
+                    }
+                    _ => panic!("expected two tool results"),
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(pending[0], pending[1]);
+            self.saw_pending.notify_one();
+            if let Some(gate) = &self.active_gate {
+                gate.notified().await;
+                let mut response = answer("");
+                response.message.tool_calls.push(ToolCall {
+                    id: "next-step".into(),
+                    name: "task_list".into(),
+                    arguments: json!({}),
+                });
+                return Ok(response);
+            }
+            return Ok(answer("File send is pending."));
+        }
+        assert!(
+            request
+                .tools
+                .iter()
+                .any(|spec| spec.name == "send_file"
+                    && spec.description.contains("Approval pending"))
+        );
+        let mut response = answer("");
+        response.message.tool_calls = ["upload-a", "upload-b"].map(|id| ToolCall {
+            id: id.into(), name: "send_file".into(),
+            arguments: json!({"path":self.path,"caption":"**approved file**","as_document":true}),
+        }).into();
+        Ok(response)
+    }
+}
+
+#[tokio::test]
+async fn deferred_send_file_delivers_during_or_after_the_turn_and_deduplicates_cards() {
+    for during in [true, false] {
+        let temp = Temp::new();
+        let path = temp.0.join("protected.txt");
+        std::fs::write(&path, b"approved fixture bytes").unwrap();
+        let gate = during.then(|| Arc::new(Notify::new()));
+        let model = Arc::new(DeferredSendModel {
+            path,
+            active_gate: gate.clone(),
+            saw_pending: Notify::new(),
+        });
+        let bot = Bot::start_with_files(temp, model.clone(), false).await;
+        let trigger = bot.message("Send the fixture", None);
+        let (prompt, card) = bot
+            .sent(|call| {
+                call.body["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("文件发送请求"))
+            })
+            .await;
+        assert_eq!(card["reply_parameters"]["message_id"], trigger);
+        time::timeout(Duration::from_secs(5), model.saw_pending.notified())
+            .await
+            .unwrap();
+
+        let origin = bot.origin();
+        if !during {
+            bot.sent(|call| call.body["text"] == "File send is pending.")
+                .await;
+            bot.app.hub.wait_idle(&origin).await;
+        }
+        assert!(bot.api.records("sendDocument").is_empty());
+        bot.approve(prompt);
+        bot.api.wait("sendDocument", |_| true).await;
+        if let Some(gate) = gate {
+            time::timeout(Duration::from_secs(5), async {
+                while bot.app.approvals.queued_updates(&origin) == 0 {
+                    time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+            gate.notify_one();
+        }
+        bot.sent(|call| call.body["text"] == "File approval completed.")
+            .await;
+        bot.app.hub.wait_idle(&origin).await;
+
+        let documents = bot.api.records("sendDocument");
+        assert_eq!(documents.len(), 1);
+        let body = &documents[0].body;
+        assert_eq!(body["caption"], "<b>approved file</b>");
+        assert_eq!(body["chat_id"], USER.to_string());
+        if !during {
+            assert_eq!(body["reply_parameters"]["message_id"], trigger);
+        }
+        assert_eq!(
+            bot.api
+                .records("sendMessage")
+                .iter()
+                .filter(|call| call.body["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("文件发送请求")))
+                .count(),
+            1
+        );
+        let topic = bot
+            .app
+            .topics
+            .lookup_external_message(&origin, trigger)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            bot.app
+                .topics
+                .lookup_external_message(&origin, 1000)
+                .await
+                .unwrap(),
+            Some(topic)
+        );
+        let entries = bot.app.agent.tape(origin.as_str()).entries().await.unwrap();
+        let audits = entries
+            .iter()
+            .filter_map(|entry| match &entry.kind {
+                EntryKind::Event { name, data } if name == "file_send" => Some(data),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(audits.len(), 1);
+        assert_eq!(audits[0]["basis"], "owner");
+        assert_eq!(audits[0]["message_id"], 1000);
+        let original = entries
+            .iter()
+            .find(|entry| {
+                matches!(&entry.kind, EntryKind::Message(Message::User(text))
+            if text == "Send the fixture")
+            })
+            .unwrap();
+        let update = entries
+            .iter()
+            .find(|entry| entry.meta["source"] == "approval")
+            .unwrap();
+        assert_eq!(original.meta["run_id"] == update.meta["run_id"], during);
+        bot.close().await;
+    }
+}
+
+#[tokio::test]
+async fn deferred_send_file_rejects_a_retargeted_path_after_approval() {
+    use std::os::unix::fs::symlink;
+
+    let temp = Temp::new();
+    let path = temp.0.join("alias.txt");
+    let first = temp.0.join("one.txt");
+    let second = temp.0.join("two.txt");
+    std::fs::write(&first, "first").unwrap();
+    std::fs::write(&second, "other").unwrap();
+    symlink(&first, &path).unwrap();
+    let bot = Bot::start_with_files(
+        temp,
+        Arc::new(DeferredSendModel {
+            path: path.clone(),
+            active_gate: None,
+            saw_pending: Notify::new(),
+        }),
+        false,
+    )
+    .await;
+    bot.message("Send the fixture", None);
+    let (prompt, _) = bot
+        .sent(|call| {
+            call.body["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("文件发送请求"))
+        })
+        .await;
+    bot.sent(|call| call.body["text"] == "File send is pending.")
+        .await;
+    let origin = bot.origin();
+    bot.app.hub.wait_idle(&origin).await;
+    std::fs::remove_file(&path).unwrap();
+    symlink(second, path).unwrap();
+    bot.approve(prompt);
+    bot.sent(|call| call.body["text"] == "File changed before delivery.")
+        .await;
+    assert!(bot.api.records("sendDocument").is_empty());
+    let entries = bot.app.agent.tape(origin).entries().await.unwrap();
+    assert!(
+        entries
+            .iter()
+            .any(|entry| matches!(&entry.kind, EntryKind::Event {name, data}
+        if name == "file_send" && data["basis"] == "owner" && data["is_error"] == true))
+    );
     bot.close().await;
 }

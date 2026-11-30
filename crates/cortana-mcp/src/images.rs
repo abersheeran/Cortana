@@ -15,7 +15,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use cortana_core::{EntryKind, Image, LlmRequest, Message, RunContext, ToolContext};
 use rmcp::model::{CallToolResult, ContentBlock};
 use serde::Serialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::{files, gateway::Inner, render, server::unix_millis};
@@ -107,6 +107,7 @@ pub(crate) async fn process_call_result(
     server: &str,
     tool: &str,
     result: &CallToolResult,
+    approval_id: Option<&str>,
 ) -> Result<String, String> {
     if inner.max_images == 0
         || !result
@@ -170,20 +171,16 @@ pub(crate) async fn process_call_result(
                     );
                     images.push(image);
                 }
-                if let Err(error) = ctx
-                    .run
-                    .tape
-                    .event(
-                        EVENT,
-                        json!({
-                            "call_id": ctx.call.id,
-                            "server": server,
-                            "tool": tool,
-                            "images": images,
-                        }),
-                    )
-                    .await
-                {
+                let mut event = json!({
+                    "call_id": ctx.call.id,
+                    "server": server,
+                    "tool": tool,
+                    "images": images,
+                });
+                if let Some(id) = approval_id {
+                    event["approval_id"] = json!(id);
+                }
+                if let Err(error) = ctx.run.tape.event(EVENT, event).await {
                     tracing::warn!(server, tool, %error, "cannot record MCP images");
                 }
             }
@@ -291,23 +288,51 @@ fn prune(dir: &Path, now: SystemTime) {
 }
 
 struct Candidate {
-    msg_index: usize,
+    target: Target,
     file: String,
     format: Format,
 }
 
-/// Attaches recent, readable images for tool messages selected from the current topic.
+#[derive(Clone, Copy)]
+enum Target {
+    Tool(usize),
+    User(usize),
+}
+
+fn candidates_for(images: &Value, target: Target) -> impl Iterator<Item = Candidate> {
+    images
+        .as_array()
+        .into_iter()
+        .flatten()
+        .rev()
+        .filter_map(move |image| {
+            let file = image["file"].as_str().filter(|file| safe_file_name(file))?;
+            let format = Format::parse(image["mime_type"].as_str()?)?;
+            Some(Candidate {
+                target,
+                file: file.to_owned(),
+                format,
+            })
+        })
+}
+
+/// Attaches recent, readable images to tool results and approval updates in the topic.
 pub(crate) async fn hydrate(inner: &Inner, run: &RunContext, request: &mut LlmRequest) {
     if inner.max_images == 0 {
         return;
     }
     let mut messages = HashMap::<&str, Vec<usize>>::new();
+    let mut approvals = HashMap::new();
     for (index, message) in request.messages.iter().enumerate() {
-        if let Message::Tool(result) = message {
-            messages.entry(&result.call_id).or_default().push(index);
+        match message {
+            Message::Tool(result) => messages.entry(&result.call_id).or_default().push(index),
+            Message::User(text) if text.starts_with("[Approval update: ") => {
+                approvals.insert(text.as_str(), index);
+            }
+            _ => (),
         }
     }
-    if messages.is_empty() {
+    if messages.is_empty() && approvals.is_empty() {
         return;
     }
     let entries = match run.tape.entries().await {
@@ -321,7 +346,18 @@ pub(crate) async fn hydrate(inner: &Inner, run: &RunContext, request: &mut LlmRe
     for entry in entries.iter().rev() {
         let data = match &entry.kind {
             EntryKind::Anchor { .. } => break,
-            EntryKind::Event { name, data } if name == EVENT => data,
+            EntryKind::Event { name, data } if name == EVENT && data["approval_id"].is_null() => {
+                data
+            }
+            EntryKind::Message(Message::User(text)) if entry.meta["source"] == "approval" => {
+                if let Some(index) = approvals.remove(text.as_str()) {
+                    candidates.extend(candidates_for(
+                        &entry.meta["mcp_images"],
+                        Target::User(index),
+                    ));
+                }
+                continue;
+            }
             EntryKind::Message(Message::Assistant(message)) => {
                 // Providers can reuse an ID in later turns. Its events precede the next
                 // assistant message, so move to the previous use when crossing this call.
@@ -340,19 +376,7 @@ pub(crate) async fn hydrate(inner: &Inner, run: &RunContext, request: &mut LlmRe
         else {
             continue;
         };
-        for image in data["images"].as_array().into_iter().flatten().rev() {
-            if let Some(file) = image["file"].as_str().filter(|file| safe_file_name(file))
-                && let Some(format) = image["mime_type"].as_str().and_then(Format::parse)
-            {
-                candidates.push(Candidate {
-                    msg_index,
-                    file: file.to_owned(),
-                    format,
-                });
-            } else {
-                tracing::debug!("ignoring invalid MCP image metadata");
-            }
-        }
+        candidates.extend(candidates_for(&data["images"], Target::Tool(msg_index)));
     }
     drop(entries);
     if candidates.is_empty() {
@@ -364,9 +388,16 @@ pub(crate) async fn hydrate(inner: &Inner, run: &RunContext, request: &mut LlmRe
     let loaded = tokio::task::spawn_blocking(move || load(&dir, candidates, limit)).await;
     match loaded {
         Ok(images) => {
-            for (index, image) in images.into_iter().rev() {
-                if let Message::Tool(result) = &mut request.messages[index] {
-                    result.images.push(image);
+            for (target, image) in images.into_iter().rev() {
+                match target {
+                    Target::Tool(index) => {
+                        if let Message::Tool(result) = &mut request.messages[index] {
+                            result.images.push(image);
+                        }
+                    }
+                    Target::User(index) => {
+                        request.user_images.entry(index).or_default().push(image)
+                    }
                 }
             }
         }
@@ -383,7 +414,7 @@ fn safe_file_name(file: &str) -> bool {
         )
 }
 
-fn load(dir: &Path, candidates: Vec<Candidate>, limit: usize) -> Vec<(usize, Image)> {
+fn load(dir: &Path, candidates: Vec<Candidate>, limit: usize) -> Vec<(Target, Image)> {
     if let Err(error) = check_directory(dir) {
         tracing::debug!(%error, "cannot open the MCP image directory");
         return Vec::new();
@@ -392,7 +423,7 @@ fn load(dir: &Path, candidates: Vec<Candidate>, limit: usize) -> Vec<(usize, Ima
         .into_iter()
         .filter_map(|candidate| match read(dir.join(&candidate.file)) {
             Ok(data) => Some((
-                candidate.msg_index,
+                candidate.target,
                 Image {
                     mime_type: candidate.format.mime_type.to_owned(),
                     data,

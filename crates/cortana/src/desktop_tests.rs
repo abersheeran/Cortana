@@ -778,7 +778,7 @@ async fn shell_approvals_and_stop_close_prompts_without_dropping_queued_turns() 
     assert!(prompt["hint"].as_str().unwrap().contains("告诉 Cortana"));
     assert_eq!(
         prompt["buttons"],
-        json!([[{"label":"允许","data":"allow"},{"label":"拒绝","data":"deny"}]])
+        json!([[{"label":"允许","data":"allow"},{"label":"本话题允许","data":"topic"},{"label":"拒绝","data":"deny"}]])
     );
     assert_eq!(
         gui.result("prompts", None).await["prompts"],

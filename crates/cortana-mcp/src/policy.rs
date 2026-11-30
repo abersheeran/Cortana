@@ -2,6 +2,7 @@ use async_trait::async_trait;
 use cortana_core::{BoxError, RunContext};
 use rmcp::model::ResourceTemplate;
 use serde_json::{Map, Value, json};
+use tokio::sync::oneshot;
 
 use crate::{
     config::{ApprovalDefault, ServerConfig},
@@ -117,7 +118,7 @@ pub enum Warning {
 }
 
 /// The owner's answer to an approval request.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum Approval {
     /// Run this call.
     Allow,
@@ -127,6 +128,94 @@ pub enum Approval {
     AllowSite,
     /// Refuse this call, optionally telling Cortana what to do instead.
     Deny(Option<String>),
+    /// The owner can answer after the tool returns.
+    Pending(DeferredApproval),
+    /// The same request already has an open approval.
+    AlreadyPending {
+        /// Identifier of the existing approval.
+        id: String,
+    },
+}
+
+impl Approval {
+    pub(crate) fn immediate(self) -> DeferredDecision {
+        match self {
+            Self::Allow => DeferredDecision::Allow,
+            Self::AllowAlways => DeferredDecision::AllowAlways,
+            Self::AllowSite => DeferredDecision::AllowSite,
+            Self::Deny(note) => DeferredDecision::Deny(note),
+            Self::Pending(_) | Self::AlreadyPending { .. } => unreachable!("pending approval"),
+        }
+    }
+}
+
+/// The owner's response to a pending request.
+#[derive(Debug)]
+pub enum DeferredDecision {
+    /// Run this request once.
+    Allow,
+    /// Run this request and save approval for the tool definition, template, or URI.
+    AllowAlways,
+    /// Run this request and save approval for its site, when available.
+    AllowSite,
+    /// Refuse the request, optionally giving directions.
+    Deny(Option<String>),
+}
+
+/// Result returned after the owner responds to a pending request.
+#[derive(Debug, PartialEq, Eq)]
+pub struct DeferredResult {
+    /// Whether the owner approved the request.
+    pub approved: bool,
+    /// The owner's directions when declining, if provided.
+    pub owner_note: Option<String>,
+    /// The tool output, execution error, or denial message.
+    pub output: String,
+    /// Whether the operation failed or was denied.
+    pub is_error: bool,
+}
+
+impl DeferredResult {
+    pub(crate) fn from_output(result: Result<String, String>) -> Self {
+        Self {
+            approved: true,
+            owner_note: None,
+            is_error: result.is_err(),
+            output: result.unwrap_or_else(|error| error),
+        }
+    }
+
+    pub(crate) fn denied(owner_note: Option<String>, noun: &str) -> Self {
+        let output = match owner_note.as_deref() {
+            Some(note) => format!("The owner denied this {noun}. Reason: {note}"),
+            None => format!("The owner denied this {noun}."),
+        };
+        Self {
+            approved: false,
+            owner_note,
+            output,
+            is_error: true,
+        }
+    }
+
+    pub(crate) fn into_output(self) -> Result<String, BoxError> {
+        if self.is_error {
+            Err(self.output.into())
+        } else {
+            Ok(self.output)
+        }
+    }
+}
+
+/// Channels for an approval card the owner can answer after the tool returns.
+#[derive(Debug)]
+pub struct DeferredApproval {
+    /// Identifier to include in the tool's pending response.
+    pub id: String,
+    /// Owner decision. Dropping its sender cancels the request.
+    pub decision: oneshot::Receiver<DeferredDecision>,
+    /// Where to return the outcome of the approved or denied request.
+    pub result: oneshot::Sender<DeferredResult>,
 }
 
 /// A call that needs the owner's decision.
@@ -143,7 +232,7 @@ pub struct ApprovalRequest<'a> {
 /// Reaches the owner of a run's origin conversation.
 #[async_trait]
 pub trait Owner: Send + Sync {
-    /// Asks the owner to decide on a request. Waits without a timeout.
+    /// Asks the owner to decide on a request, synchronously or through a pending card.
     async fn approve(&self, run: &RunContext, request: &ApprovalRequest<'_>) -> Approval;
 
     /// Delivers a notice. Callers run this in the background and only log failures.

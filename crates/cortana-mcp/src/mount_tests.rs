@@ -277,7 +277,13 @@ async fn mounted_tools_are_native_and_run_like_mcp_call() {
     let tools = step(&harness, &run).await;
     let spec = tools[0].spec();
     assert_eq!(spec.name, "github__create_issue");
-    assert_eq!(spec.description, "Create an issue. In a repository.");
+    assert_eq!(
+        spec.description,
+        format!(
+            "Create an issue. In a repository. {}",
+            tools::PENDING_GUIDANCE
+        )
+    );
     assert_eq!(spec.parameters, repo);
 
     // A native call asks and is recorded like `mcp_call`, and mounts nothing more.

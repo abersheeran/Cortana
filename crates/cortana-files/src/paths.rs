@@ -110,6 +110,15 @@ pub(super) fn approval(
         ApprovalMode::Allow => return None,
         ApprovalMode::Auto => (),
     }
+    restriction(config, display, resolved, read).or((!read).then_some(ApprovalReason::Write))
+}
+
+pub(super) fn restriction(
+    config: &FilesConfig,
+    display: &Path,
+    resolved: Option<&Path>,
+    read: bool,
+) -> Option<ApprovalReason> {
     if hides_text(display) || resolved.is_some_and(hides_text) {
         return Some(ApprovalReason::HiddenChars);
     }
@@ -143,7 +152,7 @@ pub(super) fn approval(
             return Some(ApprovalReason::SensitivePath);
         }
     }
-    (!read).then_some(ApprovalReason::Write)
+    None
 }
 
 fn allowed_read_dirs(config: &FilesConfig, resolved: &Path) -> Option<[PathBuf; 2]> {
