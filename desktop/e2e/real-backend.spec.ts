@@ -284,16 +284,23 @@ test('uses the real release backend from conversation through restart', async ({
   await expect(inline(page).getByText(`命令未执行：${turns.denial}`, { exact: true })).toBeVisible();
   await expect(stop).toHaveCount(0);
 
-  for (const [input, delta] of [[turns.slow, turns.slowDelta], [turns.parallel, turns.parallelDelta], [turns.third, turns.thirdDelta]]) {
+  for (const [input, delta] of [
+    [turns.slow, turns.slowDelta],
+    [turns.parallel, turns.parallelDelta],
+    [turns.third, turns.thirdDelta],
+    [turns.fourth, turns.fourthDelta],
+  ]) {
     await send(page, input);
     await expect(inline(page).getByText(delta, { exact: true })).toBeVisible();
   }
   const activity = await page.evaluate(() => window.cortana.request('state'));
-  expect(activity.ok && activity.result.turns).toEqual([expect.any(String), expect.any(String), expect.any(String)]);
-  await send(page, turns.waiting);
-  await expect(inline(page).locator('.owner').filter({ hasText: turns.waiting })).toContainText('排队中');
+  expect(activity.ok && activity.result).toMatchObject({
+    turns: [expect.any(String), expect.any(String), expect.any(String), expect.any(String)], queued: 0,
+  });
+  await send(page, '/mcp');
+  await expect(inline(page).locator('.owner').filter({ hasText: '/mcp' })).toContainText('排队中');
   await page.keyboard.press('Meta+.');
-  await expect(inline(page).getByText('已停止', { exact: true })).toHaveCount(4);
+  await expect(inline(page).getByText('已停止', { exact: true })).toHaveCount(5);
   await expect(stop).toHaveCount(0);
   await expect(inline(page)).not.toContainText(/话题|〔/);
   await send(page, turns.queued);

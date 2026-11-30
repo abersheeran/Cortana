@@ -24,7 +24,8 @@ export const turns = {
   parallelDelta: '另一条回复仍在运行。',
   third: '第三条校对请求',
   thirdDelta: '第三条回复正在校对。',
-  waiting: '暂未运行的请求',
+  fourth: '第四条独立请求',
+  fourthDelta: '第四条回复正在处理。',
   queued: '排队测试',
   queuedReply: '排队消息已处理。',
   replyProgress: '先回复进展再查记忆',
@@ -79,7 +80,7 @@ async function complete(request, response, plain, mediaHold, requests, attachmen
 
   const system = messages[0]?.role === 'system' ? messages[0].content : '';
   const newInput = textOf(messages.at(-1)?.content).split('New message:\n').at(-1)?.trim();
-  const independent = [turns.parallel, turns.third, turns.waiting, turns.queued, turns.replyProgress].includes(newInput);
+  const independent = [turns.parallel, turns.third, turns.fourth, turns.queued, turns.replyProgress].includes(newInput);
   if (system.startsWith("Decide whether the owner's new message") ||
       system.startsWith('The owner sent a new message while Cortana is working')) {
     requests.push('topic');
@@ -178,7 +179,12 @@ async function complete(request, response, plain, mediaHold, requests, attachmen
     }] });
     return finish(response, 'tool_calls', { prompt_tokens: 85, completion_tokens: 15 });
   }
-  const held = { [turns.slow]: turns.slowDelta, [turns.parallel]: turns.parallelDelta, [turns.third]: turns.thirdDelta }[input];
+  const held = {
+    [turns.slow]: turns.slowDelta,
+    [turns.parallel]: turns.parallelDelta,
+    [turns.third]: turns.thirdDelta,
+    [turns.fourth]: turns.fourthDelta,
+  }[input];
   if (held) {
     chunk(response, { content: held });
     const timer = setTimeout(() => reply(response, '慢速回复完成。'), 30_000);

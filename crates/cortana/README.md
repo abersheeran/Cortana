@@ -107,7 +107,7 @@ Set `RUST_LOG` to change the log filter from its default of `info`.
 
 ## Conversations and tasks
 
-Desktop and Telegram can handle three simultaneous replies per conversation. The terminal uses the same routing with one foreground reply at a time. Cortana can read follow-up messages as interjections before the next step and respond before finishing its work. Messages received after the final step begins wait for the next reply. Commands such as `/dream` and `/mcp` are queued.
+Desktop and Telegram run independent topics in parallel with no fixed limit per conversation. Each topic runs one turn at a time. The terminal uses the same routing with one foreground reply at a time. Cortana can read follow-up messages as interjections before the next step and respond before finishing its work. Messages received after the final step begins wait for the next reply. Commands such as `/dream` and `/mcp` are queued.
 
 The desktop app presents one timeline with live replies, approvals, task results, and notices. Use Stop, ⌘., or `/stop` to cancel its running and queued replies. In the terminal, `/stop` cancels all active and queued replies in that terminal conversation.
 

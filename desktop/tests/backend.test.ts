@@ -76,16 +76,23 @@ it('forwards v4 turn IDs, merged history, stop requests and record cursors', asy
       HOME: root, PATH: dirname(process.execPath) + ':/usr/bin:/bin', CORTANA_FAKE_DATA: root,
     });
     await expect.poll(() => backend.state.phase).toBe('ready');
-    for (const [message_id, text] of [['first', '并行 甲'], ['second', '并行 乙'], ['third', '并行 丙'], ['fourth', '并行 丁']]) {
+    const turns = [['first', '请等一下'], ['second', '并行 乙'], ['third', '并行 丙'], ['fourth', '并行 丁']];
+    for (const [message_id, text] of turns) {
       await backend.request('send', { message_id, text });
+      expect(events).toContainEqual({ event: 'turn_started', turn: message_id });
     }
-    expect(events).toContainEqual({ event: 'turn_started', turn: 'first' });
-    await expect(backend.request('state')).resolves.toMatchObject({
-      busy: true, turns: ['first', 'second', 'third'], queued: 1,
+    const active = ['first', 'fourth', 'second', 'third'];
+    await expect(backend.request('state')).resolves.toMatchObject({ busy: true, turns: active, queued: 0 });
+    await backend.request('send', { message_id: 'queued', text: '/mcp' });
+    await expect(backend.request('state')).resolves.toMatchObject({ turns: active, queued: 1 });
+    await expect(backend.request('stop', { turn: 'queued' })).resolves.toEqual({ stopped: ['queued'] });
+    expect(events).not.toContainEqual({ event: 'turn_started', turn: 'queued' });
+    expect(events).toContainEqual({
+      event: 'turn_finished', turn: 'queued', text: null, error: null, cancelled: true,
     });
-    await expect(backend.request('stop', { turn: 'fourth' })).resolves.toEqual({ stopped: ['fourth'] });
+    await expect(backend.request('state')).resolves.toMatchObject({ turns: active, queued: 0 });
     await expect(backend.request('history', { limit: 2 })).resolves.toMatchObject({
-      items: [{ text: '并行 乙' }, { text: '并行 丙' }], more: true,
+      items: [{ text: '并行 丙' }, { text: '并行 丁' }], more: true,
     });
     await expect(backend.request('mcp_status')).resolves.toMatchObject({ mounted: ['notes__backup_status', 'notes__find_note'] });
     const { hits } = await backend.request('transcript_search', { query: '备份', tape: 'desktop' }) as Result<'transcript_search'>;
@@ -95,7 +102,10 @@ it('forwards v4 turn IDs, merged history, stop requests and record cursors', asy
       .resolves.toMatchObject({ entries: [{ id: hit.id }], more_before: true });
     await expect(backend.request('transcript_read', { tape: hit.tape, before: hit.id, limit: 1 }))
       .resolves.toMatchObject({ entries: [{ id: expect.any(Number) }], more_before: true, more_after: true });
-    await expect(backend.request('stop')).resolves.toEqual({ stopped: ['first', 'second', 'third'] });
+    await backend.request('send', { message_id: 'global-queue', text: '/start' });
+    await expect(backend.request('state')).resolves.toMatchObject({ turns: active, queued: 1 });
+    await expect(backend.request('stop')).resolves.toEqual({ stopped: ['first', 'fourth', 'global-queue', 'second', 'third'] });
+    await expect(backend.request('state')).resolves.toMatchObject({ busy: false, turns: [], queued: 0 });
     await expect(backend.request('stop')).resolves.toEqual({ stopped: [] });
   } finally {
     await backend.stop();

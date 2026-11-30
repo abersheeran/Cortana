@@ -32,7 +32,6 @@ pub(super) use delivery::{Surface, task_reply_id};
 
 pub(super) const TURN_STATE_KEY: &str = "cortana.turn";
 pub(super) use cortana_store_sqlite::MOVE_IGNORE_FRAME;
-pub(super) const CONVERSATION_CONCURRENCY: usize = 3;
 pub(super) const CLI_CONCURRENCY: usize = 1;
 const CLEANUP_GRACE: Duration = Duration::from_millis(750);
 
@@ -41,7 +40,7 @@ pub(super) struct Hub(Arc<Mutex<HashMap<String, Arc<ConvState>>>>);
 
 pub(super) struct ConvState {
     route_lock: AsyncMutex<()>,
-    permits: Arc<Semaphore>,
+    permits: Option<Arc<Semaphore>>,
     state: Mutex<State>,
     changed: Notify,
     owner_seq: AtomicU64,
@@ -436,10 +435,14 @@ impl Hub {
 
     async fn worker(app: Arc<App>, name: String, conv: Arc<ConvState>, topic_id: u64) {
         while let Some(job) = conv.front(topic_id) {
-            let permit = tokio::select! {
-                biased;
-                () = conv.front_changed(topic_id, &job) => continue,
-                permit = conv.permits.clone().acquire_owned() => permit.expect("conversation semaphore stays open"),
+            let permit = if let Some(permits) = &conv.permits {
+                Some(tokio::select! {
+                    biased;
+                    () = conv.front_changed(topic_id, &job) => continue,
+                    permit = permits.clone().acquire_owned() => permit.expect("conversation semaphore stays open"),
+                })
+            } else {
+                None
             };
             let tape = app.agent.tape(job.topic.tape.as_str());
             let turn = if job.command {
@@ -736,11 +739,7 @@ impl ConvState {
     fn new(name: &str) -> Self {
         Self {
             route_lock: AsyncMutex::new(()),
-            permits: Arc::new(Semaphore::new(if name == CLI_TAPE {
-                CLI_CONCURRENCY
-            } else {
-                CONVERSATION_CONCURRENCY
-            })),
+            permits: (name == CLI_TAPE).then(|| Arc::new(Semaphore::new(CLI_CONCURRENCY))),
             state: Mutex::new(State {
                 surface: None,
                 topics: HashMap::new(),

@@ -5,7 +5,7 @@
 - Every line on stdin and stdout is one JSON object in UTF-8. Lines never contain raw newlines. Nothing else is written to stdout.
 - Logs go to stderr. They never contain API keys, tokens, or other credentials.
 - The process exits when stdin closes, on SIGTERM, or on Ctrl-C. It removes channel routes, pauses their tasks, stops polling, closes pending approvals, and releases channel leases. Active Telegram message handlers have up to 10 seconds to finish. The backend also shuts down the scheduler and MCP connections within an approximately 12-second exit budget.
-- The desktop conversation can run up to three replies at once and automatically routes each submission within the conversation. It shares the config file and data directory with `chat` and `telegram`. The backend holds the channel's lease while it polls Telegram.
+- The desktop conversation automatically routes each submission to a topic and runs independent topics in parallel. It shares the config file and data directory with `chat` and `telegram`. The backend holds the channel's lease while it polls Telegram.
 - Only one `desktop` process can use a data directory at a time. A second one emits `fatal` and exits with a nonzero code.
 
 Times are milliseconds since the Unix epoch. The app shows them in the owner's fixed offset from `ready.timezone`.
@@ -79,7 +79,7 @@ Supply a nonblank `message_id` and either nonblank `text` or at least one attach
 
 The backend routes the submission automatically. The result is `{}` for text alone or `{"attachments": [...]}` for a submission with files. Each attachment has `name`, `kind`, `mime_type`, and `is_image` fields, with `size` in bytes and `path` when available. An optional `note` describes an unavailable attachment or vision copy. A path for an inline file points to its saved local copy. Attachment results carry metadata only. Resending a recorded message ID does not create another turn.
 
-A reply can absorb a related message as an interjection before the next step. Independent replies can run concurrently up to the limit of three. Text-only app commands such as `/dream` and `/mcp …` use their own turns. The composer maps a text-only `/stop` to the parameterless `stop` method. An attachment caption is always conversation input.
+A reply can absorb a related message as an interjection before the next step. Each topic runs one turn at a time, with no conversation-wide concurrency limit. Text-only app commands such as `/dream` and `/mcp …` use their own turns. The composer maps a text-only `/stop` to the parameterless `stop` method. An attachment caption is always conversation input.
 
 Version 4 removed the `topics` and `retopic` methods, the `routed` and `topic` events, and topic fields on outgoing frames and incoming request parameters.
 

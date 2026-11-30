@@ -392,23 +392,28 @@ test('streams turns with IME-safe sending and opens progress on demand', async (
   await expect(menu).toHaveCount(0);
 });
 
-test('streams three replies, queues a fourth, and stops all from the rail, keyboard and composer', async ({ launch }) => {
+test('streams four replies, queues a same-context command, and stops from the rail, keyboard and composer', async ({ launch }) => {
   const { page } = await launch();
   const timeline = page.getByLabel('对话消息');
   const stop = stopAll(page);
+  const replies = rail(page).getByRole('region', { name: '正在回复' });
   await expect(composer(page)).toBeEnabled();
-  for (const name of ['第一条', '第二条', '第三条']) {
+  await send(page, '请等一下');
+  await expect(timeline.getByText('正在处理，可以停止。')).toBeVisible();
+  for (const name of ['第二条', '第三条', '第四条']) {
     await send(page, '并行 ' + name);
     await expect(timeline.getByText('正在处理：' + name + '，可以停止。')).toBeVisible();
   }
-  await send(page, '并行 第四条');
-  await expect(timeline.locator('.owner').filter({ hasText: '并行 第四条' })).toContainText('排队中');
-  await expect(timeline.locator('.progress[data-status="running"]')).toHaveCount(3);
-  await expect(timeline.getByText('正在处理：第四条', { exact: false })).toHaveCount(0);
-  await expect(rail(page).getByRole('region', { name: '正在回复' })).toContainText('3 条进行中 · 1 条排队');
+  await expect(timeline.locator('.progress[data-status="running"]')).toHaveCount(4);
+  await expect(replies.locator('.activity-queued')).toHaveCount(0);
+  await send(page, '/mcp');
+  await expect(timeline.locator('.owner').filter({ hasText: '/mcp' })).toContainText('排队中');
+  await expect(timeline.getByText('已收到 MCP 命令。')).toHaveCount(0);
+  await expect(replies).toContainText('4 条进行中 · 1 条排队');
+  await expect(replies.locator('.activity-queued')).toContainText('/mcp');
   await expect(rail(page).getByRole('button', { name: '停止', exact: true })).toHaveCount(1);
   await stop.click();
-  await expect(timeline.getByText('已停止', { exact: true })).toHaveCount(4);
+  await expect(timeline.getByText('已停止', { exact: true })).toHaveCount(5);
   await expect(stop).toHaveCount(0);
   await expect(timeline).not.toContainText(/话题|〔/);
 
@@ -572,11 +577,14 @@ test('docks replies, queue, tasks and approvals, then shows the approval overlay
   await expectRailPlacement(page, 'docked');
   await rail(page).getByRole('button', { name: '收起活动栏' }).click();
   await expect(activityPill(page)).toHaveText('2 条回复中');
-  await send(page, '并行 第三条需要确认');
+  await send(page, '第三条需要确认');
   await expect(approvals(page).getByText('归档前需要确认')).toBeVisible();
   await send(page, '并行 第四条');
-  await expect(replies).toContainText('3 条进行中 · 1 条排队');
-  await expect(replies.locator('.activity-queued')).toContainText('并行 第四条');
+  await expect(replies.getByRole('button', { name: '停止此回复' })).toHaveCount(4);
+  await expect(replies.locator('.activity-queued')).toHaveCount(0);
+  await send(page, '/mcp');
+  await expect(replies).toContainText('4 条进行中 · 1 条排队');
+  await expect(replies.locator('.activity-queued')).toContainText('/mcp');
   await expect(replies.locator('.activity-state').filter({ hasText: '等待确认' })).toHaveCount(1);
   await expect(stopAll(page)).toHaveCount(1);
   await expect(activityPill(page)).toHaveCount(0);
@@ -627,7 +635,7 @@ test('docks replies, queue, tasks and approvals, then shows the approval overlay
   await jumpButton.click();
 
   const timeline = page.getByLabel('对话消息');
-  const longMessage = '并行 窄窗验证长消息\n' +
+  const longMessage = '窄窗验证长消息\n' +
     '这是一段用来验证窄窗活动栏展开时输入区与发送按钮不被遮挡且长消息排版不会横向溢出的连续文本。'.repeat(3);
   await composer(page).fill(longMessage);
   await expectComposerAccessible(page);
@@ -658,11 +666,11 @@ test('docks replies, queue, tasks and approvals, then shows the approval overlay
   await expect(approvals(page)).toBeFocused();
 
   await replies.getByRole('button', { name: '取消排队', exact: true }).click();
-  await expect(timeline.locator('.owner').filter({ hasText: '并行 第四条' })).toContainText('已停止');
+  await expect(timeline.locator('.owner').filter({ hasText: '/mcp' })).toContainText('已停止');
   await replies.locator('.activity-reply').filter({ hasText: '并行 第一条' })
     .getByRole('button', { name: '停止此回复', exact: true }).click();
-  await expect(replies).toContainText('2 条进行中');
-  await expect(timeline.locator('.progress[data-status="running"]')).toHaveCount(2);
+  await expect(replies).toContainText('3 条进行中');
+  await expect(timeline.locator('.progress[data-status="running"]')).toHaveCount(3);
   await stopAll(page).click();
   await expect(approvals(page)).toHaveCount(0);
   await expect(stopAll(page)).toHaveCount(0);

@@ -841,6 +841,23 @@ async fn telegram_stop_targets_the_quoted_message_or_all_running_and_queued_repl
     model.saw("wait B").await;
     let c = bot.message("wait C", None);
     model.saw("wait C").await;
+    let d = bot.message("wait D", None);
+    model.saw("wait D").await;
+    let origin = bot.origin();
+    let state = bot.app.hub.activity(&bot.app, &origin);
+    assert_eq!(state["turns"], json!([a, b, c, d].map(|id| id.to_string())));
+    assert_eq!(state["queued"], 0);
+
+    bot.message("/start", None);
+    let queued = bot.message("wait E", Some((d, false)));
+    bot.eyes(queued, true).await;
+    time::timeout(Duration::from_secs(5), async {
+        while bot.app.hub.activity(&bot.app, &origin)["queued"] != 2 {
+            time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
 
     bot.message("/stop", Some((a, false)));
     bot.eyes(a, false).await;
@@ -848,31 +865,21 @@ async fn telegram_stop_targets_the_quoted_message_or_all_running_and_queued_repl
         .sent(|call| call.body["text"] == "已停止当前回复。")
         .await;
     assert!(stopped.get("reply_markup").is_none());
-    assert_eq!(
-        bot.app.hub.activity(&bot.app, &bot.origin())["turns"],
-        json!([b.to_string(), c.to_string()])
-    );
+    let state = bot.app.hub.activity(&bot.app, &origin);
+    assert_eq!(state["turns"], json!([b, c, d].map(|id| id.to_string())));
+    assert_eq!(state["queued"], 2);
     bot.message("/stop", Some((a, false)));
     bot.sent(|call| call.body["text"] == "这条消息已经处理完了。")
         .await;
-
-    let d = bot.message("wait D", None);
-    model.saw("wait D").await;
-    let queued = bot.message("wait E", None);
-    bot.eyes(queued, true).await;
-    time::timeout(Duration::from_secs(5), async {
-        while bot.app.hub.activity(&bot.app, &bot.origin())["queued"] != 1 {
-            time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .unwrap();
 
     bot.message("/stop", None);
     for id in [b, c, d, queued] {
         bot.eyes(id, false).await;
     }
-    bot.app.hub.wait_idle(&bot.origin()).await;
+    bot.app.hub.wait_idle(&origin).await;
+    let state = bot.app.hub.activity(&bot.app, &origin);
+    assert_eq!(state["turns"], json!([]));
+    assert_eq!(state["queued"], 0);
     assert!(
         !model
             .started

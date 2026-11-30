@@ -264,9 +264,9 @@ async function run() {
       startSleep(done);
       return;
     }
-    while (active.size < 3) {
+    while (!sleeping) {
       const index = queue.findIndex(({ context }) => !active.has(context));
-      if (index < 0 || sleeping) return;
+      if (index < 0) return;
       const [turn] = queue.splice(index, 1);
       startTurn(turn);
     }

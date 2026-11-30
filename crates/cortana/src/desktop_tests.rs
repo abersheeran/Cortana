@@ -2276,19 +2276,20 @@ async fn desktop_routes_only_confirmed_supplements_into_the_running_turn() {
 }
 
 #[tokio::test]
-async fn desktop_runs_three_topics_and_merges_the_waiting_topics_messages_in_order() {
+async fn desktop_runs_four_topics_and_merges_messages_queued_during_dreaming() {
     let temp = Temp::new();
-    let a = Arc::new(Notify::new());
-    let b = Arc::new(Notify::new());
-    let c = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let finish_dream = Arc::new(Notify::new());
     let model = Script::new([
-        Step::Stream(a, "stream A"),
-        Step::Stream(b.clone(), "stream B"),
-        Step::Stream(c, "stream C"),
+        Step::Stream(release.clone(), "stream A"),
+        Step::Stream(release.clone(), "stream B"),
+        Step::Stream(release.clone(), "stream C"),
+        Step::Stream(release.clone(), "stream D"),
+        Step::Stream(finish_dream.clone(), "Dream finished"),
         Step::Reply("combined answer"),
     ]);
     let (mut gui, _) = Gui::start(&temp, model.clone(), false).await;
-    for id in ["a", "b", "c"] {
+    for id in ["a", "b", "c", "d"] {
         gui.send(id, &format!("subject {id}")).await;
         assert_eq!(
             gui.event("turn_started").await,
@@ -2304,58 +2305,101 @@ async fn desktop_runs_three_topics_and_merges_the_waiting_topics_messages_in_ord
             .await;
         assert_eq!(step["step"], 1);
     }
-    gui.send("d", "fourth prompt").await;
-    gui.send("d2", "follow-up").await;
     let state = gui.result("state", None).await;
-    assert_eq!(state["turns"], json!(["a", "b", "c"]));
-    assert_eq!(state["queued"], 2);
-    gui.send("e", "cancel before start").await;
-    assert!(matches!(
-        gui.judge.requests.lock().unwrap().last().unwrap().messages.as_slice(),
-        [Message::User(excerpt)] if excerpt.contains("State: queued\nQueued prompt: fourth prompt\nQueued prompt: follow-up\n")
-    ));
-    assert_eq!(
-        gui.result("stop", Some(json!({"turn":"e"}))).await,
-        json!({"stopped":["e"]})
-    );
-    let skipped = gui
-        .find(|frame| frame["event"] == "turn_finished" && frame["turn"] == "e")
-        .await;
-    assert_eq!(skipped["cancelled"], true);
-    assert!(
-        gui.server
-            .app
-            .agent
-            .tape("desktop~t5")
-            .entries()
-            .await
-            .unwrap()
-            .is_empty()
-    );
-    b.notify_one();
-    let interjected = gui
-        .find(|frame| frame["event"] == "interjected" && frame["message_id"] == "d2")
-        .await;
-    assert_eq!(interjected["turn"], "d");
-    gui.find(|frame| frame["event"] == "turn_finished" && frame["turn"] == "d")
-        .await;
-    {
-        let requests = model.requests.lock().unwrap();
-        assert!(
-            matches!(&requests[3].messages[..], [Message::User(a), Message::User(b)]
-            if a == "fourth prompt" && b.ends_with("follow-up"))
-        );
-    }
-
+    assert_eq!(state["turns"], json!(["a", "b", "c", "d"]));
+    assert_eq!(state["queued"], 0);
     assert_eq!(
         gui.result("stop", Some(json!({"turn":"a"}))).await,
         json!({"stopped":["a"]})
     );
     assert_eq!(
-        gui.result("stop", Some(json!({}))).await,
-        json!({"stopped":["c"]})
+        gui.result("state", None).await["turns"],
+        json!(["b", "c", "d"])
     );
-    assert_eq!(gui.result("state", None).await["turns"], json!([]));
+    release.notify_waiters();
+    for id in ["b", "c", "d"] {
+        let finished = gui
+            .find(|frame| frame["event"] == "turn_finished" && frame["turn"] == id)
+            .await;
+        assert_eq!(finished["cancelled"], false);
+    }
+    time::timeout(
+        Duration::from_secs(5),
+        gui.server.app.hub.wait_idle(DESKTOP_TAPE),
+    )
+    .await
+    .unwrap();
+
+    gui.send("dream", "/dream").await;
+    let dreaming = gui
+        .find(|frame| frame["event"] == "activity" && frame["sleeping"] == true)
+        .await;
+    assert_eq!(dreaming["turns"], json!(["dream"]));
+    gui.send("waiting", "subject waiting").await;
+    gui.send("first-follow-up", "first follow-up").await;
+    gui.send("second-follow-up", "second follow-up").await;
+    gui.send("skip", "cancel before start").await;
+    let state = gui.result("state", None).await;
+    assert_eq!(state["turns"], json!(["dream"]));
+    assert_eq!(state["queued"], 4);
+    assert!(matches!(
+        gui.judge.requests.lock().unwrap().last().unwrap().messages.as_slice(),
+        [Message::User(excerpt)] if excerpt.contains("State: queued\nQueued prompt: subject waiting\nQueued prompt: first follow-up\nQueued prompt: second follow-up\n")
+    ));
+    assert_eq!(
+        gui.result("stop", Some(json!({"turn":"skip"}))).await,
+        json!({"stopped":["skip"]})
+    );
+    let skipped = gui
+        .find(|frame| frame["event"] == "turn_finished" && frame["turn"] == "skip")
+        .await;
+    assert_eq!(skipped["cancelled"], true);
+    assert_eq!(gui.result("state", None).await["queued"], 3);
+    assert!(
+        gui.server
+            .app
+            .agent
+            .tape("desktop~t6")
+            .entries()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    finish_dream.notify_one();
+    let dream = gui
+        .find(|frame| frame["event"] == "turn_finished" && frame["turn"] == "dream")
+        .await;
+    assert!(dream["text"].as_str().unwrap().ends_with("Dream finished"));
+    for id in ["first-follow-up", "second-follow-up"] {
+        assert_eq!(
+            gui.event("interjected").await,
+            json!({"event":"interjected", "turn":"waiting", "message_id":id})
+        );
+    }
+    let finished = gui
+        .find(|frame| frame["event"] == "turn_finished" && frame["turn"] == "waiting")
+        .await;
+    assert_eq!(finished["text"], "combined answer");
+    {
+        let requests = model.requests.lock().unwrap();
+        assert_eq!(requests.len(), 6);
+        assert_eq!(
+            requests[5].messages,
+            [
+                Message::User("subject waiting".into()),
+                Message::User(format!("{INTERJECTION_FRAME}first follow-up")),
+                Message::User(format!("{INTERJECTION_FRAME}second follow-up")),
+            ]
+        );
+    }
+    assert!(
+        gui.saved
+            .iter()
+            .all(|frame| frame["turn"] != "skip" || frame["event"] != "turn_started")
+    );
+    let state = gui.result("state", None).await;
+    assert_eq!(state["turns"], json!([]));
+    assert_eq!(state["queued"], 0);
     gui.close().await;
 }
 
@@ -2363,23 +2407,25 @@ async fn desktop_runs_three_topics_and_merges_the_waiting_topics_messages_in_ord
 async fn desktop_stop_all_clears_every_running_and_waiting_reply() {
     let temp = Temp::new();
     let model = Script::new(
-        ["stream A", "stream B", "stream C"]
+        ["stream A", "stream B", "stream C", "stream D"]
             .map(|text| Step::Stream(Arc::new(Notify::new()), text)),
     );
     let (mut gui, _) = Gui::start(&temp, model.clone(), false).await;
-    for id in ["a", "b", "c"] {
+    for id in ["a", "b", "c", "d"] {
         gui.send(id, &format!("subject {id}")).await;
         gui.find(|frame| frame["event"] == "text" && frame["turn"] == id)
             .await;
     }
-    gui.send("d", "fourth prompt").await;
+    gui.send("command", "/start").await;
     gui.send("follow", "follow-up").await;
-    assert_eq!(gui.result("state", None).await["queued"], 2);
+    let state = gui.result("state", None).await;
+    assert_eq!(state["turns"], json!(["a", "b", "c", "d"]));
+    assert_eq!(state["queued"], 2);
     assert_eq!(
         gui.result("stop", None).await,
-        json!({"stopped":["a","b","c","d","follow"]})
+        json!({"stopped":["a","b","c","command","d","follow"]})
     );
-    for id in ["a", "b", "c", "d", "follow"] {
+    for id in ["a", "b", "c", "d", "command", "follow"] {
         let event = gui
             .find(|frame| frame["event"] == "turn_finished" && frame["turn"] == id)
             .await;
@@ -2388,7 +2434,11 @@ async fn desktop_stop_all_clears_every_running_and_waiting_reply() {
     let state = gui.result("state", None).await;
     assert_eq!(state["turns"], json!([]));
     assert_eq!(state["queued"], 0);
-    assert_eq!(model.requests.lock().unwrap().len(), 3);
+    assert!(gui.saved.iter().all(|frame| {
+        frame["event"] != "turn_started"
+            || (frame["turn"] != "command" && frame["turn"] != "follow")
+    }));
+    assert_eq!(model.requests.lock().unwrap().len(), 4);
     gui.close().await;
 }
 

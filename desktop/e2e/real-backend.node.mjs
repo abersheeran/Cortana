@@ -124,23 +124,33 @@ test('real backend speaks NDJSON through Backend and shuts down cleanly', {
     ['slow', turns.slow, turns.slowDelta],
     ['parallel', turns.parallel, turns.parallelDelta],
     ['third', turns.third, turns.thirdDelta],
+    ['fourth', turns.fourth, turns.fourthDelta],
   ]) {
     await send(id, input);
     await event('text', (frame) => frame.turn === id && frame.delta === delta);
   }
-  await send('waiting', turns.waiting);
-  assert.deepEqual(await backend.request('state'), {
-    busy: true, queued: 1, sleeping: false, tasks_running: 0, turns: ['parallel', 'slow', 'third'],
-  });
-  assert.deepEqual(await backend.request('stop', { turn: 'waiting' }), { stopped: ['waiting'] });
-  assert.equal((await finished('waiting')).cancelled, true);
-  assert.deepEqual(steps('waiting'), []);
+  const active = {
+    busy: true, queued: 0, sleeping: false, tasks_running: 0, turns: ['fourth', 'parallel', 'slow', 'third'],
+  };
+  assert.deepEqual(await backend.request('state'), active);
+  await send('cancel-queue', '/mcp');
+  assert.deepEqual(await backend.request('state'), { ...active, queued: 1 });
+  assert.deepEqual(await backend.request('stop', { turn: 'cancel-queue' }), { stopped: ['cancel-queue'] });
+  assert.equal((await finished('cancel-queue')).cancelled, true);
+  assert.deepEqual(steps('cancel-queue'), []);
+  assert.ok(!events.some(({ event, turn }) => event === 'turn_started' && turn === 'cancel-queue'));
+  assert.deepEqual(await backend.request('state'), active);
+
+  await send('global-queue', '/start');
+  assert.deepEqual(await backend.request('state'), { ...active, queued: 1 });
   assert.deepEqual(await backend.request('stop', { turn: 'parallel' }), { stopped: ['parallel'] });
   assert.equal((await finished('parallel')).cancelled, true);
-  assert.deepEqual((await backend.request('state')).turns, ['slow', 'third']);
-  assert.deepEqual(await backend.request('stop'), { stopped: ['slow', 'third'] });
-  for (const turn of ['slow', 'third']) assert.equal((await finished(turn)).cancelled, true);
-  for (const turn of ['slow', 'parallel', 'third']) {
+  assert.deepEqual(await backend.request('state'), { ...active, queued: 1, turns: ['fourth', 'slow', 'third'] });
+  assert.deepEqual(await backend.request('stop'), { stopped: ['fourth', 'global-queue', 'slow', 'third'] });
+  for (const turn of ['fourth', 'global-queue', 'slow', 'third']) assert.equal((await finished(turn)).cancelled, true);
+  assert.deepEqual(steps('global-queue'), []);
+  assert.ok(!events.some(({ event, turn }) => event === 'turn_started' && turn === 'global-queue'));
+  for (const turn of active.turns) {
     assert.deepEqual(steps(turn).map(({ event, step, status }) => [event, step, status]), [
       ['step_started', 1, undefined], ['step_finished', 1, 'interrupted'],
     ]);
