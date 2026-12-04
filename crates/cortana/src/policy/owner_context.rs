@@ -4,9 +4,9 @@ use cortana_core::{BoxError, EntryKind, Message, TapeEntry, ToolCall, ToolContex
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
-use crate::{FileAction, auto::hides_text};
+use super::paths::invisible;
 
-// These frames are written by the app. Keep the extraction in step with the shell judge.
+// Strip conversation-routing frames from actual owner messages.
 const MOVE_IGNORE_FRAME: &str = "[主人把上一条移到了别的话题，请忽略]";
 const INTERJECTION_FRAME: &str = "[Sent while you were working on this topic. Answer with reply now if it should reach the owner before your final reply. Adjust or stop your current work if this changes it; otherwise carry on.]\n";
 const LEGACY_INTERJECTION_FRAME: &str = "[Sent while you were working. Answer with reply now if it should reach the owner before your final reply. Start independent new work as a background task. Carry on unless this changes or stops your work.]\n";
@@ -31,96 +31,26 @@ struct OwnerContext {
 struct Payload<'a> {
     #[serde(flatten)]
     context: OwnerContext,
-    action: &'static str,
-    path: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    resolved_path: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    overwrites_existing: Option<bool>,
-    bytes: usize,
-    lines: usize,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    replace_all: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    content_preview: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    old_preview: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    new_preview: Option<String>,
+    cwd: &'a str,
+    command: &'a str,
 }
 
 pub(super) async fn payload(
     ctx: &ToolContext,
-    path: &str,
-    resolved: &str,
-    action: FileAction<'_>,
+    cwd: &str,
+    command: &str,
 ) -> Result<String, BoxError> {
     let entries = ctx.run.tape.entries().await?;
     let mut context = OwnerContext {
-        is_background_task: ctx
-            .run
-            .state
-            .contains_key("cortana.live.task")
-            .then_some(true),
+        is_background_task: cortana_live::is_task(&ctx.run).then_some(true),
         ..Default::default()
     };
     enrich(&mut context, &entries, &ctx.call.id);
-    let (action, text, overwrites_existing, replace_all, content_preview, old_preview, new_preview) =
-        match action {
-            FileAction::Write { content } => (
-                "file_write",
-                content,
-                Some(tokio::fs::symlink_metadata(resolved).await.is_ok()),
-                None,
-                Some(preview(content, 2_000)),
-                None,
-                None,
-            ),
-            FileAction::Edit {
-                old_text,
-                new_text,
-                replace_all,
-            } => (
-                "file_edit",
-                new_text,
-                None,
-                Some(replace_all),
-                None,
-                Some(preview(old_text, 1_000)),
-                Some(preview(new_text, 1_000)),
-            ),
-            FileAction::Read { .. } => unreachable!("reads do not consult the file judge"),
-        };
     Ok(serde_json::to_string(&Payload {
         context,
-        action,
-        path,
-        resolved_path: (path != resolved).then_some(resolved),
-        overwrites_existing,
-        bytes: text.len(),
-        lines: text.lines().count(),
-        replace_all,
-        content_preview,
-        old_preview,
-        new_preview,
+        cwd,
+        command,
     })?)
-}
-
-fn preview(text: &str, limit: usize) -> String {
-    let mut chars = text.char_indices();
-    if chars.nth(limit).is_none() {
-        return text.to_owned();
-    }
-    let (head, _) = text
-        .char_indices()
-        .nth(limit / 2)
-        .expect("text exceeds limit");
-    let (tail, _) = text
-        .char_indices()
-        .rev()
-        .nth(limit / 2 - 2)
-        .expect("text exceeds limit");
-    format!("{}…{}", &text[..head], &text[tail..])
 }
 
 fn enrich(context: &mut OwnerContext, entries: &[TapeEntry], current_call_id: &str) {
@@ -279,10 +209,14 @@ fn compact_value(value: &Value, remaining: &mut usize) -> Value {
 
 pub(super) fn visible_excerpt(text: &str, max: usize) -> String {
     text.chars()
-        .filter(|&ch| !hides_text(ch))
+        .filter(|&ch| !invisible(ch) || matches!(ch, '\n' | '\t'))
         .skip_while(|ch| ch.is_whitespace())
         .take(max)
         .collect::<String>()
         .trim_end()
         .to_owned()
 }
+
+#[cfg(test)]
+#[path = "judge_context_tests.rs"]
+mod tests;

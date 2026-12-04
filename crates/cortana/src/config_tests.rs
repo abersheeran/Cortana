@@ -48,20 +48,9 @@ fn minimal_config_uses_defaults() {
     assert!(config.telegram.is_none());
     assert!(config.claude_code.is_none());
     let files = config.files.unwrap();
-    assert_eq!(files.approval, FilesApprovalMode::Auto);
+    assert_eq!(config.local_policy.file_mode, ApprovalMode::Auto);
     assert_eq!(files.max_images, 3);
     assert_eq!(files.images_dir, Path::new(CONFIG_DIR).join("file-images"));
-    assert_eq!(
-        files.protected_paths,
-        [Path::new(CONFIG_DIR).join("config.toml"), CONFIG_DIR.into()]
-    );
-    assert_eq!(
-        files.allowed_read_dirs,
-        [
-            Path::new(CONFIG_DIR).join("mcp-resources"),
-            Path::new(CONFIG_DIR).join("attachments")
-        ]
-    );
 }
 
 #[test]
@@ -207,29 +196,23 @@ fn compact_rejects_invalid_settings_and_reserved_request_fields() {
 fn files_resolves_settings_and_supports_an_unset_home() {
     let path = Path::new(CONFIG_DIR).join("config.toml");
     for (setting, approval) in [
-        ("auto", FilesApprovalMode::Auto),
-        ("ask", FilesApprovalMode::Ask),
-        ("allow", FilesApprovalMode::Allow),
+        ("auto", ApprovalMode::Auto),
+        ("ask", ApprovalMode::Ask),
+        ("allow", ApprovalMode::Allow),
     ] {
         let text = format!(
             "data_dir = 'data'\n{MINIMAL}[files]\nenabled = true\napproval = '{setting}'\nmax_images = 0"
         );
-        let files = Config::parse_with(&text, &path, false, &|name| {
+        let config = Config::parse_with(&text, &path, false, &|name| {
             (name == "HOME").then(|| "/home/owner".into())
         })
-        .unwrap()
-        .files
         .unwrap();
+        let files = config.files.unwrap();
         let data = Path::new(CONFIG_DIR).join("data");
-        assert_eq!(files.approval, approval);
+        assert_eq!(config.local_policy.file_mode, approval);
         assert_eq!(files.home.as_deref(), Some(Path::new("/home/owner")));
         assert_eq!(files.max_images, 0);
         assert_eq!(files.images_dir, data.join("file-images"));
-        assert_eq!(
-            files.allowed_read_dirs,
-            [data.join("mcp-resources"), data.join("attachments")]
-        );
-        assert_eq!(files.protected_paths, [path.clone(), data]);
     }
     for home in [None, Some(String::new()), Some("relative/home".into())] {
         let files = Config::parse_with(MINIMAL, &path, false, &|_| home.clone())
@@ -251,10 +234,21 @@ fn files_protects_the_actual_custom_config_path() {
     let temp = crate::test_support::Temp::new();
     let path = temp.0.join("example-custom.toml");
     fs::write(&path, format!("data_dir = 'another-directory'\n{MINIMAL}")).unwrap();
-    let files = Config::load(&path, false).unwrap().files.unwrap();
+    let config = Config::load(&path, false).unwrap();
+    let policy = config.local_policy;
+    let resolved = cortana_files::resolve(&path).unwrap();
+    assert!(matches!(
+        policy.send(&path, &resolved, 42, || true),
+        crate::policy::Verdict::Ask { once: true, .. }
+    ));
     assert_eq!(
-        files.protected_paths,
-        [path, temp.0.join("another-directory")]
+        policy.send(
+            &temp.0.join("another-directory/notes.txt"),
+            &temp.0.join("another-directory/notes.txt"),
+            42,
+            || false
+        ),
+        crate::policy::Verdict::Allow("auto")
     );
 }
 
@@ -807,11 +801,9 @@ fn shell_defaults_to_zsh_auto_approval_and_the_environment_allow_list() {
         _ => Some(format!("fixture-{key}")),
     };
     let shell = parse_shell("[shell]\n", &lookup).unwrap().shell.unwrap();
-    assert_eq!(shell.program, Path::new("/bin/zsh"));
-    assert_eq!(shell.args, ["-f", "-c"]);
     assert_eq!(shell.home, Path::new("/home/owner"));
     assert!(matches!(shell.approval, ShellApproval::Auto(None)));
-    assert!(shell.allow.is_empty());
+    assert!(shell.rules.allow.is_empty());
     let mut expected = [
         "PATH",
         "HOME",
@@ -872,7 +864,7 @@ env = { PATH = "/example/bin:${PATH}", TERM = "vt100", LANG = "${LANG:-en_US.UTF
         _ => None,
     }).unwrap().shell.unwrap();
     assert!(matches!(shell.approval, ShellApproval::Allow));
-    assert_eq!(shell.allow, ["  df -h  ", "uptime"]);
+    assert_eq!(shell.rules.allow, ["  df -h  ", "uptime"]);
     assert_eq!(shell.home, Path::new("/home/owner"));
     for (key, expected) in [
         ("PATH", "/example/bin:/usr/bin:/bin"),
@@ -911,6 +903,7 @@ fn shell_rejects_unknown_fields_invalid_approval_and_blank_allow_entries() {
         ("approval = 'always'", "approval"),
         ("approval = 'yes'", "approval"),
         ("allow = [ 'true', '   ' ]", "shell.allow[1]"),
+        ("ask = [' ']", "shell.ask[0]"),
     ] {
         let error = parse_shell(&format!("[shell]\n{settings}"), &|_| {
             Some("/home/owner".into())
@@ -988,7 +981,7 @@ fn shell_openai_judge_inherits_the_main_key_only_at_the_main_endpoint() {
 
 #[test]
 fn shell_typesafe_judge_uses_shell_choices() {
-    let expected: BTreeMap<_, _> = cortana_shell::JUDGE_CHOICES
+    let expected: BTreeMap<_, _> = JUDGE_CHOICES
         .iter()
         .map(|&(name, description)| (name.to_owned(), description.to_owned()))
         .collect();
@@ -1626,4 +1619,49 @@ fn telegram_enabled_token_and_api_base_follow_the_same_startup_rules() {
         assert!(error.contains("API base"));
         assert!(!error.contains(TOKEN) && !error.contains(base));
     }
+}
+
+#[test]
+fn file_rules_are_validated_even_when_file_tools_are_disabled() {
+    for field in ["allow", "ask"] {
+        for malformed in [
+            "",
+            "notes.txt",
+            "~other/private",
+            "/tmp/**/doc",
+            "/tmp/*.txt",
+        ] {
+            let text = format!("{MINIMAL}[files]\nenabled = false\n{field} = [{malformed:?}]");
+            assert!(parse_error(&text, false).contains(&format!("files.{field}[0]")));
+        }
+    }
+    let text = format!("{MINIMAL}[files]\nallow = ['~/work/**']\nask = ['/tmp/fixture']");
+    let config = Config::parse_with(&text, Path::new("/tmp/test.toml"), false, &|key| {
+        (key == "HOME").then(|| "/home/owner".into())
+    })
+    .unwrap();
+    assert_eq!(config.local_policy.file_rules.allow.len(), 1);
+    assert_eq!(config.local_policy.file_rules.ask.len(), 1);
+}
+
+#[test]
+fn configured_typesafe_shell_builds_a_single_stage_judge() {
+    let config = parse_shell(
+        "[shell]\nprovider = 'typesafe'\nmodel = 'jev-fixture'",
+        &|key| (key == "HOME").then(|| "/home/owner".into()),
+    )
+    .unwrap();
+    let main: std::sync::Arc<dyn cortana_core::Model> =
+        std::sync::Arc::new(OpenAiModel::new(config.openai.clone()).unwrap());
+    let (_, policy) = crate::build_shell_config(
+        config.shell.unwrap(),
+        config.local_policy,
+        &config.openai,
+        &main,
+    )
+    .unwrap();
+    assert!(matches!(
+        policy.judge,
+        Some(crate::policy::AutoJudge::Single(_))
+    ));
 }

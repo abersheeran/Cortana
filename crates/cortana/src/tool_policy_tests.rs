@@ -1,7 +1,8 @@
 use std::{os::unix::fs::symlink, path::Path, sync::atomic::AtomicUsize};
 
+use crate::policy::ApprovalMode;
 use cortana_core::{Tape, TapeEntry};
-use cortana_files::{Approval, ApprovalMode, ApprovalRequest, Approver};
+use cortana_files::{ApprovalRequest, Approver, Authorization};
 use cortana_skills::SkillsConfig;
 
 use super::*;
@@ -22,13 +23,22 @@ struct FileApprover {
 
 #[async_trait]
 impl Approver for FileApprover {
-    async fn approve(&self, _: &RunContext, _: &ApprovalRequest<'_>) -> Approval {
+    async fn authorize(&self, _: &RunContext, _: &ApprovalRequest<'_>) -> Authorization {
         self.calls.fetch_add(1, Ordering::Relaxed);
         if self.allow {
-            Approval::Allow
+            Authorization::allow("owner")
         } else {
-            Approval::Deny(None)
+            Authorization::Deny(None)
         }
+    }
+}
+
+struct AllowAll;
+
+#[async_trait]
+impl Approver for AllowAll {
+    async fn authorize(&self, _: &RunContext, _: &ApprovalRequest<'_>) -> Authorization {
+        Authorization::allow("allow_all")
     }
 }
 
@@ -36,11 +46,14 @@ fn files(home: &Path, approval: ApprovalMode, owner: Arc<FileApprover>) -> Files
     Files::new(
         FilesConfig {
             home: Some(home.to_owned()),
-            approval,
             images_dir: home.join("file-images"),
             ..Default::default()
         },
-        owner,
+        if approval == ApprovalMode::Allow {
+            Arc::new(AllowAll)
+        } else {
+            owner
+        },
     )
 }
 

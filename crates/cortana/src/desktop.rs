@@ -36,7 +36,7 @@ use crate::{
         DesktopAttachmentInput, MAX_ATTACHMENTS_PER_MESSAGE, MAX_INLINE_BASE64, PublicAttachment,
     },
     channels::{Channels, RouterOutbox},
-    config::{Config, ShellApproval},
+    config::Config,
     config_write::{ChannelError, Update},
     hub::{StopTarget, Submission, Surface},
     mcp_prompts::clip,
@@ -157,16 +157,8 @@ pub(super) fn status(config_path: &Path, config: &Config) -> Result<Value, BoxEr
         "tape": DESKTOP_TAPE,
         "features": {
             "claude_code": config.claude_code.is_some(),
-            "files": config.files.as_ref().map(|files| match files.approval {
-                cortana_files::ApprovalMode::Auto => "auto",
-                cortana_files::ApprovalMode::Ask => "ask",
-                cortana_files::ApprovalMode::Allow => "allow",
-            }),
-            "shell": config.shell.as_ref().map(|shell| match shell.approval {
-                ShellApproval::Auto(_) => "auto",
-                ShellApproval::Ask => "ask",
-                ShellApproval::Allow => "allow",
-            }),
+            "files": config.files.as_ref().map(|_| config.local_policy.file_mode.name()),
+            "shell": config.shell.as_ref().map(|shell| shell.approval.mode().name()),
             "mcp": config.mcp.is_some(),
             "sleep_idle_minutes": config.live.idle.as_secs() / 60,
         }

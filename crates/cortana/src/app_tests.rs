@@ -10,6 +10,7 @@ use std::{
 };
 
 use cortana_core::{AssistantMessage, Delta, InMemoryTapeStore, LlmRequest, LlmResponse};
+use cortana_files::FilesConfig;
 use cortana_topic::RouteHint;
 use serde_json::json;
 use tokio::sync::{Notify, mpsc, oneshot};
@@ -95,7 +96,10 @@ impl Temp {
                     images_dir: self.0.join("file-images"),
                     ..Default::default()
                 },
-                Arc::new(Owners::new(None, None)),
+                Arc::new(crate::file_prompts::FileAuthorizer {
+                    owners: Arc::new(Owners::default()),
+                    policy: crate::test_support::local_policy(&self.0),
+                }),
             )),
             shell: None,
             mcp: None,
@@ -138,14 +142,20 @@ impl Temp {
     fn shell(&self) -> Shell {
         Shell::new(
             cortana_shell::ShellConfig {
-                program: "/bin/sh".into(),
-                args: vec!["-c".into()],
                 env: Default::default(),
                 home: self.0.clone(),
-                approval: cortana_shell::ApprovalMode::Allow,
-                allow: Vec::new(),
+                timeout: Duration::from_secs(60),
             },
-            Arc::new(Owners::new(None, None)),
+            Arc::new(crate::shell_prompts::ShellAuthorizer {
+                owners: Arc::new(Owners::default()),
+                policy: crate::policy::ShellPolicy {
+                    local: crate::test_support::local_policy(&self.0),
+                    mode: crate::policy::ApprovalMode::Allow,
+                    rules: Default::default(),
+                    judge: None,
+                    rg_configured: false,
+                },
+            }),
         )
     }
 }
@@ -1099,22 +1109,20 @@ fn auto_shell_uses_the_main_model_as_reviewer_when_no_separate_judge_is_configur
     };
     let shell_settings = crate::build_shell_config(
         crate::config::ShellSetup {
-            program: "/bin/zsh".into(),
-            args: vec!["-f".into(), "-c".into()],
             env: Default::default(),
             home: PathBuf::from("/tmp"),
             approval: crate::config::ShellApproval::Auto(None),
-            allow: Vec::new(),
+            rules: Default::default(),
         },
+        crate::test_support::local_policy(std::path::Path::new("/tmp")),
         &main_config,
         &main_model,
     )
     .unwrap();
     assert!(matches!(
-        &shell_settings.approval,
-        cortana_shell::ApprovalMode::Auto(judge)
-            if !Arc::ptr_eq(&judge.fast, &main_model)
-                && judge.review.as_ref().is_some_and(|review| Arc::ptr_eq(review, &main_model))
+        &shell_settings.1.judge,
+        Some(crate::policy::AutoJudge::TwoStage { fast, review })
+            if !Arc::ptr_eq(fast, &main_model) && Arc::ptr_eq(review, &main_model)
     ));
 }
 
@@ -2121,7 +2129,10 @@ async fn mcp_tools_mount_for_the_topic_only_on_servers_that_set_mount() {
             store.clone(),
             Memory::open(&dir.0).unwrap(),
             AppSettings {
-                file_delivery: Some((Arc::new(Owners::new(None, None)), FilesConfig::default())),
+                file_delivery: Some((
+                    Arc::new(Owners::new(None, None)),
+                    crate::test_support::local_policy(&dir.0),
+                )),
                 shell: Some(dir.shell()),
                 mcp: Some(mcp),
                 ..dir.settings(model.clone())
@@ -2655,11 +2666,9 @@ async fn configured_shell_model_fast_screen_escalates_to_the_main_reviewer() {
     };
     let config = crate::build_shell_config(
         crate::config::ShellSetup {
-            program: "/bin/zsh".into(),
-            args: vec!["-f".into(), "-c".into()],
             env: Default::default(),
             home: "/tmp".into(),
-            allow: Vec::new(),
+            rules: Default::default(),
             approval: crate::config::ShellApproval::Auto(Some(crate::config::JudgeConfig::OpenAi(
                 OpenAiConfig {
                     model: "shell-fast".into(),
@@ -2670,11 +2679,19 @@ async fn configured_shell_model_fast_screen_escalates_to_the_main_reviewer() {
                 },
             ))),
         },
+        crate::test_support::local_policy(std::path::Path::new("/tmp")),
         &main_config,
         &main_model,
     )
     .unwrap();
-    let tool = cortana_shell::Shell::new(config, Arc::new(Owners::default())).tool();
+    let tool = cortana_shell::Shell::new(
+        config.0,
+        Arc::new(crate::shell_prompts::ShellAuthorizer {
+            owners: Arc::new(Owners::default()),
+            policy: config.1,
+        }),
+    )
+    .tool();
     let args = json!({"command":"printf checked; :"});
     let ctx = ToolContext {
         run: RunContext {

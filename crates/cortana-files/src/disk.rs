@@ -91,13 +91,7 @@ pub(super) fn write(display: &Path, path: &Path, content: &str) -> Result<Output
     .stat("lines", lines))
 }
 
-pub(super) fn edit(
-    display: &Path,
-    path: &Path,
-    old: &str,
-    new: &str,
-    replace_all: bool,
-) -> Result<Output, ToolError> {
+pub(super) fn read_text(path: &Path) -> Result<(String, fs::Metadata), ToolError> {
     let (file, metadata) = open_regular(path)?;
     let too_large = "File exceeds the 10 MiB edit limit.";
     if metadata.len() > MAX_BYTES as u64 {
@@ -109,6 +103,18 @@ pub(super) fn edit(
         return Err(too_large.into());
     }
     let text = String::from_utf8(bytes).map_err(|_| "File is not valid UTF-8.")?;
+    Ok((text, metadata))
+}
+
+pub(super) fn replacement(
+    text: &str,
+    old: &str,
+    new: &str,
+    replace_all: bool,
+) -> Result<(String, usize), ToolError> {
+    if old.is_empty() || old == new {
+        return Err("Expected nonempty old_text and a different new_text.".into());
+    }
     let Some(first) = text.find(old) else {
         return Err("old_text was not found.".into());
     };
@@ -128,7 +134,18 @@ pub(super) fn edit(
     if new.len() > (MAX_BYTES - unchanged) / replacements {
         return Err("The result exceeds the 10 MiB edit limit.".into());
     }
-    let edited = text.replacen(old, new, replacements);
+    Ok((text.replacen(old, new, replacements), replacements))
+}
+
+pub(super) fn edit(
+    display: &Path,
+    path: &Path,
+    old: &str,
+    new: &str,
+    replace_all: bool,
+) -> Result<Output, ToolError> {
+    let (text, metadata) = read_text(path)?;
+    let (edited, replacements) = replacement(&text, old, new, replace_all)?;
     replace(
         path,
         edited.as_bytes(),

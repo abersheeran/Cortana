@@ -6,10 +6,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use cortana_files::{ApprovalRequest, FileAction};
 use sha2::{Digest, Sha256};
 
 use super::{ApprovalOptions, State};
+use crate::policy::{LocalPaths, same, shell::CommandLine, under};
 
 const MAX_TAPES: usize = 64;
 const MAX_SCOPES: usize = 64;
@@ -24,6 +24,7 @@ pub(super) struct TopicAllows {
 pub(crate) enum TopicScope {
     Shell(ShellTopicScope),
     File(FileTopicScope),
+    SendFile(FileTopicScope),
     McpSite(McpSiteTopicScope),
 }
 
@@ -68,6 +69,9 @@ pub(crate) enum ShellTopicScope {
         resolved: PathBuf,
         sha256: [u8; 32],
     },
+    CommandPrefix {
+        prefix: Vec<String>,
+    },
     ExactCommand {
         cwd: PathBuf,
         command: String,
@@ -75,27 +79,48 @@ pub(crate) enum ShellTopicScope {
 }
 
 impl ShellTopicScope {
-    pub(crate) fn for_command(cwd: &Path, command: &str) -> Option<Self> {
-        if let Some((interpreter, resolved)) = cortana_shell::local_script(cwd, command)
-            && let Some(sha256) = script_digest(&resolved, interpreter.is_none()).ok()?
+    pub(crate) fn for_command(cwd: &Path, line: &CommandLine<'_>) -> Option<Self> {
+        if let Some((interpreter, resolved)) = line.local_script(cwd)
+            && let Ok(Some(sha256)) = script_digest(&resolved, interpreter.is_none())
         {
             return Some(Self::Script {
-                interpreter: interpreter.map(str::to_owned),
+                interpreter,
                 resolved,
                 sha256,
             });
         }
+        if let Some(prefix) = line.command_prefix() {
+            return Some(Self::CommandPrefix { prefix });
+        }
         Some(Self::ExactCommand {
             cwd: cwd.canonicalize().ok()?,
-            command: command.trim().to_owned(),
+            command: line.original.trim().to_owned(),
         })
     }
 
-    pub(crate) fn description(&self) -> &'static str {
-        match self {
-            Self::Script { .. } => "本话题允许：此脚本（内容不变时）",
-            Self::ExactCommand { .. } => "本话题允许：此目录中的相同命令",
-        }
+    pub(crate) fn description(&self) -> String {
+        let scope = match self {
+            Self::Script {
+                interpreter,
+                resolved,
+                ..
+            } => {
+                let interpreter = interpreter
+                    .as_ref()
+                    .map_or(String::new(), |name| format!("{name} "));
+                format!(
+                    "{interpreter}{}（脚本内容不变时）",
+                    cortana_files::shown_path(resolved)
+                )
+            }
+            Self::CommandPrefix { prefix } => format!("{}（单条命令的词前缀）", prefix.join(" ")),
+            Self::ExactCommand { cwd, command } => format!(
+                "目录 {} 中的命令 {}",
+                cortana_files::shown_path(cwd),
+                command.replace(['\r', '\n'], " ↵ ")
+            ),
+        };
+        format!("本话题允许：{scope}")
     }
 }
 
@@ -155,14 +180,14 @@ mod tests {
         fs::write(&file, b"\x7fELFfixture").unwrap();
         fs::set_permissions(&file, fs::Permissions::from_mode(0o700)).unwrap();
         assert!(matches!(
-            ShellTopicScope::for_command(&dir.0, command),
+            ShellTopicScope::for_command(&dir.0, &CommandLine::parse(command)),
             Some(ShellTopicScope::ExactCommand { .. })
         ));
         let script = b"#!/bin/sh\nprintf safe\n";
         fs::write(&file, script).unwrap();
         let expected: [u8; 32] = Sha256::digest(script).into();
         assert!(
-            matches!(ShellTopicScope::for_command(&dir.0, command), Some(ShellTopicScope::Script {
+            matches!(ShellTopicScope::for_command(&dir.0, &CommandLine::parse(command)), Some(ShellTopicScope::Script {
             interpreter: None, sha256, ..
         }) if sha256 == expected)
         );
@@ -171,31 +196,37 @@ mod tests {
 
 #[derive(PartialEq, Eq)]
 pub(crate) enum FileTopicScope {
-    Directory(PathBuf),
+    Subtree(PathBuf),
+    File(PathBuf),
 }
 
 impl FileTopicScope {
-    pub(crate) fn for_request(request: &ApprovalRequest<'_>) -> Option<Self> {
-        if !request.topic_allowable {
-            return None;
-        }
-        let path = request.resolved_path;
-        let dir = if matches!(request.action, FileAction::Read { .. })
-            && fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir())
-        {
-            path
+    pub(crate) fn for_path(paths: &LocalPaths, path: &Path) -> Option<Self> {
+        let parent = path.parent()?;
+        let root = same(parent, Path::new("/"))
+            || paths
+                .home_roots()
+                .any(|home| same(parent, home) || same(parent, &home.join("Library")));
+        Some(if root {
+            Self::File(path.to_owned())
         } else {
-            path.parent()?
-        };
-        Some(Self::Directory(dir.to_owned()))
+            Self::Subtree(parent.to_owned())
+        })
+    }
+
+    pub(crate) fn matches(&self, path: &Path) -> bool {
+        match self {
+            Self::Subtree(root) => under(path, root),
+            Self::File(file) => same(path, file),
+        }
     }
 
     pub(crate) fn description(&self) -> String {
-        let Self::Directory(dir) = self;
-        format!(
-            "本话题允许：目录 {} 内的非敏感文件操作",
-            cortana_files::shown_path(dir)
-        )
+        let scope = match self {
+            Self::Subtree(root) => format!("目录 {} 及其子树", cortana_files::shown_path(root)),
+            Self::File(file) => format!("仅文件 {}", cortana_files::shown_path(file)),
+        };
+        format!("本话题允许：{scope}")
     }
 }
 
@@ -237,9 +268,14 @@ impl State {
         }
     }
 
-    pub(super) fn allows(&self, tape: &str, conversation: &str, scope: &TopicScope) -> bool {
+    pub(super) fn allows(
+        &self,
+        tape: &str,
+        conversation: &str,
+        matches: impl FnMut(&TopicScope) -> bool,
+    ) -> bool {
         self.topic_allows.get(tape).is_some_and(|grants| {
-            grants.conversation == conversation && grants.scopes.contains(scope)
+            grants.conversation == conversation && grants.scopes.iter().any(matches)
         })
     }
 

@@ -775,27 +775,40 @@ impl PendingApprovals {
         }
     }
 
-    pub(super) fn shell_allowed(&self, run: &RunContext, cwd: &Path, command: &str) -> bool {
+    pub(super) fn shell_allowed(
+        &self,
+        run: &RunContext,
+        cwd: &Path,
+        line: &crate::policy::shell::CommandLine<'_>,
+    ) -> bool {
         let tape = run.tape.name();
         // Avoid opening scripts for topics that have never received a grant.
         if !self.0.lock().unwrap().topic_allows.contains_key(tape) {
             return false;
         }
-        ShellTopicScope::for_command(cwd, command).is_some_and(|scope| {
-            self.0
-                .lock()
-                .unwrap()
-                .allows(tape, origin(run), &TopicScope::Shell(scope))
+        ShellTopicScope::for_command(cwd, line).is_some_and(|scope| {
+            self.0.lock().unwrap().allows(
+                tape,
+                origin(run),
+                |grant| matches!(grant, TopicScope::Shell(allowed) if *allowed == scope),
+            )
         })
     }
 
-    pub(super) fn file_allowed(&self, run: &RunContext, request: &ApprovalRequest<'_>) -> bool {
-        FileTopicScope::for_request(request).is_some_and(|scope| {
-            self.0
-                .lock()
-                .unwrap()
-                .allows(run.tape.name(), origin(run), &TopicScope::File(scope))
-        })
+    pub(super) fn file_allowed(&self, run: &RunContext, path: &Path) -> bool {
+        self.0.lock().unwrap().allows(
+            run.tape.name(),
+            origin(run),
+            |grant| matches!(grant, TopicScope::File(scope) if scope.matches(path)),
+        )
+    }
+
+    pub(super) fn send_file_allowed(&self, run: &RunContext, path: &Path) -> bool {
+        self.0.lock().unwrap().allows(
+            run.tape.name(),
+            origin(run),
+            |grant| matches!(grant, TopicScope::SendFile(scope) if scope.matches(path)),
+        )
     }
 
     /// Whether the run's tape and origin have a topic grant for this MCP server and site.
@@ -1128,25 +1141,36 @@ mod tests {
         let interactive = turn("desktop~t2", "desktop");
         let other = turn("desktop~t3", "desktop");
         let command = "printf note; :";
-        let grant = || TopicScope::Shell(ShellTopicScope::for_command(&dir.0, command).unwrap());
+        use crate::policy::shell::CommandLine;
+
+        let line = CommandLine::parse(command);
+        let grant = || TopicScope::Shell(ShellTopicScope::for_command(&dir.0, &line).unwrap());
         let registered = approvals.register_turn(interactive.tape.name(), "desktop", "turn");
         approvals.grant_topic(&interactive, grant());
         registered.finish(true);
-        assert!(approvals.shell_allowed(&interactive, &dir.0, &format!("  {command}  ")));
-        assert!(!approvals.shell_allowed(&interactive, &dir.0, "printf other; :"));
-        assert!(!approvals.shell_allowed(&other, &dir.0, command));
-        assert!(!PendingApprovals::default().shell_allowed(&interactive, &dir.0, command));
+        assert!(approvals.shell_allowed(
+            &interactive,
+            &dir.0,
+            &CommandLine::parse(&format!("  {command}  "))
+        ));
+        assert!(!approvals.shell_allowed(
+            &interactive,
+            &dir.0,
+            &CommandLine::parse("printf other; :")
+        ));
+        assert!(!approvals.shell_allowed(&other, &dir.0, &line));
+        assert!(!PendingApprovals::default().shell_allowed(&interactive, &dir.0, &line));
 
         let mut task = turn("cortana:task:22", "desktop");
         Arc::make_mut(&mut task.state).insert(cortana_live::TASK_ID.into(), json!(22));
         let source = RunSource::from_run(&task).unwrap();
         approvals.register(task.tape.name(), "desktop", source.clone());
         approvals.grant_topic(&task, grant());
-        assert!(approvals.shell_allowed(&task, &dir.0, command));
+        assert!(approvals.shell_allowed(&task, &dir.0, &line));
         approvals.unregister(task.tape.name(), &source, true);
-        assert!(!approvals.shell_allowed(&task, &dir.0, command));
-        assert!(approvals.shell_allowed(&interactive, &dir.0, command));
+        assert!(!approvals.shell_allowed(&task, &dir.0, &line));
+        assert!(approvals.shell_allowed(&interactive, &dir.0, &line));
         approvals.cancel_conversation("desktop");
-        assert!(!approvals.shell_allowed(&interactive, &dir.0, command));
+        assert!(!approvals.shell_allowed(&interactive, &dir.0, &line));
     }
 }

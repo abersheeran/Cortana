@@ -39,8 +39,8 @@ pub(crate) struct Running {
 impl Running {
     pub(crate) fn start(config: &ShellConfig, request: &ApprovalRequest<'_>) -> io::Result<Self> {
         let started = Instant::now();
-        let mut child = Command::new(&config.program)
-            .args(&config.args)
+        let mut child = Command::new("/bin/zsh")
+            .args(["-f", "-c"])
             .arg(request.command)
             .env_clear()
             .envs(&config.env)

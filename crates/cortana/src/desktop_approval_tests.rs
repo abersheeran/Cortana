@@ -38,9 +38,21 @@ fn pending_id(output: &str) -> &str {
         .0
 }
 
+fn file_ask_rules(temp: &Temp, paths: &[std::path::PathBuf]) {
+    fs::write(
+        temp.0.join("config.toml"),
+        format!(
+            "[model]\nname = 'scripted'\n[sleep]\nidle_minutes = 0\n[files]\nask = {}\n",
+            json!(paths),
+        ),
+    )
+    .unwrap();
+}
+
 #[tokio::test]
 async fn auto_shell_continues_independent_tools_and_injects_mid_turn_output() {
     let temp = Temp::new();
+    file_ask_rules(&temp, &[temp.0.join("remaining.txt")]);
     let note = temp.0.join("attachments/readable.txt");
     fs::create_dir(note.parent().unwrap()).unwrap();
     fs::write(&note, "independent file content").unwrap();
@@ -86,7 +98,7 @@ async fn auto_shell_continues_independent_tools_and_injects_mid_turn_output() {
         prompt["html"]
             .as_str()
             .unwrap()
-            .contains("自动审批：Confirm the target.")
+            .contains("原因：Confirm the target.")
     );
     let initial = gui
         .find(|frame| frame["event"] == "tool_finished" && frame["call_id"] == "call-shell")
@@ -327,6 +339,7 @@ async fn post_turn_file_denial_delivers_owner_notes_but_silent_denial_does_not_r
     let temp = Temp::new();
     let silent = temp.0.join("silent.txt");
     let noted = temp.0.join("noted.txt");
+    file_ask_rules(&temp, &[silent.clone(), noted.clone()]);
     let script = Script::new([
         Step::Calls(vec![
             ToolCall {
@@ -448,8 +461,8 @@ async fn explicit_stop_closes_unanswered_auto_cards_and_never_executes_the_comma
 #[tokio::test]
 async fn deferred_file_image_reaches_vision_on_the_follow_up() {
     let temp = Temp::new();
-    let path = temp.0.join(".ssh/reviewable.png");
-    fs::create_dir(path.parent().unwrap()).unwrap();
+    let path = temp.0.join("reviewable.png");
+    file_ask_rules(&temp, std::slice::from_ref(&path));
     fs::write(&path, b"\x89PNG\r\n\x1a\nfixture").unwrap();
     let script = Script::new([
         Step::Calls(vec![call("file_read", json!({"path":path}))]),
@@ -486,6 +499,12 @@ async fn deferred_file_image_reaches_vision_on_the_follow_up() {
 #[tokio::test]
 async fn pending_limit_is_shared_across_topics_and_cards_survive_normal_completion() {
     let temp = Temp::new();
+    file_ask_rules(
+        &temp,
+        &(0..9)
+            .map(|index| temp.0.join(format!("draft-{index}")))
+            .collect::<Vec<_>>(),
+    );
     let writes = |start, end| {
         Step::Calls(
             (start..end)
@@ -654,7 +673,7 @@ async fn synchronous_topic_shell_and_file_grants_are_used_by_later_calls() {
         shell["html"]
             .as_str()
             .unwrap()
-            .contains("此目录中的相同命令")
+            .contains("中的命令 printf approved")
     );
     assert_eq!(shell["buttons"][0][1]["data"], "topic");
     answer(&mut gui, &shell, "topic").await;
@@ -667,22 +686,9 @@ async fn synchronous_topic_shell_and_file_grants_are_used_by_later_calls() {
     );
 
     let file = gui.event("prompt").await;
-    assert!(
-        file["html"]
-            .as_str()
-            .unwrap()
-            .contains("内的非敏感文件操作")
-    );
+    assert!(file["html"].as_str().unwrap().contains("及其子树"));
     assert_eq!(file["buttons"][0][1]["data"], "topic");
     answer(&mut gui, &file, "topic").await;
-    let nested_prompt = gui.event("prompt").await;
-    assert!(
-        nested_prompt["html"]
-            .as_str()
-            .unwrap()
-            .contains("nested/draft.txt")
-    );
-    answer(&mut gui, &nested_prompt, "deny").await;
     let sensitive = gui.event("prompt").await;
     assert!(sensitive["html"].as_str().unwrap().contains(".env"));
     assert_eq!(sensitive["buttons"][0].as_array().unwrap().len(), 2);
@@ -696,7 +702,7 @@ async fn synchronous_topic_shell_and_file_grants_are_used_by_later_calls() {
         fs::read_to_string(temp.0.join("home/marker")).unwrap(),
         "approvedapproved"
     );
-    assert!(first.exists() && second.exists() && !nested.exists() && !secret.exists());
+    assert!(first.exists() && second.exists() && nested.exists() && !secret.exists());
     let entries = gui
         .server
         .app
@@ -714,7 +720,7 @@ async fn synchronous_topic_shell_and_file_grants_are_used_by_later_calls() {
             if name == event && data["basis"] == "owner_topic")
                 )
                 .count(),
-            1
+            if event == "file" { 2 } else { 1 }
         );
     }
     gui.close().await;
@@ -742,7 +748,7 @@ async fn deferred_script_topic_grants_match_the_digest_on_every_call() {
         prompt["html"]
             .as_str()
             .unwrap()
-            .contains("此脚本（内容不变时）")
+            .contains("check.sh（脚本内容不变时）")
     );
     assert_eq!(
         gui.event("turn_finished").await["text"],
@@ -798,6 +804,10 @@ async fn post_turn_batch_flushes_when_the_last_card_closes_and_keeps_both_images
         ("png", b"\x89PNG\r\n\x1a\nimage".as_slice()),
         ("gif", b"GIF89a_image".as_slice()),
     ];
+    file_ask_rules(
+        &temp,
+        &["file-0.png", "file-1.gif", "no-write"].map(|name| temp.0.join(name)),
+    );
     let mut calls = Vec::new();
     for (index, (ext, data)) in fixtures.into_iter().enumerate() {
         let path = temp.0.join(format!("file-{index}.{ext}"));
@@ -902,6 +912,7 @@ async fn post_turn_batch_flushes_when_the_last_card_closes_and_keeps_both_images
 async fn new_owner_input_flushes_a_batch_and_explicit_stop_discards_an_idle_batch() {
     for stop in [false, true] {
         let temp = Temp::new();
+        file_ask_rules(&temp, &["first", "second"].map(|name| temp.0.join(name)));
         let script = Script::new([
             Step::Calls(
                 ["first", "second"]

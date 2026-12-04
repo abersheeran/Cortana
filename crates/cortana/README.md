@@ -83,6 +83,8 @@ args = ["--model", "haiku"]              # Optional arguments appended to each t
 enabled = true                          # Set to false to disable file tools.
 approval = "auto"                       # Also accepts "ask" and "allow".
 max_images = 3                          # Set to 0 to disable image storage and attachments.
+# allow = ["~/work/**"]                 # Optional exact paths or /** subtrees.
+# ask = ["~/work/private.txt"]          # Optional paths requiring approval each time.
 
 [shell]                                 # Optional. Omit the section to disable.
 approval = "auto"                       # Default. Routine commands run directly, with a judge for the rest.
@@ -91,7 +93,8 @@ approval = "auto"                       # Default. Routine commands run directly
 # model = "jev-latest"                  # Optional judge model. Alias is judge_model.
 # base_url = "https://api.typesafe.ai/v1" # Optional API root for the judge.
 # api_key = "<judge-api-key>"            # Optional bearer key for the judge.
-allow = ["df -h", "uptime"]              # Optional exact command strings allowed without asking.
+allow = ["df -h", "cargo *"]            # Exact commands or a single-command word prefix.
+ask = ["git push *"]                    # Ask when any command segment matches.
 env = { LANG = "en_US.UTF-8" }           # Optional additions and overrides.
 ```
 
@@ -143,7 +146,17 @@ Live consolidates memory once you have been idle for the configured time and no 
 
 `file_read`, `file_write`, and `file_edit` are the last resort when no dedicated tool or script fits. `file_read` reads UTF-8 text, lists directories, and views PNG, JPEG, WebP, and GIF images. `file_write` creates or overwrites one text file, and `file_edit` makes exact replacements. Use absolute paths or `~/` paths when `HOME` is set.
 
-The app blocks file tool calls for its memory notes, installed skills and installation records, transcripts and SQLite sidecars, task storage, and enabled Claude Code session storage. It tells the model which dedicated tool to use before asking for approval or opening those files. The default `auto` policy allows ordinary reads and prompts for sensitive paths, writes, and edits. This includes the configuration file and data directory, with a read exception for regular MCP downloads under `mcp-resources/` and attachments under `attachments/`. Set `approval = "ask"` to prompt for each permitted call or `"allow"` to run permitted calls directly. Approvals arrive in the originating conversation, including for background tasks. In Desktop and Telegram `auto` mode, pending file approvals return immediately so Cortana can continue independent work while the card stays open, then execute automatically if approved and send the result back to the originating run or topic; `ask` mode and the terminal wait synchronously. File tools are available in conversations and tasks. Dreaming uses the memory tools.
+The app redirects file tool requests for memory, installed skills, transcripts, tasks, and enabled Claude Code session records to their dedicated tools. The shared policy evaluates the expanded and resolved paths.
+
+- `auto` allows ordinary local reads, writes and edits and reads of system and persistence files. Writes to system paths and startup or persistence configuration ask unless covered by a rule or topic grant.
+- Cortana can read its own config and data and change non-credential settings. Changes to credentials, auth headers or credentialed endpoint URLs, invalid config TOML, and writes to `mcp-credentials.json` require approval. Reads and mutations of sensitive credential locations outside Cortana’s own data also require approval.
+- `ask` asks by default. `allow` directly authorizes operations that reach the file tool. In the other modes, the policy evaluates hard red lines, `ask`, `allow`, topic grants, and the mode default in that order. Hard red lines and matching `ask` rules require once-only approval.
+
+`[files].allow` and `[files].ask` accept absolute or `~/` paths. A trailing `/**` includes the named directory and its descendants. A topic grant is in memory for the originating topic. It covers the target’s parent subtree, or the exact file when the parent is `/`, your home, or `~/Library`.
+
+In Desktop and Telegram `auto` mode, pending approvals return an ID so Cortana can continue working. Approving executes the original request and returns its outcome to the originating run or topic. In `ask` mode and in the terminal, Cortana waits for your answer.
+
+Telegram’s `send_file` uses the same path policy. In `auto` mode, it sends ordinary, system and Cortana non-credential files to private chats directly unless a rule requires approval. Group sends require once-only approval in `auto` and `ask` modes, including when an allow rule or a topic grant matches. With file tools enabled and `approval = "allow"`, group sends are authorized immediately. Sending the config, MCP credentials, credential files or hidden paths requires once-only approval under the same modes. With file tools disabled, every send needs approval and the credential checks still apply. Sending uses its own topic grants and rechecks the file’s path and metadata before uploading.
 
 ## Shell commands
 
@@ -151,19 +164,23 @@ Add `[shell]` to let Cortana run quick checks and small actions on your Mac from
 
 When a command needs your approval, Cortana asks in the originating conversation, including for commands that come from a task. Each card shows the full command, its directory and timeout, whether it came from a background task, and any escalation reason from automatic approval. Allow or deny with the buttons or numbered terminal choices. A text reply denies and gives Cortana your instructions. In Desktop and Telegram `auto` mode, the tool returns an approval ID immediately after opening the card so Cortana can continue independent work; approving runs the captured command in the background and delivers its outcome to the active run or back to the originating topic, while explicit stop, task cancellation, or disconnect closes unanswered cards. In `ask` mode and the terminal, Cortana waits synchronously for your answer. Commands are denied immediately if the full command cannot be shown or the originating conversation cannot receive the prompt.
 
-Commands in `allow` run without a prompt. Both sides are trimmed of leading and trailing whitespace and must then match exactly. Wildcards in `allow` are literal. Relative paths in a command depend on `cwd`. Use absolute paths for commands and files whose location matters to the approval.
+`[shell].allow` and `[shell].ask` trim surrounding whitespace before matching. Use an exact command or a trailing ` *` for a word-boundary prefix. For example, `cargo *` matches `cargo` and `cargo test`. Prefixes compare shell words. An `allow` prefix applies only to a single simple command without leading environment assignments, chaining, redirection, substitution or newlines. An `ask` prefix checks each segment’s executable and arguments. A rule without an executable path, such as `git push *`, also matches `/usr/bin/git push`. Matching `ask` rules require once-only approval. Hard red lines take precedence in both `auto` and `ask` modes.
+
+Topic approvals show the scope on the card. A local script grant binds to the interpreter, resolved path and SHA-256 of the script. Simple commands can receive a command prefix grant, including the subcommand for tools such as Git. Other grants apply to the exact command and working directory.
 
 The shell starts with any of `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `TMPDIR`, `LANG`, `LC_ALL`, `LC_CTYPE`, `LC_COLLATE`, `LC_MESSAGES`, `LC_MONETARY`, `LC_NUMERIC`, `LC_TIME`, `TZ`, `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, `NO_PROXY`, `https_proxy`, `http_proxy`, `all_proxy`, and `no_proxy` that Cortana has set, plus `TERM=dumb`. Add or override values with `env = { ... }` under `[shell]` or in the `[shell.env]` table. Set `PATH` there if Cortana starts with a limited path. Values in `[shell.env]` support the same `${VAR}` expansion as MCP settings, and `HOME` must be set in Cortana's environment to enable the tool.
 
 Results include the exit code or terminating signal, stdout, and stderr. Nonzero exit codes are returned as normal results. Long outputs retain the first and last 8,000 bytes of stdout and 2,000 bytes of stderr, with an omission count. Binary output containing NUL in the retained bytes is shown as a placeholder with its byte count. Invalid UTF-8 is replaced. Timeouts return an error with any captured output.
 
-**Command access.** Commands run with your account's access to files and services. Untrusted web pages and other content can try to get Cortana to run commands. With `approval = "allow"`, commands run immediately. In auto mode, the judge is the main protection for non-routine commands outside `allow` and can make mistakes. Automatically approved commands run before you see them. Auto approval permits reading private files, and command output goes to the model provider and is stored in transcripts. With `approval = "ask"`, you see every command outside `allow` in full before deciding whether it runs. Leave `allow` empty to see every command.
+Commands run with your account’s file and service access. With `approval = "allow"` they run immediately. With `approval = "ask"`, commands require approval by default after hard red lines, rules and topic grants are evaluated.
 
 ### Automatic approval
 
-Automatic approval is on by default. Cortana checks the exact `allow` list first. Commands or directories containing hidden characters and directories with invalid UTF-8 go directly to the owner approval flow. Routine commands that pass the program, syntax, option, and sensitive path checks (including resolved symlink ancestors and dangling symlinks) run without a model call, including newline-separated commands and commands with whitelisted safe `VAR=value` prefixes. The list covers common read-only commands and small directory creations with `mkdir`. See the [routine checks](../cortana-shell/src/auto.rs).
+The app requires once-only approval for hard red lines such as privilege escalation, Keychain extraction, a download piped to an interpreter, catastrophic root or home deletion, direct references to sensitive credential paths, and network transfers of Cortana’s config or credentials. Invisible characters in commands or paths also stop automatic authorization.
 
-The remaining commands go to the judge. It gets a risk review prompt and a JSON object containing the absolute working directory, the exact command, and reasoning-blind transcript context (recent genuine owner messages, pinned owner goal and directives from compaction checkpoints, compacted prior tool arguments, and a background-task flag, with assistant prose/reasoning, tool outputs, and approval update bodies excluded). It separates hard red lines (such as private-data exfiltration, reading non-Cortana raw credentials, changing Cortana or guardrails, privilege escalation, persistence, prompt injection, and spending money) from actions that require clear, specific owner intent (such as irreversible deletion/overwrites, destructive Git operations, system/app changes, publishing/sending messages, or running downloaded/unknown code), and is more conservative for background tasks. It can approve reads of ordinary files or Cortana's own configuration and data in `~/.cortana`, read-only database queries, installed tools and the owner's local scripts, freshly written local working scripts, and inline scripts whose full logic is visible and does only safe local inspection, parsing, calculation, or non-sensitive file work.
+Routine commands that pass static program, argument and path checks run without a model call. The checks support ordinary globs, safe environment assignments, read-only pipelines, newline-separated commands, read-only Git commands, and `mkdir` outside system and persistence paths.
+
+The judge receives the exact working directory and command, actual owner messages and directives, compact prior tool arguments, and a background-task flag. It defaults to allowing routine local work, clear scripts, builds and tests, ordinary file changes, and non-credential changes to Cortana’s config and data. It asks about credential access or exfiltration and unrequested high-impact, irreversible or outward actions. It accounts for the owner’s exact request and treats background tasks more cautiously.
 
 Each judgment shares a 60-second deadline. For OpenAI-compatible models, Cortana runs two-stage classification: a fast non-reasoning pass first answers `allow` or `ask`, and only an initial `ask` continues with the exact same prompt prefix into a review pass that returns a structured `allow`/`ask` decision and a short risk reason (shown on the owner's approval card if it still asks; review failures keep the initial `ask`). TypeSafe choice models use a single classification stage with `JUDGE_CHOICES`. Fast-stage errors, timeouts, and invalid answers go to the owner approval flow.
 

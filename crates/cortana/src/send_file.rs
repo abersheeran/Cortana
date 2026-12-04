@@ -4,6 +4,7 @@ use std::{
     fs::{self, Metadata},
     io::Read,
     os::unix::fs::MetadataExt,
+    path::Path,
     sync::{Arc, Weak},
 };
 
@@ -11,8 +12,7 @@ use async_trait::async_trait;
 use cortana_channel_telegram::{OutboundMedia, SendMediaKind, SentMedia};
 use cortana_core::{BoxError, RunContext, Tape, Tool, ToolSource, tool};
 use cortana_files::{
-    ApprovalMode, ApprovalReason, CheckedPath, Decision, DeferredApproval, DeferredResult,
-    FilesConfig, check_read_path, shown_path,
+    CheckedPath, Decision, DeferredApproval, DeferredResult, check_path, shown_path,
 };
 use cortana_live::{is_task, origin, task_id, thread};
 use cortana_topic::run_topic;
@@ -23,14 +23,15 @@ use tokio::task::JoinHandle;
 
 use crate::{
     app::{Conversation, Conversations},
-    approvals::{Card, Key, Pending},
+    approvals::{Card, FileTopicScope, Key, Pending, TopicScope, topic_options},
     attachments::{mime_for_name, open_regular},
     channels::chat_id,
     claude_prompts::{
-        ApprovalChoice, ApprovalOptions, Destination, Owners,
+        ApprovalChoice, Destination, Owners,
         format::{Body, Format},
-        html_approval, unavailable,
+        html_approval_with, unavailable,
     },
+    policy::{LocalPolicy, Verdict},
 };
 
 const MAX_SEND_BYTES: u64 = 50 * 1024 * 1024;
@@ -43,17 +44,17 @@ pub(super) struct SendFile(Arc<dyn Tool>);
 impl SendFile {
     pub(super) fn new(
         owners: Arc<Owners>,
-        files: FilesConfig,
+        policy: LocalPolicy,
         conversations: Arc<Conversations>,
     ) -> Self {
         let mut description = "Send a local file to the Telegram conversation that requested the work. Attach a short optional Markdown caption. Set as_document to preserve the original file. Use only when the owner wants the file delivered to this chat.".to_owned();
-        if files.approval == ApprovalMode::Auto {
+        if policy.send_deferred() {
             description.push(' ');
             description.push_str(PENDING_GUIDANCE);
         }
         let delivery = Arc::new(Delivery {
             owners,
-            files,
+            policy,
             conversations,
         });
         Self(tool(
@@ -105,7 +106,7 @@ struct Args {
 
 struct Delivery {
     owners: Arc<Owners>,
-    files: FilesConfig,
+    policy: LocalPolicy,
     conversations: Arc<Conversations>,
 }
 
@@ -190,9 +191,9 @@ impl Delivery {
         let chat = chat_id(origin(run))
             .filter(|&id| id != 0)
             .ok_or("Invalid Telegram conversation")?;
-        let config = self.files.clone();
+        let home = self.policy.paths.home.clone();
         let operation = tokio::task::spawn_blocking(move || {
-            let file = CheckedFile::inspect(&config, &args.path, args.as_document)?;
+            let file = CheckedFile::inspect(home.as_deref(), &args.path, args.as_document)?;
             Ok::<_, BoxError>(Operation { file, args })
         })
         .await??;
@@ -201,20 +202,28 @@ impl Delivery {
         data["path"] = json!(shown_path(&file.path.display));
         data["kind"] = json!(kind_info(file.kind).0);
         data["bytes"] = json!(file.metadata.len());
-        let approval = if let Some(reason) = reason(self.files.approval, file.path.approval, chat) {
-            data["basis"] = json!("denied");
-            let approval = self.approve(run, &operation, reason).await?;
-            if matches!(approval, Approval::Allow) {
-                data["basis"] = json!("owner");
+        let approval = match self
+            .policy
+            .send(&file.path.display, &file.path.resolved, chat, || {
+                self.owners
+                    .app()
+                    .is_some_and(|app| app.approvals.send_file_allowed(run, &file.path.resolved))
+            }) {
+            Verdict::Allow(basis) => {
+                data["basis"] = json!(basis);
+                Approval::Allow
             }
-            approval
-        } else {
-            data["basis"] = json!(if self.files.approval == ApprovalMode::Allow {
-                "allow_all"
-            } else {
-                "auto"
-            });
-            Approval::Allow
+            Verdict::Ask { reason, once } => {
+                data["basis"] = json!("denied");
+                let scope = (!once)
+                    .then(|| FileTopicScope::for_path(&self.policy.paths, &file.path.resolved))
+                    .flatten();
+                let approval = self.approve(run, &operation, &reason, scope).await?;
+                if matches!(approval, Approval::Allow) {
+                    data["basis"] = json!("owner");
+                }
+                approval
+            }
         };
         Ok((operation, approval))
     }
@@ -226,17 +235,8 @@ impl Delivery {
         audit: &mut Audit,
         route: Option<Route>,
     ) -> Result<String, BoxError> {
-        let deferred = route.is_some();
-        let config = self.files.clone();
         let media = tokio::task::spawn_blocking(move || {
             let Operation { args, file } = operation;
-            if deferred
-                && check_read_path(&config, &args.path)
-                    .ok()
-                    .is_none_or(|current| current.resolved != file.path.resolved)
-            {
-                return Err("The file changed before delivery. Request it again.".into());
-            }
             file.read(args.caption)
         })
         .await??;
@@ -279,6 +279,7 @@ impl Delivery {
         run: &RunContext,
         operation: &Operation,
         reason: &str,
+        mut scope: Option<FileTopicScope>,
     ) -> Result<Approval, BoxError> {
         let Some(Destination::Html(surface)) = self.owners.destination(run) else {
             return Err(unavailable(run).into());
@@ -302,9 +303,15 @@ impl Delivery {
             body.line("说明预览", 80);
             body.code(caption, 400);
         }
+        if let Some(grant) = &scope
+            && !body.line_whole(&format!("{}的 Telegram 文件发送", grant.description()))
+        {
+            scope = None;
+        }
+        let options = topic_options(scope.as_ref());
+        let topic_scope = scope.map(TopicScope::SendFile);
         let context = self.owners.prompt_context(run).await;
-        let options = ApprovalOptions::Once;
-        if self.files.approval == ApprovalMode::Auto
+        if self.policy.send_deferred()
             && let Some(app) = self.owners.app()
         {
             let route = self.route(run, context.reply_to).await?;
@@ -322,7 +329,7 @@ impl Delivery {
                 body: body.text,
                 hint: APPROVAL_HINT,
                 options,
-                topic_scope: None,
+                topic_scope,
                 context,
             };
             return Ok(match app.approvals.request(&app, run, card).await? {
@@ -341,8 +348,19 @@ impl Delivery {
                 Pending::Existing(id) => Approval::Existing(id),
             });
         }
-        match html_approval(surface, &body.text, APPROVAL_HINT, options, &context).await? {
-            ApprovalChoice::Allow => Ok(Approval::Allow),
+        match html_approval_with(
+            surface,
+            &body.text,
+            APPROVAL_HINT,
+            options,
+            &context,
+            |choice| {
+                self.owners.record_topic_choice(run, choice, topic_scope);
+            },
+        )
+        .await?
+        {
+            ApprovalChoice::Allow | ApprovalChoice::AllowTopic => Ok(Approval::Allow),
             ApprovalChoice::Deny(Some(guidance)) => {
                 Err(format!("File send denied by owner. {guidance}").into())
             }
@@ -424,16 +442,6 @@ fn pending_message(id: &str, duplicate: bool) -> String {
     format!("Approval pending ({id}) for send_file. {status} {PENDING_GUIDANCE}")
 }
 
-fn reason(mode: ApprovalMode, path: Option<ApprovalReason>, chat: i64) -> Option<&'static str> {
-    match path {
-        Some(ApprovalReason::SensitivePath) => Some("敏感路径"),
-        Some(ApprovalReason::HiddenChars) => Some("路径中有不可见字符"),
-        Some(ApprovalReason::Policy | ApprovalReason::Write) => Some("当前设置要求主人审批"),
-        None if mode == ApprovalMode::Auto && chat < 0 => Some("文件将发送到群聊"),
-        None => None,
-    }
-}
-
 struct CheckedFile {
     path: CheckedPath,
     metadata: Metadata,
@@ -443,8 +451,8 @@ struct CheckedFile {
 }
 
 impl CheckedFile {
-    fn inspect(config: &FilesConfig, raw: &str, as_document: bool) -> Result<Self, BoxError> {
-        let path = check_read_path(config, raw)?;
+    fn inspect(home: Option<&Path>, raw: &str, as_document: bool) -> Result<Self, BoxError> {
+        let path = check_path(raw, home)?;
         let metadata = fs::symlink_metadata(&path.resolved)?;
         if !metadata.is_file() || !(1..=MAX_SEND_BYTES).contains(&metadata.len()) {
             return Err("Expected a nonempty regular file of at most 50 MiB.".into());
@@ -578,27 +586,107 @@ mod tests {
     use crate::test_support::Temp;
 
     #[test]
-    fn shared_read_policy_identifies_sensitive_and_invisible_paths_and_group_delivery() {
+    fn delivery_uses_shared_boundaries_even_with_the_file_tools_disabled() {
+        use crate::policy::ApprovalMode;
+
         let dir = Temp::new();
-        let config = FilesConfig {
-            home: Some(dir.0.clone()),
-            ..Default::default()
-        };
-        for (name, approval) in [
-            ("note.txt", None),
-            (".env", Some(ApprovalReason::SensitivePath)),
-            ("hidden\u{200b}.txt", Some(ApprovalReason::HiddenChars)),
+        let mut policy = crate::test_support::local_policy(&dir.0);
+        for name in [
+            ".env",
+            "notes.txt",
+            "hidden\u{200b}.txt",
+            ".cortana/config.toml",
+            ".cortana/mcp-credentials.json",
+            ".cortana/notes.txt",
+            ".zshrc",
         ] {
-            fs::write(dir.0.join(name), b"file").unwrap();
-            let file = CheckedFile::inspect(&config, &format!("~/{name}"), false).unwrap();
-            assert_eq!(file.path.approval, approval);
+            let path = dir.0.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, b"fixture").unwrap();
+            let file = CheckedFile::inspect(Some(&dir.0), &format!("~/{name}"), false).unwrap();
+            let decide = |policy: &LocalPolicy, chat| {
+                policy.send(&file.path.display, &file.path.resolved, chat, || false)
+            };
+            let hard = matches!(
+                name,
+                ".env"
+                    | "hidden\u{200b}.txt"
+                    | ".cortana/config.toml"
+                    | ".cortana/mcp-credentials.json"
+            );
             assert_eq!(
-                reason(config.approval, approval, 12).is_some(),
-                approval.is_some()
+                matches!(decide(&policy, 12), Verdict::Ask { once: true, .. }),
+                hard
+            );
+            assert_eq!(matches!(decide(&policy, 12), Verdict::Allow("auto")), !hard);
+            assert!(matches!(decide(&policy, -12), Verdict::Ask { .. }));
+
+            policy.files_enabled = false;
+            policy.file_mode = ApprovalMode::Allow;
+            assert!(matches!(
+                decide(&policy, 12),
+                Verdict::Ask { once: true, .. }
+            ));
+            assert!(policy.send_deferred());
+            policy.files_enabled = true;
+            assert_eq!(decide(&policy, -12), Verdict::Allow("allow_all"));
+            policy.file_mode = ApprovalMode::Auto;
+        }
+    }
+
+    #[test]
+    fn group_delivery_requires_once_only_approval_before_rules_or_topic_grants() {
+        use crate::policy::{ApprovalMode, FilePattern};
+
+        let dir = Temp::new();
+        let mut policy = crate::test_support::local_policy(&dir.0);
+        let path = dir.0.join("work/notes.txt");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "fixture").unwrap();
+        let file = CheckedFile::inspect(Some(&dir.0), "~/work/notes.txt", false).unwrap();
+        let display = &file.path.display;
+        let resolved = &file.path.resolved;
+        policy
+            .file_rules
+            .allow
+            .push(FilePattern::parse("~/work/**", Some(&dir.0)).unwrap());
+
+        for mode in [ApprovalMode::Auto, ApprovalMode::Ask] {
+            policy.file_mode = mode;
+            assert_eq!(
+                policy.send(display, resolved, 12, || false),
+                Verdict::Allow("allow_rule")
+            );
+            assert_eq!(
+                policy.send(display, resolved, -12, || true),
+                Verdict::Ask {
+                    reason: "文件将发送到群聊".into(),
+                    once: true
+                }
             );
         }
-        assert!(reason(ApprovalMode::Auto, None, -12).is_some());
-        assert!(reason(ApprovalMode::Allow, None, -12).is_none());
+        policy.file_rules.allow.clear();
+        assert_eq!(
+            policy.send(display, resolved, 12, || true),
+            Verdict::Allow("owner_topic")
+        );
+        assert!(matches!(
+            policy.send(display, resolved, -12, || panic!(
+                "a group send cannot consult topic grants"
+            )),
+            Verdict::Ask { once: true, .. }
+        ));
+
+        policy.file_mode = ApprovalMode::Allow;
+        assert_eq!(
+            policy.send(display, resolved, -12, || false),
+            Verdict::Allow("allow_all")
+        );
+        policy.files_enabled = false;
+        assert!(matches!(
+            policy.send(display, resolved, -12, || false),
+            Verdict::Ask { once: true, .. }
+        ));
     }
 
     #[test]
@@ -610,13 +698,8 @@ mod tests {
         fs::write(&source, b"first").unwrap();
         fs::write(&other, b"other").unwrap();
         symlink(&source, &path).unwrap();
-        let config = FilesConfig {
-            approval: ApprovalMode::Ask,
-            ..Default::default()
-        };
-        let checked = CheckedFile::inspect(&config, path.to_str().unwrap(), false).unwrap();
+        let checked = CheckedFile::inspect(None, path.to_str().unwrap(), false).unwrap();
         assert_eq!(checked.kind, SendMediaKind::Photo);
-        assert_eq!(checked.path.approval, Some(ApprovalReason::Policy));
         fs::remove_file(&path).unwrap();
         symlink(&other, &path).unwrap();
         assert!(
@@ -626,7 +709,7 @@ mod tests {
                 .to_string()
                 .contains("changed")
         );
-        let checked = CheckedFile::inspect(&config, path.to_str().unwrap(), true).unwrap();
+        let checked = CheckedFile::inspect(None, path.to_str().unwrap(), true).unwrap();
         assert_eq!(checked.kind, SendMediaKind::Document);
         fs::rename(&source, &other).unwrap();
         assert!(

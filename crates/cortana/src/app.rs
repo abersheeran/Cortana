@@ -14,7 +14,7 @@ use cortana_core::{
 };
 #[cfg(test)]
 use cortana_core::{RunEvent, RunOptions};
-use cortana_files::{Files, FilesConfig};
+use cortana_files::Files;
 use cortana_live::{
     Live, LiveConfig, RunningTaskSummary, Sleeper, is_task, origin, task_id, thread,
 };
@@ -69,7 +69,7 @@ pub(super) struct AppSettings {
     pub live: LiveConfig,
     pub claude_code: Option<ClaudeCode>,
     pub files: Option<Files>,
-    pub file_delivery: Option<(Arc<Owners>, FilesConfig)>,
+    pub file_delivery: Option<(Arc<Owners>, crate::policy::LocalPolicy)>,
     pub shell: Option<Shell>,
     pub mcp: Option<Mcp>,
     pub skills: Skills,

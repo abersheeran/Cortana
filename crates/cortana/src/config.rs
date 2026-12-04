@@ -5,10 +5,14 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::policy::{
+    ApprovalMode, FilePattern, FileRules, JUDGE_CHOICES, LocalPaths, LocalPolicy, ShellRules,
+    hides_command_text,
+};
 use cortana_channel_telegram::{DEFAULT_API_BASE, TelegramConfig};
 use cortana_claude_code::ClaudeCodeConfig;
 use cortana_core::BoxError;
-use cortana_files::{ApprovalMode as FilesApprovalMode, FilesConfig};
+use cortana_files::FilesConfig;
 use cortana_live::LiveConfig;
 use cortana_mcp::{
     ApprovalDefault, HttpAuth, McpConfig, ServerConfig, ServerName, ServerPolicy, ToolFilter,
@@ -16,7 +20,6 @@ use cortana_mcp::{
 };
 use cortana_provider_openai::OpenAiConfig;
 use cortana_provider_typesafe::TypeSafeConfig;
-use cortana_shell::JUDGE_CHOICES;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
@@ -99,6 +102,7 @@ pub(super) struct Config {
     pub telegram: Option<TelegramSetup>,
     pub claude_code: Option<ClaudeCodeConfig>,
     pub files: Option<FilesConfig>,
+    pub local_policy: LocalPolicy,
     pub shell: Option<ShellSetup>,
     pub persona: String,
     pub live: LiveConfig,
@@ -121,18 +125,14 @@ pub(super) enum JudgeConfig {
 
 /// Shell settings resolved before the application constructs a judge client.
 pub(super) struct ShellSetup {
-    /// Executable the shell tool will start.
-    pub program: PathBuf,
-    /// Arguments passed before the command string.
-    pub args: Vec<String>,
     /// Complete environment for shell commands.
     pub env: BTreeMap<String, String>,
     /// Default working directory.
     pub home: PathBuf,
     /// Approval policy and any separate judge configuration.
     pub approval: ShellApproval,
-    /// Exact commands that bypass approval.
-    pub allow: Vec<String>,
+    /// Rules that apply before the default mode.
+    pub rules: ShellRules,
 }
 
 /// Shell approval settings after resolving the optional judge configuration.
@@ -143,6 +143,16 @@ pub(super) enum ShellApproval {
     Allow,
     /// Use a separately configured judge or reuse the main model if absent.
     Auto(Option<JudgeConfig>),
+}
+
+impl ShellApproval {
+    pub(super) fn mode(&self) -> ApprovalMode {
+        match self {
+            Self::Ask => ApprovalMode::Ask,
+            Self::Allow => ApprovalMode::Allow,
+            Self::Auto(_) => ApprovalMode::Auto,
+        }
+    }
 }
 
 impl Config {
@@ -271,10 +281,23 @@ impl Config {
             args: settings.args,
             sessions_path: data_dir.join("claude-code-sessions.json"),
         });
-        let files = file
-            .files
-            .unwrap_or_default()
-            .resolve(config_path, &data_dir, lookup)?;
+        let files = file.files.unwrap_or_default();
+        let home = lookup("HOME")
+            .map(PathBuf::from)
+            .filter(|home| home.is_absolute());
+        let local_policy = LocalPolicy {
+            file_rules: files.rules(home.as_deref())?,
+            file_mode: files.approval,
+            files_enabled: files.enabled != Some(false),
+            paths: LocalPaths::new(home.clone(), config_path, &data_dir)?,
+        };
+        let files = local_policy.files_enabled.then(|| FilesConfig {
+            home,
+            images_dir: data_dir.join("file-images"),
+            max_images: files
+                .max_images
+                .unwrap_or(FilesConfig::default().max_images),
+        });
         let shell = file
             .shell
             .map(|settings| settings.resolve(&openai, lookup))
@@ -294,6 +317,7 @@ impl Config {
             telegram: settings,
             claude_code,
             files,
+            local_policy,
             shell,
             persona: file.system_prompt.unwrap_or_else(|| DEFAULT_PERSONA.into()),
             live,
@@ -422,52 +446,31 @@ impl CompactSettings {
 #[serde(deny_unknown_fields)]
 struct FilesSettings {
     enabled: Option<bool>,
-    approval: Option<FilesApprovalSetting>,
+    #[serde(default)]
+    approval: ApprovalMode,
     max_images: Option<usize>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum FilesApprovalSetting {
-    Auto,
-    Ask,
-    Allow,
+    #[serde(default)]
+    allow: Vec<String>,
+    #[serde(default)]
+    ask: Vec<String>,
 }
 
 impl FilesSettings {
-    fn resolve(
-        self,
-        config_path: &Path,
-        data_dir: &Path,
-        lookup: &dyn Fn(&str) -> Option<String>,
-    ) -> Result<Option<FilesConfig>, BoxError> {
-        if self.enabled == Some(false) {
-            return Ok(None);
-        }
-        let approval = match self.approval {
-            None | Some(FilesApprovalSetting::Auto) => FilesApprovalMode::Auto,
-            Some(FilesApprovalSetting::Ask) => FilesApprovalMode::Ask,
-            Some(FilesApprovalSetting::Allow) => FilesApprovalMode::Allow,
+    fn rules(&self, home: Option<&Path>) -> Result<FileRules, BoxError> {
+        let parse = |field, rules: &[String]| {
+            rules
+                .iter()
+                .enumerate()
+                .map(|(index, rule)| {
+                    FilePattern::parse(rule, home)
+                        .map_err(|error| format!("files.{field}[{index}]: {error}").into())
+                })
+                .collect::<Result<Vec<_>, BoxError>>()
         };
-        let absolute_data = std::path::absolute(if data_dir.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            data_dir
-        })?;
-        Ok(Some(FilesConfig {
-            home: lookup("HOME")
-                .map(PathBuf::from)
-                .filter(|home| home.is_absolute()),
-            approval,
-            judge: None,
-            images_dir: data_dir.join("file-images"),
-            max_images: self.max_images.unwrap_or(FilesConfig::default().max_images),
-            allowed_read_dirs: vec![
-                absolute_data.join("mcp-resources"),
-                absolute_data.join(crate::attachments::FILES_DIR),
-            ],
-            protected_paths: vec![std::path::absolute(config_path)?, absolute_data],
-        }))
+        Ok(FileRules {
+            allow: parse("allow", &self.allow)?,
+            ask: parse("ask", &self.ask)?,
+        })
     }
 }
 
@@ -639,9 +642,11 @@ struct ClaudeCodeSettings {
 #[serde(deny_unknown_fields)]
 struct ShellSettings {
     #[serde(default)]
-    approval: ShellApprovalSetting,
+    approval: ApprovalMode,
     #[serde(default)]
     allow: Vec<String>,
+    #[serde(default)]
+    ask: Vec<String>,
     #[serde(default)]
     env: BTreeMap<String, String>,
     provider: Option<JudgeProvider>,
@@ -649,15 +654,6 @@ struct ShellSettings {
     model: Option<String>,
     base_url: Option<String>,
     api_key: Option<String>,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum ShellApprovalSetting {
-    Ask,
-    Allow,
-    #[default]
-    Auto,
 }
 
 impl ShellSettings {
@@ -692,11 +688,13 @@ impl ShellSettings {
             "no_proxy",
         ];
         let home = lookup("HOME")
-            .filter(|home| !home.is_empty())
+            .filter(|home| Path::new(home).is_absolute())
             .ok_or("[shell] requires HOME to be set to the owner's home directory")?;
-        for (index, command) in self.allow.iter().enumerate() {
-            if command.trim().is_empty() {
-                return Err(format!("shell.allow[{index}] must be a nonempty command").into());
+        for (field, rules) in [("allow", &self.allow), ("ask", &self.ask)] {
+            for (index, command) in rules.iter().enumerate() {
+                if command.trim().is_empty() || hides_command_text(command) {
+                    return Err(format!("shell.{field}[{index}] must be a nonempty command without hidden characters").into());
+                }
             }
         }
         let mut env: BTreeMap<_, _> = PASSTHROUGH
@@ -721,16 +719,17 @@ impl ShellSettings {
             Some(JUDGE_CHOICES),
         )?;
         Ok(ShellSetup {
-            program: "/bin/zsh".into(),
-            args: vec!["-f".into(), "-c".into()],
             env,
             home: home.into(),
             approval: match self.approval {
-                ShellApprovalSetting::Ask => ShellApproval::Ask,
-                ShellApprovalSetting::Allow => ShellApproval::Allow,
-                ShellApprovalSetting::Auto => ShellApproval::Auto(judge),
+                ApprovalMode::Ask => ShellApproval::Ask,
+                ApprovalMode::Allow => ShellApproval::Allow,
+                ApprovalMode::Auto => ShellApproval::Auto(judge),
             },
-            allow: self.allow,
+            rules: ShellRules {
+                allow: self.allow,
+                ask: self.ask,
+            },
         })
     }
 }

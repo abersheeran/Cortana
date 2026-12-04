@@ -1,12 +1,14 @@
 //! Shell approvals in the conversation where the command originated.
 
-use std::path::Path;
+use std::sync::Arc;
 
 use async_trait::async_trait;
-use cortana_core::RunContext;
+use cortana_core::{RunContext, ToolContext};
 use cortana_live::is_task;
-use cortana_shell::{
-    Approval, ApprovalRequest, Approver, DeferredApproval, Escalation, sanitize_review_reason,
+use cortana_shell::{ApprovalRequest, Approver, Authorization, DeferredApproval};
+
+use crate::policy::{
+    ApprovalMode, ShellPolicy, Verdict, hidden_path, hides_command_text, shell::CommandLine,
 };
 
 use crate::approvals::{Card, Key, Pending, ShellTopicScope, TopicScope, topic_options};
@@ -19,45 +21,91 @@ use crate::claude_prompts::{
 const TELEGRAM_HINT: &str = "回复这条消息：拒绝，并告诉 Cortana 应该怎么做。";
 const TERMINAL_HINT: &str = "输入选项编号；或者输入文字，表示拒绝并告诉 Cortana 应该怎么做。";
 
-#[async_trait]
-impl Approver for Owners {
-    fn is_topic_allowed(&self, run: &RunContext, cwd: &Path, command: &str) -> bool {
-        self.app()
-            .is_some_and(|app| app.approvals.shell_allowed(run, cwd, command))
-    }
+pub(crate) struct ShellAuthorizer {
+    pub(crate) owners: Arc<Owners>,
+    pub(crate) policy: ShellPolicy,
+}
 
-    async fn approve(&self, run: &RunContext, request: &ApprovalRequest<'_>) -> Approval {
+#[async_trait]
+impl Approver for ShellAuthorizer {
+    async fn authorize(&self, ctx: &ToolContext, request: &ApprovalRequest<'_>) -> Authorization {
+        let owners = &self.owners;
+        let (verdict, auto) = self
+            .policy
+            .authorize(ctx, request, |line| {
+                owners
+                    .app()
+                    .is_some_and(|app| app.approvals.shell_allowed(&ctx.run, request.cwd, line))
+            })
+            .await;
+        match verdict {
+            Verdict::Allow(basis) => Authorization::Allow { basis, auto },
+            Verdict::Ask { reason, once } => {
+                let scope = if once {
+                    None
+                } else {
+                    let (cwd, command) = (request.cwd.to_owned(), request.command.to_owned());
+                    tokio::task::spawn_blocking(move || {
+                        ShellTopicScope::for_command(&cwd, &CommandLine::parse(&command))
+                    })
+                    .await
+                    .ok()
+                    .flatten()
+                };
+                owners
+                    .ask_shell(
+                        &ctx.run,
+                        request,
+                        &reason,
+                        scope,
+                        self.policy.mode == ApprovalMode::Auto,
+                        auto,
+                    )
+                    .await
+            }
+        }
+    }
+}
+
+impl Owners {
+    async fn ask_shell(
+        &self,
+        run: &RunContext,
+        request: &ApprovalRequest<'_>,
+        reason: &str,
+        mut scope: Option<ShellTopicScope>,
+        deferred: bool,
+        auto: Option<&'static str>,
+    ) -> Authorization {
+        let deny = |reason| Authorization::Deny {
+            reason: Some(reason),
+            auto,
+        };
         let Some(destination) = self.destination(run) else {
-            return Approval::Deny(Some(unavailable(run)));
+            return deny(unavailable(run));
         };
         let format = match destination {
             Destination::Html(_) => Format::Html,
             Destination::Terminal(_) => Format::Plain,
         };
         let context = self.prompt_context(run).await;
-        let (cwd, command) = (request.cwd.to_owned(), request.command.to_owned());
-        let mut scope =
-            tokio::task::spawn_blocking(move || ShellTopicScope::for_command(&cwd, &command))
-                .await
-                .ok()
-                .flatten();
-        let body = match card(format, run, request, scope.as_ref()) {
+        let body = match card(format, run, request, reason, scope.as_ref()) {
             Ok(body) => body,
             Err(_) if scope.is_some() => {
                 scope = None;
-                match card(format, run, request, None) {
+                match card(format, run, request, reason, None) {
                     Ok(body) => body,
-                    Err(reason) => return Approval::Deny(Some(reason)),
+                    Err(reason) => return deny(reason),
                 }
             }
-            Err(reason) => return Approval::Deny(Some(reason)),
+            Err(reason) => return deny(reason),
         };
         let options = topic_options(scope.as_ref());
         let topic_scope = scope.map(TopicScope::Shell);
         let decision = match destination {
-            Destination::Html(surface) if request.auto => {
+            Destination::Html(surface) if deferred => {
                 let Some(app) = self.app() else {
-                    return Approval::Deny(Some(unavailable(run)));
+                    return deny(unavailable(run));
                 };
                 let card = Card {
                     key: Key::Shell {
@@ -81,13 +129,16 @@ impl Approver for Owners {
                         id,
                         decision,
                         result,
-                    }) => Approval::Pending(DeferredApproval {
-                        id,
-                        decision,
-                        result,
-                    }),
-                    Ok(Pending::Existing(id)) => Approval::AlreadyPending { id },
-                    Err(error) => Approval::Deny(Some(error)),
+                    }) => Authorization::Pending {
+                        deferred: DeferredApproval {
+                            id,
+                            decision,
+                            result,
+                        },
+                        auto,
+                    },
+                    Ok(Pending::Existing(id)) => Authorization::AlreadyPending { id },
+                    Err(error) => deny(error),
                 };
             }
             Destination::Html(surface) => {
@@ -105,19 +156,22 @@ impl Approver for Owners {
             }
         };
         match decision {
-            Ok(decision) => approval(decision),
-            Err(error) => Approval::Deny(Some(format!(
-                "Could not ask the owner for approval ({error})."
-            ))),
+            Ok(decision) => approval(decision, auto),
+            Err(error) => deny(format!("Could not ask the owner for approval ({error}).")),
         }
     }
 }
 
-fn approval(decision: ApprovalChoice) -> Approval {
+fn approval(decision: ApprovalChoice, auto: Option<&'static str>) -> Authorization {
     match decision {
-        ApprovalChoice::Allow | ApprovalChoice::AllowTopic => Approval::Allow,
-        ApprovalChoice::Deny(reason) => Approval::Deny(reason),
-        ApprovalChoice::AllowAlways | ApprovalChoice::AllowSite(_) => Approval::Deny(None),
+        ApprovalChoice::Allow | ApprovalChoice::AllowTopic => Authorization::Allow {
+            basis: "owner",
+            auto,
+        },
+        ApprovalChoice::Deny(reason) => Authorization::Deny { reason, auto },
+        ApprovalChoice::AllowAlways | ApprovalChoice::AllowSite(_) => {
+            Authorization::Deny { reason: None, auto }
+        }
     }
 }
 
@@ -125,6 +179,7 @@ fn card(
     format: Format,
     run: &RunContext,
     request: &ApprovalRequest<'_>,
+    reason: &str,
     scope: Option<&ShellTopicScope>,
 ) -> Result<String, String> {
     let mut body = Body::start(format, "Shell 命令请求");
@@ -135,11 +190,7 @@ fn card(
     let Some(cwd) = request.cwd.to_str() else {
         return Err("The working directory cannot be shown verbatim for approval.".into());
     };
-    // A carriage return or ANSI escape can overwrite text in the terminal, and a bidirectional
-    // control can show characters in a different order than the shell reads them.
-    if cwd.chars().any(|ch| ch.is_control() || hides_text(ch))
-        || request.command.chars().any(hides_text)
-    {
+    if hidden_path(request.cwd) || hides_command_text(request.command) {
         return Err("The command or working directory contains control characters that cannot be shown verbatim for approval.".into());
     }
     if !body.line_whole(&format!("目录：{cwd}")) {
@@ -147,42 +198,20 @@ fn card(
     }
     let timeout = format!("超时：{} 秒", request.timeout.as_secs());
     if !body.line_whole(&timeout)
-        || scope.is_some_and(|scope| !body.line_whole(scope.description()))
-        || !body.code_whole(request.command)
+        || scope.is_some_and(|scope| !body.line_whole(&scope.description()))
+        || !body.code_whole(&request.command.replace('\r', "\\r"))
     {
         return Err(format!(
             "The command is too long to show the owner in full for approval ({} bytes). Split it into shorter commands.",
             request.command.len()
         ));
     }
-    if let Some(escalation) = &request.escalation {
-        let line = match escalation {
-            Escalation::Rule => "自动审批：命令不在自动批准范围内".into(),
-            Escalation::Judge { reason } => reason
-                .as_deref()
-                .and_then(sanitize_review_reason)
-                .map_or_else(
-                    || "自动审批：判断模型认为需要你确认".into(),
-                    |reason| format!("自动审批：{reason}"),
-                ),
-            Escalation::Failed => "自动审批：判断模型没有给出有效答复".into(),
-        };
-        let space = BODY_LIMIT.saturating_sub(body.text.len() + 1);
-        let line = format.excerpt(&line, space.min(900));
-        if !line.is_empty() {
-            body.text.insert_str(after_heading, &format!("\n{line}"));
-        }
+    let space = BODY_LIMIT.saturating_sub(body.text.len() + 1);
+    let line = format.excerpt(&format!("原因：{reason}"), space.min(900));
+    if !line.is_empty() {
+        body.text.insert_str(after_heading, &format!("\n{line}"));
     }
     Ok(body.text)
-}
-
-fn hides_text(ch: char) -> bool {
-    (ch.is_control() && !matches!(ch, '\n' | '\t'))
-        || matches!(
-            ch,
-            '\u{00AD}' | '\u{061C}' | '\u{180E}' | '\u{200B}'..='\u{200F}'
-                | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}'
-        )
 }
 
 #[cfg(test)]

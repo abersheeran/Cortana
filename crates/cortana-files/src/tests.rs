@@ -1,11 +1,8 @@
 use std::{
     fs::{self, File, Permissions},
     io::Write,
-    os::unix::{
-        ffi::OsStringExt,
-        fs::{PermissionsExt, symlink},
-    },
-    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
+    os::unix::fs::{PermissionsExt, symlink},
+    sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
 
@@ -13,9 +10,6 @@ use cortana_core::{EntryKind, InMemoryTapeStore, ToolCall};
 use tokio::{sync::Notify, time::timeout};
 
 use super::*;
-
-#[path = "auto_tests.rs"]
-mod auto_tests;
 
 #[path = "images_tests.rs"]
 mod image_tests;
@@ -46,43 +40,42 @@ impl Drop for Temp {
     }
 }
 
-#[derive(Debug)]
-struct Asked {
-    reason: ApprovalReason,
-    escalation: Option<Escalation>,
-    topic_allowable: bool,
-    display: PathBuf,
-    resolved: PathBuf,
-}
-
 #[derive(Default)]
 struct Owner {
     allow: bool,
-    topic_allowed: bool,
-    topic_checks: AtomicUsize,
-    asked: Mutex<Vec<Asked>>,
+    asked: Mutex<Vec<PathBuf>>,
 }
 
 #[async_trait]
 impl Approver for Owner {
-    fn is_topic_allowed(&self, _run: &RunContext, request: &ApprovalRequest<'_>) -> bool {
-        assert!(request.topic_allowable);
-        self.topic_checks.fetch_add(1, Ordering::Relaxed);
-        self.topic_allowed
-    }
-
-    async fn approve(&self, _run: &RunContext, request: &ApprovalRequest<'_>) -> Approval {
-        self.asked.lock().unwrap().push(Asked {
-            reason: request.reason,
-            escalation: request.escalation.clone(),
-            topic_allowable: request.topic_allowable,
-            display: request.display_path.into(),
-            resolved: request.resolved_path.into(),
-        });
+    async fn authorize(&self, _: &RunContext, request: &ApprovalRequest<'_>) -> Authorization {
+        self.asked.lock().unwrap().push(request.display_path.into());
         if self.allow {
-            Approval::Allow
+            Authorization::allow("owner")
         } else {
-            Approval::Deny(Some("Use a public example.".into()))
+            Authorization::Deny(Some("Use a public example.".into()))
+        }
+    }
+}
+
+struct AllowAll;
+
+#[async_trait]
+impl Approver for AllowAll {
+    async fn authorize(&self, _: &RunContext, _: &ApprovalRequest<'_>) -> Authorization {
+        Authorization::allow("allow_all")
+    }
+}
+
+struct AllowReads;
+
+#[async_trait]
+impl Approver for AllowReads {
+    async fn authorize(&self, _: &RunContext, request: &ApprovalRequest<'_>) -> Authorization {
+        if matches!(request.action, FileAction::Read { .. }) {
+            Authorization::allow("auto")
+        } else {
+            Authorization::Deny(Some("Use a public example.".into()))
         }
     }
 }
@@ -91,6 +84,8 @@ struct Fixture {
     dir: Temp,
     config: FilesConfig,
     owner: Arc<Owner>,
+    allow_all: bool,
+    use_owner: bool,
     tape: Tape,
 }
 
@@ -152,12 +147,21 @@ impl Fixture {
             dir,
             config,
             owner: Arc::new(Owner::default()),
+            allow_all: false,
+            use_owner: false,
             tape,
         }
     }
 
     fn files(&self) -> Files {
-        Files::new(self.config.clone(), self.owner.clone())
+        let authorizer: Arc<dyn Approver> = if self.allow_all {
+            Arc::new(AllowAll)
+        } else if self.use_owner {
+            self.owner.clone()
+        } else {
+            Arc::new(AllowReads)
+        };
+        Files::new(self.config.clone(), authorizer)
     }
 
     async fn call(&self, tool: &str, args: Value) -> Result<String, ToolError> {
@@ -429,7 +433,7 @@ fn fifo(path: &Path) {
 #[tokio::test]
 async fn rejects_fifos_without_blocking_read_write_or_edit() {
     let mut test = Fixture::new();
-    test.config.approval = ApprovalMode::Allow;
+    test.allow_all = true;
     let path = test.dir.0.join("fifo");
     fifo(&path);
     let (read, write, edit) = timeout(Duration::from_secs(2), async {
@@ -449,7 +453,7 @@ async fn rejects_fifos_without_blocking_read_write_or_edit() {
 #[tokio::test]
 async fn validates_schema_parameters_and_paths_before_approval_or_audit() {
     let mut test = Fixture::new();
-    test.config.approval = ApprovalMode::Ask;
+    test.use_owner = true;
     test.config.home = None;
     let path = test.dir.0.join("file");
     for tool in test.files().tools() {
@@ -512,7 +516,7 @@ async fn validates_schema_parameters_and_paths_before_approval_or_audit() {
 #[tokio::test]
 async fn writes_through_existing_links_and_preserves_permissions() {
     let mut test = Fixture::new();
-    test.config.approval = ApprovalMode::Allow;
+    test.allow_all = true;
     let baseline = test.dir.write("baseline", "");
     let path = test.dir.0.join("deep/parents/new");
     let result = test.write(&path, "你好\nworld\n").await.unwrap();
@@ -540,7 +544,7 @@ async fn writes_through_existing_links_and_preserves_permissions() {
 #[tokio::test]
 async fn refuses_to_replace_directories_or_dangling_links_and_removes_failed_temps() {
     let mut test = Fixture::new();
-    test.config.approval = ApprovalMode::Allow;
+    test.allow_all = true;
     let dir = test.dir.0.join("directory");
     fs::create_dir(&dir).unwrap();
     let missing = test.dir.0.join("missing");
@@ -558,6 +562,7 @@ async fn refuses_to_replace_directories_or_dangling_links_and_removes_failed_tem
 #[tokio::test]
 async fn edits_unique_and_all_matches_and_audits_without_text() {
     let mut test = Fixture::new();
+    test.use_owner = true;
     test.owner = Arc::new(Owner {
         allow: true,
         ..Default::default()
@@ -584,16 +589,13 @@ async fn edits_unique_and_all_matches_and_audits_without_text() {
         })
     );
     assert!(!events[0].to_string().contains("new text"));
-    assert_eq!(
-        test.owner.asked.lock().unwrap()[0].reason,
-        ApprovalReason::Write
-    );
+    assert_eq!(test.owner.asked.lock().unwrap()[0], path);
 }
 
 #[tokio::test]
 async fn rejects_absent_multiple_and_overlapping_matches_and_checks_edit_sizes() {
     let mut test = Fixture::new();
-    test.config.approval = ApprovalMode::Allow;
+    test.allow_all = true;
     let path = test.dir.write("note", "猫猫猫 a a");
     for (old, expected) in [
         ("absent", "was not found"),
@@ -653,7 +655,7 @@ async fn rejects_absent_multiple_and_overlapping_matches_and_checks_edit_sizes()
 #[tokio::test]
 async fn concurrent_edits_from_one_handle_do_not_lose_changes() {
     let mut test = Fixture::new();
-    test.config.approval = ApprovalMode::Allow;
+    test.allow_all = true;
     let files = test.files();
     let path = test.dir.write("note", "foo bar");
     let (a, b) = tokio::join!(
@@ -675,264 +677,6 @@ async fn concurrent_edits_from_one_handle_do_not_lose_changes() {
     a.unwrap();
     b.unwrap();
     assert_eq!(fs::read_to_string(path).unwrap(), "A B");
-}
-
-#[test]
-fn sensitive_names_and_components_are_case_insensitive_and_match_whole_tokens() {
-    for name in [
-        ".eNv",
-        ".env.local",
-        ".envrc",
-        ".netrc",
-        ".npmrc",
-        ".pypirc",
-        ".git-credentials",
-        ".pgpass",
-        ".my.cnf",
-        ".htpasswd",
-        ".dockercfg",
-        "credentials.toml",
-        ".cargo/credentials",
-        ".gem/credentials",
-        "id_rsa",
-        "ID_ED25519",
-        "id_ecdsa",
-        "id_dsa",
-        "id_xmss",
-        "r.pem",
-        "r.p12",
-        "r.pfx",
-        "r.key",
-        "r.jks",
-        "r.keystore",
-        "r.kdbx",
-        "r.ovpn",
-        ".zsh_history",
-        ".bash_history",
-        ".sh_history",
-        ".python_history",
-        ".node_repl_history",
-        ".psql_history",
-        ".mysql_history",
-        ".sqlite_history",
-        "fish_history",
-        "cookies",
-        "cookies.sqlite",
-        "Login Data",
-        "Web Data",
-        "Local State",
-        "key4.db",
-        "logins.json",
-        ".zshrc",
-        ".zshenv",
-        ".zprofile",
-        ".zlogin",
-        ".zlogout",
-        ".bashrc",
-        ".bash_profile",
-        ".bash_login",
-        ".profile",
-        ".inputrc",
-        ".gitconfig",
-        "config.fish",
-        "my-secret.json",
-        "api_key.txt",
-        "api_keys.json",
-        "db-password.json",
-        "notes_apikey.txt",
-        "notes_apikeys.txt",
-        "my-keychain",
-        "backup.wallet",
-        ".ssh/info",
-        ".gnupg/info",
-        ".AWS/info",
-        ".azure/info",
-        ".kube/info",
-        ".docker/info",
-        ".config/info",
-        ".cortana/info",
-        ".claude/info",
-        ".codex/info",
-        ".password-store/info",
-        ".1password/info",
-        "1Password/info",
-        "Bitwarden/info",
-        "Keychains/info",
-        "Library/Keychains/info",
-        "Library/Messages/info",
-        "Library/Mail/info",
-        "Library/Safari/info",
-        "Library/Cookies/info",
-        "Library/Accounts/info",
-        "Library/Group Containers/info",
-        "Library/LaunchAgents/info",
-        "Library/LaunchDaemons/info",
-        "Library/Application Support/Google/Chrome/info",
-        "Library/Application Support/Microsoft Edge/info",
-        "Library/Application Support/Firefox/info",
-        "Library/Application Support/Arc/info",
-        "Library/Application Support/Brave/info",
-        "Library/Application Support/1Password/info",
-        "Library/Application Support/Bitwarden/info",
-        "/etc/shadow",
-        "/etc/master.passwd",
-        "/etc/sudoers",
-        "/etc/sudoers.d/info",
-        "/private/etc/sudoers.d/info",
-    ] {
-        let path = Path::new("/example").join(name);
-        assert_eq!(
-            paths::approval(&FilesConfig::default(), &path, None, true),
-            Some(ApprovalReason::SensitivePath),
-            "{name}"
-        );
-    }
-    for name in [
-        "history.rs",
-        "tokenizer.rs",
-        "secretary.txt",
-        "api_keybind.rs",
-        "id_rsa.pub",
-        "dir.ssh/library/mailroom/info",
-    ] {
-        let path = Path::new("/example").join(name);
-        assert_eq!(
-            paths::approval(&FilesConfig::default(), &path, None, true),
-            None,
-            "{name}"
-        );
-    }
-}
-
-#[tokio::test]
-async fn inspects_lexical_and_resolved_paths_and_allows_only_regular_resources() {
-    let mut test = Fixture::new();
-    let data = test.dir.0.join(".cortana");
-    let resources = data.join("mcp-resources");
-    let harmless = test.dir.write("safe.txt", "public");
-    let config = test.dir.write("custom.toml", "app configuration");
-    let secret = test.dir.write(".cortana/tape/db", "private");
-    let download = test
-        .dir
-        .write(".cortana/mcp-resources/download.txt", "MCP resource");
-    let creds = test
-        .dir
-        .write(".cortana/mcp-resources/api_key.txt", "private credentials");
-    let sensitive_alias = test.dir.0.join(".env");
-    symlink(&harmless, &sensitive_alias).unwrap();
-    let escape = resources.join("escape");
-    symlink(&secret, &escape).unwrap();
-    let outside_alias = test.dir.0.join("plain-alias");
-    symlink(&secret, &outside_alias).unwrap();
-    let aliased_data = test.dir.0.join("alt-data");
-    symlink(&data, &aliased_data).unwrap();
-    test.config.protected_paths = vec![config.clone(), aliased_data];
-    test.config.allowed_read_dirs = vec![resources.clone()];
-
-    for blocked in [
-        &config,
-        &secret,
-        &escape,
-        &creds,
-        &resources,
-        &sensitive_alias,
-        &outside_alias,
-    ] {
-        assert!(
-            test.read(blocked)
-                .await
-                .unwrap_err()
-                .to_string()
-                .contains("approval was denied"),
-            "{}",
-            blocked.display()
-        );
-    }
-    let lexical = test.dir.0.join("missing/../plain-alias");
-    assert!(
-        test.read(&lexical)
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("approval was denied")
-    );
-    assert!(
-        test.read(&download)
-            .await
-            .unwrap()
-            .ends_with("1\tMCP resource")
-    );
-    assert!(test.write(&download, "change").await.is_err());
-    assert!(
-        test.edit(&download, "resource", "document", false)
-            .await
-            .is_err()
-    );
-    assert!(test.read(&harmless).await.unwrap().ends_with("1\tpublic"));
-    let asks = test.owner.asked.lock().unwrap();
-    assert!(
-        asks.iter()
-            .all(|ask| ask.reason == ApprovalReason::SensitivePath)
-    );
-    assert_eq!(asks[2].display, escape);
-    assert_eq!(asks[2].resolved, secret);
-    assert_eq!(asks[7].resolved, secret);
-}
-
-#[tokio::test]
-async fn a_replaced_allowed_root_does_not_exempt_a_protected_file() {
-    let mut test = Fixture::new();
-    let data = test.dir.0.join("data");
-    let path = test.dir.write("data/private.txt", "private");
-    let allowed = data.join("mcp-resources");
-    symlink(&data, &allowed).unwrap();
-    test.config.protected_paths = vec![data];
-    test.config.allowed_read_dirs = vec![allowed];
-    assert!(
-        test.read(&path)
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("approval was denied")
-    );
-}
-
-#[tokio::test]
-async fn invisible_controls_and_non_utf8_resolved_paths_require_approval() {
-    let test = Fixture::new();
-    for name in [
-        "a\tb",
-        "a\nb",
-        "a\u{061c}b",
-        "a\u{200e}b",
-        "a\u{200f}b",
-        "a\u{202e}b",
-        "a\u{2068}b",
-        "a\u{200b}b",
-        "a\u{200c}b",
-        "a\u{200d}b",
-        "a\u{2060}b",
-        "a\u{feff}b",
-    ] {
-        let path = test.dir.write(name, "data");
-        assert!(test.read(&path).await.is_err());
-    }
-    let real = test
-        .dir
-        .0
-        .join(std::ffi::OsString::from_vec(b"path-\xff".to_vec()));
-    // Exercise a resolved path from a filesystem that permits non-UTF-8 names.
-    let alias = test.dir.0.join("alias");
-    assert_eq!(
-        paths::approval(&test.config, &alias, Some(&real), true),
-        Some(ApprovalReason::HiddenChars),
-    );
-    let asks = test.owner.asked.lock().unwrap();
-    assert_eq!(asks.len(), 12);
-    assert!(
-        asks.iter()
-            .all(|ask| ask.reason == ApprovalReason::HiddenChars)
-    );
 }
 
 #[tokio::test]
@@ -968,9 +712,9 @@ async fn denial_hides_edit_existence_and_match_results_and_prevents_parent_creat
 }
 
 #[tokio::test]
-async fn ask_mode_requests_approval_for_each_ordinary_file_operation() {
+async fn authorizer_is_called_for_each_valid_file_operation() {
     let mut test = Fixture::new();
-    test.config.approval = ApprovalMode::Ask;
+    test.use_owner = true;
     test.owner = Arc::new(Owner {
         allow: true,
         ..Default::default()
@@ -979,14 +723,7 @@ async fn ask_mode_requests_approval_for_each_ordinary_file_operation() {
     test.read(&path).await.unwrap();
     test.write(&path, "after").await.unwrap();
     test.edit(&path, "after", "again", false).await.unwrap();
-    assert!(
-        test.owner
-            .asked
-            .lock()
-            .unwrap()
-            .iter()
-            .all(|ask| ask.reason == ApprovalReason::Policy)
-    );
+    assert_eq!(*test.owner.asked.lock().unwrap(), vec![path; 3]);
     let events = test.events("file").await;
     assert_eq!(events.len(), 3);
     assert!(
@@ -1004,10 +741,10 @@ struct Gate {
 
 #[async_trait]
 impl Approver for Gate {
-    async fn approve(&self, _run: &RunContext, _request: &ApprovalRequest<'_>) -> Approval {
+    async fn authorize(&self, _run: &RunContext, _request: &ApprovalRequest<'_>) -> Authorization {
         self.entered.notify_one();
         self.allow.notified().await;
-        Approval::Allow
+        Authorization::allow("owner")
     }
 }
 
@@ -1095,13 +832,13 @@ struct DeferredOwner(Mutex<Option<DeferredApproval>>);
 
 #[async_trait]
 impl Approver for DeferredOwner {
-    async fn approve(&self, _: &RunContext, request: &ApprovalRequest<'_>) -> Approval {
-        assert!(request.auto);
+    async fn authorize(&self, _: &RunContext, _: &ApprovalRequest<'_>) -> Authorization {
         self.0.lock().unwrap().take().map_or_else(
-            || Approval::AlreadyPending {
-                id: "file-approval".into(),
+            || Authorization::AlreadyPending("file-approval".into()),
+            |deferred| Authorization::Pending {
+                deferred,
+                snapshot: None,
             },
-            Approval::Pending,
         )
     }
 }
@@ -1279,4 +1016,36 @@ async fn deferred_file_denial_and_cancellation_audit_once_without_writing() {
         );
         assert!(!path.parent().unwrap().exists());
     }
+}
+
+#[tokio::test]
+async fn a_changed_text_snapshot_cannot_authorize_a_mutation() {
+    struct SnapshotAuthorizer;
+
+    #[async_trait]
+    impl Approver for SnapshotAuthorizer {
+        async fn authorize(&self, _: &RunContext, request: &ApprovalRequest<'_>) -> Authorization {
+            let snapshot = FileSnapshot::read(request.resolved_path).unwrap();
+            fs::write(request.resolved_path, "concurrent change").unwrap();
+            Authorization::Allow {
+                basis: "auto",
+                snapshot: Some(snapshot),
+            }
+        }
+    }
+
+    let test = Fixture::new();
+    let path = test.dir.write("config.toml", "before");
+    let files = Files::new(test.config.clone(), Arc::new(SnapshotAuthorizer));
+    let error = invoke(
+        &files,
+        &test.tape,
+        "file_write",
+        "stale",
+        json!({"path": path, "content": "after"}),
+    )
+    .await
+    .unwrap_err();
+    assert!(error.to_string().contains("contents changed"));
+    assert_eq!(fs::read_to_string(path).unwrap(), "concurrent change");
 }

@@ -32,3 +32,5 @@ toml = { version = "1.2", default-features = false, features = ["parse", "serde"
 toml_edit = { version = "0.25", default-features = false, features = ["parse", "display"] }
 tracing.workspace = true
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

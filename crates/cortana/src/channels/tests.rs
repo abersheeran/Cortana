@@ -10,12 +10,16 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::{
+    policy::{ApprovalMode, ShellPolicy},
+    shell_prompts::ShellAuthorizer,
+};
 use cortana_core::{
     AssistantMessage, Delta, InMemoryTapeStore, LlmRequest, LlmResponse, Model, ToolCall,
 };
 use cortana_live::LiveConfig;
 use cortana_memory::Memory;
-use cortana_shell::{ApprovalMode, Shell, ShellConfig};
+use cortana_shell::{Shell, ShellConfig};
 use cortana_skills::{Skills, SkillsConfig};
 use serde_json::{Value, json};
 use tokio::time;
@@ -395,14 +399,20 @@ async fn shutdown_closes_pending_telegram_approval_before_draining_turns() {
     let owners = Arc::new(Owners::default());
     let shell = Shell::new(
         ShellConfig {
-            program: "/bin/sh".into(),
-            args: vec!["-c".into()],
             env: Default::default(),
             home: temp.0.clone(),
-            approval: ApprovalMode::Ask,
-            allow: Vec::new(),
+            timeout: time::Duration::from_secs(60),
         },
-        owners.clone(),
+        Arc::new(ShellAuthorizer {
+            owners: owners.clone(),
+            policy: ShellPolicy {
+                local: crate::test_support::local_policy(&temp.0),
+                mode: ApprovalMode::Ask,
+                rules: Default::default(),
+                judge: None,
+                rg_configured: false,
+            },
+        }),
     );
     let skills = Skills::open(
         SkillsConfig {

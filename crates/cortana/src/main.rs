@@ -14,6 +14,7 @@ mod file_prompts;
 mod hub;
 mod loop_guard;
 mod mcp_prompts;
+mod policy;
 mod prompt_args;
 mod prompt_surface;
 mod send_file;
@@ -34,12 +35,12 @@ use std::{
 
 use cortana_claude_code::ClaudeCode;
 use cortana_core::{BoxError, Model};
-use cortana_files::{ApprovalMode as FilesApprovalMode, Files};
+use cortana_files::Files;
 use cortana_mcp::Mcp;
 use cortana_memory::Memory;
 use cortana_provider_openai::{OpenAiConfig, OpenAiModel};
 use cortana_provider_typesafe::TypeSafeModel;
-use cortana_shell::{ApprovalMode, AutoJudge, Shell, ShellConfig};
+use cortana_shell::{Shell, ShellConfig};
 use cortana_skills::{Skills, SkillsConfig};
 use cortana_topic::{JudgeKind, RouteHint};
 use tokio::{
@@ -56,6 +57,7 @@ use config::{
     Command, Config, JudgeConfig, ShellApproval, ShellSetup, reused_non_reasoning_openai,
 };
 use hub::{StopTarget, Submission, Surface};
+use policy::{AutoJudge, LocalPolicy, ShellPolicy};
 use terminal::Terminal;
 
 const CLI_TAPE: &str = "cli";
@@ -184,35 +186,30 @@ async fn run_command(
         .claude_code
         .map(|settings| ClaudeCode::open(settings, owners.clone()))
         .transpose()?;
-    let home = env::var_os("HOME")
-        .filter(|home| !home.is_empty())
-        .map(PathBuf::from);
-    let file_delivery = config
-        .files
-        .clone()
-        .unwrap_or_else(|| cortana_files::FilesConfig {
-            home: home.clone(),
-            approval: cortana_files::ApprovalMode::Ask,
-            ..Default::default()
-        });
-    let files = if let Some(mut settings) = config.files {
-        if settings.approval == FilesApprovalMode::Auto {
-            settings.judge = Some(cortana_files::AutoJudge::two_stage(
-                Arc::new(OpenAiModel::new(reused_non_reasoning_openai(
-                    &config.openai,
-                ))?),
-                model.clone(),
-            ));
-        }
-        Some(Files::new(settings, owners.clone()))
-    } else {
-        None
-    };
+    let local_policy = config.local_policy;
+    let home = local_policy.paths.home.clone();
+    let files = config.files.map(|settings| {
+        Files::new(
+            settings,
+            Arc::new(file_prompts::FileAuthorizer {
+                owners: owners.clone(),
+                policy: local_policy.clone(),
+            }),
+        )
+    });
     let shell = config
         .shell
-        .map(|settings| build_shell_config(settings, &config.openai, &model))
+        .map(|settings| build_shell_config(settings, local_policy.clone(), &config.openai, &model))
         .transpose()?
-        .map(|settings| Shell::new(settings, owners.clone()));
+        .map(|(settings, policy)| {
+            Shell::new(
+                settings,
+                Arc::new(shell_prompts::ShellAuthorizer {
+                    owners: owners.clone(),
+                    policy,
+                }),
+            )
+        });
     let mcp = config
         .mcp
         .map(|settings| Mcp::open(settings, owners.clone()))
@@ -248,7 +245,7 @@ async fn run_command(
                     live: config.live,
                     claude_code: claude_code.clone(),
                     files,
-                    file_delivery: Some((owners.clone(), file_delivery)),
+                    file_delivery: Some((owners.clone(), local_policy)),
                     shell,
                     mcp: mcp.clone(),
                     skills,
@@ -361,34 +358,48 @@ fn build_configured_judge(config: JudgeConfig) -> Result<Arc<dyn Model>, BoxErro
 
 fn build_shell_config(
     settings: ShellSetup,
+    mut local: LocalPolicy,
     main_config: &OpenAiConfig,
     main_model: &Arc<dyn Model>,
-) -> Result<ShellConfig, BoxError> {
-    let approval = match settings.approval {
-        ShellApproval::Ask => ApprovalMode::Ask,
-        ShellApproval::Allow => ApprovalMode::Allow,
-        ShellApproval::Auto(None) => ApprovalMode::Auto(AutoJudge::two_stage(
-            Arc::new(OpenAiModel::new(reused_non_reasoning_openai(main_config))?),
-            main_model.clone(),
-        )),
-        ShellApproval::Auto(Some(JudgeConfig::OpenAi(judge))) => {
-            ApprovalMode::Auto(AutoJudge::two_stage(
-                Arc::new(OpenAiModel::new(reused_non_reasoning_openai(&judge))?),
-                main_model.clone(),
-            ))
-        }
-        ShellApproval::Auto(Some(JudgeConfig::TypeSafe(judge))) => {
-            ApprovalMode::Auto(AutoJudge::single(Arc::new(TypeSafeModel::new(judge)?)))
+) -> Result<(ShellConfig, ShellPolicy), BoxError> {
+    let mode = settings.approval.mode();
+    let judge = match settings.approval {
+        ShellApproval::Ask | ShellApproval::Allow => None,
+        ShellApproval::Auto(judge) => {
+            let judge = match judge {
+                Some(JudgeConfig::TypeSafe(judge)) => {
+                    AutoJudge::Single(Arc::new(TypeSafeModel::new(judge)?))
+                }
+                configured => {
+                    let fast = match configured {
+                        Some(JudgeConfig::OpenAi(ref judge)) => judge,
+                        _ => main_config,
+                    };
+                    AutoJudge::TwoStage {
+                        fast: Arc::new(OpenAiModel::new(reused_non_reasoning_openai(fast))?),
+                        review: main_model.clone(),
+                    }
+                }
+            };
+            Some(judge)
         }
     };
-    Ok(ShellConfig {
-        program: settings.program,
-        args: settings.args,
+    if let Some(home) = settings.env.get("HOME") {
+        local.paths.set_shell_home(std::path::Path::new(home));
+    }
+    let policy = ShellPolicy {
+        local,
+        mode,
+        judge,
+        rules: settings.rules,
+        rg_configured: settings.env.contains_key("RIPGREP_CONFIG_PATH"),
+    };
+    let execution = ShellConfig {
         env: settings.env,
         home: settings.home,
-        approval,
-        allow: settings.allow,
-    })
+        timeout: time::Duration::from_secs(60),
+    };
+    Ok((execution, policy))
 }
 
 /// Logs in to one OAuth MCP server from the terminal. The browser can reach the loopback

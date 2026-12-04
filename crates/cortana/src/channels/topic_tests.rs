@@ -168,7 +168,7 @@ struct Bot {
 
 impl Bot {
     async fn start(model: Arc<dyn Model>) -> Self {
-        Self::start_with_files(Temp::new(), model, false).await
+        Self::start_with_files(Temp::new(), model, true).await
     }
 
     async fn start_with_files(temp: Temp, model: Arc<dyn Model>, files: bool) -> Self {
@@ -240,16 +240,26 @@ impl Bot {
                     claude_code: None,
                     file_delivery: Some((
                         owners.clone(),
-                        cortana_files::FilesConfig {
-                            protected_paths: vec![temp.0.clone()],
-                            allowed_read_dirs: vec![temp.0.join("attachments")],
-                            ..Default::default()
+                        crate::policy::LocalPolicy {
+                            files_enabled: files,
+                            ..crate::test_support::local_policy(&temp.0)
                         },
                     )),
                     files: files.then(|| {
+                        let mut policy = crate::test_support::local_policy(&temp.0);
+                        policy.file_rules.ask.push(
+                            crate::policy::FilePattern::parse(
+                                temp.0.join("approved.txt").to_str().unwrap(),
+                                None,
+                            )
+                            .unwrap(),
+                        );
                         cortana_files::Files::new(
                             cortana_files::FilesConfig::default(),
-                            owners.clone(),
+                            Arc::new(crate::file_prompts::FileAuthorizer {
+                                owners: owners.clone(),
+                                policy,
+                            }),
                         )
                     }),
                     shell: None,
@@ -555,10 +565,11 @@ async fn telegram_group_attachment_send_requires_owner_approval_and_text_denies(
         body["reply_markup"]["inline_keyboard"][0][0]["text"],
         "允许"
     );
-    assert_eq!(
-        body["reply_markup"]["inline_keyboard"][0][1]["text"],
-        "拒绝"
-    );
+    let buttons = body["reply_markup"]["inline_keyboard"][0]
+        .as_array()
+        .unwrap();
+    assert_eq!(buttons.len(), 2);
+    assert_eq!(buttons[1]["text"], "拒绝");
     bot.sent(|call| call.body["text"] == "handled attachment")
         .await;
     bot.app.hub.wait_idle(&format!("telegram:{group}")).await;

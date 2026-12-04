@@ -6,6 +6,7 @@ use std::{
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
+use crate::policy::{ApprovalMode, AutoJudge, ShellPolicy};
 use async_trait::async_trait;
 use cortana_claude_code::{Approver as ClaudeApprover, Choice, Question, SessionInfo};
 use cortana_core::{
@@ -13,7 +14,7 @@ use cortana_core::{
     ToolCall, ToolContext, Usage,
 };
 use cortana_memory::Memory;
-use cortana_shell::{ApprovalMode, AutoJudge, Shell, ShellConfig};
+use cortana_shell::{Shell, ShellConfig};
 use cortana_skills::{Skills, SkillsConfig};
 use tokio::{
     io::{BufReader, DuplexStream, Lines, ReadHalf, WriteHalf},
@@ -172,14 +173,7 @@ impl Gui {
         processes: fn() -> io::Result<String>,
         shutdown: impl Future<Output = ()> + Send + 'static,
     ) -> (Self, Value) {
-        Self::start_with_shell(
-            temp,
-            model,
-            shell.then_some(ApprovalMode::Ask),
-            processes,
-            shutdown,
-        )
-        .await
+        Self::start_with_shell(temp, model, shell.then_some(None), processes, shutdown).await
     }
 
     async fn start_auto(temp: &Temp, model: Arc<dyn Model>) -> (Self, Value) {
@@ -187,14 +181,14 @@ impl Gui {
         let review = Script::new(
             (0..16).map(|_| Step::Reply(r#"{"decision":"ask","reason":"Confirm the target."}"#)),
         );
-        let shell = ApprovalMode::Auto(AutoJudge::two_stage(fast, review));
+        let shell = Some(AutoJudge::TwoStage { fast, review });
         Self::start_with_shell(temp, model, Some(shell), no_processes, pending()).await
     }
 
     async fn start_with_shell(
         temp: &Temp,
         model: Arc<dyn Model>,
-        shell: Option<ApprovalMode>,
+        shell: Option<Option<AutoJudge>>,
         processes: fn() -> io::Result<String>,
         shutdown: impl Future<Output = ()> + Send + 'static,
     ) -> (Self, Value) {
@@ -202,22 +196,31 @@ impl Gui {
         let owner = Arc::new(Owners::new(Some(desktop.clone()), None));
         let home = temp.0.join("home");
         fs::create_dir(&home).unwrap();
-        let shell_status = shell.as_ref().map(|mode| match mode {
-            ApprovalMode::Auto(_) => "auto",
-            ApprovalMode::Ask => "ask",
-            ApprovalMode::Allow => "allow",
-        });
-        let shell = shell.map(|approval| {
+        let shell_status = shell
+            .as_ref()
+            .map(|judge| if judge.is_some() { "auto" } else { "ask" });
+        let shell = shell.map(|judge| {
+            let policy = ShellPolicy {
+                local: crate::test_support::local_policy(&home),
+                mode: if judge.is_some() {
+                    ApprovalMode::Auto
+                } else {
+                    ApprovalMode::Ask
+                },
+                rules: Default::default(),
+                judge,
+                rg_configured: false,
+            };
             Shell::new(
                 ShellConfig {
-                    program: "/bin/zsh".into(),
-                    args: vec!["-f".into(), "-c".into()],
                     env: [("HOME".into(), home.display().to_string())].into(),
                     home,
-                    approval,
-                    allow: Vec::new(),
+                    timeout: Duration::from_secs(60),
                 },
-                owner.clone(),
+                Arc::new(crate::shell_prompts::ShellAuthorizer {
+                    owners: owner.clone(),
+                    policy,
+                }),
             )
         });
         let store = Arc::new(SqliteTapeStore::open(temp.0.join("transcripts.db")).unwrap());
@@ -237,9 +240,15 @@ impl Gui {
         let claude_code = config
             .claude_code
             .map(|settings| ClaudeCode::open(settings, owner.clone()).unwrap());
-        let files = config
-            .files
-            .map(|settings| cortana_files::Files::new(settings, owner.clone()));
+        let files = config.files.map(|settings| {
+            cortana_files::Files::new(
+                settings,
+                Arc::new(crate::file_prompts::FileAuthorizer {
+                    owners: owner.clone(),
+                    policy: config.local_policy.clone(),
+                }),
+            )
+        });
         let mcp = config
             .mcp
             .map(|settings| Mcp::open(settings, owner.clone()).unwrap());
@@ -459,7 +468,7 @@ async fn ask_mode_file_write_uses_the_originating_desktop_prompt_and_waits_to_cr
     assert!(html.contains("<pre>&lt;draft&gt;</pre>"));
     assert_eq!(
         prompt["buttons"],
-        json!([[{"label":"允许","data":"allow"},{"label":"拒绝","data":"deny"}]])
+        json!([[{"label":"允许","data":"allow"},{"label":"本话题允许","data":"topic"},{"label":"拒绝","data":"deny"}]])
     );
     assert!(!path.parent().unwrap().exists());
     gui.result(

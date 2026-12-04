@@ -1,14 +1,15 @@
 //! File approvals in the conversation where the operation originated.
 
-use std::borrow::Cow;
+use std::{borrow::Cow, sync::Arc};
 
 use async_trait::async_trait;
 use cortana_core::RunContext;
 use cortana_files::{
-    Approval, ApprovalReason, ApprovalRequest, Approver, DeferredApproval, Escalation, FileAction,
-    sanitize_review_reason,
+    ApprovalRequest, Approver, Authorization, DeferredApproval, FileAction, FileSnapshot,
 };
 use cortana_live::is_task;
+
+use crate::policy::{ApprovalMode, LocalPolicy, Verdict, hidden_path};
 
 use crate::approvals::{Card, FileTopicScope, Key, Pending, TopicScope, topic_options};
 use crate::claude_prompts::{
@@ -21,39 +22,80 @@ const TELEGRAM_HINT: &str = "回复这条消息：拒绝，并告诉 Cortana 应
 const TERMINAL_HINT: &str = "输入选项编号；或者输入文字，表示拒绝并告诉 Cortana 应该怎么做。";
 const TOO_LONG: &str = "The file path is too long to show in full for approval.";
 
-#[async_trait]
-impl Approver for Owners {
-    fn is_topic_allowed(&self, run: &RunContext, request: &ApprovalRequest<'_>) -> bool {
-        self.app()
-            .is_some_and(|app| app.approvals.file_allowed(run, request))
-    }
+pub(crate) struct FileAuthorizer {
+    pub(crate) owners: Arc<Owners>,
+    pub(crate) policy: LocalPolicy,
+}
 
-    async fn approve(&self, run: &RunContext, request: &ApprovalRequest<'_>) -> Approval {
+#[async_trait]
+impl Approver for FileAuthorizer {
+    async fn authorize(&self, run: &RunContext, request: &ApprovalRequest<'_>) -> Authorization {
+        let owners = &self.owners;
+        let decision = self
+            .policy
+            .file(request, || {
+                request.path_resolved
+                    && owners
+                        .app()
+                        .is_some_and(|app| app.approvals.file_allowed(run, request.resolved_path))
+            })
+            .await;
+        match decision {
+            Ok((Verdict::Allow(basis), snapshot)) => Authorization::Allow { basis, snapshot },
+            Ok((Verdict::Ask { reason, once }, snapshot)) => {
+                let scope = (!once && request.path_resolved)
+                    .then(|| FileTopicScope::for_path(&self.policy.paths, request.resolved_path))
+                    .flatten();
+                owners
+                    .ask_file(
+                        run,
+                        request,
+                        &reason,
+                        scope,
+                        self.policy.file_mode == ApprovalMode::Auto,
+                        snapshot,
+                    )
+                    .await
+            }
+            Err(error) => Authorization::Deny(Some(error.to_string())),
+        }
+    }
+}
+
+impl Owners {
+    async fn ask_file(
+        &self,
+        run: &RunContext,
+        request: &ApprovalRequest<'_>,
+        reason: &str,
+        mut scope: Option<FileTopicScope>,
+        deferred: bool,
+        snapshot: Option<FileSnapshot>,
+    ) -> Authorization {
         let Some(destination) = self.destination(run) else {
-            return Approval::Deny(Some(unavailable(run)));
+            return Authorization::Deny(Some(unavailable(run)));
         };
         let format = match destination {
             Destination::Html(_) => Format::Html,
             Destination::Terminal(_) => Format::Plain,
         };
-        let mut scope = FileTopicScope::for_request(request);
-        let body = match card(format, run, request, scope.as_ref()) {
+        let body = match card(format, run, request, reason, scope.as_ref()) {
             Ok(body) => body,
             Err(TOO_LONG) if scope.is_some() => {
                 scope = None;
-                match card(format, run, request, None) {
+                match card(format, run, request, reason, None) {
                     Ok(body) => body,
-                    Err(reason) => return Approval::Deny(Some(reason.into())),
+                    Err(reason) => return Authorization::Deny(Some(reason.into())),
                 }
             }
-            Err(reason) => return Approval::Deny(Some(reason.into())),
+            Err(reason) => return Authorization::Deny(Some(reason.into())),
         };
         let options = topic_options(scope.as_ref());
         let topic_scope = scope.map(TopicScope::File);
         let decision = match destination {
-            Destination::Html(surface) if request.auto => {
+            Destination::Html(surface) if deferred => {
                 let Some(app) = self.app() else {
-                    return Approval::Deny(Some(unavailable(run)));
+                    return Authorization::Deny(Some(unavailable(run)));
                 };
                 let action = match request.action {
                     FileAction::Read { .. } => "file_read",
@@ -76,13 +118,16 @@ impl Approver for Owners {
                         id,
                         decision,
                         result,
-                    }) => Approval::Pending(DeferredApproval {
-                        id,
-                        decision,
-                        result,
-                    }),
-                    Ok(Pending::Existing(id)) => Approval::AlreadyPending { id },
-                    Err(error) => Approval::Deny(Some(error)),
+                    }) => Authorization::Pending {
+                        deferred: DeferredApproval {
+                            id,
+                            decision,
+                            result,
+                        },
+                        snapshot,
+                    },
+                    Ok(Pending::Existing(id)) => Authorization::AlreadyPending(id),
+                    Err(error) => Authorization::Deny(Some(error)),
                 };
             }
             Destination::Html(surface) => {
@@ -101,19 +146,22 @@ impl Approver for Owners {
             }
         };
         match decision {
-            Ok(decision) => approval(decision),
-            Err(error) => Approval::Deny(Some(format!(
+            Ok(decision) => approval(decision, snapshot),
+            Err(error) => Authorization::Deny(Some(format!(
                 "Could not ask the owner for approval ({error})."
             ))),
         }
     }
 }
 
-fn approval(decision: ApprovalChoice) -> Approval {
+fn approval(decision: ApprovalChoice, snapshot: Option<FileSnapshot>) -> Authorization {
     match decision {
-        ApprovalChoice::Allow | ApprovalChoice::AllowTopic => Approval::Allow,
-        ApprovalChoice::Deny(reason) => Approval::Deny(reason),
-        ApprovalChoice::AllowAlways | ApprovalChoice::AllowSite(_) => Approval::Deny(None),
+        ApprovalChoice::Allow | ApprovalChoice::AllowTopic => Authorization::Allow {
+            basis: "owner",
+            snapshot,
+        },
+        ApprovalChoice::Deny(reason) => Authorization::Deny(reason),
+        ApprovalChoice::AllowAlways | ApprovalChoice::AllowSite(_) => Authorization::Deny(None),
     }
 }
 
@@ -121,9 +169,10 @@ fn card(
     format: Format,
     run: &RunContext,
     request: &ApprovalRequest<'_>,
+    reason: &str,
     scope: Option<&FileTopicScope>,
 ) -> Result<String, &'static str> {
-    if request.has_hidden_path() {
+    if hidden_path(request.display_path) || hidden_path(request.resolved_path) {
         return Err(
             "The file path contains characters that cannot be shown verbatim for approval.",
         );
@@ -137,24 +186,7 @@ fn card(
     if is_task(run) {
         body.line("来源：后台任务", 80);
     }
-    let reason = match &request.escalation {
-        Some(Escalation::Judge { reason }) => reason
-            .as_deref()
-            .and_then(sanitize_review_reason)
-            .map_or_else(
-                || "自动审批：判断模型认为需要你确认".into(),
-                |reason| format!("自动审批：{reason}"),
-            ),
-        Some(Escalation::Failed) => "自动审批：判断模型没有给出有效答复".into(),
-        None => match request.reason {
-            ApprovalReason::SensitivePath => "原因：敏感路径",
-            ApprovalReason::HiddenChars => "原因：路径中有不可见字符",
-            ApprovalReason::Write => "原因：文件写入或修改需要确认",
-            ApprovalReason::Policy => "原因：当前设置为每次询问",
-        }
-        .to_owned(),
-    };
-    body.line(&reason, 900);
+    body.line(&format!("原因：{reason}"), 900);
     if !body.line_whole(&format!("路径：{}", request.display_path.display()))
         || (request.display_path != request.resolved_path
             && !body.line_whole(&format!("实际路径：{}", request.resolved_path.display())))
