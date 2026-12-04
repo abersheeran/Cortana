@@ -985,6 +985,8 @@ async fn desktop_mcp_cards_return_pending_and_deduplicate_only_the_same_subject(
     let mut request = ApprovalRequest {
         server: "offline",
         server_description: None,
+        sites: true,
+        can_remember: true,
         target: Target {
             name: "inspect",
             title: None,
@@ -1007,7 +1009,8 @@ async fn desktop_mcp_cards_return_pending_and_deduplicate_only_the_same_subject(
         panic!("tool must return pending")
     };
     let card = gui.event("prompt").await;
-    assert_eq!(card["buttons"][0][1]["data"], "site");
+    assert_eq!(card["buttons"][0][1]["data"], "topic");
+    assert_eq!(card["buttons"][1][0]["data"], "site");
     assert!(
         matches!(Owner::approve(&*owners, &run, &request).await, Approval::AlreadyPending { id } if id == site.id)
     );
@@ -1021,6 +1024,7 @@ async fn desktop_mcp_cards_return_pending_and_deduplicate_only_the_same_subject(
     let uri = "notes://sample";
     request.target.site = None;
     request.target.page = None;
+    request.sites = false;
     request.target.resource = Some(ResourceTarget {
         uri,
         template: None,
@@ -1073,5 +1077,184 @@ async fn desktop_mcp_cards_return_pending_and_deduplicate_only_the_same_subject(
     .await
     .unwrap();
     registered.finish(false);
+    gui.close().await;
+}
+
+fn mcp_site_request(args: &Value) -> cortana_mcp::ApprovalRequest<'_> {
+    cortana_mcp::ApprovalRequest {
+        server: "edge",
+        server_description: None,
+        sites: true,
+        can_remember: true,
+        target: cortana_mcp::Target {
+            name: "browser_click",
+            title: None,
+            description: "",
+            arguments: args,
+            site: Some("example.test:8443"),
+            page: Some("https://example.test:8443/home"),
+            read_only: false,
+            destructive: false,
+            open_world: true,
+            resource: None,
+        },
+    }
+}
+
+#[tokio::test]
+async fn desktop_mcp_topic_site_choices_are_scoped_to_the_originating_topic_or_task() {
+    use cortana_mcp::{Approval, DeferredDecision, Owner};
+
+    let temp = Temp::new();
+    add_background_task(&temp);
+    let finish_task = Arc::new(Notify::new());
+    let script = Script::new([Step::Stream(finish_task.clone(), "Task finished.")]);
+    let (mut gui, _) = Gui::start(&temp, script, false).await;
+    let app = gui.server.app.clone();
+    let owners = gui.server.outbox.0.clone();
+    let topic_run = RunContext {
+        run_id: "site-topic".into(),
+        tape: app.agent.tape("desktop~t2"),
+        state: Arc::new(serde_json::Map::from_iter([
+            (crate::hub::TURN_STATE_KEY.into(), json!("site-topic")),
+            (cortana_live::ORIGIN.into(), json!(DESKTOP_TAPE)),
+        ])),
+        step: 1,
+    };
+    let registered = app
+        .approvals
+        .register_turn(topic_run.tape.name(), DESKTOP_TAPE, "site-topic");
+    let args = json!({});
+    let mut request = mcp_site_request(&args);
+    request.can_remember = false;
+    let Approval::Pending(asked) = Owner::approve(&*owners, &topic_run, &request).await else {
+        panic!("expected a pending approval")
+    };
+    let card = gui.event("prompt").await;
+    assert!(card.to_string().contains("原因：规则要求每次询问"));
+    assert_eq!(card["buttons"][0].as_array().unwrap().len(), 2);
+    assert_eq!(card["buttons"][0][0]["data"], "allow");
+    assert_eq!(card["buttons"][0][1]["data"], "deny");
+    answer(&mut gui, &card, "deny").await;
+    assert!(matches!(
+        asked.decision.await.unwrap(),
+        DeferredDecision::Deny(None)
+    ));
+    drop(asked.result);
+
+    let task_tape = app.agent.tape("cortana:task:1");
+    let task_run_id = time::timeout(Duration::from_secs(3), async {
+        loop {
+            for entry in task_tape.entries().await.unwrap() {
+                if let EntryKind::Message(Message::User(_)) = entry.kind
+                    && let Some(run_id) = entry.meta["run_id"].as_str()
+                {
+                    return run_id.to_owned();
+                }
+            }
+            time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let task_run = RunContext {
+        run_id: task_run_id,
+        tape: task_tape,
+        state: Arc::new(serde_json::Map::from_iter([
+            (cortana_live::TASK_ID.into(), json!(1)),
+            (cortana_live::ORIGIN.into(), json!(DESKTOP_TAPE)),
+        ])),
+        step: 1,
+    };
+    for run in [&topic_run, &task_run] {
+        // Different arguments from the explicit ask keep this a distinct approval.
+        let args = json!({"element":"open"});
+        let request = mcp_site_request(&args);
+        let Approval::Pending(pending) = Owner::approve(&*owners, run, &request).await else {
+            panic!("expected a pending site approval")
+        };
+        let card = gui.event("prompt").await;
+        assert!(
+            card.to_string()
+                .contains("本话题内放行 example.test:8443 及其子域名上的常规操作")
+        );
+        answer(&mut gui, &card, "topic").await;
+        assert!(matches!(
+            pending.decision.await.unwrap(),
+            DeferredDecision::Allow
+        ));
+        drop(pending.result);
+        assert!(owners.is_site_allowed(run, "edge", "example.test:8443"));
+        assert!(owners.is_site_allowed(run, "edge", "sub.example.test:8443"));
+        for (server, site) in [
+            ("edge", "example.test"),
+            ("edge", "other.test:8443"),
+            ("other", "example.test:8443"),
+        ] {
+            assert!(!owners.is_site_allowed(run, server, site));
+        }
+        let mut other = run.clone();
+        other.tape = app.agent.tape("desktop~t3");
+        assert!(!owners.is_site_allowed(&other, "edge", "example.test:8443"));
+    }
+    finish_task.notify_one();
+    assert_eq!(
+        gui.event("message").await["text"],
+        "[Task #1] Task finished."
+    );
+    assert!(!owners.is_site_allowed(&task_run, "edge", "example.test:8443"));
+
+    registered.finish(true);
+    assert!(owners.is_site_allowed(&topic_run, "edge", "example.test:8443"));
+    let mut different_origin = topic_run.clone();
+    Arc::make_mut(&mut different_origin.state).insert(cortana_live::ORIGIN.into(), json!("cli"));
+    assert!(!owners.is_site_allowed(&different_origin, "edge", "example.test:8443"));
+    app.approvals.cancel_conversation(DESKTOP_TAPE);
+    assert!(!owners.is_site_allowed(&topic_run, "edge", "example.test:8443"));
+    assert!(!temp.0.join("mcp-approvals.json").exists());
+    gui.close().await;
+}
+
+#[tokio::test]
+async fn terminal_mcp_topic_site_choice_records_an_in_memory_grant() {
+    use crate::terminal::Terminal;
+    use cortana_mcp::{Approval, Owner};
+
+    let temp = Temp::new();
+    let (gui, _) = Gui::start(&temp, Script::new([]), false).await;
+    let app = gui.server.app.clone();
+    let terminal = Terminal::default();
+    let owners = Owners::new(None, Some(terminal.clone()));
+    owners.bind_app(&app);
+    let run = RunContext {
+        run_id: "terminal-site".into(),
+        tape: app.agent.tape("cli~t2"),
+        state: Arc::new(serde_json::Map::from_iter([
+            (crate::hub::TURN_STATE_KEY.into(), json!("terminal-site")),
+            (cortana_live::ORIGIN.into(), json!("cli")),
+        ])),
+        step: 1,
+    };
+    let registered = app
+        .approvals
+        .register_turn(run.tape.name(), "cli", "terminal-site");
+    let args = json!({});
+    let request = mcp_site_request(&args);
+    let input = async {
+        while !terminal.answer_prompt("2") {
+            tokio::task::yield_now().await;
+        }
+    };
+    let (decision, ()) = time::timeout(Duration::from_secs(2), async {
+        tokio::join!(Owner::approve(&owners, &run, &request), input)
+    })
+    .await
+    .unwrap();
+    assert!(matches!(decision, Approval::Allow));
+    registered.finish(true);
+    assert!(owners.is_site_allowed(&run, "edge", "sub.example.test:8443"));
+    assert!(!temp.0.join("mcp-approvals.json").exists());
+    app.approvals.cancel_conversation("cli");
+    assert!(!owners.is_site_allowed(&run, "edge", "sub.example.test:8443"));
     gui.close().await;
 }

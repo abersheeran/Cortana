@@ -838,3 +838,48 @@ async fn deferred_resources_resume_once_and_persist_template_or_uri_approvals() 
     );
     assert!(reopened.owner.asked().is_empty());
 }
+
+#[tokio::test]
+async fn resource_ask_globs_allow_only_once_even_for_a_site_enabled_server() {
+    let (harness, _) = notes_with(
+        |config| {
+            config.sites = true;
+            config.policy.ask = vec!["resource:notes://week/*".into()];
+        },
+        |_| {},
+    );
+    let uri = "notes://week/42";
+    let (answer, receipt) = harness.owner.defer("ask-resource");
+    harness.read(read(uri)).await.unwrap();
+    answer.send(DeferredDecision::AllowAlways).unwrap();
+    assert_eq!(receipt.await.unwrap().output, "week 42");
+    let request = &harness.owner.requests()[0];
+    assert!(!request.sites && !request.can_remember);
+    assert_eq!(reads(&harness).await[0]["approval"], "owner");
+    assert!(!harness.dir.path("approvals.json").exists());
+    assert!(harness.read(read(uri)).await.is_err());
+}
+
+#[tokio::test]
+async fn site_enabled_servers_still_save_and_reuse_resource_approvals() {
+    let (harness, _) = notes_with(|config| config.sites = true, |_| {});
+    harness.owner.answer(Approval::AllowAlways);
+    assert_eq!(
+        harness.read(read("notes://week/42")).await.unwrap(),
+        "week 42"
+    );
+    assert_eq!(
+        harness.mcp.status().approvals,
+        ["notes@notes://week/{week}"]
+    );
+    assert_eq!(
+        harness.read(read("notes://week/43")).await.unwrap(),
+        "week 43"
+    );
+    let requests = harness.owner.requests();
+    assert_eq!(requests.len(), 1);
+    assert!(!requests[0].sites && requests[0].can_remember);
+    let events = reads(&harness).await;
+    assert_eq!(events[0]["approval"], "owner_always");
+    assert_eq!(events[1]["approval"], "always");
+}

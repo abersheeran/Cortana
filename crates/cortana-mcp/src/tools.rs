@@ -22,12 +22,13 @@ use crate::{
     glob, images, mount,
     names::{hashed_id, split_id, tool_id},
     policy::{
-        self, Approval, ApprovalRequest, Basis, Decision, DeferredDecision, DeferredResult, Target,
+        self, Approval, ApprovalRequest, Basis, BrowserGrants, Decision, DeferredDecision,
+        DeferredResult, Target,
     },
     render::{self, clip, one_line},
     resources,
     server::{Guard, Server},
-    sites,
+    sites, tabs,
 };
 
 /// Name of the search meta-tool.
@@ -379,7 +380,7 @@ pub(crate) fn listing<'a>(config: &ServerConfig, entry: &'a ServerEntry) -> List
             let def = ToolDef(tool.as_object()?);
             Some((def.name()?, def))
         })
-        .filter(|(name, _)| config.filter.allows(name))
+        .filter(|(name, _)| config.allows_tool(name))
         .collect::<Vec<_>>();
     kept.sort_by(|a, b| a.0.cmp(b.0));
     kept.dedup_by(|later, first| later.0 == first.0);
@@ -705,10 +706,10 @@ fn tags(inner: &Inner, config: &ServerConfig, tool: &Listed<'_>) -> String {
         &target,
         recorded.as_deref(),
         &tool.def.hash(),
-        false,
+        BrowserGrants::default(),
     );
     let mut tags = Vec::new();
-    if decision == Decision::Ask {
+    if matches!(decision, Decision::Ask { .. }) {
         tags.push("ask");
     }
     if target.read_only {
@@ -786,11 +787,23 @@ async fn run(
     let config = &server.config;
     // Decide on the page and dispatch before another call on this server can change it.
     let serial = server.serialize_call().await;
-    let mut place = locate(server, &arguments).await;
+    let mut place = locate(server, &tool.name, &arguments).await;
+    let tape = ctx.run.tape.name();
+    let mut safe_tab_call = server.is_safe_tab_call(&tool.name, &arguments, tape);
+    if safe_tab_call
+        && matches!(
+            tabs::Call::new(&tool.name, &arguments),
+            tabs::Call::Close(_)
+        )
+    {
+        // The ownership check only applies to the connection that observed the tab.
+        place.tab_conn = server.ready_with_owned_tabs(Some(tape)).await;
+        safe_tab_call = place.tab_conn.is_some();
+    }
     let shown = Value::Object(arguments.clone());
     let mut target = ToolDef(&tool.raw).target(&tool.name, &shown);
     target.site = place.site.as_deref();
-    let (decision, hash) = decide(inner, config, &tool, &target);
+    let (decision, hash) = decide(inner, ctx, config, &tool, &target, safe_tab_call);
     match decision {
         Decision::Allow(basis) => Invocation {
             tool,
@@ -814,17 +827,19 @@ async fn run(
             .await;
             Err(missing(inner, server, &tool.id, via).into())
         }
-        Decision::Ask => {
+        Decision::Ask { can_remember } => {
             drop(serial);
             // Save the observed page without keeping the connection in use while the card waits.
             let page = place.page().map(str::to_owned);
             target.page = page.as_deref().filter(|_| place.site.is_some());
             drop(place.current.take());
-            let response = ask(inner, ctx, config, target).await;
+            drop(place.tab_conn.take());
+            let response = ask(inner, ctx, config, target, can_remember).await;
             let snapshot = ApprovalSnapshot {
                 site: place.site,
                 page,
                 hash,
+                can_remember,
             };
             let operation = Invocation {
                 tool,
@@ -838,6 +853,7 @@ async fn run(
                 Approval::Pending(deferred) => {
                     let message = pending_message(&deferred.id, &operation.tool.id, false);
                     let (inner, ctx, server) = (inner.clone(), ctx.clone(), server.clone());
+                    let pending = tabs::PendingApproval::new(inner.clone(), ctx.run.tape.name());
                     tokio::spawn(async move {
                         let Ok(decision) = deferred.decision.await else {
                             audit(
@@ -850,6 +866,8 @@ async fn run(
                                 true,
                             )
                             .await;
+                            drop(pending);
+                            tabs::cleanup_tape(&inner, ctx.run.tape.name()).await;
                             return;
                         };
                         let result = operation
@@ -862,7 +880,16 @@ async fn run(
                                 Some(&deferred.id),
                             )
                             .await;
-                        let _ = deferred.result.send(result);
+                        // Release before handing off so a fast follow-up can clean up on exit.
+                        drop(pending);
+                        let expects_follow_up = result.approved
+                            || result
+                                .owner_note
+                                .as_deref()
+                                .is_some_and(|note| !note.trim().is_empty());
+                        if deferred.result.send(result).is_err() || !expects_follow_up {
+                            tabs::cleanup_tape(&inner, ctx.run.tape.name()).await;
+                        }
                     });
                     Ok(message)
                 }
@@ -885,6 +912,7 @@ struct ApprovalSnapshot {
     site: Option<String>,
     page: Option<String>,
     hash: String,
+    can_remember: bool,
 }
 
 impl Invocation {
@@ -905,6 +933,8 @@ impl Invocation {
             decision,
             (&self.tool.id, snapshot.hash),
             site,
+            snapshot.can_remember,
+            config.sites,
         )
         .await
         {
@@ -926,7 +956,7 @@ impl Invocation {
         let serial = server.serialize_call().await;
         let place = if let Some(page) = snapshot.page.as_deref() {
             // The owner approved a call on the page shown. Another page requires a new call.
-            let now = locate(server, &self.arguments).await;
+            let now = locate(server, &self.tool.name, &self.arguments).await;
             if now.page() != Some(page) {
                 audit(
                     ctx,
@@ -947,8 +977,8 @@ impl Invocation {
             now
         } else {
             Place {
-                current: None,
                 site: snapshot.site,
+                ..Default::default()
             }
         };
         let result = self
@@ -973,12 +1003,15 @@ impl Invocation {
         } = self;
         let config = &server.config;
         let site = place.site.as_deref();
-        let on_page = place
+        let connection = place
             .current
             .filter(|_| site.is_some())
-            .map(|(conn, _)| conn);
+            .map(|(conn, _)| conn)
+            .or(place.tab_conn);
         let started = Instant::now();
-        let response = server.call_tool(&tool.name, arguments, on_page).await;
+        let response = server
+            .call_tool(&tool.name, arguments, connection, Some(ctx.run.tape.name()))
+            .await;
         let duration = started.elapsed();
         drop(serial);
         // A tool result or a JSON-RPC error shows the server took the request. A timeout or a
@@ -1113,12 +1146,15 @@ fn distance(a: &str, b: &str) -> usize {
 }
 
 /// Where a call on a server with `sites` acts, from its `url` argument or the current page.
+#[derive(Default)]
 struct Place {
     /// The current page the call relies on, with the connection that reported it. `None`
     /// for a call with a `url` argument or while no page is known.
     current: Option<(Guard, String)>,
     /// The site the call acts on, if it can be told.
     site: Option<String>,
+    /// Connection whose tracked ownership authorized a tab close.
+    tab_conn: Option<Guard>,
 }
 
 impl Place {
@@ -1129,41 +1165,57 @@ impl Place {
 
 /// Finds where the call acts. A nonempty `url` argument alone decides the site, so a call that
 /// leaves the page never borrows the current page's site.
-async fn locate(server: &Server, arguments: &Map<String, Value>) -> Place {
+async fn locate(server: &Server, tool: &str, arguments: &Map<String, Value>) -> Place {
     if !server.config.sites {
+        return Place::default();
+    }
+    let tab_call = tool == tabs::BROWSER_TABS;
+    // Playwright only uses the URL for new tabs. No other tab action can inherit site approval.
+    if (!tab_call || matches!(tabs::Call::new(tool, arguments), tabs::Call::New))
+        && let Some(url) = tabs::url_argument(arguments)
+    {
         return Place {
-            current: None,
-            site: None,
+            site: url.as_str().and_then(sites::from_argument),
+            ..Default::default()
         };
     }
-    let url = arguments
-        .get("url")
-        .filter(|url| !url.is_null() && url.as_str() != Some(""));
-    if let Some(url) = url {
-        return Place {
-            current: None,
-            site: url.as_str().and_then(sites::from_argument),
-        };
+    if tab_call {
+        return Place::default();
     }
     let current = server.current_page().await;
     let site = current.as_ref().and_then(|(_, page)| sites::from_url(page));
-    Place { current, site }
+    Place {
+        current,
+        site,
+        ..Default::default()
+    }
 }
 
 /// The policy decision for a call, and the definition hash "always allow" would save.
 fn decide(
     inner: &Inner,
+    ctx: &ToolContext,
     config: &ServerConfig,
     tool: &Resolved,
     target: &Target<'_>,
+    safe_tab_call: bool,
 ) -> (Decision, String) {
     let hash = ToolDef(&tool.raw).hash();
     inner.approvals.refresh();
     let recorded = inner.approvals.get(&tool.id);
-    let site_approved = target
-        .site
-        .is_some_and(|site| inner.approvals.allows_site(config.name.as_ref(), site));
-    let decision = policy::decide(config, target, recorded.as_deref(), &hash, site_approved);
+    let mut browser = BrowserGrants {
+        safe_tab_call,
+        ..Default::default()
+    };
+    if config.sites
+        && let Some(site) = target.site
+    {
+        let server = config.name.as_ref();
+        browser.site_approved = inner.approvals.allows_site(server, site);
+        browser.topic_site_approved =
+            !browser.site_approved && inner.owner.is_site_allowed(&ctx.run, server, site);
+    }
+    let decision = policy::decide(config, target, recorded.as_deref(), &hash, browser);
     (decision, hash)
 }
 
@@ -1173,6 +1225,9 @@ pub(crate) fn allowed(basis: Basis) -> &'static str {
         Basis::ConfigAllow => "config",
         Basis::Approval => "always",
         Basis::Site => "site",
+        Basis::TopicSite => "site_topic",
+        Basis::BrowserTab => "browser_tab",
+        Basis::BrowserSafe => "browser_safe",
         Basis::ReadOnly => "read_only",
         Basis::ServerAllow => "server",
     }
@@ -1184,6 +1239,7 @@ pub(crate) async fn ask(
     ctx: &ToolContext,
     config: &ServerConfig,
     target: Target<'_>,
+    can_remember: bool,
 ) -> Approval {
     inner
         .owner
@@ -1192,6 +1248,8 @@ pub(crate) async fn ask(
             &ApprovalRequest {
                 server: config.name.as_ref(),
                 server_description: config.description.as_deref(),
+                sites: config.sites && target.resource.is_none(),
+                can_remember,
                 target,
             },
         )
@@ -1205,9 +1263,13 @@ pub(crate) async fn owner_basis(
     decision: DeferredDecision,
     (key, hash): (&str, String),
     site: Option<&str>,
+    can_remember: bool,
+    sites: bool,
 ) -> Result<&'static str, Option<String>> {
     match decision {
         DeferredDecision::Allow => Ok("owner"),
+        DeferredDecision::AllowAlways | DeferredDecision::AllowSite if !can_remember => Ok("owner"),
+        DeferredDecision::AllowAlways if sites => Ok("owner"),
         DeferredDecision::AllowAlways => {
             if let Err(error) = inner.approvals.insert(key.to_owned(), hash).await {
                 tracing::warn!(key, %error, "cannot save an MCP approval");

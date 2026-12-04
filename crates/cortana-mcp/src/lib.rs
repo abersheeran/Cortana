@@ -21,6 +21,7 @@ mod resources;
 mod server;
 mod sites;
 mod stdio;
+mod tabs;
 #[cfg(test)]
 mod testing;
 mod tools;
@@ -36,3 +37,8 @@ pub use policy::{
     Owner, ResourceTarget, Target, Warning,
 };
 pub use prompts::{PromptArg, PromptInfo};
+
+/// Whether an approved normalized host and port cover a site, including its subdomains.
+pub fn site_matches(site: &str, approved: &str) -> bool {
+    sites::matches(site, approved)
+}

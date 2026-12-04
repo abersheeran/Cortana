@@ -9,7 +9,9 @@ use std::{
 };
 
 use cortana_core::BoxError;
-use rmcp::model::{CallToolResponse, GetPromptResponse, ReadResourceResponse, Resource};
+use rmcp::model::{
+    CallToolResponse, CallToolResult, GetPromptResponse, ReadResourceResponse, Resource,
+};
 use serde_json::{Map, Value};
 use tokio::{
     sync::{Mutex, MutexGuard},
@@ -20,7 +22,7 @@ use crate::{
     catalog::{self, CatalogStore, ServerEntry},
     config::{HttpAuth, ServerConfig, Transport},
     connect::{self, Changes, ConnectError, Connection, Connector, Fetched, PeerInfo},
-    sites,
+    tabs::{self, Call, TabState},
 };
 
 /// Longest wait between connection attempts.
@@ -73,6 +75,8 @@ struct Usage {
     last_used: Instant,
     /// The last page reported by this connection, for servers with site approvals.
     page: Option<String>,
+    /// Playwright tab ownership on this connection.
+    tabs: TabState,
 }
 
 impl Usage {
@@ -86,6 +90,38 @@ impl Usage {
 pub(crate) struct Guard {
     conn: Arc<dyn Connection>,
     usage: Arc<StdMutex<Usage>>,
+}
+
+impl Guard {
+    /// Takes the authorized page while a browser call may change it.
+    pub(crate) fn take_page(&self) -> Option<String> {
+        self.usage.lock().unwrap().page.take()
+    }
+
+    /// Updates the page and tab state from a completed browser call.
+    pub(crate) fn observe_tabs(
+        &self,
+        tool: &str,
+        call: Call,
+        result: &CallToolResult,
+        owner: Option<&str>,
+        previous_page: Option<String>,
+    ) -> bool {
+        let mut usage = self.usage.lock().unwrap();
+        let (page, reported_tabs) = usage.tabs.observe(tool, call, result, owner, previous_page);
+        usage.page = page;
+        reported_tabs
+    }
+
+    /// The tab state of this connection.
+    pub(crate) fn tabs(&self) -> TabState {
+        self.usage.lock().unwrap().tabs.clone()
+    }
+
+    /// Forgets failed cleanup targets on this connection.
+    pub(crate) fn forget_tabs(&self, target: Option<&str>) {
+        self.usage.lock().unwrap().tabs.forget(target);
+    }
 }
 
 impl Deref for Guard {
@@ -262,6 +298,7 @@ impl Server {
                         in_flight: 0,
                         last_used: Instant::now(),
                         page: None,
+                        tabs: TabState::default(),
                     })),
                 };
                 let guard = ready.guard();
@@ -376,6 +413,51 @@ impl Server {
         }
     }
 
+    /// Checks whether this is routine tab housekeeping for the tape. Call under the site lock.
+    pub(crate) fn is_safe_tab_call(
+        &self,
+        tool: &str,
+        args: &Map<String, Value>,
+        tape: &str,
+    ) -> bool {
+        if !self.config.sites || tool != tabs::BROWSER_TABS {
+            return false;
+        }
+        match Call::new(tool, args) {
+            Call::List | Call::Select(Some(_)) => true,
+            Call::New => tabs::url_argument(args).is_none(),
+            Call::Close(target) => {
+                let status = self.status.lock().unwrap();
+                status.state == "ready"
+                    && status
+                        .usage
+                        .as_ref()
+                        .is_some_and(|usage| usage.lock().unwrap().tabs.owns(target, tape))
+            }
+            _ => false,
+        }
+    }
+
+    /// Checks for owned tabs without waiting on the connection or site-call lock.
+    pub(crate) fn has_owned_tabs(&self, target: Option<&str>) -> bool {
+        let status = self.status.lock().unwrap();
+        status.state == "ready"
+            && status
+                .usage
+                .as_ref()
+                .is_some_and(|usage| usage.lock().unwrap().tabs.has_owned(target))
+    }
+
+    /// Pins a ready connection with matching tabs without opening a new one.
+    pub(crate) async fn ready_with_owned_tabs(&self, target: Option<&str>) -> Option<Guard> {
+        let state = self.state.lock().await;
+        let State::Ready(ready) = &*state else {
+            return None;
+        };
+        let owned = ready.usage.lock().unwrap().tabs.has_owned(target);
+        owned.then(|| ready.guard())
+    }
+
     /// The reported page and a guard on the connection that reported it, if still open.
     pub(crate) async fn current_page(&self) -> Option<(Guard, String)> {
         let state = self.state.lock().await;
@@ -386,7 +468,7 @@ impl Server {
         Some((ready.guard(), page))
     }
 
-    /// Calls one tool. A page-scoped call uses `on_page` and fails if that connection closed.
+    /// Calls one tool. A call scoped to an observed page or tab fails if its connection closed.
     /// Other calls connect first if needed.
     ///
     /// The request, not the connect, gets `call_timeout`. A request that times out, whose
@@ -397,14 +479,15 @@ impl Server {
         &self,
         name: &str,
         arguments: Map<String, Value>,
-        on_page: Option<Guard>,
+        on_connection: Option<Guard>,
+        owner_tape: Option<&str>,
     ) -> Result<CallToolResponse, BoxError> {
-        let conn = if let Some(conn) = on_page {
+        let conn = if let Some(conn) = on_connection {
             let open = matches!(&*self.state.lock().await, State::Ready(ready)
                 if Arc::ptr_eq(&ready.usage, &conn.usage));
             if !open {
                 return Err(format!(
-                    "MCP server '{}' disconnected before the call. Retry to check the current page.",
+                    "MCP server '{}' disconnected before the call. Check the current page or tab before retrying.",
                     self.config.name
                 )
                 .into());
@@ -414,23 +497,23 @@ impl Server {
             self.ensure_ready().await?
         };
         // A cancelled call may have run. Keep the old page only once the server answers.
-        let previous = if self.config.sites {
-            conn.usage.lock().unwrap().page.take()
-        } else {
-            None
-        };
+        let browser = self
+            .config
+            .sites
+            .then(|| (Call::new(name, &arguments), conn.take_page()));
         let request = conn.call_tool(name, arguments);
         let response = self.bounded(&conn, Request::Call(name), request).await;
-        if self.config.sites {
-            let page = match &response {
-                Ok(CallToolResponse::Complete(result)) => sites::page_url(&result.content)
-                    .map(str::to_owned)
-                    .or(previous),
-                Ok(_) => previous,
-                Err(error) if connect::error_code(error).is_some() => previous,
-                Err(_) => None,
-            };
-            conn.usage.lock().unwrap().page = page;
+        if let Some((call, previous)) = browser {
+            match &response {
+                Ok(CallToolResponse::Complete(result)) => {
+                    conn.observe_tabs(name, call, result, owner_tape, previous);
+                }
+                Ok(_) => conn.usage.lock().unwrap().page = previous,
+                Err(error) if connect::error_code(error).is_some() => {
+                    conn.usage.lock().unwrap().page = previous;
+                }
+                Err(_) => {}
+            }
         }
         response
     }

@@ -172,6 +172,8 @@ impl Connector for FakeConnector {
 pub(crate) struct Offer {
     /// Explicit results by tool name.
     pub results: BTreeMap<String, CallToolResult>,
+    /// Expected calls and their results, consumed in order before using `results`.
+    pub scripted_calls: VecDeque<(String, Value, CallToolResult)>,
     /// Listed prompts; `None` leaves the capability undeclared.
     pub prompts: Option<Vec<Prompt>>,
     /// Listed resources; `None` leaves the capability undeclared.
@@ -287,9 +289,14 @@ impl Connection for FakeConnection {
             .calls
             .lock()
             .unwrap()
-            .push((name.to_owned(), arguments));
+            .push((name.to_owned(), arguments.clone()));
         if self.link.lost.load(Ordering::SeqCst) {
             return Err(Box::new(ServiceError::TransportClosed));
+        }
+        let scripted = self.offer.lock().unwrap().scripted_calls.pop_front();
+        if let Some((tool, args, result)) = scripted {
+            assert_eq!((name, Value::Object(arguments)), (tool.as_str(), args));
+            return Ok(result.into());
         }
         if let Some(result) = self.offer.lock().unwrap().results.get(name).cloned() {
             return Ok(result.into());
@@ -422,6 +429,7 @@ pub(crate) struct FakeOwner {
     /// Answers in order; an empty script denies.
     answers: Mutex<VecDeque<Approval>>,
     asked: Mutex<Vec<Asked>>,
+    topic_sites: Mutex<Vec<(String, String, String)>>,
     /// Text of each notice.
     notes: Mutex<Vec<String>>,
     /// While [`FakeOwner::hold`] holds it, approvals are recorded but not answered.
@@ -434,6 +442,8 @@ pub(crate) struct Asked {
     pub(crate) name: String,
     pub(crate) site: Option<String>,
     pub(crate) page: Option<String>,
+    pub(crate) sites: bool,
+    pub(crate) can_remember: bool,
 }
 
 impl FakeOwner {
@@ -448,6 +458,13 @@ impl FakeOwner {
 
     pub(crate) fn answer(&self, approval: Approval) {
         self.answers.lock().unwrap().push_back(approval);
+    }
+
+    pub(crate) fn grant_site(&self, tape: &str, server: &str, site: &str) {
+        self.topic_sites
+            .lock()
+            .unwrap()
+            .push((tape.into(), server.into(), site.into()));
     }
 
     pub(crate) fn defer(
@@ -487,11 +504,23 @@ impl FakeOwner {
 
 #[async_trait]
 impl Owner for FakeOwner {
+    fn is_site_allowed(&self, run: &RunContext, server: &str, site: &str) -> bool {
+        self.topic_sites
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(tape, name, approved)| {
+                tape == run.tape.name() && name == server && crate::site_matches(site, approved)
+            })
+    }
+
     async fn approve(&self, _run: &RunContext, request: &ApprovalRequest<'_>) -> Approval {
         self.asked.lock().unwrap().push(Asked {
             name: request.target.name.to_owned(),
             site: request.target.site.map(str::to_owned),
             page: request.target.page.map(str::to_owned),
+            sites: request.sites,
+            can_remember: request.can_remember,
         });
         drop(self.gate.read().await);
         self.answers

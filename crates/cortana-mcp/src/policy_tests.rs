@@ -8,6 +8,13 @@ use crate::config::{ServerPolicy, ToolFilter, Transport};
 const HASH: &str = "0123456789abcdef";
 const STALE: &str = "fedcba9876543210";
 
+fn saved_site() -> BrowserGrants {
+    BrowserGrants {
+        site_approved: true,
+        ..Default::default()
+    }
+}
+
 fn server(configure: impl FnOnce(&mut ToolFilter, &mut ServerPolicy)) -> ServerConfig {
     let mut server = ServerConfig::new(
         "github".parse().unwrap(),
@@ -59,13 +66,25 @@ fn filtered_tools_are_denied_before_any_other_rule() {
     });
     let target = read_only("delete_issue", &args);
     assert_eq!(
-        decide(&excluded, &target, Some(HASH), HASH, false),
+        decide(
+            &excluded,
+            &target,
+            Some(HASH),
+            HASH,
+            BrowserGrants::default()
+        ),
         Decision::Deny
     );
 
     let included = server(|filter, _| filter.include = globs(&["list_*"]));
     assert_eq!(
-        decide(&included, &read_only("get_issue", &args), None, HASH, false),
+        decide(
+            &included,
+            &read_only("get_issue", &args),
+            None,
+            HASH,
+            BrowserGrants::default()
+        ),
         Decision::Deny
     );
     assert_eq!(
@@ -74,7 +93,7 @@ fn filtered_tools_are_denied_before_any_other_rule() {
             &read_only("list_issues", &args),
             None,
             HASH,
-            false
+            BrowserGrants::default()
         ),
         Decision::Allow(Basis::ReadOnly)
     );
@@ -89,8 +108,10 @@ fn ask_glob_asks_even_for_trusted_tools() {
     });
     let target = read_only("list_issues", &args);
     assert_eq!(
-        decide(&config, &target, Some(HASH), HASH, false),
-        Decision::Ask
+        decide(&config, &target, Some(HASH), HASH, BrowserGrants::default()),
+        Decision::Ask {
+            can_remember: false
+        }
     );
 }
 
@@ -102,11 +123,25 @@ fn ask_beats_allow() {
         policy.allow = globs(&["*_issue"]);
     });
     assert_eq!(
-        decide(&config, &tool("create_issue", &args), None, HASH, false),
-        Decision::Ask
+        decide(
+            &config,
+            &tool("create_issue", &args),
+            None,
+            HASH,
+            BrowserGrants::default()
+        ),
+        Decision::Ask {
+            can_remember: false
+        }
     );
     assert_eq!(
-        decide(&config, &tool("close_issue", &args), None, HASH, false),
+        decide(
+            &config,
+            &tool("close_issue", &args),
+            None,
+            HASH,
+            BrowserGrants::default()
+        ),
         Decision::Allow(Basis::ConfigAllow)
     );
 }
@@ -117,7 +152,7 @@ fn config_allow_beats_a_recorded_approval() {
     let config = server(|_, policy| policy.allow = globs(&["create_issue"]));
     let target = tool("create_issue", &args);
     assert_eq!(
-        decide(&config, &target, Some(HASH), HASH, false),
+        decide(&config, &target, Some(HASH), HASH, BrowserGrants::default()),
         Decision::Allow(Basis::ConfigAllow)
     );
 }
@@ -132,7 +167,7 @@ fn matching_recorded_approval_allows() {
             &tool("create_issue", &args),
             Some(HASH),
             HASH,
-            false
+            BrowserGrants::default()
         ),
         Decision::Allow(Basis::Approval)
     );
@@ -143,48 +178,50 @@ fn matching_recorded_approval_allows() {
             &read_only("list_issues", &args),
             Some(HASH),
             HASH,
-            false
+            BrowserGrants::default()
         ),
         Decision::Allow(Basis::Approval)
     );
 }
 
 #[test]
-fn site_approval_follows_globs_and_tool_approvals_before_trusted_read_only() {
+fn site_approval_follows_globs_before_trusted_read_only_and_ignores_tool_approvals() {
     let args = json!({});
     let mut config = server(|_, _| {});
     let target = Target {
         site: Some("x.com"),
-        ..read_only("browser_snapshot", &args)
+        ..read_only("browser_network_requests", &args)
     };
     assert_eq!(
-        decide(&config, &target, None, HASH, true),
+        decide(&config, &target, None, HASH, saved_site()),
         Decision::Allow(Basis::ReadOnly)
     );
 
     config.sites = true;
     assert_eq!(
-        decide(&config, &target, None, HASH, true),
+        decide(&config, &target, None, HASH, saved_site()),
         Decision::Allow(Basis::Site)
     );
     assert_eq!(
-        decide(&config, &target, Some(HASH), HASH, true),
-        Decision::Allow(Basis::Approval)
+        decide(&config, &target, Some(HASH), HASH, saved_site()),
+        Decision::Allow(Basis::Site)
     );
 
     config.policy.allow = globs(&["browser_*"]);
     assert_eq!(
-        decide(&config, &target, Some(HASH), HASH, true),
+        decide(&config, &target, Some(HASH), HASH, saved_site()),
         Decision::Allow(Basis::ConfigAllow)
     );
-    config.policy.ask = globs(&["*_snapshot"]);
+    config.policy.ask = globs(&["*_network_requests"]);
     assert_eq!(
-        decide(&config, &target, Some(HASH), HASH, true),
-        Decision::Ask
+        decide(&config, &target, Some(HASH), HASH, saved_site()),
+        Decision::Ask {
+            can_remember: false
+        }
     );
     config.filter.exclude = globs(&["browser_*"]);
     assert_eq!(
-        decide(&config, &target, Some(HASH), HASH, true),
+        decide(&config, &target, Some(HASH), HASH, saved_site()),
         Decision::Deny
     );
 }
@@ -199,9 +236,9 @@ fn stale_approval_falls_through_to_later_rules() {
             &tool("create_issue", &args),
             Some(STALE),
             HASH,
-            false
+            BrowserGrants::default()
         ),
-        Decision::Ask
+        Decision::Ask { can_remember: true }
     );
     assert_eq!(
         decide(
@@ -209,7 +246,7 @@ fn stale_approval_falls_through_to_later_rules() {
             &read_only("list_issues", &args),
             Some(STALE),
             HASH,
-            false
+            BrowserGrants::default()
         ),
         Decision::Allow(Basis::ReadOnly)
     );
@@ -221,7 +258,7 @@ fn stale_approval_falls_through_to_later_rules() {
             &tool("create_issue", &args),
             Some(STALE),
             HASH,
-            false
+            BrowserGrants::default()
         ),
         Decision::Allow(Basis::ServerAllow)
     );
@@ -232,7 +269,13 @@ fn trusts_only_closed_read_only_tools() {
     let args = json!({});
     let config = server(|_, _| {});
     assert_eq!(
-        decide(&config, &read_only("list_issues", &args), None, HASH, false),
+        decide(
+            &config,
+            &read_only("list_issues", &args),
+            None,
+            HASH,
+            BrowserGrants::default()
+        ),
         Decision::Allow(Basis::ReadOnly)
     );
 
@@ -240,7 +283,10 @@ fn trusts_only_closed_read_only_tools() {
         open_world: true,
         ..read_only("fetch", &args)
     };
-    assert_eq!(decide(&config, &fetch, None, HASH, false), Decision::Ask);
+    assert_eq!(
+        decide(&config, &fetch, None, HASH, BrowserGrants::default()),
+        Decision::Ask { can_remember: true }
+    );
 
     let distrusting = server(|_, policy| policy.trust_read_only = false);
     assert_eq!(
@@ -249,9 +295,9 @@ fn trusts_only_closed_read_only_tools() {
             &read_only("list_issues", &args),
             None,
             HASH,
-            false
+            BrowserGrants::default()
         ),
-        Decision::Ask
+        Decision::Ask { can_remember: true }
     );
 }
 
@@ -260,12 +306,18 @@ fn falls_back_to_the_server_default() {
     let args = json!({});
     let target = tool("create_issue", &args);
     assert_eq!(
-        decide(&server(|_, _| {}), &target, None, HASH, false),
-        Decision::Ask
+        decide(
+            &server(|_, _| {}),
+            &target,
+            None,
+            HASH,
+            BrowserGrants::default()
+        ),
+        Decision::Ask { can_remember: true }
     );
     let allowing = server(|_, policy| policy.approval = ApprovalDefault::Allow);
     assert_eq!(
-        decide(&allowing, &target, None, HASH, false),
+        decide(&allowing, &target, None, HASH, BrowserGrants::default()),
         Decision::Allow(Basis::ServerAllow)
     );
 
@@ -275,7 +327,7 @@ fn falls_back_to_the_server_default() {
         ..read_only("fetch", &args)
     };
     assert_eq!(
-        decide(&allowing, &fetch, None, HASH, false),
+        decide(&allowing, &fetch, None, HASH, BrowserGrants::default()),
         Decision::Allow(Basis::ServerAllow)
     );
 }
@@ -366,4 +418,126 @@ fn warnings_follow_the_hints() {
         ..tool("post", &args)
     };
     assert_eq!(post.warnings(), [Warning::Destructive, Warning::OpenWorld]);
+}
+
+#[test]
+fn browser_policy_checks_explicit_rules_before_tab_site_and_topic_grants() {
+    let args = json!({});
+    let mut config = server(|_, _| {});
+    config.sites = true;
+    let target = Target {
+        site: Some("example.test"),
+        ..tool("browser_tabs", &args)
+    };
+    for (safe_tab_call, site_approved, topic_site_approved, recorded, basis) in [
+        (false, false, true, None, Basis::TopicSite),
+        (false, true, true, None, Basis::Site),
+        (true, true, true, None, Basis::BrowserTab),
+        (true, true, true, Some(HASH), Basis::BrowserTab),
+    ] {
+        let grants = || BrowserGrants {
+            safe_tab_call,
+            site_approved,
+            topic_site_approved,
+        };
+        assert_eq!(
+            decide(&config, &target, recorded, HASH, grants()),
+            Decision::Allow(basis)
+        );
+        config.policy.ask = globs(&["browser_tabs"]);
+        assert_eq!(
+            decide(&config, &target, recorded, HASH, grants()),
+            Decision::Ask {
+                can_remember: false
+            }
+        );
+        config.policy.ask.clear();
+    }
+}
+
+#[test]
+fn site_enabled_browser_exclusions_beat_configured_include_and_allow() {
+    let args = json!({});
+    let mut config = server(|filter, policy| {
+        filter.include = globs(&["browser_*"]);
+        policy.allow = globs(&["browser_*"]);
+    });
+    for name in ["browser_run_code_unsafe", "browser_close"] {
+        let target = tool(name, &args);
+        config.sites = false;
+        assert_eq!(
+            decide(&config, &target, None, HASH, BrowserGrants::default()),
+            Decision::Allow(Basis::ConfigAllow),
+        );
+        config.sites = true;
+        assert_eq!(
+            decide(&config, &target, Some(HASH), HASH, saved_site()),
+            Decision::Deny,
+        );
+    }
+}
+
+#[test]
+fn per_call_browser_defaults_beat_grants_and_fallbacks() {
+    let args = json!({});
+    let mut config = server(|_, policy| policy.approval = ApprovalDefault::Allow);
+    config.sites = true;
+    for name in ["browser_file_upload", "browser_drop"] {
+        let target = Target {
+            site: Some("example.test"),
+            ..read_only(name, &args)
+        };
+        let grants = || BrowserGrants {
+            site_approved: true,
+            topic_site_approved: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            decide(&config, &target, Some(HASH), HASH, grants()),
+            Decision::Ask {
+                can_remember: false
+            },
+        );
+        config.policy.allow = globs(&[name]);
+        assert_eq!(
+            decide(&config, &target, Some(HASH), HASH, grants()),
+            Decision::Allow(Basis::ConfigAllow),
+        );
+        config.filter.exclude = globs(&[name]);
+        assert_eq!(
+            decide(&config, &target, Some(HASH), HASH, grants()),
+            Decision::Deny,
+        );
+        config.policy.allow.clear();
+        config.filter.exclude.clear();
+    }
+}
+
+#[test]
+fn explicit_rules_override_safe_browser_defaults() {
+    let args = json!({});
+    let mut config = server(|_, _| {});
+    let target = tool("browser_snapshot", &args);
+    assert_eq!(
+        decide(&config, &target, None, HASH, BrowserGrants::default()),
+        Decision::Ask { can_remember: true },
+    );
+
+    config.sites = true;
+    assert_eq!(
+        decide(&config, &target, None, HASH, BrowserGrants::default()),
+        Decision::Allow(Basis::BrowserSafe),
+    );
+    config.policy.ask = globs(&["browser_snapshot"]);
+    assert_eq!(
+        decide(&config, &target, None, HASH, BrowserGrants::default()),
+        Decision::Ask {
+            can_remember: false
+        },
+    );
+    config.filter.exclude = globs(&["browser_snapshot"]);
+    assert_eq!(
+        decide(&config, &target, None, HASH, BrowserGrants::default()),
+        Decision::Deny,
+    );
 }

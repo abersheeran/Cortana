@@ -2707,3 +2707,40 @@ async fn configured_shell_model_fast_screen_escalates_to_the_main_reviewer() {
     assert_eq!(payload, body["messages"][1]["content"].as_str().unwrap());
     assert_eq!(fast.content, "ask");
 }
+
+#[tokio::test]
+async fn browser_guidance_requires_a_site_enabled_server() {
+    for (names, enabled) in [
+        (&["edge"][..], true),
+        (&["github"][..], false),
+        (&[][..], false),
+    ] {
+        let dir = Temp::new();
+        let model = Arc::new(Script::default());
+        let mcp = local_mcp(&dir, names, json!({"version": 1, "tools": {}}));
+        assert_eq!(mcp.has_site_servers(), enabled);
+        let app = dir.mcp_app(
+            model.clone(),
+            Arc::new(InMemoryTapeStore::default()),
+            Some(mcp),
+        );
+        app.respond("cli", "Check browsing tools", None, None)
+            .await
+            .unwrap();
+        let requests = model.requests.lock().unwrap();
+        let system = &requests[0].system;
+        assert_eq!(system.contains("\n\n## Tools\n"), enabled);
+        for clause in [
+            "CLI tools, APIs, local files, or scripts",
+            "interactive UI, client-side rendering",
+            "Open a dedicated tab with `browser_tabs` (action `new`)",
+            "unless the owner asked you to work in a tab they opened",
+            "Reuse your tab with `browser_navigate`",
+            "`browser_tabs` (action `close`)",
+            "never call `browser_close`",
+        ] {
+            assert_eq!(system.contains(clause), enabled, "{system}");
+        }
+        assert!(!system.contains("`shell`"));
+    }
+}

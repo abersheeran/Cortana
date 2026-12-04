@@ -74,6 +74,11 @@ impl Terminal {
             .map_err(|_| "Terminal input closed while waiting for an answer")?)
     }
 
+    #[cfg(test)]
+    pub(super) fn answer_prompt(&self, line: &str) -> bool {
+        self.route(line.to_owned()).is_none()
+    }
+
     async fn wait_for_line(&self) -> Result<Waiting<'_>, BoxError> {
         let prompt = self.0.prompts.lock().await;
         let mut input = self.0.input.lock().unwrap();

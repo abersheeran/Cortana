@@ -31,7 +31,9 @@ use crate::{
 
 use batch::{Batches, Flush};
 use topic::TopicAllows;
-pub(super) use topic::{FileTopicScope, ShellTopicScope, TopicScope, options as topic_options};
+pub(super) use topic::{
+    FileTopicScope, McpSiteTopicScope, ShellTopicScope, TopicScope, options as topic_options,
+};
 
 const MAX_PENDING_PER_CONVERSATION: usize = 8;
 pub(super) const SOURCE: &str = "approval";
@@ -794,6 +796,14 @@ impl PendingApprovals {
                 .unwrap()
                 .allows(run.tape.name(), origin(run), &TopicScope::File(scope))
         })
+    }
+
+    /// Whether the run's tape and origin have a topic grant for this MCP server and site.
+    pub(super) fn mcp_site_allowed(&self, run: &RunContext, server: &str, site: &str) -> bool {
+        self.0
+            .lock()
+            .unwrap()
+            .allows_mcp_site(run.tape.name(), origin(run), server, site)
     }
 
     pub(super) fn enqueue_turn(

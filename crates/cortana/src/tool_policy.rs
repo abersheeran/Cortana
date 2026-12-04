@@ -10,6 +10,7 @@ use cortana_core::{
     BoxError, Hook, LlmRequest, RunContext, Tool, ToolCall, ToolDecision, ToolSource,
 };
 use cortana_files::{Files, FilesConfig, check_read_path};
+use cortana_mcp::Mcp;
 use serde_json::Value;
 
 use crate::app::AppSettings;
@@ -47,6 +48,7 @@ impl ToolPolicy {
                 settings.shell.is_some(),
                 settings.claude_code.is_some(),
                 settings.mcp.is_some(),
+                settings.mcp.as_ref().is_some_and(Mcp::has_site_servers),
             ),
             file_guard: has_files
                 .then(|| FileToolGuard::new(settings).map(Arc::new))
@@ -89,8 +91,14 @@ impl Hook for ToolPolicy {
     }
 }
 
-fn guidance(has_files: bool, has_shell: bool, has_claude_code: bool, has_mcp: bool) -> String {
-    if !(has_files || has_shell || has_claude_code) {
+fn guidance(
+    has_files: bool,
+    has_shell: bool,
+    has_claude_code: bool,
+    has_mcp: bool,
+    has_browser: bool,
+) -> String {
+    if !(has_files || has_shell || has_claude_code || has_browser) {
         return String::new();
     }
     let mut prompt = String::from(
@@ -120,6 +128,16 @@ fn guidance(has_files: bool, has_shell: bool, has_claude_code: bool, has_mcp: bo
              calculate, or apply programmatic edits locally in one call. Print only the concise \
              result you need. Avoid working step by step across many tool calls or pulling large \
              raw data into context.",
+        );
+    }
+    if has_browser {
+        prompt.push_str(
+            "\n- Prefer CLI tools, APIs, local files, or scripts when they can do the job. Use \
+             browser MCP tools only when you need interactive UI, client-side rendering, or the \
+             owner's signed-in session. Open a dedicated tab with `browser_tabs` (action `new`) unless the owner \
+             asked you to work in a tab they opened. Reuse your tab with `browser_navigate` and \
+             close the tabs you opened with `browser_tabs` (action `close`) as soon as you finish. \
+             Never close tabs you did not open, and never call `browser_close`.",
         );
     }
     if has_files {

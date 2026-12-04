@@ -312,7 +312,7 @@ auth = "oauth"
 | `max_tools` | `100` | Positive count of visible tools kept after filtering, in original name order. |
 | `ask`, `allow` | Empty lists | Approval globs on original tool names or on `resource:<URI>` for reads. `ask` takes precedence. |
 | `approval`, `trust_read_only` | `"ask"`, `true` | Fallback policy (also accepts `"allow"`) and whether the trusted read-only rule applies. |
-| `sites` | `false` | Offer saved site approvals for tool calls using their `url` argument or the current page reported by the server. |
+| `sites` | `false` | Enable built-in Playwright filtering and approval defaults, topic and saved site approvals, and automatic cleanup of tabs opened by Cortana. |
 | `resources`, `prompts` | `true`, `true` | Turn off either server capability with `false`. |
 | `always_load` | Empty list | Globs on visible original tool names to register at startup. For a server without a matching cache, Cortana attempts a startup connection to discover these tools. |
 | `mount` | `false` | Enable topic mounts for tools that the server answers through `mcp_call`. |
@@ -334,13 +334,16 @@ args = ["-y", "@playwright/mcp@0.0.86", "--extension", "--browser", "msedge", "-
 env = { PLAYWRIGHT_MCP_EXTENSION_TOKEN = "${EDGE_EXTENSION_TOKEN}" }
 description = "My running Edge and its signed-in sessions"
 sites = true
-exclude = ["browser_run_code_unsafe", "browser_file_upload"]
-ask = ["browser_evaluate", "browser_drop"]
-allow = ["browser_snapshot", "browser_take_screenshot", "browser_find", "browser_wait_for", "browser_console_messages"]
 mount = true
 ```
 
-Playwright marks every browser tool as open-world. With `sites = true`, choose 「允许此网站」 when asked to approve a site. Approval lets tools run on pages of that site and its subdomains at the same port. If the page changes while a prompt waits for your answer, the call does not run. The `ask` rules still prompt every time for page scripts, which can reach other sites, and drops of local files. The `allow` list permits the listed read tools on any page. The `exclude` list removes arbitrary code and uploads of local files.
+With `sites = true`, 「本话题允许此网站」 grants access in memory for the current topic or task. 「始终允许此网站」 saves the grant across topics and restarts. Both cover the site and its subdomains at the same port. If the current page changes while its approval is pending, Cortana asks you to retry on the intended page.
+
+The built-in policy hides `browser_run_code_unsafe` and `browser_close`, asks on every `browser_file_upload` and `browser_drop`, and allows observation and viewport tools. Routine `browser_tabs` actions include listing tabs, opening a blank tab, selecting by index, and closing a tab opened for the current topic or task. Opening a tab at a URL uses that URL's site. Closing other tabs requires approval under the default policy. Saved approvals for individual tools only apply when `sites` is off.
+
+Use `exclude` to hide additional tools, `ask` to require confirmation every time, and `allow` to bypass the built-in upload or drop prompt. Filtering runs first, then `ask`, then `allow`. Per-call prompts show only 「允许」 and 「拒绝」. Add `browser_evaluate` to `ask` to confirm page scripts individually.
+
+Cortana uses `browser_tabs` to close individual tabs and automatically closes tabs a run opened when it finishes. Tabs you drag into the group and tabs tracked for other concurrent runs stay open. A pending approval keeps the run's tabs open until the follow-up can finish.
 
 `--background` keeps Edge from taking focus. Without `--executable-path`, Playwright first looks for the extension in Edge's profile folder, which macOS can block for apps other than Edge, and then reports that the extension is not installed. With the path, it hands the connection to the running Edge directly.
 

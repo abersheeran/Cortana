@@ -1,6 +1,6 @@
 use std::{collections::BTreeMap, fmt, path::PathBuf, time::Duration};
 
-use crate::{glob, names::ServerName};
+use crate::{glob, names::ServerName, policy};
 
 /// Everything the application passes in. The crate reads no config files or environment
 /// variables.
@@ -64,9 +64,9 @@ pub struct ServerConfig {
     pub filter: ToolFilter,
     /// When calls need the owner's approval.
     pub policy: ServerPolicy,
-    /// Offer site approvals for tools and track the page reported by the server. Tool calls on
-    /// the server then run one at a time, except while one waits for the owner. Defaults to
-    /// false.
+    /// Enable site approvals, browser policy defaults, and tracking of the reported page.
+    /// Tool calls on the server then run one at a time, except while one waits for the owner.
+    /// Defaults to false.
     pub sites: bool,
     /// Expose resources and resource templates. Defaults to true.
     pub resources: bool,
@@ -104,6 +104,11 @@ impl ServerConfig {
             call_timeout: Duration::from_secs(300),
             idle_timeout: Some(Duration::from_secs(10 * 60)),
         }
+    }
+
+    /// Applies the configured tool filter and built-in exclusions for site-enabled servers.
+    pub(crate) fn allows_tool(&self, tool: &str) -> bool {
+        self.filter.allows(tool) && !(self.sites && policy::is_browser_excluded(tool))
     }
 }
 

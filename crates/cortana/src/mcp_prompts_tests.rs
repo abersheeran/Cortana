@@ -7,6 +7,11 @@ use serde_json::{Map, Value, json};
 use super::*;
 use crate::terminal::Terminal;
 
+fn card(format: Format, request: &ApprovalRequest<'_>) -> String {
+    let (_, scope) = approval_options(request);
+    super::card(format, request, scope.as_ref())
+}
+
 fn target<'a>(name: &'a str, description: &'a str, arguments: &'a Value) -> Target<'a> {
     Target {
         name,
@@ -26,6 +31,8 @@ fn request<'a>(description: Option<&'a str>, target: Target<'a>) -> ApprovalRequ
     ApprovalRequest {
         server: "github",
         server_description: description,
+        sites: false,
+        can_remember: true,
         target,
     }
 }
@@ -133,6 +140,8 @@ fn cards_escape_server_text_and_stay_within_one_message() {
     let request = ApprovalRequest {
         server: "github",
         server_description: Some(&huge),
+        sites: false,
+        can_remember: true,
         target: target(&huge, &huge, &arguments),
     };
     let html = card(Format::Html, &request);
@@ -166,6 +175,8 @@ fn resource_cards_show_the_uri_template_and_size() {
     let notes = |target| ApprovalRequest {
         server: "notes",
         server_description: Some("主人的笔记"),
+        sites: false,
+        can_remember: true,
         target,
     };
     let weekly = resource(
@@ -245,8 +256,8 @@ fn site_choices_use_two_telegram_rows_and_number_the_terminal_choices_in_order()
     assert_eq!(
         rows,
         [
-            vec![("允许", "allow"), ("允许此网站", "site")],
-            vec![("始终允许此工具", "always"), ("拒绝", "deny")],
+            vec![("允许", "allow"), ("本话题允许此网站", "topic")],
+            vec![("始终允许此网站", "site"), ("拒绝", "deny")],
         ]
     );
     assert_eq!(
@@ -271,7 +282,7 @@ fn site_choices_use_two_telegram_rows_and_number_the_terminal_choices_in_order()
     assert_eq!(
         body,
         format!(
-            "MCP 工具请求\n1. 允许\n2. 允许此网站\n3. 始终允许此工具\n4. 拒绝\n{TERMINAL_HINT}"
+            "MCP 工具请求\n1. 允许\n2. 本话题允许此网站\n3. 始终允许此网站\n4. 拒绝\n{TERMINAL_HINT}"
         )
     );
     assert!(matches!(
@@ -279,16 +290,16 @@ fn site_choices_use_two_telegram_rows_and_number_the_terminal_choices_in_order()
         Approval::Allow
     ));
     assert_eq!(
-        site.terminal_reply(" 2 ".into()).outcome(),
-        "已允许此网站：x.com"
+        site.terminal_reply(" 3 ".into()).outcome(),
+        "已始终允许此网站：x.com"
     );
     assert!(matches!(
         approval(site.terminal_reply("2".into())),
-        Approval::AllowSite
+        Approval::Allow
     ));
     assert!(matches!(
         approval(site.terminal_reply("3".into())),
-        Approval::AllowAlways
+        Approval::AllowSite
     ));
     assert!(matches!(
         approval(site.terminal_reply("4".into())),
@@ -386,5 +397,62 @@ async fn telegram_mcp_approval_quotes_the_turn_and_notices_have_plain_text() {
     assert_eq!(
         api.matching("sendMessage", |call| call.body["text"] == "Check complete"),
         1
+    );
+}
+
+#[test]
+fn site_and_explicit_ask_cards_offer_only_the_applicable_choices() {
+    let arguments = json!({});
+    let mut request = request(None, target("browser_evaluate", "", &arguments));
+    request.sites = true;
+    request.target.site = Some("example.test:8443");
+
+    for (site, can_remember, site_known, choices) in [
+        (true, true, true, &["allow", "topic", "site", "deny"][..]),
+        (true, true, false, &["allow", "deny"][..]),
+        (true, false, true, &["allow", "deny"][..]),
+        (false, true, false, &["allow", "always", "deny"][..]),
+        (false, false, false, &["allow", "deny"][..]),
+    ] {
+        request.sites = site;
+        request.can_remember = can_remember;
+        request.target.site = site_known.then_some("example.test:8443");
+        let (options, _) = approval_options(&request);
+        assert_eq!(
+            options
+                .buttons()
+                .into_iter()
+                .flatten()
+                .map(|button| button.data)
+                .collect::<Vec<_>>(),
+            choices
+        );
+        let text = card(Format::Html, &request);
+        assert_eq!(text.contains("原因：规则要求每次询问"), !can_remember);
+        assert_eq!(
+            text.contains(
+                "本话题允许此网站：本话题内放行 example.test:8443 及其子域名上的常规操作"
+            ),
+            site && can_remember && site_known
+        );
+        if !can_remember {
+            assert!(options.reply(Reply::Button("topic".into())).is_none());
+            assert!(options.reply(Reply::Button("site".into())).is_none());
+            assert!(options.reply(Reply::Button("always".into())).is_none());
+        }
+    }
+
+    request.target = resource("notes://fixture", None, None);
+    request.can_remember = false;
+    assert!(card(Format::Html, &request).contains("原因：规则要求每次询问"));
+    request.can_remember = true;
+    assert!(matches!(
+        approval_options(&request),
+        (ApprovalOptions::Always, None)
+    ));
+    assert!(
+        ApprovalOptions::Site("example.test".into())
+            .reply(Reply::Button("always".into()))
+            .is_none()
     );
 }

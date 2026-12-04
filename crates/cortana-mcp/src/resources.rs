@@ -619,30 +619,46 @@ pub(crate) async fn read(
             .await
             .map_err(Into::into),
         Decision::Deny => Err(format!("Resources are turned off for MCP server '{name}'.").into()),
-        Decision::Ask => match tools::ask(inner, ctx, config, target).await {
-            Approval::AlreadyPending { id } => Ok(tools::pending_message(&id, READ, true)),
-            Approval::Pending(deferred) => {
-                let message = tools::pending_message(&deferred.id, READ, false);
-                let (inner, ctx, server) = (inner.clone(), ctx.clone(), server.clone());
-                tokio::spawn(async move {
-                    let Ok(decision) = deferred.decision.await else {
-                        operation
-                            .audit(&ctx, &server, "cancelled", Duration::ZERO, true, None)
+        Decision::Ask { can_remember } => {
+            match tools::ask(inner, ctx, config, target, can_remember).await {
+                Approval::AlreadyPending { id } => Ok(tools::pending_message(&id, READ, true)),
+                Approval::Pending(deferred) => {
+                    let message = tools::pending_message(&deferred.id, READ, false);
+                    let (inner, ctx, server) = (inner.clone(), ctx.clone(), server.clone());
+                    tokio::spawn(async move {
+                        let Ok(decision) = deferred.decision.await else {
+                            operation
+                                .audit(&ctx, &server, "cancelled", Duration::ZERO, true, None)
+                                .await;
+                            return;
+                        };
+                        let result = operation
+                            .after_approval(
+                                &inner,
+                                &ctx,
+                                &server,
+                                (&key, hash),
+                                decision,
+                                can_remember,
+                            )
                             .await;
-                        return;
-                    };
-                    let result = operation
-                        .after_approval(&inner, &ctx, &server, (&key, hash), decision)
-                        .await;
-                    let _ = deferred.result.send(result);
-                });
-                Ok(message)
+                        let _ = deferred.result.send(result);
+                    });
+                    Ok(message)
+                }
+                answer => operation
+                    .after_approval(
+                        inner,
+                        ctx,
+                        server,
+                        (&key, hash),
+                        answer.immediate(),
+                        can_remember,
+                    )
+                    .await
+                    .into_output(),
             }
-            answer => operation
-                .after_approval(inner, ctx, server, (&key, hash), answer.immediate())
-                .await
-                .into_output(),
-        },
+        }
     }
 }
 
@@ -654,8 +670,19 @@ impl Read {
         server: &Server,
         key: (&str, String),
         decision: DeferredDecision,
+        can_remember: bool,
     ) -> DeferredResult {
-        match tools::owner_basis(inner, &server.config, decision, key, None).await {
+        match tools::owner_basis(
+            inner,
+            &server.config,
+            decision,
+            key,
+            None,
+            can_remember,
+            false,
+        )
+        .await
+        {
             Ok(basis) => DeferredResult::from_output(self.execute(inner, ctx, server, basis).await),
             Err(note) => {
                 self.audit(ctx, server, "denied", Duration::ZERO, true, None)

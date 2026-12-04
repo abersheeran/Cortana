@@ -9,11 +9,11 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     app::Ask,
-    approvals::{Card, Key, Pending},
+    approvals::{Card, Key, McpSiteTopicScope, Pending, TopicScope},
     claude_prompts::{
         ApprovalChoice, ApprovalOptions, Destination, Owners, button, close,
         format::{BODY_LIMIT, Body, Format},
-        html_approval, terminal_approval, unavailable,
+        html_approval_with, terminal_approval, unavailable,
     },
     prompt_surface::PromptContext,
     terminal,
@@ -26,16 +26,17 @@ const TERMINAL_HINT: &str = "输入选项编号；或者输入文字，表示拒
 
 #[async_trait]
 impl Owner for Owners {
+    fn is_site_allowed(&self, run: &RunContext, server: &str, site: &str) -> bool {
+        self.app()
+            .is_some_and(|app| app.approvals.mcp_site_allowed(run, server, site))
+    }
+
     async fn approve(&self, run: &RunContext, request: &ApprovalRequest<'_>) -> Approval {
-        let options = request
-            .target
-            .site
-            .map(str::to_owned)
-            .map_or(ApprovalOptions::Always, ApprovalOptions::Site);
+        let (options, topic_scope) = approval_options(request);
         let context = self.prompt_context(run).await;
         let decision = match self.destination(run) {
             Some(Destination::Html(surface)) => {
-                let body = card(Format::Html, request);
+                let body = card(Format::Html, request, topic_scope.as_ref());
                 if let Some(app) = self.app() {
                     let (key, summary) = approval_key(request);
                     let card = Card {
@@ -45,7 +46,7 @@ impl Owner for Owners {
                         body,
                         hint: TELEGRAM_HINT,
                         options,
-                        topic_scope: None,
+                        topic_scope,
                         context,
                     };
                     return match app.approvals.request(&app, run, card).await {
@@ -62,17 +63,19 @@ impl Owner for Owners {
                         Err(error) => Approval::Deny(Some(error)),
                     };
                 }
-                html_approval(surface, &body, TELEGRAM_HINT, options, &context).await
-            }
-            Some(Destination::Terminal(terminal)) => {
-                terminal_approval(
-                    terminal,
-                    card(Format::Plain, request),
-                    TERMINAL_HINT,
-                    options,
-                )
+                html_approval_with(surface, &body, TELEGRAM_HINT, options, &context, |choice| {
+                    self.record_topic_choice(run, choice, topic_scope);
+                })
                 .await
             }
+            Some(Destination::Terminal(terminal)) => terminal_approval(
+                terminal,
+                card(Format::Plain, request, topic_scope.as_ref()),
+                TERMINAL_HINT,
+                options,
+            )
+            .await
+            .inspect(|choice| self.record_topic_choice(run, choice, topic_scope)),
             None => return Approval::Deny(Some(unavailable(run))),
         };
         match decision {
@@ -90,6 +93,24 @@ impl Owner for Owners {
             Some(Destination::Terminal(_)) => terminal::print_message(text),
             None => Err(unavailable(run).into()),
         }
+    }
+}
+
+fn approval_options(request: &ApprovalRequest<'_>) -> (ApprovalOptions, Option<TopicScope>) {
+    if !request.can_remember {
+        (ApprovalOptions::Once, None)
+    } else if !request.sites {
+        (ApprovalOptions::Always, None)
+    } else if let Some(site) = request.target.site {
+        (
+            ApprovalOptions::Site(site.to_owned()),
+            Some(TopicScope::McpSite(McpSiteTopicScope {
+                server: request.server.to_owned(),
+                site: site.to_owned(),
+            })),
+        )
+    } else {
+        (ApprovalOptions::Once, None)
     }
 }
 
@@ -141,10 +162,9 @@ impl Ask for Owners {
 
 fn approval(decision: ApprovalChoice) -> Approval {
     match decision {
-        ApprovalChoice::Allow => Approval::Allow,
+        ApprovalChoice::Allow | ApprovalChoice::AllowTopic => Approval::Allow,
         ApprovalChoice::AllowAlways => Approval::AllowAlways,
         ApprovalChoice::AllowSite(_) => Approval::AllowSite,
-        ApprovalChoice::AllowTopic => Approval::Deny(None),
         ApprovalChoice::Deny(reason) => Approval::Deny(reason),
     }
 }
@@ -172,12 +192,13 @@ fn approval_key(request: &ApprovalRequest<'_>) -> (Key, String) {
 
 /// The approval card for a tool call or resource read. Every server-supplied string is
 /// escaped for HTML.
-fn card(format: Format, request: &ApprovalRequest<'_>) -> String {
+fn card(format: Format, request: &ApprovalRequest<'_>, topic_scope: Option<&TopicScope>) -> String {
     if let Some(resource) = &request.target.resource {
         return resource_card(format, request, resource);
     }
     let mut body = Body::start(format, "MCP 工具请求");
     body.line(&server_line(request), 400);
+    approval_reason(&mut body, request);
     let target = &request.target;
     let description = one_line(target.description);
     let tool = if description.is_empty() {
@@ -191,6 +212,9 @@ fn card(format: Format, request: &ApprovalRequest<'_>) -> String {
         if let Some(page) = target.page {
             body.line(&format!("当前页面：{page}"), 500);
         }
+    }
+    if let Some(TopicScope::McpSite(scope)) = topic_scope {
+        body.line(&scope.description(), 500);
     }
     for warning in target.warnings() {
         body.line(
@@ -218,6 +242,7 @@ fn resource_card(
 ) -> String {
     let mut body = Body::start(format, "MCP 资源读取请求");
     body.line(&server_line(request), 400);
+    approval_reason(&mut body, request);
     body.line(&format!("资源：{}", resource.uri), 1_200);
     if let Some(template) = resource.template {
         body.line(&format!("模板：{template}"), 1_200);
@@ -229,6 +254,12 @@ fn resource_card(
         }
     }
     body.text
+}
+
+fn approval_reason(body: &mut Body, request: &ApprovalRequest<'_>) {
+    if !request.can_remember {
+        body.line("原因：规则要求每次询问", 100);
+    }
 }
 
 fn server_line(request: &ApprovalRequest<'_>) -> String {

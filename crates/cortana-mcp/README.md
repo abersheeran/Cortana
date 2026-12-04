@@ -42,8 +42,14 @@ async fn build_agent(
 
 | API | Host use |
 | --- | --- |
-| `ServerConfig::sites` | Opt in to site approvals and page tracking for this server's tools. Calls on the server then run one at a time, except while one waits for the owner, and a call whose page changed during that wait does not run. Defaults to `false`. |
+| `ServerConfig::sites` | Opt in to browser defaults, site approvals, and page tracking. Calls are serialized, with the lock released during owner approval. If the page changes while approval is pending, the call stops. Playwright tabs opened by a run are tracked and cleaned up after the run and at shutdown when `browser_tabs` is visible. Defaults to `false`. |
+| `Mcp::has_site_servers()` | Reports whether any configured server sets `sites = true`. |
+| `site_matches(site, approved)` | Matches normalized sites by host and port, including subdomains at the same port. IP addresses match exactly. |
+| `Owner::is_site_allowed` | Checks an in-memory site grant for the originating topic or task. The default returns false. |
+| `ApprovalRequest::sites`, `ApprovalRequest::can_remember` | Use site-based options for site-enabled tool calls. When `can_remember` is false, show single-call allow and deny choices. |
 | `Target::site`, `Target::page` | The normalized site and, for calls scoped to the current page, the URL reported by the server. |
+| `Basis::TopicSite`, `Basis::BrowserTab` | A topic or task site grant (`site_topic`) or routine tab housekeeping (`browser_tab`). |
+| `Basis::BrowserSafe` | A built-in browser observation or viewport tool (`browser_safe`). |
 | `Approval::AllowSite` | Run the call and save a site approval for this server. If the target supplies no site, run the call once. |
 | `Mcp::status()` | Read a local snapshot. `Status::sites` lists sorted site approval keys and `Status::render` formats Chinese plain text. |
 | `Mcp::mounted(tape)` | Fill `Status::mounted` with the current topic's tools for the asking conversation. |
@@ -51,6 +57,8 @@ async fn build_agent(
 | `Mcp::prompts(server)` | Get `PromptInfo` for one server or all with `None`. Each entry includes its `PromptArg` values. Discovery may connect. |
 | `Mcp::render_prompt(server, name, arguments)` | Pass the original prompt name and a `BTreeMap<String, String>`. The host validates and collects arguments, then submits the rendered text as one owner message. Interactive input requests are returned as errors for the command to display. |
 | `Mcp::authorize(server)` | Start an OAuth login and obtain an `Authorization`. |
+
+Site-enabled servers hide `browser_run_code_unsafe` and `browser_close`. Explicit `exclude` can hide more tools, `ask` can require confirmation for any visible tool, and `allow` overrides the default per-call prompt for `browser_file_upload` and `browser_drop`. The built-in policy allows routine tab management and `browser_snapshot`, `browser_take_screenshot`, `browser_find`, `browser_wait_for`, `browser_console_messages`, `browser_resize`, and `browser_emulate_media` before checking site grants. Saved tool-level approvals apply only with `sites = false`. Resource approvals work with either setting.
 
 Show `Authorization::url` and use `expires_at` to bound the wait. Call `callback` if `listens` is true, or pass the owner's pasted address to `complete`. Use `is_callback` to route callback text before it reaches the model. `LoginError::can_retry` tells the host whether to continue the same login.
 

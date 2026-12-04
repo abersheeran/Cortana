@@ -88,7 +88,10 @@ pub enum Decision {
     /// Run without asking.
     Allow(Basis),
     /// Ask the owner first.
-    Ask,
+    Ask {
+        /// Whether this decision can grant future calls. Per-call approval rules always ask again.
+        can_remember: bool,
+    },
     /// The tool is filtered out, so it is neither visible nor callable.
     Deny,
 }
@@ -102,6 +105,12 @@ pub enum Basis {
     Approval,
     /// A saved site approval on this server covers the call's site.
     Site,
+    /// An in-memory topic or task grant on this server covers the call's site.
+    TopicSite,
+    /// Routine browser tab housekeeping on a site-enabled server.
+    BrowserTab,
+    /// A built-in browser observation or viewport tool on a site-enabled server.
+    BrowserSafe,
     /// The tool is read-only, does not reach the open world, and the server trusts such tools.
     ReadOnly,
     /// The server's default approval is `allow`.
@@ -122,9 +131,10 @@ pub enum Warning {
 pub enum Approval {
     /// Run this call.
     Allow,
-    /// Run this call and later calls to the same tool definition.
+    /// Run this call and save approval for its tool definition or resource when eligible.
+    /// Site-enabled tool calls and requests that require per-call approval run once.
     AllowAlways,
-    /// Run this call and later calls on this site of this server. Without a site, run once.
+    /// Run this call and save an eligible site approval. Without a site, run once.
     AllowSite,
     /// Refuse this call, optionally telling Cortana what to do instead.
     Deny(Option<String>),
@@ -154,9 +164,10 @@ impl Approval {
 pub enum DeferredDecision {
     /// Run this request once.
     Allow,
-    /// Run this request and save approval for the tool definition, template, or URI.
+    /// Run this request and save an eligible tool, template, or URI approval.
+    /// Site-enabled tool calls and requests that require per-call approval run once.
     AllowAlways,
-    /// Run this request and save approval for its site, when available.
+    /// Run this request and save an eligible site approval.
     AllowSite,
     /// Refuse the request, optionally giving directions.
     Deny(Option<String>),
@@ -225,6 +236,10 @@ pub struct ApprovalRequest<'a> {
     pub server: &'a str,
     /// Owner-written purpose of the server.
     pub server_description: Option<&'a str>,
+    /// Whether this tool call uses site-based approval options.
+    pub sites: bool,
+    /// Whether to offer lasting approval. Per-call approval rules permit only this call.
+    pub can_remember: bool,
     /// The call being decided.
     pub target: Target<'a>,
 }
@@ -232,6 +247,11 @@ pub struct ApprovalRequest<'a> {
 /// Reaches the owner of a run's origin conversation.
 #[async_trait]
 pub trait Owner: Send + Sync {
+    /// Whether the run's topic or task holds an in-memory grant covering `site` on `server`.
+    fn is_site_allowed(&self, _run: &RunContext, _server: &str, _site: &str) -> bool {
+        false
+    }
+
     /// Asks the owner to decide on a request, synchronously or through a pending card.
     async fn approve(&self, run: &RunContext, request: &ApprovalRequest<'_>) -> Approval;
 
@@ -239,13 +259,47 @@ pub trait Owner: Send + Sync {
     async fn notify(&self, run: &RunContext, text: &str) -> Result<(), BoxError>;
 }
 
+/// Browser-specific grants available for this call.
+#[derive(Default)]
+pub(crate) struct BrowserGrants {
+    /// The call is routine tab housekeeping for its tape.
+    pub(crate) safe_tab_call: bool,
+    /// A persisted approval covers the target site.
+    pub(crate) site_approved: bool,
+    /// An in-memory topic or task approval covers the target site.
+    pub(crate) topic_site_approved: bool,
+}
+
+/// Browser tools hidden on site-enabled servers.
+pub(crate) fn is_browser_excluded(tool: &str) -> bool {
+    matches!(tool, "browser_run_code_unsafe" | "browser_close")
+}
+
+fn is_browser_always_ask(tool: &str) -> bool {
+    matches!(tool, "browser_file_upload" | "browser_drop")
+}
+
+fn is_browser_safe_tool(tool: &str) -> bool {
+    matches!(
+        tool,
+        "browser_snapshot"
+            | "browser_take_screenshot"
+            | "browser_find"
+            | "browser_wait_for"
+            | "browser_console_messages"
+            | "browser_resize"
+            | "browser_emulate_media"
+    )
+}
+
 /// Decides whether a call runs, asks, or is refused. The first matching rule wins:
 ///
-/// 1. filtered out by `include` / `exclude`: deny;
+/// 1. filtered out by configuration or the browser exclusions: deny;
 /// 2. an `ask` glob matches: ask;
 /// 3. an `allow` glob matches: allow;
-/// 4. the recorded approval hash equals the current definition hash: allow;
-/// 5. site approval is enabled and a saved approval covers the call's site: allow;
+/// 4. site approval is off and the recorded hash equals the definition hash: allow;
+/// 5. with site approval enabled, ask once per upload or drop, then allow routine tab
+///    housekeeping, built-in observation and viewport tools, and approved sites;
 /// 6. trusted, read-only, and not open-world: allow;
 /// 7. otherwise the server's default approval.
 pub(crate) fn decide(
@@ -253,20 +307,38 @@ pub(crate) fn decide(
     target: &Target<'_>,
     recorded: Option<&str>,
     current_hash: &str,
-    site_approved: bool,
+    browser: BrowserGrants,
 ) -> Decision {
-    if !server.filter.allows(target.name) {
+    if !server.allows_tool(target.name) {
         return Decision::Deny;
     }
     let closed = target.read_only && !target.open_world;
-    let site_approved = server.sites && target.site.is_some() && site_approved;
+    let browser_decision = if !server.sites {
+        None
+    } else if is_browser_always_ask(target.name) {
+        Some(Decision::Ask {
+            can_remember: false,
+        })
+    } else if browser.safe_tab_call {
+        Some(Decision::Allow(Basis::BrowserTab))
+    } else if is_browser_safe_tool(target.name) {
+        Some(Decision::Allow(Basis::BrowserSafe))
+    } else if target.site.is_none() {
+        None
+    } else if browser.site_approved {
+        Some(Decision::Allow(Basis::Site))
+    } else {
+        browser
+            .topic_site_approved
+            .then_some(Decision::Allow(Basis::TopicSite))
+    };
     rules(
         server,
         target.name,
         closed,
-        recorded,
+        recorded.filter(|_| !server.sites),
         current_hash,
-        site_approved,
+        browser_decision,
     )
 }
 
@@ -295,7 +367,7 @@ pub(crate) fn decide_resource(
         listed,
         recorded,
         current_hash,
-        false,
+        None,
     )
 }
 
@@ -307,7 +379,7 @@ fn rules(
     closed: bool,
     recorded: Option<&str>,
     current_hash: &str,
-    site_approved: bool,
+    browser_decision: Option<Decision>,
 ) -> Decision {
     let policy = &server.policy;
     let hit = |patterns: &[String]| {
@@ -316,19 +388,21 @@ fn rules(
             .any(|pattern| glob::matches(pattern, subject))
     };
     if hit(&policy.ask) {
-        Decision::Ask
+        Decision::Ask {
+            can_remember: false,
+        }
     } else if hit(&policy.allow) {
         Decision::Allow(Basis::ConfigAllow)
     } else if recorded == Some(current_hash) {
         Decision::Allow(Basis::Approval)
-    } else if site_approved {
-        Decision::Allow(Basis::Site)
+    } else if let Some(decision) = browser_decision {
+        decision
     } else if policy.trust_read_only && closed {
         Decision::Allow(Basis::ReadOnly)
     } else {
         match policy.approval {
             ApprovalDefault::Allow => Decision::Allow(Basis::ServerAllow),
-            ApprovalDefault::Ask => Decision::Ask,
+            ApprovalDefault::Ask => Decision::Ask { can_remember: true },
         }
     }
 }

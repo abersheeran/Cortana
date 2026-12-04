@@ -24,6 +24,7 @@ pub(super) struct TopicAllows {
 pub(crate) enum TopicScope {
     Shell(ShellTopicScope),
     File(FileTopicScope),
+    McpSite(McpSiteTopicScope),
 }
 
 impl TopicScope {
@@ -38,6 +39,25 @@ impl TopicScope {
             *sha256 = script_digest(resolved, interpreter.is_none()).ok()??;
         }
         Some(self)
+    }
+}
+
+/// An in-memory grant for one MCP server and a normalized site.
+#[derive(PartialEq, Eq)]
+pub(crate) struct McpSiteTopicScope {
+    /// MCP server name.
+    pub(crate) server: String,
+    /// The approved host and optional port.
+    pub(crate) site: String,
+}
+
+impl McpSiteTopicScope {
+    /// The scope shown on an approval card.
+    pub(crate) fn description(&self) -> String {
+        format!(
+            "本话题允许此网站：本话题内放行 {} 及其子域名上的常规操作",
+            self.site
+        )
     }
 }
 
@@ -220,6 +240,23 @@ impl State {
     pub(super) fn allows(&self, tape: &str, conversation: &str, scope: &TopicScope) -> bool {
         self.topic_allows.get(tape).is_some_and(|grants| {
             grants.conversation == conversation && grants.scopes.contains(scope)
+        })
+    }
+
+    /// Checks the tape's MCP grants in the originating conversation.
+    pub(super) fn allows_mcp_site(
+        &self,
+        tape: &str,
+        conversation: &str,
+        server: &str,
+        site: &str,
+    ) -> bool {
+        self.topic_allows.get(tape).is_some_and(|grants| {
+            grants.conversation == conversation
+                && grants.scopes.iter().any(|scope| {
+                    matches!(scope, TopicScope::McpSite(scope)
+                    if scope.server == server && cortana_mcp::site_matches(site, &scope.site))
+                })
         })
     }
 }

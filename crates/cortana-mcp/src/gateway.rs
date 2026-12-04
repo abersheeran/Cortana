@@ -37,6 +37,7 @@ use crate::{
     prompts::{self, PromptInfo},
     render::{self, CatalogLine, clip, one_line},
     server::{Server, unix_millis},
+    tabs::{self, Runs, SHUTDOWN_TAB_CLEANUP_TIMEOUT},
     tools::{self, Pinned, Subject, listing, parse_call},
 };
 
@@ -83,6 +84,8 @@ pub(crate) struct Inner {
     pub(crate) max_mounted: usize,
     /// The topics' mount decisions and the mounted tools of running runs.
     pub(crate) mounts: Mounts,
+    /// Active runs and deferred approvals that still need a tape's browser tabs.
+    pub(crate) tab_runs: Runs,
 }
 
 impl Inner {
@@ -215,7 +218,7 @@ impl Inner {
         });
         let name = original.as_deref().unwrap_or(tool);
         let hit = |patterns: &[String]| patterns.iter().any(|pattern| glob::matches(pattern, name));
-        config.filter.allows(name) && hit(&config.policy.allow) && !hit(&config.policy.ask)
+        config.allows_tool(name) && hit(&config.policy.allow) && !hit(&config.policy.ask)
     }
 }
 
@@ -293,7 +296,13 @@ impl Mcp {
             pinned: OnceLock::new(),
             max_mounted: config.max_mounted,
             mounts: Mounts::default(),
+            tab_runs: Runs::default(),
         })))
+    }
+
+    /// Whether any configured server opts in to site approvals and browser tracking.
+    pub fn has_site_servers(&self) -> bool {
+        self.0.servers.iter().any(|server| server.config.sites)
     }
 
     /// `mcp_search`, `mcp_call`, and `mcp_read`, in that order, then each server's
@@ -568,8 +577,8 @@ impl Mcp {
         self.0.approvals.revoke(key).await
     }
 
-    /// Stops the idle reaper and closes every connection, giving each 2 s to exit cleanly.
-    /// A later call reconnects.
+    /// Stops the idle reaper, attempts to close owned browser tabs, and gives each
+    /// connection 2 s to exit cleanly. A later call reconnects.
     pub async fn shutdown(&self) {
         let reaper = self
             .0
@@ -583,7 +592,11 @@ impl Mcp {
         let mut closing = JoinSet::new();
         for server in &self.0.servers {
             let server = server.clone();
-            closing.spawn(async move { server.shutdown(SHUTDOWN_GRACE).await });
+            let inner = self.0.clone();
+            closing.spawn(async move {
+                tabs::cleanup_all(&inner, &server, SHUTDOWN_TAB_CLEANUP_TIMEOUT).await;
+                server.shutdown(SHUTDOWN_GRACE).await;
+            });
         }
         while closing.join_next().await.is_some() {}
     }
@@ -594,6 +607,11 @@ struct CatalogHook(Arc<Inner>);
 
 #[async_trait]
 impl Hook for CatalogHook {
+    async fn on_run_start(&self, run: &RunContext, _: &str) -> Result<(), BoxError> {
+        self.0.tab_runs.start(run);
+        Ok(())
+    }
+
     async fn before_llm_call(
         &self,
         run: &RunContext,
@@ -613,6 +631,9 @@ impl Hook for CatalogHook {
         _outcome: Result<&RunOutput, &Error>,
     ) -> Result<(), BoxError> {
         mount::finish(&self.0, run);
+        if self.0.tab_runs.finish(run) {
+            tabs::cleanup_tape(&self.0, run.tape.name()).await;
+        }
         Ok(())
     }
 }

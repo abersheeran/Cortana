@@ -272,8 +272,8 @@ impl ApprovalOptions {
             Self::Topic => vec![vec![allow, button("本话题允许", "topic"), deny]],
             Self::Always => vec![vec![allow, button("始终允许", "always"), deny]],
             Self::Site(_) => vec![
-                vec![allow, button("允许此网站", "site")],
-                vec![button("始终允许此工具", "always"), deny],
+                vec![allow, button("本话题允许此网站", "topic")],
+                vec![button("始终允许此网站", "site"), deny],
             ],
         }
     }
@@ -282,10 +282,10 @@ impl ApprovalOptions {
         match reply {
             Reply::Button(data) => match data.as_str() {
                 "allow" => Some(ApprovalChoice::Allow),
-                "topic" if matches!(self, Self::Topic) => Some(ApprovalChoice::AllowTopic),
-                "always" if matches!(self, Self::Always | Self::Site(_)) => {
-                    Some(ApprovalChoice::AllowAlways)
+                "topic" if matches!(self, Self::Topic | Self::Site(_)) => {
+                    Some(ApprovalChoice::AllowTopic)
                 }
+                "always" if matches!(self, Self::Always) => Some(ApprovalChoice::AllowAlways),
                 "site" => match self {
                     Self::Site(site) => Some(ApprovalChoice::AllowSite(site.clone())),
                     _ => None,
@@ -324,7 +324,7 @@ impl ApprovalChoice {
             Self::Allow => "已允许".to_owned(),
             Self::AllowTopic => "已允许（本话题）".to_owned(),
             Self::AllowAlways => "已始终允许".to_owned(),
-            Self::AllowSite(site) => format!("已允许此网站：{site}"),
+            Self::AllowSite(site) => format!("已始终允许此网站：{site}"),
             Self::Deny(None) => "已拒绝".to_owned(),
             Self::Deny(Some(reason)) => format!("已拒绝：{reason}"),
         }
