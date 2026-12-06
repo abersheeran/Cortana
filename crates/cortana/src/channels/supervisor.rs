@@ -26,6 +26,7 @@ use crate::{
     claude_prompts::Owners,
     config::TelegramSetup,
     config_write::{self, ChannelError, Update},
+    owner_scope::TelegramPolicy,
 };
 
 const EXTERNAL_RECHECK: Duration = Duration::from_secs(2);
@@ -68,11 +69,15 @@ impl Channels {
         config_path: PathBuf,
         settings: Option<TelegramSetup>,
     ) -> Self {
+        // Cross-channel OWNER_SPACE sharing is only safe within a single process holding the
+        // Telegram lease (Host::Desktop). Standalone CLI and external/unhosted states stay isolated.
+        app.owner_scope.set_policy(TelegramPolicy::default());
         Self {
             app,
             shared: Arc::new(Slot {
                 owners,
                 inner: Mutex::new(Info::new(settings)),
+                policy_lock: AsyncMutex::default(),
             }),
             data_dir,
             config_path,
@@ -92,6 +97,7 @@ impl Channels {
 
     /// Start the slot if the matching configuration is enabled.
     pub(crate) async fn start(&self) {
+        self.app.owner_scope.warm(&self.app.topics).await;
         let mut worker = self.worker.lock().await;
         if worker.is_none() {
             *worker = self.spawn();
@@ -101,6 +107,13 @@ impl Channels {
     /// Shut down the slot before the task scheduler is stopped.
     pub(crate) async fn shutdown(&self) {
         self.join_stopped(&mut *self.worker.lock().await).await;
+        if self.host == Host::Desktop {
+            let _policy_guard = self.shared.policy_lock.lock().await;
+            self.shared.inner.lock().unwrap().lease_held = false;
+            self.app
+                .set_telegram_policy(TelegramPolicy::default())
+                .await;
+        }
         let mut info = self.shared.inner.lock().unwrap();
         if !matches!(
             info.phase,
@@ -230,8 +243,52 @@ impl Channels {
 
     async fn apply(&self, settings: Option<TelegramSetup>, force: bool) {
         let mut worker = self.worker.lock().await;
-        let restart = {
+        let policy = TelegramPolicy::from_setup(settings.as_ref());
+        let next_enabled = settings.as_ref().is_some_and(|new| new.enabled);
+        let next_has_allowed = settings
+            .as_ref()
+            .is_some_and(|new| new.enabled && !new.allowed_users.is_empty());
+        let (
+            restart,
+            lease_held,
+            old_had_allowed,
+            removed_users,
+            added_users,
+            old_owner,
+            demoted_owner,
+        ) = {
             let mut info = self.shared.inner.lock().unwrap();
+            let old_policy = TelegramPolicy::from_setup(info.config.as_ref());
+            let old_had_allowed = info
+                .config
+                .as_ref()
+                .is_some_and(|old| old.enabled && !old.allowed_users.is_empty());
+            let removed_users: Vec<i64> = info
+                .config
+                .iter()
+                .flat_map(|old| &old.allowed_users)
+                .copied()
+                .filter(|uid| {
+                    settings
+                        .as_ref()
+                        .is_none_or(|new| !new.enabled || !new.allowed_users.contains(uid))
+                })
+                .collect();
+            let added_users: Vec<i64> = settings
+                .iter()
+                .filter(|new| new.enabled)
+                .flat_map(|new| &new.allowed_users)
+                .copied()
+                .filter(|uid| {
+                    info.config
+                        .as_ref()
+                        .is_none_or(|old| !old.enabled || !old.allowed_users.contains(uid))
+                })
+                .collect();
+            let old_owner = old_policy.single_owner();
+            let demoted_owner = old_owner.filter(|old_owner| {
+                policy.single_owner() != Some(*old_owner) && !removed_users.contains(old_owner)
+            });
             let restart = force
                 || match (&info.config, &settings) {
                     (Some(old), Some(new)) if old != new => {
@@ -248,15 +305,74 @@ impl Channels {
                 }
                 info.config = settings.clone();
                 info.pending_reload = false;
+            } else if (!next_has_allowed || !removed_users.is_empty())
+                && let Some(client) = &info.client
+            {
+                let remaining = settings
+                    .as_ref()
+                    .filter(|new| new.enabled)
+                    .map(|new| new.allowed_users.clone())
+                    .unwrap_or_default();
+                client.set_allowed_users(remaining);
+                if !next_enabled {
+                    client.stop_sending();
+                }
             }
-            restart
+            (
+                restart,
+                info.lease_held,
+                old_had_allowed,
+                removed_users,
+                added_users,
+                old_owner,
+                demoted_owner,
+            )
         };
         if restart {
+            // Enforce policy revocation/demotion BEFORE `join_stopped` (which otherwise drains up
+            // to 10s), and without ever blocking on `route_lock`.
+            if self.host == Host::Desktop && (!next_enabled || old_owner != policy.single_owner()) {
+                let _policy_guard = self.shared.policy_lock.lock().await;
+                self.app
+                    .apply_telegram_policy(TelegramPolicy::default())
+                    .await;
+            }
+            if !next_has_allowed {
+                self.app.hub.cancel_prefix(&self.app, "telegram:").await;
+            } else {
+                for uid in &removed_users {
+                    let channel = format!("telegram:{uid}");
+                    self.app.hub.cancel_conversation(&self.app, &channel).await;
+                }
+                if !removed_users.is_empty() {
+                    self.app.hub.cancel_unauthorized_telegram(&self.app).await;
+                }
+                if let Some(old_owner) = demoted_owner {
+                    self.app
+                        .hub
+                        .cancel_owner_channel(&self.app, &format!("telegram:{old_owner}"))
+                        .await;
+                } else if let Some(old_owner) = old_owner
+                    && policy.single_owner() != Some(old_owner)
+                {
+                    self.app
+                        .hub
+                        .clear_clarifications_for_channel(
+                            &self.app,
+                            &format!("telegram:{old_owner}"),
+                        )
+                        .await;
+                }
+            }
+            if !next_has_allowed || !removed_users.is_empty() || demoted_owner.is_some() {
+                self.app.live.reconcile().await;
+            }
             self.join_stopped(&mut worker).await;
             {
                 let mut info = self.shared.inner.lock().unwrap();
                 info.config = settings;
                 info.pending_reload = false;
+                info.lease_held = false;
                 let (phase, detail) = if info.enabled() {
                     (Phase::Starting, "Telegram 正在启动。")
                 } else {
@@ -265,7 +381,86 @@ impl Channels {
                 self.shared
                     .publish(&mut info, phase, detail, None, None, None);
             }
+            if self.host == Host::Desktop {
+                let _policy_guard = self.shared.policy_lock.lock().await;
+                self.app
+                    .apply_telegram_policy(TelegramPolicy::default())
+                    .await;
+            }
+            if !next_has_allowed {
+                self.app.hub.cancel_prefix(&self.app, "telegram:").await;
+            } else {
+                for uid in &removed_users {
+                    let channel = format!("telegram:{uid}");
+                    self.app.hub.cancel_conversation(&self.app, &channel).await;
+                }
+                if !removed_users.is_empty() {
+                    self.app.hub.cancel_unauthorized_telegram(&self.app).await;
+                }
+                if let Some(old_owner) = demoted_owner {
+                    self.app
+                        .hub
+                        .cancel_owner_channel(&self.app, &format!("telegram:{old_owner}"))
+                        .await;
+                } else if let Some(old_owner) = old_owner
+                    && policy.single_owner() != Some(old_owner)
+                {
+                    self.app
+                        .hub
+                        .clear_clarifications_for_channel(
+                            &self.app,
+                            &format!("telegram:{old_owner}"),
+                        )
+                        .await;
+                }
+            }
+            self.app.live.reconcile().await;
             *worker = self.spawn();
+        } else {
+            let mut policy_changed = false;
+            if self.host == Host::Desktop && lease_held {
+                let _policy_guard = self.shared.policy_lock.lock().await;
+                let active_policy = {
+                    let info = self.shared.inner.lock().unwrap();
+                    if info.lease_held {
+                        TelegramPolicy::from_setup(info.config.as_ref())
+                    } else {
+                        TelegramPolicy::default()
+                    }
+                };
+                policy_changed = self.app.apply_telegram_policy(active_policy).await;
+            }
+            if policy_changed || !removed_users.is_empty() || (old_had_allowed && !next_has_allowed)
+            {
+                self.app.live.reconcile().await;
+            }
+            if !next_has_allowed {
+                self.app.hub.cancel_prefix(&self.app, "telegram:").await;
+            } else {
+                for uid in &removed_users {
+                    let channel = format!("telegram:{uid}");
+                    self.app.hub.cancel_conversation(&self.app, &channel).await;
+                }
+                if !removed_users.is_empty() {
+                    self.app.hub.cancel_unauthorized_telegram(&self.app).await;
+                }
+                if let Some(old_owner) = demoted_owner {
+                    self.app
+                        .hub
+                        .cancel_owner_channel(&self.app, &format!("telegram:{old_owner}"))
+                        .await;
+                }
+                if !old_had_allowed {
+                    self.app.hub.resume_prefix("telegram:");
+                } else {
+                    for uid in &added_users {
+                        self.app.hub.resume_conversation(&format!("telegram:{uid}"));
+                    }
+                }
+                if !added_users.is_empty() {
+                    self.app.live.reconcile().await;
+                }
+            }
         }
     }
 
@@ -335,6 +530,7 @@ struct Recent {
 struct Info {
     config: Option<TelegramSetup>,
     client: Option<Client>,
+    lease_held: bool,
     phase: Phase,
     detail: String,
     started: u64,
@@ -359,6 +555,7 @@ impl Info {
         Self {
             config,
             client: None,
+            lease_held: false,
             phase,
             detail: detail.into(),
             started,
@@ -418,6 +615,7 @@ impl Info {
 struct Slot {
     owners: Arc<Owners>,
     inner: Mutex<Info>,
+    policy_lock: AsyncMutex<()>,
 }
 
 impl Slot {
@@ -668,6 +866,7 @@ impl Supervisor {
         let Ok(client) = Client::new(&config) else {
             return Attempt::Failed("无法创建 Telegram 客户端。".into());
         };
+        client.set_allowed_users(config.allowed_users.clone());
         let identity = tokio::select! {
             biased;
             _ = &mut *stop => return Attempt::Stopped,
@@ -678,8 +877,21 @@ impl Supervisor {
         };
         let channel = Arc::new(Telegram { client, identity });
         debug_assert_eq!(channel.name(), TELEGRAM);
-        self.app.hub.resume_prefix("telegram:");
+        if self.host == Host::Desktop {
+            let _policy_guard = self.slot.policy_lock.lock().await;
+            let policy = {
+                let mut info = self.slot.inner.lock().unwrap();
+                info.lease_held = true;
+                TelegramPolicy::from_setup(info.config.as_ref())
+            };
+            self.app.apply_telegram_policy(policy).await;
+        }
         self.slot.connected(&channel, holder);
+        if channel.client.has_allowed_users() {
+            self.app.hub.resume_prefix("telegram:");
+        } else {
+            self.app.hub.cancel_prefix(&self.app, "telegram:").await;
+        }
         self.app.live.reconcile().await;
 
         let (poll_stop, stopped) = oneshot::channel();
@@ -719,6 +931,14 @@ impl Supervisor {
             .hub
             .drain_prefix(&self.app, "telegram:", Duration::from_secs(10))
             .await;
+        if self.host == Host::Desktop {
+            let _policy_guard = self.slot.policy_lock.lock().await;
+            self.slot.inner.lock().unwrap().lease_held = false;
+            self.app
+                .apply_telegram_policy(TelegramPolicy::default())
+                .await;
+        }
+        self.app.live.reconcile().await;
         match outcome {
             None => Attempt::Stopped,
             Some(Ok(Err(error))) => poll_failure(error, healthy),
@@ -751,12 +971,16 @@ fn external_message(holder: Option<Holder>) -> String {
             pid,
             host: Host::Cli,
             ..
-        }) => format!("另一个 cortana telegram 进程（PID {pid}）正在运行。退出该进程后再运行。"),
+        }) => format!(
+            "另一个 cortana telegram 进程（PID {pid}）正在运行；外部托管期间不会与桌面自动续接对话，退出该进程后再运行或由桌面自动接管。"
+        ),
         Some(Holder {
             pid,
             host: Host::Legacy,
             ..
-        }) => format!("旧版 cortana telegram 进程（PID {pid}）正在运行。退出旧进程后再运行。"),
+        }) => format!(
+            "旧版 cortana telegram 进程（PID {pid}）正在运行；外部托管期间不会与桌面自动续接对话，退出旧进程后再运行。"
+        ),
         None => "Telegram 租约已被另一进程持有，请在该进程退出后重试。".into(),
     }
 }

@@ -15,7 +15,7 @@ const MAX_TAPES: usize = 64;
 const MAX_SCOPES: usize = 64;
 
 pub(super) struct TopicAllows {
-    pub(super) conversation: String,
+    pub(super) auth_scope: String,
     sequence: u64,
     scopes: VecDeque<TopicScope>,
 }
@@ -239,26 +239,24 @@ pub(crate) fn options<T>(scope: Option<&T>) -> ApprovalOptions {
 }
 
 impl State {
-    pub(super) fn grant(&mut self, tape: &str, conversation: &str, scope: TopicScope) {
+    pub(super) fn grant(&mut self, tape: &str, auth_scope: &str, scope: TopicScope) {
+        let key = (tape.to_owned(), auth_scope.to_owned());
         if self.topic_allows.len() == MAX_TAPES
-            && !self.topic_allows.contains_key(tape)
+            && !self.topic_allows.contains_key(&key)
             && let Some(oldest) = self
                 .topic_allows
                 .iter()
                 .min_by_key(|(_, allows)| allows.sequence)
-                .map(|(tape, _)| tape.clone())
+                .map(|(k, _)| k.clone())
         {
             self.topic_allows.remove(&oldest);
         }
         self.grant_sequence += 1;
-        let grants = self
-            .topic_allows
-            .entry(tape.to_owned())
-            .or_insert_with(|| TopicAllows {
-                conversation: conversation.to_owned(),
-                sequence: self.grant_sequence,
-                scopes: VecDeque::new(),
-            });
+        let grants = self.topic_allows.entry(key).or_insert_with(|| TopicAllows {
+            auth_scope: auth_scope.to_owned(),
+            sequence: self.grant_sequence,
+            scopes: VecDeque::new(),
+        });
         grants.sequence = self.grant_sequence;
         if !grants.scopes.contains(&scope) {
             if grants.scopes.len() == MAX_SCOPES {
@@ -268,31 +266,61 @@ impl State {
         }
     }
 
+    pub(super) fn has_grants_for_tape(&self, tape: &str) -> bool {
+        self.topic_allows.keys().any(|(t, _)| t == tape)
+    }
+
+    pub(super) fn remove_tape_grants(&mut self, tape: &str) {
+        self.topic_allows.retain(|(t, _), _| t != tape);
+    }
+
+    pub(super) fn revoke_shared_telegram_grants(&mut self) {
+        self.topic_allows
+            .retain(|_, allows| !allows.auth_scope.starts_with("owner:tg:"));
+    }
+
+    pub(super) fn revoke_channel_grants(&mut self, conversation: &str) {
+        let shared_scope = if conversation == crate::desktop::DESKTOP_TAPE {
+            Some("owner:desktop".to_owned())
+        } else {
+            crate::channels::chat_id(conversation)
+                .filter(|&uid| uid > 0)
+                .map(|uid| format!("owner:tg:{uid}"))
+        };
+        self.topic_allows.retain(|_, allows| {
+            allows.auth_scope != conversation
+                && shared_scope
+                    .as_deref()
+                    .is_none_or(|scope| allows.auth_scope != scope)
+        });
+    }
+
     pub(super) fn allows(
         &self,
         tape: &str,
-        conversation: &str,
+        auth_scope: &str,
         matches: impl FnMut(&TopicScope) -> bool,
     ) -> bool {
-        self.topic_allows.get(tape).is_some_and(|grants| {
-            grants.conversation == conversation && grants.scopes.iter().any(matches)
-        })
+        self.topic_allows
+            .get(&(tape.to_owned(), auth_scope.to_owned()))
+            .is_some_and(|grants| grants.scopes.iter().any(matches))
     }
 
-    /// Checks the tape's MCP grants in the originating conversation.
+    /// Checks the tape's MCP grants in the current authorization scope.
     pub(super) fn allows_mcp_site(
         &self,
         tape: &str,
-        conversation: &str,
+        auth_scope: &str,
         server: &str,
         site: &str,
     ) -> bool {
-        self.topic_allows.get(tape).is_some_and(|grants| {
-            grants.conversation == conversation
-                && grants.scopes.iter().any(|scope| {
+        self.topic_allows
+            .get(&(tape.to_owned(), auth_scope.to_owned()))
+            .is_some_and(|grants| {
+                grants.scopes.iter().any(|scope| {
                     matches!(scope, TopicScope::McpSite(scope)
                     if scope.server == server && cortana_mcp::site_matches(site, &scope.site))
                 })
-        })
+            })
     }
 }

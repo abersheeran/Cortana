@@ -2,6 +2,7 @@ import type { TokenUsage } from '../shared/protocol.js';
 
 export function tapeLabel(name: string): string {
   if (name === 'desktop') return '桌面';
+  if (name === 'owner') return '主对话';
   if (name === 'cli') return '终端';
   if (name.startsWith('telegram:')) return 'Telegram 会话';
   if (name === 'cortana:dream') return '记忆整理';

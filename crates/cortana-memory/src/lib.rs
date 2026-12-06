@@ -65,6 +65,25 @@ impl Memory {
         Arc::new(MemoryHook(self.clone()))
     }
 
+    /// Read entry-granular previews of `MEMORY.md` and `SHORT-TERM.md` for routing evidence.
+    pub async fn routing_excerpts(&self) -> io::Result<Vec<String>> {
+        self.access(|dir| {
+            let mut excerpts = Vec::new();
+            for (name, lines, bytes) in [
+                (INDEX, INDEX_LINES, INDEX_BYTES),
+                (SHORT_TERM, SHORT_TERM_LINES, SHORT_TERM_BYTES),
+            ] {
+                if let Some(text) = note_preview(dir, name, lines, bytes)?
+                    && !text.trim().is_empty()
+                {
+                    split_note_entries(name, &text, &mut excerpts);
+                }
+            }
+            Ok(excerpts)
+        })
+        .await
+    }
+
     async fn access<T: Send + 'static>(
         &self,
         operation: impl FnOnce(&Dir) -> io::Result<T> + Send + 'static,
@@ -211,6 +230,81 @@ fn note_preview(
         );
     }
     Ok(Some(text))
+}
+
+const MAX_ROUTING_EXCERPTS: usize = 200;
+const MAX_ROUTING_EXCERPT_CHARS: usize = 600;
+
+fn split_note_entries(name: &str, text: &str, out: &mut Vec<String>) {
+    let mut section: Option<String> = None;
+    let mut current = String::new();
+
+    let flush = |out: &mut Vec<String>, section: &Option<String>, current: &mut String| {
+        let body = current.trim();
+        if body.is_empty() || out.len() >= MAX_ROUTING_EXCERPTS {
+            current.clear();
+            return;
+        }
+        let header = match section {
+            Some(sec) => format!("[{name} / {sec}] "),
+            None => format!("[{name}] "),
+        };
+        let mut entry = header;
+        let remaining = MAX_ROUTING_EXCERPT_CHARS.saturating_sub(entry.chars().count());
+        let clipped: String = body.chars().take(remaining).collect();
+        entry.push_str(&clipped);
+        out.push(entry);
+        current.clear();
+    };
+
+    for raw in text.lines() {
+        if out.len() >= MAX_ROUTING_EXCERPTS {
+            break;
+        }
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            flush(out, &section, &mut current);
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.contains("truncated to the first") {
+            continue;
+        }
+        if let Some(heading) = parse_markdown_heading(trimmed) {
+            flush(out, &section, &mut current);
+            section = (!heading.is_empty()).then(|| heading.to_owned());
+            continue;
+        }
+        let is_indented = raw.starts_with(' ') || raw.starts_with('\t');
+        if !is_indented && is_list_item_start(trimmed) {
+            flush(out, &section, &mut current);
+            current.push_str(trimmed);
+            continue;
+        }
+        if !current.is_empty() {
+            current.push('\n');
+        }
+        current.push_str(trimmed);
+    }
+    flush(out, &section, &mut current);
+}
+
+fn parse_markdown_heading(line: &str) -> Option<&str> {
+    let hashes = line.bytes().take_while(|b| *b == b'#').count();
+    if (1..=6).contains(&hashes) {
+        let rest = &line[hashes..];
+        if rest.is_empty() || rest.starts_with(' ') || rest.starts_with('\t') {
+            return Some(rest.trim());
+        }
+    }
+    None
+}
+
+fn is_list_item_start(line: &str) -> bool {
+    if line.starts_with("- ") || line.starts_with("* ") || line.starts_with("+ ") {
+        return true;
+    }
+    let digits = line.bytes().take_while(|b| b.is_ascii_digit()).count();
+    digits > 0 && (line[digits..].starts_with(". ") || line[digits..].starts_with(") "))
 }
 
 // Format milliseconds since the Unix epoch as YYYY-MM-DD HH:MM UTC.

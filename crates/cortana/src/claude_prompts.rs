@@ -20,9 +20,17 @@ use crate::{
     channels::{Channel, origin_name},
     desktop::{DESKTOP_TAPE, Desktop},
     hub::{Hub, TURN_STATE_KEY},
+    owner_scope::TapeTopic,
     prompt_surface::{HtmlAsking, HtmlSurface, PromptContext, PromptSource},
     terminal::Terminal,
 };
+
+/// RAII guard tracking both task-progress UI state and owning-topic pending approval counts.
+#[derive(Default)]
+pub(super) struct BlockingApprovalWait {
+    _task: Option<crate::task_progress::BlockingApprovalGuard>,
+    _thread: Option<crate::approvals::BlockingThreadGuard>,
+}
 
 /// Owner approvals and notices are routed to the conversation that requested them.
 #[derive(Default)]
@@ -74,18 +82,22 @@ impl Owners {
         self.topics.get()
     }
 
-    pub(super) fn blocking_approval_guard(
-        &self,
-        run: &RunContext,
-    ) -> Option<crate::task_progress::BlockingApprovalGuard> {
-        let id = task_id(run)?;
-        let app = self.app()?;
-        Some(app.task_progress.enter_blocking_approval(id))
+    pub(super) fn blocking_approval_guard(&self, run: &RunContext) -> BlockingApprovalWait {
+        let Some(app) = self.app() else {
+            return BlockingApprovalWait::default();
+        };
+        let task = task_id(run).map(|id| app.task_progress.enter_blocking_approval(id));
+        let thread = Some(app.approvals.enter_blocking_thread(thread(run)));
+        BlockingApprovalWait {
+            _task: task,
+            _thread: thread,
+        }
     }
 
     pub(super) fn record_topic_choice(
         &self,
         run: &RunContext,
+        channel: &str,
         choice: &ApprovalChoice,
         scope: Option<crate::approvals::TopicScope>,
     ) {
@@ -95,11 +107,137 @@ impl Owners {
                 scope.and_then(crate::approvals::TopicScope::at_approval),
             )
         {
-            app.approvals.grant_topic(run, scope);
+            if app.hub.is_channel_revoked(channel) {
+                return;
+            }
+            if channel.starts_with("telegram:")
+                && let Some(telegram) = self.telegram()
+                && !telegram.owns(channel)
+            {
+                return;
+            }
+            app.approvals.grant_topic_for_channel(run, channel, scope);
         }
     }
 
+    /// Current physical origin channel for `run` (reflecting any foreground mid-turn switch).
+    pub(super) fn active_origin(&self, run: &RunContext) -> String {
+        self.app()
+            .map_or_else(|| origin(run).to_owned(), |app| app.active_origin(run))
+    }
+
+    /// Resolve the current authorized physical channel for `run`, including task follow-ups.
+    pub(super) async fn resolve_origin(&self, run: &RunContext) -> String {
+        if let Some(app) = self.app() {
+            app.owner_scope.warm(&app.topics).await;
+            if is_task(run) {
+                let target = app
+                    .owner_scope
+                    .resolve_task_destination(&app.topics, origin(run), thread(run))
+                    .await
+                    .unwrap_or_else(|_| {
+                        crate::owner_scope::OwnerScope::fallback_task_destination(
+                            origin(run),
+                            thread(run),
+                        )
+                    });
+                app.approvals.sync_task_conversation(run, &target);
+                return target;
+            }
+        }
+        self.active_origin(run)
+    }
+
+    /// Synchronously verify that `run` is still authorized under the live Telegram/owner policy.
+    pub(super) fn is_run_authorized_sync(&self, run: &RunContext) -> bool {
+        let target = self.active_origin(run);
+        if target == crate::owner_scope::BLOCKED_OWNER_DESTINATION {
+            return false;
+        }
+        if !target.starts_with("telegram:") {
+            return true;
+        }
+        if let Some(telegram) = self.telegram()
+            && !telegram.owns(&target)
+        {
+            return false;
+        }
+        let Some(app) = self.app() else {
+            return true;
+        };
+        if !is_task(run)
+            && let Some(conv) = app.conversations.get(run.tape.name())
+            && !conv.is_surface_authorized()
+        {
+            return false;
+        }
+        if app.hub.is_channel_revoked(&target) {
+            return false;
+        }
+        if crate::app::run_space(run) == crate::owner_scope::OWNER_SPACE
+            && !crate::channels::chat_id(&target)
+                .is_some_and(|uid| app.owner_scope.can_share_telegram_sync(uid))
+        {
+            return false;
+        }
+        true
+    }
+
+    /// Verify asynchronously that `run` is still authorized to execute tools and reach its owner.
+    pub(super) async fn is_run_authorized(&self, run: &RunContext) -> bool {
+        let target = self.resolve_origin(run).await;
+        if target == crate::owner_scope::BLOCKED_OWNER_DESTINATION {
+            return false;
+        }
+        if !target.starts_with("telegram:") {
+            return true;
+        }
+        if let Some(telegram) = self.telegram()
+            && !telegram.owns(&target)
+        {
+            return false;
+        }
+        let Some(app) = self.app() else {
+            return true;
+        };
+        if !is_task(run)
+            && let Some(conv) = app.conversations.get(run.tape.name())
+            && !conv.is_surface_authorized()
+        {
+            return false;
+        }
+        if app.hub.is_channel_revoked(&target) {
+            return false;
+        }
+        if crate::app::run_space(run) == crate::owner_scope::OWNER_SPACE {
+            let Some(uid) = crate::channels::chat_id(&target) else {
+                return false;
+            };
+            if !app
+                .owner_scope
+                .can_share_telegram(&app.topics, uid)
+                .await
+                .unwrap_or(false)
+            {
+                return false;
+            }
+        }
+        !(is_task(run)
+            && matches!(
+                app.owner_scope
+                    .resolve_tape_topic(&app.topics, &target, thread(run))
+                    .await,
+                Ok(TapeTopic::Forbidden) | Err(_)
+            ))
+    }
+
     pub(super) async fn prompt_context(&self, run: &RunContext) -> PromptContext {
+        if !is_task(run)
+            && let Some(app) = self.app()
+            && let Some(context) = app.conversations.active_prompt_context(run)
+        {
+            return context;
+        }
         let mut context = PromptContext {
             source: if is_task(run) {
                 task_id(run).map(PromptSource::Task)
@@ -116,28 +254,121 @@ impl Owners {
         } else if is_task(run)
             && let Some((topics, _)) = self.topics.get()
         {
-            match topics.find_by_tape(origin(run), thread(run)).await {
-                Ok(Some(topic)) => {
-                    if let Some(task) = task_id(run) {
-                        context.reply_to = topics
-                            .lookup_task_trigger(origin(run), task, topic.id)
-                            .await
-                            .unwrap_or_else(|error| {
-                                tracing::debug!(%error, "Could not resolve task prompt trigger");
-                                None
-                            });
+            let target = self.resolve_origin(run).await;
+            if target.starts_with("telegram:") {
+                let resolved = if let Some(app) = self.app() {
+                    app.owner_scope
+                        .resolve_tape_topic(topics, &target, thread(run))
+                        .await
+                } else {
+                    topics
+                        .find_by_tape_readonly(&target, thread(run))
+                        .await
+                        .map(|opt| match opt {
+                            Some(topic) => TapeTopic::Found {
+                                space: target.clone(),
+                                topic,
+                            },
+                            None => TapeTopic::NotFound,
+                        })
+                };
+                match resolved {
+                    Ok(TapeTopic::Found { space, topic }) => {
+                        if let Some(task) = task_id(run) {
+                            context.reply_to = topics
+                                .lookup_task_trigger_in(&space, &target, task, topic.id)
+                                .await
+                                .unwrap_or_else(|error| {
+                                    tracing::debug!(
+                                        %error,
+                                        "Could not resolve task prompt trigger"
+                                    );
+                                    None
+                                });
+                        }
                     }
+                    Ok(TapeTopic::Forbidden | TapeTopic::NotFound) => (),
+                    Err(error) => tracing::debug!(%error, "Could not resolve task prompt topic"),
                 }
-                Ok(None) => (),
-                Err(error) => tracing::debug!(%error, "Could not resolve task prompt topic"),
             }
         }
         context
     }
 
-    /// Where to reach the owner of the run's origin conversation.
-    pub(super) fn destination(&self, run: &RunContext) -> Option<Destination<'_>> {
-        self.reach(origin(run))
+    /// Where to reach the owner of the run together with the resolved physical channel.
+    pub(super) async fn resolve_destination_with_channel(
+        &self,
+        run: &RunContext,
+    ) -> Option<(String, Destination<'_>)> {
+        if !self.is_run_authorized(run).await {
+            return None;
+        }
+        let target = self.resolve_origin(run).await;
+        let destination = self.reach(&target)?;
+        Some((target, destination))
+    }
+
+    /// Where to reach the owner of the run, resolving cross-channel task follow-ups.
+    pub(super) async fn resolve_destination(&self, run: &RunContext) -> Option<Destination<'_>> {
+        self.resolve_destination_with_channel(run)
+            .await
+            .map(|(_, destination)| destination)
+    }
+
+    pub(super) async fn blocking_prompt_auth<'a>(
+        &'a self,
+        run: Option<&'a RunContext>,
+        surface: &HtmlSurface<'_>,
+        thread_tape: Option<&str>,
+    ) -> BlockingPromptAuth<'a> {
+        let HtmlSurface::Telegram(client, chat_id) = surface else {
+            return BlockingPromptAuth(None);
+        };
+        let prompt_channel = format!("telegram:{chat_id}");
+        let policy_rx = self.app().map(|app| app.owner_scope.subscribe_policy());
+        let disconnect_rx = self
+            .app()
+            .map(|app| app.hub.conversation(&prompt_channel).subscribe_disconnect());
+        let allowlist_rx = client.subscribe_allowlist();
+        let sending_rx = client.subscribe_sending();
+        let mut owner_space =
+            run.is_some_and(|run| crate::app::run_space(run) == crate::owner_scope::OWNER_SPACE);
+        if !owner_space {
+            if let Some(tape) = thread_tape {
+                if tape == crate::owner_scope::OWNER_SPACE
+                    || tape.starts_with(&format!("{}~", crate::owner_scope::OWNER_SPACE))
+                {
+                    owner_space = true;
+                } else if let Some(app) = self.app() {
+                    let resolved = app
+                        .owner_scope
+                        .resolve_tape_topic(&app.topics, &prompt_channel, tape)
+                        .await;
+                    owner_space = matches!(
+                        resolved,
+                        Ok(TapeTopic::Found { ref space, .. })
+                            if space == crate::owner_scope::OWNER_SPACE
+                    ) || matches!(resolved, Ok(TapeTopic::Forbidden));
+                }
+            } else if *chat_id > 0
+                && let Some(app) = self.app()
+            {
+                owner_space = app.owner_scope.can_share_telegram_sync(*chat_id);
+            }
+        }
+        BlockingPromptAuth(Some(TelegramPromptAuth {
+            owners: self,
+            run,
+            prompt_channel,
+            thread_tape: thread_tape.map(ToOwned::to_owned),
+            owner_space,
+            client: client.clone(),
+            chat_id: *chat_id,
+            policy_rx,
+            disconnect_rx,
+            allowlist_rx,
+            sending_rx,
+        }))
     }
 
     /// Where to reach the owner of the conversation on `tape`.
@@ -168,10 +399,12 @@ impl Approver for Owners {
         };
         let context = self.prompt_context(run).await;
         let _wait = self.blocking_approval_guard(run);
-        let decision = match self.destination(run) {
+        let decision = match self.resolve_destination(run).await {
             Some(Destination::Html(surface)) => {
                 let body = format::permission(Format::Html, session, request, &context);
                 html_approval(
+                    self,
+                    run,
                     surface,
                     &body,
                     "回复这条消息：拒绝，并告诉 Claude Code 应该怎么做。",
@@ -211,9 +444,9 @@ impl Approver for Owners {
     ) -> Option<String> {
         let context = self.prompt_context(run).await;
         let _wait = self.blocking_approval_guard(run);
-        let answer = match self.destination(run) {
+        let answer = match self.resolve_destination(run).await {
             Some(Destination::Html(surface)) => {
-                html_question(surface, session, question, &context).await
+                html_question(self, run, surface, session, question, &context).await
             }
             Some(Destination::Terminal(terminal)) => {
                 let mut body = format::question(Format::Plain, session, question, &context);
@@ -342,21 +575,233 @@ impl ApprovalChoice {
     }
 }
 
+/// Live authorization guard for a blocking Telegram HTML prompt.
+///
+/// Tracks the exact `(prompt_channel, thread_tape, owner_space)` where the prompt was opened so
+/// policy demotion, revocation, or disconnect immediately retracts the Telegram card even when a
+/// Desktop follow-up later shifted `last_owner_channel` to `"desktop"`.
+pub(super) struct BlockingPromptAuth<'a>(Option<TelegramPromptAuth<'a>>);
+
+struct TelegramPromptAuth<'a> {
+    owners: &'a Owners,
+    run: Option<&'a RunContext>,
+    prompt_channel: String,
+    thread_tape: Option<String>,
+    owner_space: bool,
+    client: cortana_channel_telegram::Client,
+    chat_id: i64,
+    policy_rx: Option<tokio::sync::watch::Receiver<u64>>,
+    disconnect_rx: Option<tokio::sync::watch::Receiver<u64>>,
+    allowlist_rx: tokio::sync::watch::Receiver<u64>,
+    sending_rx: tokio::sync::watch::Receiver<bool>,
+}
+
+const PROMPT_UNAUTHORIZED: &str = "Telegram prompt is no longer authorized for this conversation.";
+
+async fn wait_watch<T>(
+    rx: &mut Option<tokio::sync::watch::Receiver<T>>,
+) -> Result<(), tokio::sync::watch::error::RecvError> {
+    match rx {
+        Some(rx) => rx.changed().await,
+        None => std::future::pending().await,
+    }
+}
+
+impl TelegramPromptAuth<'_> {
+    async fn is_authorized(&self) -> bool {
+        if !self.client.is_sending() {
+            return false;
+        }
+        if !self.client.allows_chat(self.chat_id) {
+            return false;
+        }
+        if let Some(telegram) = self.owners.telegram()
+            && !telegram.owns(&self.prompt_channel)
+        {
+            return false;
+        }
+        if let Some(app) = self.owners.app() {
+            if app.hub.is_channel_revoked(&self.prompt_channel) {
+                return false;
+            }
+            if self.owner_space
+                && (self.chat_id <= 0
+                    || !app.owner_scope.can_share_telegram_sync(self.chat_id)
+                    || !app
+                        .owner_scope
+                        .can_share_telegram(&app.topics, self.chat_id)
+                        .await
+                        .unwrap_or(false))
+            {
+                return false;
+            }
+            if let Some(thread_tape) = self.thread_tape.as_deref()
+                && matches!(
+                    app.owner_scope
+                        .resolve_tape_topic(&app.topics, &self.prompt_channel, thread_tape)
+                        .await,
+                    Ok(TapeTopic::Forbidden) | Err(_)
+                )
+            {
+                return false;
+            }
+        }
+        if let Some(run) = self.run
+            && !self.owners.is_run_authorized(run).await
+        {
+            return false;
+        }
+        true
+    }
+
+    async fn wait_invalidated(&mut self) {
+        loop {
+            if !self.is_authorized().await {
+                return;
+            }
+            tokio::select! {
+                res = wait_watch(&mut self.policy_rx) => {
+                    if res.is_err() {
+                        return;
+                    }
+                }
+                res = wait_watch(&mut self.disconnect_rx) => {
+                    if res.is_err() {
+                        return;
+                    }
+                }
+                res = self.allowlist_rx.changed() => {
+                    if res.is_err() {
+                        return;
+                    }
+                }
+                res = self.sending_rx.changed() => {
+                    if res.is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl BlockingPromptAuth<'_> {
+    pub(super) async fn verify(&self) -> Result<(), BoxError> {
+        let Some(auth) = &self.0 else {
+            return Ok(());
+        };
+        if auth.is_authorized().await {
+            Ok(())
+        } else {
+            Err(PROMPT_UNAUTHORIZED.into())
+        }
+    }
+
+    pub(super) async fn ask(
+        &mut self,
+        surface: HtmlSurface<'_>,
+        prompt: &Prompt,
+        hint: &str,
+        context: &PromptContext,
+    ) -> Result<HtmlAsking, BoxError> {
+        let Some(auth) = &mut self.0 else {
+            return surface.ask(prompt, hint, context).await;
+        };
+        if !auth.is_authorized().await {
+            return Err(PROMPT_UNAUTHORIZED.into());
+        }
+        let asking = tokio::select! {
+            biased;
+            () = auth.wait_invalidated() => return Err(PROMPT_UNAUTHORIZED.into()),
+            asking = surface.ask(prompt, hint, context) => asking?,
+        };
+        if !auth.is_authorized().await {
+            drop(asking);
+            return Err(PROMPT_UNAUTHORIZED.into());
+        }
+        Ok(asking)
+    }
+
+    pub(super) async fn next_reply(&mut self, asking: &mut HtmlAsking) -> Result<Reply, BoxError> {
+        let Some(auth) = &mut self.0 else {
+            return asking.reply().await;
+        };
+        tokio::select! {
+            biased;
+            () = auth.wait_invalidated() => Err(PROMPT_UNAUTHORIZED.into()),
+            reply = asking.reply() => reply,
+        }
+    }
+
+    pub(super) async fn edit(
+        &mut self,
+        asking: &mut HtmlAsking,
+        prompt: &Prompt,
+        hint: &str,
+    ) -> Result<(), BoxError> {
+        let Some(auth) = &mut self.0 else {
+            return asking.edit(prompt, hint).await;
+        };
+        if !auth.is_authorized().await {
+            return Err(PROMPT_UNAUTHORIZED.into());
+        }
+        tokio::select! {
+            biased;
+            () = auth.wait_invalidated() => return Err(PROMPT_UNAUTHORIZED.into()),
+            result = asking.edit(prompt, hint) => result?,
+        }
+        if !auth.is_authorized().await {
+            return Err(PROMPT_UNAUTHORIZED.into());
+        }
+        Ok(())
+    }
+
+    pub(super) async fn close(
+        &mut self,
+        asking: HtmlAsking,
+        original: &str,
+        outcome: &str,
+    ) -> Result<(), BoxError> {
+        let Some(auth) = &mut self.0 else {
+            close(asking, original, outcome).await;
+            return Ok(());
+        };
+        if !auth.is_authorized().await {
+            drop(asking);
+            return Err(PROMPT_UNAUTHORIZED.into());
+        }
+        tokio::select! {
+            biased;
+            () = auth.wait_invalidated() => return Err(PROMPT_UNAUTHORIZED.into()),
+            () = close(asking, original, outcome) => {}
+        }
+        if !auth.is_authorized().await {
+            return Err(PROMPT_UNAUTHORIZED.into());
+        }
+        Ok(())
+    }
+}
+
 /// Asks for a decision on an HTML surface until the owner answers.
 ///
 /// `body` is Telegram HTML and `hint` plain text shown under it. A text reply denies with
 /// that text as the reason.
 pub(super) async fn html_approval(
+    owners: &Owners,
+    run: &RunContext,
     surface: HtmlSurface<'_>,
     body: &str,
     hint: &str,
     options: ApprovalOptions,
     context: &PromptContext,
 ) -> Result<ApprovalChoice, BoxError> {
-    html_approval_with(surface, body, hint, options, context, |_| {}).await
+    html_approval_with(owners, run, surface, body, hint, options, context, |_| {}).await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn html_approval_with(
+    owners: &Owners,
+    run: &RunContext,
     surface: HtmlSurface<'_>,
     body: &str,
     hint: &str,
@@ -364,18 +809,25 @@ pub(super) async fn html_approval_with(
     context: &PromptContext,
     on_choice: impl FnOnce(&ApprovalChoice),
 ) -> Result<ApprovalChoice, BoxError> {
+    let mut auth = owners
+        .blocking_prompt_auth(Some(run), &surface, Some(thread(run)))
+        .await;
     let prompt = Prompt {
         html: body.into(),
         buttons: options.buttons(),
     };
-    let mut asking = surface.ask(&prompt, hint, context).await?;
+    let mut asking = auth.ask(surface, &prompt, hint, context).await?;
     let approval = loop {
-        if let Some(approval) = options.reply(asking.reply().await?) {
+        if let Some(approval) = options.reply(auth.next_reply(&mut asking).await?) {
             break approval;
         }
     };
+    if let Err(error) = auth.verify().await {
+        drop(asking);
+        return Err(error);
+    }
+    auth.close(asking, body, &approval.outcome()).await?;
     on_choice(&approval);
-    close(asking, body, &approval.outcome()).await;
     Ok(approval)
 }
 
@@ -420,11 +872,16 @@ fn question_buttons(question: &Question, selected: &[bool]) -> Vec<Vec<Button>> 
 }
 
 async fn html_question(
+    owners: &Owners,
+    run: &RunContext,
     surface: HtmlSurface<'_>,
     session: &SessionInfo,
     question: &Question,
     context: &PromptContext,
 ) -> Result<Option<String>, BoxError> {
+    let mut auth = owners
+        .blocking_prompt_auth(Some(run), &surface, Some(thread(run)))
+        .await;
     let body = format::question(Format::Html, session, question, context);
     let hint = if question.multi_select {
         "可以多选，选好后点「提交」。回复这条消息可以输入自定义答案。"
@@ -436,9 +893,9 @@ async fn html_question(
         html: body.clone(),
         buttons: question_buttons(question, &selected),
     };
-    let mut asking = surface.ask(&prompt, hint, context).await?;
+    let mut asking = auth.ask(surface, &prompt, hint, context).await?;
     let answer = loop {
-        match asking.reply().await? {
+        match auth.next_reply(&mut asking).await? {
             Reply::Text(text) => break Some(text),
             Reply::Button(data) if data == "skip" => break None,
             Reply::Button(data) if data == "submit" && question.multi_select => {
@@ -456,16 +913,24 @@ async fn html_question(
                 if !question.multi_select {
                     break Some(question.options[index].label.clone());
                 }
+                if let Err(error) = auth.verify().await {
+                    drop(asking);
+                    return Err(error);
+                }
                 selected[index] = !selected[index];
                 prompt.buttons = question_buttons(question, &selected);
-                asking.edit(&prompt, hint).await?;
+                auth.edit(&mut asking, &prompt, hint).await?;
             }
         }
     };
+    if let Err(error) = auth.verify().await {
+        drop(asking);
+        return Err(error);
+    }
     let outcome = answer
         .as_ref()
         .map_or_else(|| "已跳过".to_owned(), |text| format!("回答：{text}"));
-    close(asking, &body, &outcome).await;
+    auth.close(asking, &body, &outcome).await?;
     Ok(answer)
 }
 

@@ -235,19 +235,22 @@ async fn routes_direct_and_task_prompts_only_to_the_matching_channel() {
     bot.set_telegram(Some(channel));
     let terminal = Owners::new(None, Some(Terminal::default()));
     assert!(matches!(
-        bot.destination(&run("telegram:-789", None)),
+        bot.resolve_destination(&run("telegram:-789", None)).await,
         Some(Destination::Html(HtmlSurface::Telegram(_, -789)))
     ));
     assert!(matches!(
-        bot.destination(&run("cortana:task:4", Some("telegram:123"))),
+        bot.resolve_destination(&run("cortana:task:4", Some("telegram:123")))
+            .await,
         Some(Destination::Html(HtmlSurface::Telegram(_, 123)))
     ));
     assert!(matches!(
-        terminal.destination(&run("cli", None)),
+        terminal.resolve_destination(&run("cli", None)).await,
         Some(Destination::Terminal(_))
     ));
     assert!(matches!(
-        terminal.destination(&run("cortana:task:4", Some("cli"))),
+        terminal
+            .resolve_destination(&run("cortana:task:4", Some("cli")))
+            .await,
         Some(Destination::Terminal(_))
     ));
     for (owner, tape) in [

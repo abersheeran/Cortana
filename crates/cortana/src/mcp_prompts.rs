@@ -11,7 +11,7 @@ use crate::{
     app::Ask,
     approvals::{Card, Key, McpSiteTopicScope, Pending, TopicScope},
     claude_prompts::{
-        ApprovalChoice, ApprovalOptions, Destination, Owners, button, close,
+        ApprovalChoice, ApprovalOptions, Destination, Owners, button,
         format::{BODY_LIMIT, Body, Format},
         html_approval_with, terminal_approval, unavailable,
     },
@@ -27,15 +27,17 @@ const TERMINAL_HINT: &str = "输入选项编号；或者输入文字，表示拒
 #[async_trait]
 impl Owner for Owners {
     fn is_site_allowed(&self, run: &RunContext, server: &str, site: &str) -> bool {
-        self.app()
-            .is_some_and(|app| app.approvals.mcp_site_allowed(run, server, site))
+        self.is_run_authorized_sync(run)
+            && self
+                .app()
+                .is_some_and(|app| app.approvals.mcp_site_allowed(run, server, site))
     }
 
     async fn approve(&self, run: &RunContext, request: &ApprovalRequest<'_>) -> Approval {
         let (options, topic_scope) = approval_options(request);
         let context = self.prompt_context(run).await;
-        let decision = match self.destination(run) {
-            Some(Destination::Html(surface)) => {
+        let decision = match self.resolve_destination_with_channel(run).await {
+            Some((channel, Destination::Html(surface))) => {
                 let body = card(Format::Html, request, topic_scope.as_ref());
                 if let Some(app) = self.app() {
                     let (key, summary) = approval_key(request);
@@ -64,12 +66,21 @@ impl Owner for Owners {
                     };
                 }
                 let _wait = self.blocking_approval_guard(run);
-                html_approval_with(surface, &body, TELEGRAM_HINT, options, &context, |choice| {
-                    self.record_topic_choice(run, choice, topic_scope);
-                })
+                html_approval_with(
+                    self,
+                    run,
+                    surface,
+                    &body,
+                    TELEGRAM_HINT,
+                    options,
+                    &context,
+                    |choice| {
+                        self.record_topic_choice(run, &channel, choice, topic_scope);
+                    },
+                )
                 .await
             }
-            Some(Destination::Terminal(terminal)) => {
+            Some((channel, Destination::Terminal(terminal))) => {
                 let _wait = self.blocking_approval_guard(run);
                 terminal_approval(
                     terminal,
@@ -78,7 +89,7 @@ impl Owner for Owners {
                     options,
                 )
                 .await
-                .inspect(|choice| self.record_topic_choice(run, choice, topic_scope))
+                .inspect(|choice| self.record_topic_choice(run, &channel, choice, topic_scope))
             }
             None => return Approval::Deny(Some(unavailable(run))),
         };
@@ -92,7 +103,7 @@ impl Owner for Owners {
 
     /// Sends `text` to the origin conversation. The MCP crate logs a failure.
     async fn notify(&self, run: &RunContext, text: &str) -> Result<(), BoxError> {
-        match self.destination(run) {
+        match self.resolve_destination(run).await {
             Some(Destination::Html(surface)) => surface.notice(text).await,
             Some(Destination::Terminal(_)) => terminal::print_message(text),
             None => Err(unavailable(run).into()),
@@ -126,27 +137,47 @@ impl Ask for Owners {
         question: &str,
         context: &PromptContext,
     ) -> Result<Option<String>, BoxError> {
+        self.ask_in_thread(tape, None, question, context).await
+    }
+
+    async fn ask_in_thread(
+        &self,
+        tape: &str,
+        thread: Option<&str>,
+        question: &str,
+        context: &PromptContext,
+    ) -> Result<Option<String>, BoxError> {
         match self.reach(tape) {
             Some(Destination::Html(surface)) => {
+                let mut auth = self.blocking_prompt_auth(None, &surface, thread).await;
                 let body = Format::Html.excerpt(question, BODY_LIMIT);
                 let prompt = Prompt {
                     html: body.clone(),
                     buttons: vec![vec![button("取消", "cancel")]],
                 };
-                let mut asking = surface
-                    .ask(&prompt, "回复这条消息填写，或点「取消」。", context)
+                let mut asking = auth
+                    .ask(
+                        surface,
+                        &prompt,
+                        "回复这条消息填写，或点「取消」。",
+                        context,
+                    )
                     .await?;
                 let answer = loop {
-                    match asking.reply().await? {
+                    match auth.next_reply(&mut asking).await? {
                         Reply::Text(text) => break Some(text),
                         Reply::Button(data) if data == "cancel" => break None,
                         Reply::Button(_) => continue,
                     }
                 };
+                if let Err(error) = auth.verify().await {
+                    drop(asking);
+                    return Err(error);
+                }
                 let outcome = answer
                     .as_ref()
                     .map_or_else(|| "已取消".to_owned(), |text| format!("已填写：{text}"));
-                close(asking, &body, &outcome).await;
+                auth.close(asking, &body, &outcome).await?;
                 Ok(answer)
             }
             Some(Destination::Terminal(terminal)) => {

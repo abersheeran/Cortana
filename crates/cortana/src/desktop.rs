@@ -6,7 +6,7 @@ mod stdio;
 
 use std::{
     cmp::Reverse,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::{self, File, OpenOptions, TryLockError},
     num::NonZeroU64,
     path::Path,
@@ -17,9 +17,9 @@ use std::{
 
 use cortana_channel_telegram::Reply;
 use cortana_claude_code::ClaudeCode;
-use cortana_core::BoxError;
+use cortana_core::{BoxError, TapeStore};
 use cortana_mcp::Mcp;
-use cortana_store_sqlite::{SqliteTapeStore, TapeSummary};
+use cortana_store_sqlite::{SequencedEntry, SqliteTapeStore, TapeSummary};
 use cortana_topic::RouteHint;
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -40,6 +40,7 @@ use crate::{
     config_write::{ChannelError, Update},
     hub::{StopTarget, Submission, Surface},
     mcp_prompts::clip,
+    owner_scope::OWNER_SPACE,
 };
 
 pub(super) use history::REPLY_EVENT;
@@ -194,6 +195,7 @@ impl Server {
         mut frames: Frames,
         shutdown: impl Future<Output = ()>,
     ) -> Result<(), BoxError> {
+        self.app.owner_scope.warm(&self.app.topics).await;
         self.app
             .hub
             .attach(DESKTOP_TAPE, Surface::Desktop(self.desktop.clone()));
@@ -422,10 +424,13 @@ impl Server {
             "history" => {
                 let request = decode::<HistoryParams>(params)?;
                 let limit = page_limit(request.limit)?;
-                let tapes = self.conversation_tapes(DESKTOP_TAPE).await?;
+                let tapes = self.desktop_history_tapes().await?;
                 let entries = self.store.entries_for_tapes(&tapes).await?;
-                Ok(history::history(
+                let deliveries = self.load_task_deliveries(&entries).await?;
+                Ok(history::history_for_channel(
                     &entries,
+                    Some(DESKTOP_TAPE),
+                    &deliveries,
                     request.before.map(NonZeroU64::get),
                     limit,
                 ))
@@ -619,6 +624,50 @@ impl Server {
                 return;
             }
         }
+    }
+
+    async fn desktop_history_tapes(&self) -> Result<Vec<String>, BoxError> {
+        let mut tapes = Vec::new();
+        let mut seen = HashSet::new();
+        let mut push = |name: String| {
+            if seen.insert(name.clone()) {
+                tapes.push(name);
+            }
+        };
+        let has_owner = self.app.owner_scope.has_owner_ledger(&*self.store).await?;
+        for tape in self.store.tapes().await? {
+            if logical_tape(&tape.name) == Some(DESKTOP_TAPE)
+                || (has_owner && logical_tape(&tape.name) == Some(OWNER_SPACE))
+            {
+                push(tape.name);
+            }
+        }
+        push(format!("{DESKTOP_TAPE}{LEDGER_SUFFIX}"));
+        if has_owner {
+            push(format!("{OWNER_SPACE}{LEDGER_SUFFIX}"));
+            for (_, tape) in self.app.topics.all_topic_tapes(OWNER_SPACE).await? {
+                push(tape);
+            }
+        }
+        Ok(tapes)
+    }
+
+    async fn load_task_deliveries(
+        &self,
+        entries: &[SequencedEntry],
+    ) -> Result<history::TaskDeliveries, BoxError> {
+        let mut task_ids = HashSet::new();
+        for row in entries {
+            if let Some(id) = history::task_entry_id(&row.entry) {
+                task_ids.insert(id);
+            }
+        }
+        let mut deliveries = history::TaskDeliveries::default();
+        for id in task_ids {
+            let task_entries = self.store.read(&cortana_live::task_tape(id)).await?;
+            deliveries.record_task_tape(id, &task_entries);
+        }
+        Ok(deliveries)
     }
 
     async fn conversation_tapes(&self, name: &str) -> Result<Vec<String>, BoxError> {

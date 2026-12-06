@@ -14,6 +14,7 @@ mod file_prompts;
 mod hub;
 mod loop_guard;
 mod mcp_prompts;
+mod owner_scope;
 mod policy;
 mod prompt_args;
 mod prompt_surface;
@@ -230,7 +231,7 @@ async fn run_command(
             if let Some(mcp) = &mcp {
                 mcp.preload().await;
             }
-            Ok(Arc::new(App::new(
+            let app = Arc::new(App::new(
                 model,
                 judge,
                 store.clone(),
@@ -253,7 +254,8 @@ async fn run_command(
                     home,
                     ask: Some(owners.clone()),
                 },
-            )?))
+            )?);
+            Ok(app)
         };
         if let Some(mut input) = desktop_input {
             let Some(app) = input.during_startup(assemble).await? else {
@@ -294,6 +296,7 @@ async fn run_command(
         } else {
             let app = assemble.await?;
             owners.bind_app(&app);
+            app.owner_scope.warm(&app.topics).await;
             let (stop, stopped) = oneshot::channel();
             let scheduler = tokio::spawn(app.live.clone().run_until(
                 app.agent.clone(),
@@ -509,5 +512,7 @@ async fn chat(app: &Arc<App>, terminal: Terminal) -> Result<(), BoxError> {
     Ok(())
 }
 
+#[cfg(test)]
+mod cross_channel_tests;
 #[cfg(test)]
 mod test_support;

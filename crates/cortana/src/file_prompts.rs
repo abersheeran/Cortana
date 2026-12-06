@@ -31,6 +31,11 @@ pub(crate) struct FileAuthorizer {
 impl Approver for FileAuthorizer {
     async fn authorize(&self, run: &RunContext, request: &ApprovalRequest<'_>) -> Authorization {
         let owners = &self.owners;
+        if !owners.is_run_authorized(run).await {
+            return Authorization::Deny(Some(
+                "Telegram access is no longer authorized for this conversation.".into(),
+            ));
+        }
         let decision = self
             .policy
             .file(request, || {
@@ -40,6 +45,11 @@ impl Approver for FileAuthorizer {
                         .is_some_and(|app| app.approvals.file_allowed(run, request.resolved_path))
             })
             .await;
+        if !owners.is_run_authorized(run).await {
+            return Authorization::Deny(Some(
+                "Telegram access is no longer authorized for this conversation.".into(),
+            ));
+        }
         match decision {
             Ok((Verdict::Allow(basis), snapshot)) => Authorization::Allow { basis, snapshot },
             Ok((Verdict::Ask { reason, once }, snapshot)) => {
@@ -72,7 +82,7 @@ impl Owners {
         deferred: bool,
         snapshot: Option<FileSnapshot>,
     ) -> Authorization {
-        let Some(destination) = self.destination(run) else {
+        let Some((channel, destination)) = self.resolve_destination_with_channel(run).await else {
             return Authorization::Deny(Some(unavailable(run)));
         };
         let format = match destination {
@@ -133,16 +143,25 @@ impl Owners {
             Destination::Html(surface) => {
                 let context = self.prompt_context(run).await;
                 let _wait = self.blocking_approval_guard(run);
-                html_approval_with(surface, &body, TELEGRAM_HINT, options, &context, |choice| {
-                    self.record_topic_choice(run, choice, topic_scope);
-                })
+                html_approval_with(
+                    self,
+                    run,
+                    surface,
+                    &body,
+                    TELEGRAM_HINT,
+                    options,
+                    &context,
+                    |choice| {
+                        self.record_topic_choice(run, &channel, choice, topic_scope);
+                    },
+                )
                 .await
             }
             Destination::Terminal(terminal) => {
                 let _wait = self.blocking_approval_guard(run);
                 let decision = terminal_approval(terminal, body, TERMINAL_HINT, options).await;
                 if let Ok(choice) = &decision {
-                    self.record_topic_choice(run, choice, topic_scope);
+                    self.record_topic_choice(run, &channel, choice, topic_scope);
                 }
                 decision
             }

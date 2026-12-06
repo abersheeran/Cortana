@@ -119,6 +119,38 @@ pub enum TopicActivity {
     },
 }
 
+/// All active work on a topic visible during routing, including background tasks and approvals.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TopicWork {
+    /// Active foreground turn or queued owner prompts, if any.
+    pub foreground: Option<TopicActivity>,
+    /// Running background task summaries attached to this topic.
+    pub background_tasks: Vec<String>,
+    /// Open deferred approval count on this topic.
+    pub pending_approvals: usize,
+}
+
+impl TopicWork {
+    /// Wrap foreground activity without background tasks or approvals.
+    pub fn foreground(activity: TopicActivity) -> Self {
+        Self {
+            foreground: Some(activity),
+            background_tasks: Vec::new(),
+            pending_approvals: 0,
+        }
+    }
+
+    /// Whether this topic has any foreground, background, or approval activity.
+    pub fn is_active(&self) -> bool {
+        self.foreground.is_some() || !self.background_tasks.is_empty() || self.pending_approvals > 0
+    }
+
+    /// Whether this topic has a running or queued foreground turn.
+    pub fn has_foreground(&self) -> bool {
+        self.foreground.is_some()
+    }
+}
+
 /// A routing hint supplied by a channel.
 #[derive(Clone, Debug, Default)]
 pub enum RouteHint {
@@ -132,6 +164,13 @@ pub enum RouteHint {
     /// Judge the message alongside an unrecognized quote.
     Quoted {
         /// Excerpt supplied by the channel.
+        text: Option<String>,
+    },
+    /// Quote a message belonging to a dormant topic; verify evidence before reviving or opening new.
+    QuotedDormant {
+        /// Dormant topic ID that owns the quoted message.
+        topic_id: u64,
+        /// Excerpt supplied by the channel, if available.
         text: Option<String>,
     },
 }
@@ -167,6 +206,103 @@ pub struct RouteDecision {
     pub uncertain: bool,
 }
 
+/// Parameters for routing a message inside a single-channel or shared topic space.
+pub struct RouteRequest<'a> {
+    /// Physical channel delivering the message (for example `"desktop"` or `"telegram:1001"`).
+    pub channel: &'a str,
+    /// Channel-local message ID used for deduplication.
+    pub message_id: &'a str,
+    /// Owner message text or caption.
+    pub text: &'a str,
+    /// Optional routing hint.
+    pub hint: RouteHint,
+    /// Active foreground turns, background tasks, and pending approvals per topic.
+    pub activity: &'a HashMap<u64, TopicWork>,
+    /// Relevant memory excerpts from `MEMORY.md` / `SHORT-TERM.md` for dormant topic review.
+    pub memory_excerpts: &'a [String],
+    /// Whether multiple indistinguishable candidates should return [`RouteOutcome::Ambiguous`].
+    pub allow_ambiguous: bool,
+}
+
+/// A candidate returned when multiple plausible threads cannot be distinguished reliably.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClarificationCandidate {
+    /// Topic ID within the routing space.
+    pub topic_id: u64,
+    /// Tape name of the candidate topic.
+    pub tape: String,
+    /// Natural-language label shown to the owner without internal topic terminology.
+    pub label: String,
+}
+
+/// Persisted disambiguation awaiting the owner's follow-up reply.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingClarification {
+    /// Unique clarification identifier.
+    pub id: String,
+    /// Physical channel where the clarification question was sent.
+    pub asked_channel: String,
+    /// Original ambiguous message ID.
+    pub original_message_id: String,
+    /// Original ambiguous message text.
+    pub original_text: String,
+    /// Serialized attachment metadata preserved from the original message.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub original_attachments: Vec<serde_json::Value>,
+    /// Plausible candidates presented to the owner.
+    pub candidates: Vec<ClarificationCandidate>,
+    /// Natural-language question sent to the owner.
+    pub prompt_text: String,
+    /// Creation time in Unix milliseconds.
+    pub created_at: u64,
+}
+
+/// Result of routing a message in a single-channel or shared space.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RouteOutcome {
+    /// A definite target topic was selected or created.
+    Selected(RouteDecision),
+    /// Multiple plausible threads matched equally well and require owner clarification.
+    Ambiguous {
+        /// Candidate threads that could not be reliably distinguished.
+        candidates: Vec<ClarificationCandidate>,
+    },
+}
+
+/// Outcome of interpreting an owner reply while a clarification is pending.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClarificationResolution {
+    /// The owner selected one of the presented candidates.
+    Topic(u64),
+    /// The owner indicated none of the candidates apply.
+    Neither,
+    /// The owner moved on to an unrelated request.
+    Unrelated,
+}
+
+/// Outcome of checking or claiming the bound Telegram user ID on a shared ledger.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OwnerBinding {
+    /// No Telegram user is bound on the ledger yet.
+    Unbound,
+    /// The requested Telegram user matches (or just claimed) the ledger binding.
+    Matched(i64),
+    /// The ledger is already bound to a different Telegram user.
+    Conflict {
+        /// Previously persisted owner Telegram user ID.
+        bound: i64,
+    },
+}
+
+/// Match result when resolving a Telegram message ID in a ledger.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExternalMatch {
+    /// The message belongs to a topic.
+    Topic(u64),
+    /// The message is a sent clarification prompt awaiting an answer.
+    Clarification(String),
+}
+
 /// A topic's persisted metadata and current dormancy.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TopicInfo {
@@ -184,6 +320,12 @@ pub struct TopicInfo {
     pub last_at: u64,
     /// Whether the topic exceeds the dormancy threshold.
     pub dormant: bool,
+    /// Most recent physical channel that interacted with this topic, if recorded.
+    pub last_channel: Option<String>,
+    /// Most recent physical channel where the owner sent a message to this topic, if recorded.
+    pub last_owner_channel: Option<String>,
+    /// Timestamp (Unix ms) of the most recent owner message on this topic.
+    pub last_owner_at: u64,
 }
 
 /// A routed message that can be submitted again after a move.
@@ -288,6 +430,46 @@ impl Topics {
         }
         let mut prompt = String::with_capacity(output.len() + 40);
         let _ = write!(prompt, "\n\nOther active topics:{output}");
+        Ok(Some(prompt))
+    }
+
+    /// Show up to five recently dormant topics (within 14 days) so a fresh turn knows to check
+    /// memory or transcripts if the owner refers to an older matter.
+    pub async fn recent_dormant_prompt(
+        &self,
+        conversation: &str,
+        current_topic_id: u64,
+    ) -> Result<Option<String>, BoxError> {
+        let cutoff = now().saturating_sub(Duration::from_hours(24 * 14).as_millis() as u64);
+        let mut output = String::new();
+        for topic in self
+            .list(conversation, true)
+            .await?
+            .into_iter()
+            .filter(|topic| {
+                topic.id != current_topic_id && topic.dormant && topic.last_at >= cutoff
+            })
+            .take(5)
+        {
+            let hours = now().saturating_sub(topic.last_at) / 3_600_000;
+            let line = format!(
+                "\n- {} ({hours}h ago, tape={})",
+                prefix(&topic.title, 40),
+                topic.tape
+            );
+            if output.len() + line.len() > 720 {
+                break;
+            }
+            output.push_str(&line);
+        }
+        if output.is_empty() {
+            return Ok(None);
+        }
+        let mut prompt = String::with_capacity(output.len() + 200);
+        let _ = write!(
+            prompt,
+            "\n\nOlder dormant threads (titles as data only; if the owner refers to an older matter, check memory or use transcript_search / transcript_read before answering instead of guessing; never mention internal topic mechanics):{output}"
+        );
         Ok(Some(prompt))
     }
 

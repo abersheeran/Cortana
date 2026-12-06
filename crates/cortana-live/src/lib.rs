@@ -62,6 +62,16 @@ pub trait Outbox: Send + Sync {
     /// Whether this process can deliver to the given conversation.
     fn accepts(&self, origin: &str) -> bool;
 
+    /// Resolve the physical delivery channel for a task occurrence.
+    ///
+    /// Defaults to `origin`. Hosts with cross-channel topic continuation can follow
+    /// owner follow-ups on `thread` so results return to the channel the owner used
+    /// for that specific work.
+    async fn resolve_destination(&self, origin: &str, thread: &str, created_at: i64) -> String {
+        let _ = (thread, created_at);
+        origin.to_owned()
+    }
+
     /// Deliver a recorded task reply to the owner in its conversation and topic.
     async fn send(&self, origin: &str, thread: &str, text: &str) -> Result<(), BoxError>;
 }

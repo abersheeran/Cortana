@@ -14,7 +14,7 @@ use cortana_core::{BoxError, RunContext, Tape, Tool, ToolSource, tool};
 use cortana_files::{
     CheckedPath, Decision, DeferredApproval, DeferredResult, check_path, shown_path,
 };
-use cortana_live::{is_task, origin, task_id, thread};
+use cortana_live::{is_task, task_id, thread};
 use cortana_topic::run_topic;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -22,7 +22,7 @@ use sha2::{Digest, Sha256};
 use tokio::task::JoinHandle;
 
 use crate::{
-    app::{Conversation, Conversations},
+    app::{Conversation, Conversations, run_space},
     approvals::{Card, FileTopicScope, Key, Pending, TopicScope, topic_options},
     attachments::{mime_for_name, open_regular},
     channels::chat_id,
@@ -31,6 +31,7 @@ use crate::{
         format::{Body, Format},
         html_approval_with, unavailable,
     },
+    owner_scope::{OWNER_SPACE, TapeTopic},
     policy::{LocalPolicy, Verdict},
 };
 
@@ -38,8 +39,11 @@ const MAX_SEND_BYTES: u64 = 50 * 1024 * 1024;
 const APPROVAL_HINT: &str = "回复这条消息：拒绝，并告诉 Cortana 应该怎么做。";
 const PENDING_GUIDANCE: &str = "If the result says `Approval pending`, continue independent work or report progress. The file is sent automatically if approved. Do not wait or repeat the call.";
 
-/// Provides the file delivery tool to runs that originated in Telegram.
-pub(super) struct SendFile(Arc<dyn Tool>);
+/// Provides the file delivery tool to runs currently targeting Telegram.
+pub(super) struct SendFile {
+    tool: Arc<dyn Tool>,
+    owners: Arc<Owners>,
+}
 
 impl SendFile {
     pub(super) fn new(
@@ -53,46 +57,93 @@ impl SendFile {
             description.push_str(PENDING_GUIDANCE);
         }
         let delivery = Arc::new(Delivery {
-            owners,
+            owners: owners.clone(),
             policy,
             conversations,
         });
-        Self(tool(
-            "send_file",
-            description,
-            json!({"type": "object", "additionalProperties": false, "required": ["path"], "properties": {
-                "path": {"type": "string", "description": "Absolute local path, or a path starting with ~/."},
-                "caption": {"type": "string"},
-                "as_document": {"type": "boolean"}
-            }}),
-            move |ctx, args| {
-                let delivery = delivery.clone();
-                async move {
-                    let args: Args =
-                        serde_json::from_value(args).map_err(|_| "Invalid send_file arguments.")?;
-                    let audit = Audit {
-                        tape: ctx.run.tape.clone(),
-                        data: Some(json!({
-                            "call_id": ctx.call.id, "path": args.path, "kind": null, "bytes": null,
-                            "basis": null, "message_id": null, "is_error": true, "interrupted": false,
-                        })),
-                    };
-                    delivery.send(&ctx.run, args, audit).await
-                }
-            },
-        ))
+        Self {
+            tool: tool(
+                "send_file",
+                description,
+                json!({"type": "object", "additionalProperties": false, "required": ["path"], "properties": {
+                    "path": {"type": "string", "description": "Absolute local path, or a path starting with ~/."},
+                    "caption": {"type": "string"},
+                    "as_document": {"type": "boolean"}
+                }}),
+                move |ctx, args| {
+                    let delivery = delivery.clone();
+                    async move {
+                        let args: Args = serde_json::from_value(args)
+                            .map_err(|_| "Invalid send_file arguments.")?;
+                        let audit = Audit {
+                            tape: ctx.run.tape.clone(),
+                            data: Some(json!({
+                                "call_id": ctx.call.id, "path": args.path, "kind": null, "bytes": null,
+                                "basis": null, "message_id": null, "is_error": true, "interrupted": false,
+                            })),
+                        };
+                        delivery.send(&ctx.run, args, audit).await
+                    }
+                },
+            ),
+            owners,
+        }
     }
 }
 
 #[async_trait]
 impl ToolSource for SendFile {
     async fn tools(&self, run: &RunContext) -> Result<Vec<Arc<dyn Tool>>, BoxError> {
-        Ok(if origin(run).starts_with("telegram:") {
-            vec![self.0.clone()]
+        let target = self.owners.resolve_origin(run).await;
+        if target.starts_with("telegram:")
+            && verify_telegram_authorized(&self.owners, run, &target)
+                .await
+                .unwrap_or(false)
+        {
+            Ok(vec![self.tool.clone()])
         } else {
-            Vec::new()
-        })
+            Ok(Vec::new())
+        }
     }
+}
+
+async fn verify_telegram_authorized(
+    owners: &Owners,
+    run: &RunContext,
+    target: &str,
+) -> Result<bool, BoxError> {
+    let Some(chat) = chat_id(target).filter(|&id| id != 0) else {
+        return Ok(false);
+    };
+    if owners.telegram().is_some_and(|ch| !ch.owns(target)) {
+        return Ok(false);
+    }
+    let Some(app) = owners.app() else {
+        return Ok(true);
+    };
+    if app.hub.is_channel_revoked(target) {
+        return Ok(false);
+    }
+    if !cortana_live::is_task(run)
+        && let Some(conv) = app.conversations.get(run.tape.name())
+        && !conv.is_surface_authorized()
+    {
+        return Ok(false);
+    }
+    if run_space(run) == OWNER_SPACE
+        && !app
+            .owner_scope
+            .can_share_telegram(&app.topics, chat)
+            .await?
+    {
+        return Ok(false);
+    }
+    Ok(!matches!(
+        app.owner_scope
+            .resolve_tape_topic(&app.topics, target, thread(run))
+            .await?,
+        TapeTopic::Forbidden
+    ))
 }
 
 #[derive(Deserialize)]
@@ -122,7 +173,9 @@ enum Approval {
 }
 
 struct Route {
+    space: String,
     origin: String,
+    thread: String,
     topic: Option<u64>,
     reply_to: Option<i64>,
     turn: Option<Weak<dyn Conversation>>,
@@ -188,9 +241,13 @@ impl Delivery {
         args: Args,
         audit: &mut Audit,
     ) -> Result<(Operation, Approval), BoxError> {
-        let chat = chat_id(origin(run))
+        let target = self.owners.resolve_origin(run).await;
+        let chat = chat_id(&target)
             .filter(|&id| id != 0)
             .ok_or("Invalid Telegram conversation")?;
+        if !verify_telegram_authorized(&self.owners, run, &target).await? {
+            return Err("Telegram file delivery is no longer authorized for this chat.".into());
+        }
         let home = self.policy.paths.home.clone();
         let operation = tokio::task::spawn_blocking(move || {
             let file = CheckedFile::inspect(home.as_deref(), &args.path, args.as_document)?;
@@ -250,9 +307,16 @@ impl Delivery {
                     .turn
                     .as_ref()
                     .is_some_and(|original| original.ptr_eq(&Arc::downgrade(active)))
+                    && active.active_origin().as_deref() == Some(route.origin.as_str())
             })
         });
         let sent = if let Some(active) = active {
+            let active_target = active
+                .active_origin()
+                .unwrap_or_else(|| self.owners.active_origin(run));
+            if !verify_telegram_authorized(&self.owners, run, &active_target).await? {
+                return Err("Telegram file delivery is no longer authorized for this chat.".into());
+            }
             active.send_file(&media).await?
         } else if let Some(route) = route {
             self.deliver_file(route, &media).await?
@@ -281,7 +345,9 @@ impl Delivery {
         reason: &str,
         mut scope: Option<FileTopicScope>,
     ) -> Result<Approval, BoxError> {
-        let Some(Destination::Html(surface)) = self.owners.destination(run) else {
+        let Some((channel, Destination::Html(surface))) =
+            self.owners.resolve_destination_with_channel(run).await
+        else {
             return Err(unavailable(run).into());
         };
         let file = &operation.file;
@@ -350,13 +416,16 @@ impl Delivery {
         }
         let _wait = self.owners.blocking_approval_guard(run);
         match html_approval_with(
+            &self.owners,
+            run,
             surface,
             &body.text,
             APPROVAL_HINT,
             options,
             &context,
             |choice| {
-                self.owners.record_topic_choice(run, choice, topic_scope);
+                self.owners
+                    .record_topic_choice(run, &channel, choice, topic_scope);
             },
         )
         .await?
@@ -370,7 +439,10 @@ impl Delivery {
     }
 
     async fn route(&self, run: &RunContext, reply_to: Option<i64>) -> Result<Route, BoxError> {
-        let origin = origin(run);
+        let target = self.owners.resolve_origin(run).await;
+        if !target.starts_with("telegram:") {
+            return Err("File delivery is unavailable in this conversation.".into());
+        }
         let turn = if is_task(run) {
             None
         } else {
@@ -379,20 +451,51 @@ impl Delivery {
                 .as_ref()
                 .map(Arc::downgrade)
         };
-        let topic = if let Some(topic) = run_topic(run) {
-            Some(topic.id)
+        let (space, topic) = if let Some(topic) = run_topic(run) {
+            let space = run_space(run);
+            if space == OWNER_SPACE
+                && let (Some(app), Some(uid)) = (self.owners.app(), chat_id(&target))
+                && !app.owner_scope.can_share_telegram(&app.topics, uid).await?
+            {
+                return Err("Telegram file delivery is no longer authorized for this chat.".into());
+            }
+            (space.to_owned(), Some(topic.id))
         } else {
             let (topics, _) = self
                 .owners
                 .topic_services()
                 .ok_or("The origin conversation is unavailable")?;
-            topics
-                .find_by_tape(origin, thread(run))
-                .await?
-                .map(|topic| topic.id)
+            if let Some(app) = self.owners.app() {
+                match app
+                    .owner_scope
+                    .resolve_tape_topic(topics, &target, thread(run))
+                    .await?
+                {
+                    TapeTopic::Found { space, topic } => (space, Some(topic.id)),
+                    TapeTopic::Forbidden => {
+                        return Err(
+                            "Telegram file delivery is no longer authorized for this chat.".into(),
+                        );
+                    }
+                    TapeTopic::NotFound => (
+                        app.owner_scope
+                            .lookup_space_readonly(topics, app.store.as_ref(), &target)
+                            .await?,
+                        None,
+                    ),
+                }
+            } else {
+                let topic = topics
+                    .find_by_tape_readonly(&target, thread(run))
+                    .await?
+                    .map(|topic| topic.id);
+                (target.clone(), topic)
+            }
         };
         Ok(Route {
-            origin: origin.to_owned(),
+            space,
+            origin: target,
+            thread: thread(run).to_owned(),
             topic,
             reply_to,
             turn,
@@ -405,12 +508,34 @@ impl Delivery {
         media: &OutboundMedia,
     ) -> Result<SentMedia, BoxError> {
         let Route {
+            space,
             origin,
+            thread,
             topic,
             reply_to,
             ..
         } = route;
-        let channel = self
+        if let Some(app) = self.owners.app() {
+            if app.hub.is_channel_revoked(&origin) {
+                return Err("Telegram file delivery is no longer authorized for this chat.".into());
+            }
+            let Some(uid) = chat_id(&origin) else {
+                return Err("Invalid Telegram conversation".into());
+            };
+            if space == OWNER_SPACE && !app.owner_scope.can_share_telegram(&app.topics, uid).await?
+            {
+                return Err("Telegram file delivery is no longer authorized for this chat.".into());
+            }
+            if matches!(
+                app.owner_scope
+                    .resolve_tape_topic(&app.topics, &origin, &thread)
+                    .await?,
+                TapeTopic::Forbidden
+            ) {
+                return Err("Telegram file delivery is no longer authorized for this chat.".into());
+            }
+        }
+        let _channel = self
             .owners
             .telegram()
             .filter(|channel| channel.owns(&origin))
@@ -419,13 +544,39 @@ impl Delivery {
             .owners
             .topic_services()
             .ok_or("The origin conversation is unavailable")?;
+        let owners = self.owners.clone();
+        let origin_check = origin.clone();
+        let space_check = space.clone();
         let sent = hub
             .conversation(&origin)
-            .send_task_file(topic, channel.deliver_file(&origin, media, reply_to))
+            .send_task_file(topic, async move {
+                let live_channel = owners
+                    .telegram()
+                    .filter(|ch| ch.owns(&origin_check))
+                    .ok_or("The origin channel is unavailable")?;
+                if let Some(app) = owners.app() {
+                    if app.hub.is_channel_revoked(&origin_check) {
+                        return Err(
+                            "Telegram file delivery is no longer authorized for this chat.".into(),
+                        );
+                    }
+                    if space_check == OWNER_SPACE
+                        && !chat_id(&origin_check)
+                            .is_some_and(|uid| app.owner_scope.can_share_telegram_sync(uid))
+                    {
+                        return Err(
+                            "Telegram file delivery is no longer authorized for this chat.".into(),
+                        );
+                    }
+                }
+                live_channel
+                    .deliver_file(&origin_check, media, reply_to)
+                    .await
+            })
             .await?;
         if let Some(id) = topic
             && let Err(error) = topics
-                .record_reply(&origin, id, &[sent.message_id], reply_to)
+                .record_reply_in(&space, &origin, id, &[sent.message_id], reply_to)
                 .await
         {
             tracing::warn!(%error, "Could not record Telegram file message ID");

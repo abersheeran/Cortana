@@ -104,6 +104,7 @@ pub(super) struct Tasks {
 struct RunningTask {
     origin: String,
     thread: Option<String>,
+    created: i64,
     prompt: String,
     stop: watch::Sender<bool>,
     done: watch::Receiver<()>,
@@ -156,17 +157,30 @@ impl Tasks {
     }
 
     async fn stop_unreachable(&self, outbox: &dyn Outbox) {
-        let stopped = {
+        let candidates = {
             let running = self.running.lock().unwrap();
             running
                 .values()
-                .filter(|run| !outbox.accepts(&run.origin))
                 .map(|run| {
-                    run.stop.send_replace(true);
-                    run.done.clone()
+                    (
+                        run.origin.clone(),
+                        run.thread.clone(),
+                        run.created,
+                        run.stop.clone(),
+                        run.done.clone(),
+                    )
                 })
                 .collect::<Vec<_>>()
         };
+        let mut stopped = Vec::new();
+        for (origin, thread, created, stop, done) in candidates {
+            let target = thread.as_deref().unwrap_or(&origin);
+            let destination = outbox.resolve_destination(&origin, target, created).await;
+            if !outbox.accepts(&destination) {
+                stop.send_replace(true);
+                stopped.push(done);
+            }
+        }
         for mut done in stopped {
             let _ = done.changed().await;
         }
@@ -764,9 +778,13 @@ impl Live {
         for task in file.tasks {
             let history = TaskHistory::read(&agent.tape(task_tape(task.id)), task.id, true).await?;
             let running = self.is_task_running(task.id);
+            let target = task.thread.as_deref().unwrap_or(&task.origin);
+            let dest = outbox
+                .resolve_destination(&task.origin, target, task.created)
+                .await;
             tasks.push(TaskSnapshot {
                 id: task.id,
-                cancellable: outbox.accepts(&task.origin),
+                cancellable: outbox.accepts(&dest) || outbox.accepts(&task.origin),
                 origin: task.origin,
                 thread: task.thread,
                 prompt: task.prompt,
@@ -796,6 +814,33 @@ impl Live {
         abort: bool,
         outbox: Option<Arc<dyn Outbox>>,
     ) -> Result<bool, BoxError> {
+        let resolved_dest = if let Some(outbox) = &outbox {
+            let info = self
+                .0
+                .tasks
+                .read()
+                .await
+                .ok()
+                .and_then(|file| file.tasks.into_iter().find(|task| task.id == id))
+                .map(|task| (task.origin, task.thread, task.created))
+                .or_else(|| {
+                    self.0
+                        .tasks
+                        .running
+                        .lock()
+                        .unwrap()
+                        .get(&id)
+                        .map(|run| (run.origin.clone(), run.thread.clone(), run.created))
+                });
+            if let Some((origin, thread, created)) = info {
+                let target = thread.as_deref().unwrap_or(&origin);
+                Some(outbox.resolve_destination(&origin, target, created).await)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let live = self.clone();
         self.0.tasks.edit(move |path, file| {
             let mut running = live.0.tasks.running.lock().unwrap();
@@ -805,6 +850,9 @@ impl Live {
                 .or(run.as_deref().map(|task| task.origin.as_str()));
             if let (Some(outbox), Some(origin)) = (&outbox, origin)
                 && !outbox.accepts(origin)
+                && !resolved_dest
+                    .as_deref()
+                    .is_some_and(|dest| outbox.accepts(dest))
             {
                 return Err(format!("Task #{id} belongs to another conversation. Ask Cortana there to cancel it.").into());
             }
@@ -840,11 +888,20 @@ impl Live {
             let mut wait = RECHECK;
             match self.0.tasks.read().await {
                 Ok(file) => {
+                    let mut accepted_tasks = Vec::with_capacity(file.tasks.len());
+                    for task in file.tasks {
+                        let target = task.thread.as_deref().unwrap_or(&task.origin);
+                        let dest = outbox
+                            .resolve_destination(&task.origin, target, task.created)
+                            .await;
+                        let accepted = outbox.accepts(&dest);
+                        accepted_tasks.push((task, accepted));
+                    }
                     let now = now();
                     let mut running = self.0.tasks.running.lock().unwrap();
                     let failed = self.0.tasks.failed_delivery.lock().unwrap();
-                    for task in file.tasks {
-                        if !outbox.accepts(&task.origin) || failed.contains(&task.id) {
+                    for (task, accepted) in accepted_tasks {
+                        if !accepted || failed.contains(&task.id) {
                             recover_when_idle.remove(&task.id);
                             continue;
                         }
@@ -877,6 +934,7 @@ impl Live {
                         entry.insert(RunningTask {
                             origin: task.origin.clone(),
                             thread: task.thread.clone(),
+                            created: task.created,
                             prompt: task.prompt.clone(),
                             stop,
                             done,
@@ -976,7 +1034,11 @@ impl Live {
         else {
             return Ok(());
         };
-        if !outbox.accepts(&task.origin) {
+        let target = task.thread.as_deref().unwrap_or(&task.origin);
+        let run_origin = outbox
+            .resolve_destination(&task.origin, target, task.created)
+            .await;
+        if !outbox.accepts(&run_origin) {
             return Ok(());
         }
         {
@@ -988,6 +1050,7 @@ impl Live {
             if let Some(run) = running.get_mut(&id) {
                 run.origin.clone_from(&task.origin);
                 run.thread.clone_from(&task.thread);
+                run.created = task.created;
                 run.prompt.clone_from(&task.prompt);
                 run.active = true;
             }
@@ -1051,7 +1114,7 @@ impl Live {
                 });
                 let mut options = RunOptions {
                     state: Arc::new(Map::from_iter([
-                        (ORIGIN.to_owned(), json!(task.origin)),
+                        (ORIGIN.to_owned(), json!(run_origin)),
                         (TASK_ID.to_owned(), json!(task.id)),
                         (
                             THREAD.to_owned(),
@@ -1110,6 +1173,7 @@ impl Live {
     ) -> Result<bool, BoxError> {
         let id = task.id;
         let tape = agent.tape(task_tape(id));
+        let mut delivered_channel = None;
         if let Some(content) = reply.text {
             let target = task.thread.as_deref().unwrap_or(&task.origin);
             let _turn = tokio::select! {
@@ -1117,26 +1181,44 @@ impl Live {
                 _ = stopping.wait_for(|stop| *stop) => return Ok(false),
                 turn = self.0.activity.turn(target, false) => turn,
             };
-            if !outbox.accepts(&task.origin) {
+            let target_channel = outbox
+                .resolve_destination(&task.origin, target, task.created)
+                .await;
+            if !outbox.accepts(&target_channel) {
                 return Ok(false);
             }
             let destination = agent.tape(target);
-            let meta = json!({"source": "task", "task_id": id, "task_reply_id": reply.id});
+            let meta = json!({
+                "source": "task",
+                "task_id": id,
+                "task_reply_id": reply.id,
+                "channel": target_channel,
+            });
             if !destination.entries().await?.iter().any(|entry| {
-                entry.meta == meta ||
-                    (entry.at >= reply.at && entry.meta["source"] == "task" && entry.meta["task_id"].is_null()
-                        && matches!(&entry.kind, EntryKind::Message(Message::Assistant(message)) if message.content == content))
+                (entry.meta["source"] == "task"
+                    && entry.meta["task_id"] == id
+                    && entry.meta["task_reply_id"] == reply.id)
+                    || (entry.at >= reply.at
+                        && entry.meta["source"] == "task"
+                        && entry.meta["task_id"].is_null()
+                        && matches!(
+                            &entry.kind,
+                            EntryKind::Message(Message::Assistant(message))
+                                if message.content == content
+                        ))
             }) {
                 let message = Message::Assistant(AssistantMessage {
                     content: content.clone(),
                     ..Default::default()
                 });
-                destination.append(EntryKind::Message(message), meta).await?;
+                destination
+                    .append(EntryKind::Message(message), meta)
+                    .await?;
             }
             let result = tokio::select! {
                 biased;
                 _ = stopping.wait_for(|stop| *stop) => return Ok(false),
-                result = outbox.send(&task.origin, target, &content) => result,
+                result = outbox.send(&target_channel, target, &content) => result,
             };
             if result.is_err() {
                 if task.every_minutes.is_none() {
@@ -1144,19 +1226,35 @@ impl Live {
                 }
                 tracing::warn!(
                     id,
-                    channel = channel(&task.origin),
+                    channel = channel(&target_channel),
                     "Scheduled task delivery failed"
                 );
                 tape.event(TASK_DELIVERY_FAILED, json!(reply.id)).await?;
                 return Ok(false);
             }
+            delivered_channel = Some((target_channel, target.to_owned()));
         }
         let marker = if current {
             Value::Null
         } else {
             json!(reply.id)
         };
-        tape.event(TASK_DELIVERED, marker).await?;
+        let delivered_meta = match delivered_channel {
+            Some((channel, thread)) => json!({
+                "channel": channel,
+                "thread": thread,
+                "task_reply_id": reply.id,
+            }),
+            None => Value::Null,
+        };
+        tape.append(
+            EntryKind::Event {
+                name: TASK_DELIVERED.into(),
+                data: marker,
+            },
+            delivered_meta,
+        )
+        .await?;
         Ok(true)
     }
 

@@ -1121,3 +1121,159 @@ async fn delivery_to_topic_two_does_not_wait_for_topic_one() {
         1
     );
 }
+
+struct DynamicOutbox {
+    desktop_online: AtomicBool,
+    telegram_online: AtomicBool,
+    fail_telegram: AtomicBool,
+    resolved: std::sync::Mutex<String>,
+    sent: mpsc::UnboundedSender<(String, String, String)>,
+}
+
+#[async_trait]
+impl Outbox for DynamicOutbox {
+    fn accepts(&self, origin: &str) -> bool {
+        match origin {
+            "desktop" => self.desktop_online.load(SeqCst),
+            "telegram:1001" => self.telegram_online.load(SeqCst),
+            _ => false,
+        }
+    }
+
+    async fn resolve_destination(&self, _origin: &str, _thread: &str, _created_at: i64) -> String {
+        self.resolved.lock().unwrap().clone()
+    }
+
+    async fn send(&self, origin: &str, thread: &str, text: &str) -> Result<(), BoxError> {
+        assert!(self.accepts(origin));
+        if origin == "telegram:1001" && self.fail_telegram.load(SeqCst) {
+            return Err("transient telegram error".into());
+        }
+        self.sent
+            .send((origin.to_owned(), thread.to_owned(), text.to_owned()))
+            .unwrap();
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn resolve_destination_follows_thread_and_parks_when_resolved_channel_is_offline() {
+    let queue = Queue::new();
+    let live = queue.live();
+    let topic = "desktop~t1";
+    invoke_on(
+        &live,
+        topic,
+        Arc::new(serde_json::Map::from_iter([
+            (crate::ORIGIN.into(), json!("desktop")),
+            (crate::THREAD.into(), json!(topic)),
+        ])),
+        "task_create",
+        json!({"prompt":"audit PR #42"}),
+    )
+    .await
+    .unwrap();
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let outbox = Arc::new(DynamicOutbox {
+        desktop_online: AtomicBool::new(true),
+        telegram_online: AtomicBool::new(false),
+        fail_telegram: AtomicBool::new(false),
+        resolved: std::sync::Mutex::new("desktop".into()),
+        sent: tx,
+    });
+    let outbox_in_model = outbox.clone();
+    let agent = agent(
+        &live,
+        Arc::default(),
+        Script(move |_: LlmRequest| {
+            // While the task runs, the owner follows up on Telegram, which then goes offline.
+            *outbox_in_model.resolved.lock().unwrap() = "telegram:1001".into();
+            async { say("PR #42 audit complete") }
+        }),
+    );
+
+    let runner = Runner(tokio::spawn(
+        live.clone().run(agent.clone(), outbox.clone()),
+    ));
+    let task_tape = agent.tape("cortana:task:1");
+    wait_for_event(&task_tape, "task_reply").await;
+
+    // Must NOT fall back to desktop even though desktop is online.
+    assert!(
+        time::timeout(Duration::from_millis(80), rx.recv())
+            .await
+            .is_err(),
+        "must not silently fall back to desktop when resolved target telegram is offline"
+    );
+    assert!(agent.tape(topic).entries().await.unwrap().is_empty());
+    let snaps = live.tasks(&*outbox, &agent).await.unwrap();
+    assert_eq!(snaps.len(), 1);
+    assert!(snaps[0].pending_delivery);
+
+    // Bring Telegram back online and reconcile -> delivers to Telegram with accurate channel meta.
+    outbox.telegram_online.store(true, SeqCst);
+    live.reconcile().await;
+    let (channel, delivered_thread, text) =
+        time::timeout(TIMEOUT, rx.recv()).await.unwrap().unwrap();
+    assert_eq!(channel, "telegram:1001");
+    assert_eq!(delivered_thread, topic);
+    assert_eq!(text, "[Task #1] PR #42 audit complete");
+    let entries = wait_for_event(&task_tape, "task_delivered").await;
+    assert_eq!(entries.last().unwrap().meta["channel"], "telegram:1001");
+    wait_for_count(&queue, 0).await;
+    runner.stop().await;
+}
+
+#[tokio::test]
+async fn failed_send_then_redirect_records_actual_delivered_channel() {
+    let queue = Queue::new();
+    let live = queue.live();
+    let topic = "desktop~t2";
+    invoke_on(
+        &live,
+        topic,
+        Arc::new(serde_json::Map::from_iter([
+            (crate::ORIGIN.into(), json!("telegram:1001")),
+            (crate::THREAD.into(), json!(topic)),
+        ])),
+        "task_create",
+        json!({"prompt":"deploy check"}),
+    )
+    .await
+    .unwrap();
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let outbox = Arc::new(DynamicOutbox {
+        desktop_online: AtomicBool::new(true),
+        telegram_online: AtomicBool::new(true),
+        fail_telegram: AtomicBool::new(true),
+        resolved: std::sync::Mutex::new("telegram:1001".into()),
+        sent: tx,
+    });
+    let agent = agent(
+        &live,
+        Arc::default(),
+        Script(|_: LlmRequest| async { say("deploy green") }),
+    );
+    let runner = Runner(tokio::spawn(
+        live.clone().run(agent.clone(), outbox.clone()),
+    ));
+    let task_tape = agent.tape("cortana:task:1");
+    wait_for_event(&task_tape, "task_delivery_failed").await;
+    assert!(rx.try_recv().is_err());
+
+    // Owner later follows up on Desktop for this work -> reconcile delivers to Desktop once.
+    *outbox.resolved.lock().unwrap() = "desktop".into();
+    live.reconcile().await;
+    let (channel, delivered_thread, text) =
+        time::timeout(TIMEOUT, rx.recv()).await.unwrap().unwrap();
+    assert_eq!(channel, "desktop");
+    assert_eq!(delivered_thread, topic);
+    assert_eq!(text, "[Task #1] deploy green");
+    let entries = wait_for_event(&task_tape, "task_delivered").await;
+    assert_eq!(entries.last().unwrap().meta["channel"], "desktop");
+    assert_eq!(agent.tape(topic).entries().await.unwrap().len(), 1);
+    wait_for_count(&queue, 0).await;
+    runner.stop().await;
+}

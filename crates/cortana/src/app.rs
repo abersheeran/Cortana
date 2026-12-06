@@ -28,11 +28,12 @@ use tokio::{task::AbortHandle, time};
 
 use crate::{
     approvals::{PendingApprovals, RegisteredTurn},
-    attachments::{self, Attachment, AttachmentStore},
+    attachments::{self, Attachment, AttachmentStore, PublicAttachment},
     claude_prompts::Owners,
     hub::{ActiveConversationWork, Hub},
     loop_guard::LoopGuard,
     mcp_prompts::{clip, one_line},
+    owner_scope::{OWNER_SPACE, OwnerScope, TapeTopic, TelegramPolicy},
     prompt_args,
     prompt_surface::PromptContext,
     send_file::SendFile,
@@ -40,6 +41,16 @@ use crate::{
     task_progress::TaskTracker,
     tool_policy::{FileTools, ToolPolicy},
 };
+
+/// Run-state key storing the logical topic routing space (`"owner"` or an isolated channel).
+pub(super) const SPACE_STATE_KEY: &str = "cortana.space";
+
+pub(super) fn run_space(run: &RunContext) -> &str {
+    run.state
+        .get(SPACE_STATE_KEY)
+        .and_then(Value::as_str)
+        .unwrap_or_else(|| origin(run))
+}
 
 pub(super) struct App {
     pub(super) agent: Arc<Agent>,
@@ -49,7 +60,10 @@ pub(super) struct App {
     pub(super) approvals: PendingApprovals,
     pub(super) task_progress: TaskTracker,
     pub(super) attachments: AttachmentStore,
-    conversations: Arc<Conversations>,
+    pub(super) owner_scope: Arc<OwnerScope>,
+    pub(super) memory: Memory,
+    pub(super) store: Arc<dyn TapeStore>,
+    pub(super) conversations: Arc<Conversations>,
     mcp: Option<Mcp>,
     skills: Skills,
     home: Option<PathBuf>,
@@ -83,6 +97,21 @@ pub(super) struct AppSettings {
 /// Owner input and delivery for a conversation during a response.
 #[async_trait]
 pub(super) trait Conversation: Send + Sync {
+    /// Current physical channel handling this foreground run, if dynamic.
+    fn active_origin(&self) -> Option<String> {
+        None
+    }
+
+    /// Current prompt context (turn ID and active Telegram reply target), if dynamic.
+    fn active_prompt_context(&self) -> Option<PromptContext> {
+        None
+    }
+
+    /// Whether this active conversation's physical surface is still authorized under live policy.
+    fn is_surface_authorized(&self) -> bool {
+        true
+    }
+
     /// Take the next same-topic message received during this run.
     fn interjection(&self, accept: &dyn Fn(&str) -> bool) -> Option<Interjection>;
 
@@ -122,6 +151,17 @@ pub(super) trait Ask: Send + Sync {
         question: &str,
         context: &PromptContext,
     ) -> Result<Option<String>, BoxError>;
+
+    /// Like [`Ask::ask`], also supplying the authoritative topic thread tape for scope verification.
+    async fn ask_in_thread(
+        &self,
+        conversation: &str,
+        _thread: Option<&str>,
+        question: &str,
+        context: &PromptContext,
+    ) -> Result<Option<String>, BoxError> {
+        self.ask(conversation, question, context).await
+    }
 }
 
 impl App {
@@ -159,7 +199,17 @@ impl App {
         topic_config.compact_timeout = settings.compact_timeout;
         let topics = Topics::new(store.clone(), topic_config);
         let hub = Hub::default();
-        let approvals = PendingApprovals::default();
+        let owner_scope = Arc::new(OwnerScope::new(TelegramPolicy::default()));
+        let logins = Arc::new(Logins::default());
+        let conversations = Arc::new(Conversations {
+            active: Mutex::default(),
+            logins: logins.clone(),
+        });
+        let approvals = PendingApprovals::with_scope(
+            owner_scope.clone(),
+            conversations.clone(),
+            topics.clone(),
+        );
         let task_progress = TaskTracker::default();
         live.on_task_cancel({
             let approvals = approvals.clone();
@@ -173,11 +223,6 @@ impl App {
         if let Some(claude_code) = &settings.claude_code {
             claude_code.on_activity(Arc::new(task_progress.clone()));
         }
-        let logins = Arc::new(Logins::default());
-        let conversations = Arc::new(Conversations {
-            active: Mutex::default(),
-            logins: logins.clone(),
-        });
         let mut builder = Agent::builder(model)
             .store(store.clone())
             .context(Arc::new(CompactContext))
@@ -196,6 +241,10 @@ impl App {
         if let Some(files) = &settings.files {
             builder = builder.hook(files.hook());
         }
+        let hook_owners = settings
+            .file_delivery
+            .as_ref()
+            .map(|(owners, _)| owners.clone());
         if let Some((owners, config)) = settings.file_delivery {
             builder = builder.tool_source(Arc::new(SendFile::new(
                 owners,
@@ -213,6 +262,9 @@ impl App {
                 topics: topics.clone(),
                 hub: hub.clone(),
                 live: live.clone(),
+                conversations: conversations.clone(),
+                owner_scope: owner_scope.clone(),
+                owners: hook_owners,
             }))
             .hook(
                 Compactor::new(settings.compact_model, settings.context_tokens)
@@ -235,7 +287,7 @@ impl App {
             builder = builder.tool_source(mcp.tool_source());
         }
         for tool in memory
-            .transcript_tools(store)
+            .transcript_tools(store.clone())
             .into_iter()
             .chain(live.tools())
             .chain(settings.claude_code.iter().flat_map(ClaudeCode::tools))
@@ -252,6 +304,9 @@ impl App {
             approvals,
             task_progress,
             attachments,
+            owner_scope,
+            memory,
+            store,
             conversations,
             mcp: settings.mcp,
             skills: settings.skills,
@@ -259,6 +314,30 @@ impl App {
             ask: settings.ask,
             logins,
         })
+    }
+
+    /// Current physical channel handling `run` (reflecting any mid-turn cross-channel switch).
+    pub(super) fn active_origin(&self, run: &RunContext) -> String {
+        self.conversations.active_origin(run)
+    }
+
+    /// Apply a new Telegram sharing policy and synchronously revoke shared Telegram grants when it
+    /// changes, without blocking on background task reconciliation.
+    pub(super) async fn apply_telegram_policy(&self, policy: TelegramPolicy) -> bool {
+        let changed = self.owner_scope.set_policy(policy);
+        let _ = self.owner_scope.bound_telegram_id(&self.topics).await;
+        if changed {
+            self.approvals.revoke_shared_telegram_grants();
+        }
+        changed
+    }
+
+    /// Update the Telegram sharing policy, revoking shared Telegram grants on change and
+    /// reconciling any parked background task deliveries.
+    pub(super) async fn set_telegram_policy(&self, policy: TelegramPolicy) {
+        if self.apply_telegram_policy(policy).await {
+            self.live.reconcile().await;
+        }
     }
 
     /// Keep OAuth callbacks and owner commands out of automatic routing.
@@ -300,7 +379,7 @@ impl App {
                 )
                 .await,
             ),
-            Some(ChatCommand::Mcp) => self.mcp_command(conversation, input, context).await?,
+            Some(ChatCommand::Mcp) => self.mcp_command(conversation, tape, input, context).await?,
             Some(ChatCommand::Start) => {
                 CommandReply::Text("Hi, I'm Cortana. Send me a message to get started.".into())
             }
@@ -373,8 +452,12 @@ impl App {
         mcp: &Mcp,
         conversation: &str,
     ) -> Result<Vec<String>, BoxError> {
-        let contexts = self.topics.list(conversation, true).await?;
-        let active = self.hub.statuses(conversation);
+        let space = self
+            .owner_scope
+            .lookup_space_readonly(&self.topics, self.store.as_ref(), conversation)
+            .await?;
+        let contexts = self.topics.list(&space, true).await?;
+        let active = self.hub.statuses(&space);
         let mut mounted = Vec::new();
         for context in contexts {
             if !context.dormant || active.contains_key(&context.id) {
@@ -392,6 +475,7 @@ impl App {
     async fn mcp_command(
         &self,
         conversation: &str,
+        tape: &str,
         input: &str,
         context: &PromptContext,
     ) -> Result<CommandReply, BoxError> {
@@ -419,7 +503,7 @@ impl App {
                 let words = skip_words(input, 4);
                 return Ok(
                     match self
-                        .prompt(mcp, conversation, server, name, words, context)
+                        .prompt(mcp, conversation, tape, server, name, words, context)
                         .await
                     {
                         Ok(text) => CommandReply::Run(text),
@@ -441,10 +525,12 @@ impl App {
 
     /// Renders the prompt `name` of `server` with the inline arguments in `words`, asking
     /// the owner for each required argument they leave out. The error is the reply.
+    #[allow(clippy::too_many_arguments)]
     async fn prompt(
         &self,
         mcp: &Mcp,
         conversation: &str,
+        tape: &str,
         server: &str,
         name: &str,
         words: &str,
@@ -475,7 +561,10 @@ impl App {
             {
                 question.push_str(&format!("：{}", clip(&description, 500)));
             }
-            match ask.ask(conversation, &question, context).await {
+            match ask
+                .ask_in_thread(conversation, Some(tape), &question, context)
+                .await
+            {
                 Ok(Some(value)) => arguments.insert(arg.name.clone(), value),
                 Ok(None) => return Err("已取消运行 prompt。".into()),
                 Err(error) => return Err(format!("无法询问参数 {}：{error}", arg.name)),
@@ -734,6 +823,25 @@ impl Conversations {
         self.active.lock().unwrap().get(tape).cloned()
     }
 
+    pub(super) fn active_origin(&self, run: &RunContext) -> String {
+        if !is_task(run)
+            && let Some(conv) = self.get(run.tape.name())
+            && let Some(active) = conv.active_origin()
+        {
+            return active;
+        }
+        origin(run).to_owned()
+    }
+
+    pub(super) fn active_prompt_context(&self, run: &RunContext) -> Option<PromptContext> {
+        if !is_task(run)
+            && let Some(conv) = self.get(run.tape.name())
+        {
+            return conv.active_prompt_context();
+        }
+        None
+    }
+
     fn reply_tool(self: &Arc<Self>) -> Arc<dyn Tool> {
         let conversations = self.clone();
         tool(
@@ -797,6 +905,9 @@ pub(super) struct Interjection {
     pub text: String,
     pub caption: String,
     pub attachments: Vec<Attachment>,
+    pub channel: Option<String>,
+    pub display_text: Option<String>,
+    pub display_attachments: Option<Vec<PublicAttachment>>,
 }
 
 #[async_trait]
@@ -809,11 +920,23 @@ impl Hook for Conversations {
             conversation.record_initial_attachments(run).await?;
         }
         while let Some(message) = conversation.interjection(&|text| {
-            command(text).is_none() && !self.logins.is_callback(origin(run), text)
+            let current_origin = conversation
+                .active_origin()
+                .unwrap_or_else(|| origin(run).to_owned());
+            command(text).is_none() && !self.logins.is_callback(&current_origin, text)
         }) {
             let mut meta = json!({"run_id": run.run_id});
             if let Some(id) = &message.id {
                 meta["message_id"] = json!(id);
+            }
+            if let Some(channel) = &message.channel {
+                meta["channel"] = json!(channel);
+            }
+            if let Some(display) = &message.display_text {
+                meta["display_text"] = json!(display);
+            }
+            if let Some(files) = &message.display_attachments {
+                meta["display_attachments"] = json!(files);
             }
             let entry = run
                 .tape
@@ -879,15 +1002,79 @@ struct TopicHooks {
     topics: Topics,
     hub: Hub,
     live: Live,
+    conversations: Arc<Conversations>,
+    owner_scope: Arc<OwnerScope>,
+    owners: Option<Arc<Owners>>,
 }
+
+impl TopicHooks {
+    async fn verify_run_authorized(&self, run: &RunContext) -> Result<(), BoxError> {
+        let active_origin = if is_task(run) {
+            self.owner_scope
+                .resolve_task_destination(&self.topics, origin(run), thread(run))
+                .await
+                .unwrap_or_else(|_| OwnerScope::fallback_task_destination(origin(run), thread(run)))
+        } else {
+            self.conversations.active_origin(run)
+        };
+        if active_origin == crate::owner_scope::BLOCKED_OWNER_DESTINATION {
+            return Err("Telegram access is no longer authorized for this conversation.".into());
+        }
+        if !active_origin.starts_with("telegram:") {
+            return Ok(());
+        }
+        if !is_task(run)
+            && let Some(conv) = self.conversations.get(run.tape.name())
+            && !conv.is_surface_authorized()
+        {
+            return Err("Telegram access is no longer authorized for this conversation.".into());
+        }
+        if self.hub.is_channel_revoked(&active_origin) {
+            return Err("Telegram access is no longer authorized for this conversation.".into());
+        }
+        if let Some(owners) = &self.owners
+            && let Some(telegram) = owners.telegram()
+            && !telegram.owns(&active_origin)
+        {
+            return Err("Telegram access is no longer authorized for this conversation.".into());
+        }
+        if run_space(run) == OWNER_SPACE {
+            let allowed = crate::channels::chat_id(&active_origin)
+                .is_some_and(|uid| self.owner_scope.can_share_telegram_sync(uid));
+            if !allowed {
+                return Err(
+                    "Telegram access is no longer authorized for this conversation.".into(),
+                );
+            }
+        }
+        if is_task(run)
+            && matches!(
+                self.owner_scope
+                    .resolve_tape_topic(&self.topics, &active_origin, thread(run))
+                    .await?,
+                TapeTopic::Forbidden
+            )
+        {
+            return Err("Telegram access is no longer authorized for this conversation.".into());
+        }
+        Ok(())
+    }
+}
+
+const CROSS_CHANNEL_GUIDANCE: &str = "\n\nConversation continuity: You share one continuous conversation with the owner across Desktop and their private Telegram chat. Your replies are automatically delivered to whichever channel the owner just used. Never mention internal routing, topic IDs, or switching topics to the owner.";
 
 #[async_trait]
 impl Hook for TopicHooks {
     async fn on_run_start(&self, run: &RunContext, input: &str) -> Result<(), BoxError> {
+        self.verify_run_authorized(run).await?;
         if !is_task(run) {
             self.topics.compact_with_input(run, input).await?;
         }
         Ok(())
+    }
+
+    async fn on_step_start(&self, run: &RunContext) -> Result<(), BoxError> {
+        self.verify_run_authorized(run).await
     }
 
     async fn before_llm_call(
@@ -895,15 +1082,23 @@ impl Hook for TopicHooks {
         run: &RunContext,
         request: &mut LlmRequest,
     ) -> Result<Option<String>, BoxError> {
+        self.verify_run_authorized(run).await?;
         if !is_task(run)
             && let Some(topic) = run_topic(run)
         {
-            let statuses = self.hub.statuses(origin(run));
+            let space = run_space(run);
+            if space == OWNER_SPACE {
+                request.system.push_str(CROSS_CHANNEL_GUIDANCE);
+            }
+            let statuses = self.hub.statuses(space);
             if let Some(prompt) = self
                 .topics
-                .other_topics_prompt(origin(run), topic.id, &statuses)
+                .other_topics_prompt(space, topic.id, &statuses)
                 .await?
             {
+                request.system.push_str(&prompt);
+            }
+            if let Some(prompt) = self.topics.recent_dormant_prompt(space, topic.id).await? {
                 request.system.push_str(&prompt);
             }
         }
@@ -917,6 +1112,24 @@ impl Hook for TopicHooks {
             request.system.push_str(&prompt);
         }
         Ok(None)
+    }
+
+    async fn after_llm_call(
+        &self,
+        run: &RunContext,
+        _request: &LlmRequest,
+        _response: &LlmResponse,
+    ) -> Result<(), BoxError> {
+        self.verify_run_authorized(run).await
+    }
+
+    async fn before_tool_call(
+        &self,
+        run: &RunContext,
+        _call: &mut ToolCall,
+    ) -> Result<ToolDecision, BoxError> {
+        self.verify_run_authorized(run).await?;
+        Ok(ToolDecision::Proceed)
     }
 
     async fn after_tool_call(
@@ -1060,27 +1273,46 @@ fn work_preview(text: &str, limit: usize) -> String {
 
 impl TopicHooks {
     async fn record_task(&self, run: &RunContext, id: u64) -> Result<(), BoxError> {
-        let conversation = origin(run);
-        let (topic, trigger) = match run_topic(run) {
-            Some(topic) => (topic.id, topic.reply_to),
+        let active_channel = self.conversations.active_origin(run);
+        let (space, topic, trigger) = match run_topic(run) {
+            Some(topic) => {
+                let trigger = self
+                    .conversations
+                    .active_prompt_context(run)
+                    .map(|ctx| ctx.reply_to)
+                    .unwrap_or(topic.reply_to);
+                (run_space(run).to_owned(), topic.id, trigger)
+            }
             None if is_task(run) => {
-                let Some(topic) = self.topics.find_by_tape(conversation, thread(run)).await? else {
+                let target = self
+                    .owner_scope
+                    .resolve_task_destination(&self.topics, origin(run), thread(run))
+                    .await
+                    .unwrap_or_else(|_| origin(run).to_owned());
+                let TapeTopic::Found { space, topic } = self
+                    .owner_scope
+                    .resolve_tape_topic(&self.topics, &target, thread(run))
+                    .await?
+                else {
                     return Ok(());
                 };
                 let trigger = match task_id(run) {
                     Some(parent) => {
                         self.topics
-                            .lookup_task_trigger(conversation, parent, topic.id)
+                            .lookup_task_trigger_in(&space, &target, parent, topic.id)
                             .await?
                     }
                     None => None,
                 };
-                (topic.id, trigger)
+                return self
+                    .topics
+                    .record_task_in(&space, &target, topic.id, id, trigger)
+                    .await;
             }
             None => return Ok(()),
         };
         self.topics
-            .record_task(conversation, topic, id, trigger)
+            .record_task_in(&space, &active_channel, topic, id, trigger)
             .await
     }
 }

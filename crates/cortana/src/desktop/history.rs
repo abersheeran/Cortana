@@ -1,20 +1,88 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use cortana_core::{AssistantMessage, EntryKind, Message, TapeEntry, ToolCall, ToolResult, Usage};
 use cortana_store_sqlite::{SequencedEntry, conversation_reply_text};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use super::{TRACE_ARGUMENT_CHARS, TRACE_OUTPUT_CHARS, trace_excerpt};
+use super::{
+    DESKTOP_TAPE, LEDGER_SUFFIX, TRACE_ARGUMENT_CHARS, TRACE_OUTPUT_CHARS, logical_tape,
+    trace_excerpt,
+};
 use crate::{
     app::strip_interjection_frame,
     attachments::{EVENT as ATTACHMENT_EVENT, public_items},
-    hub::{MOVE_IGNORE_FRAME, task_reply_id},
+    hub::{
+        DESKTOP_CLARIFICATION_OWNER_EVENT, DESKTOP_CLARIFICATION_REPLY_EVENT, MOVE_IGNORE_FRAME,
+        task_reply_id,
+    },
     mcp_prompts::clip,
     task_progress::{sanitize_error_summary, summarize_task_tool},
 };
 
 pub(crate) const REPLY_EVENT: &str = "desktop_reply";
+const CLARIFICATION_OPEN_EVENT: &str = "topic_clarification_open";
+
+#[derive(Default)]
+pub(super) struct TaskDeliveries {
+    delivered: HashMap<(u64, u64), Option<String>>,
+    replies: HashSet<(u64, u64)>,
+}
+
+impl TaskDeliveries {
+    pub(super) fn record_task_tape(&mut self, task_id: u64, entries: &[TapeEntry]) {
+        let mut current_reply = None;
+        for entry in entries {
+            match &entry.kind {
+                EntryKind::Anchor { name, .. } if name == "task" => current_reply = None,
+                EntryKind::Event { name, .. } if name == "task_reply" => {
+                    self.replies.insert((task_id, entry.id));
+                    current_reply = Some(entry.id);
+                }
+                EntryKind::Event { name, data } if name == "task_delivered" => {
+                    if let Some(reply_id) = entry.meta["task_reply_id"]
+                        .as_u64()
+                        .or_else(|| data.as_u64())
+                        .or_else(|| current_reply.take())
+                    {
+                        let channel = entry.meta["channel"].as_str().map(str::to_owned);
+                        self.delivered.insert((task_id, reply_id), channel);
+                    }
+                }
+                _ => (),
+            }
+        }
+    }
+
+    fn shows_on_channel(
+        &self,
+        task_id: Option<u64>,
+        reply_id: Option<u64>,
+        fallback_channel: &str,
+        target: &str,
+    ) -> bool {
+        if let (Some(task_id), Some(reply_id)) = (task_id, reply_id) {
+            if let Some(channel) = self.delivered.get(&(task_id, reply_id)) {
+                return channel.as_deref().unwrap_or(fallback_channel) == target;
+            }
+            if self.replies.contains(&(task_id, reply_id)) {
+                return false;
+            }
+        }
+        fallback_channel == target
+    }
+}
+
+pub(super) fn task_entry_id(entry: &TapeEntry) -> Option<u64> {
+    let EntryKind::Message(Message::Assistant(message)) = &entry.kind else {
+        return None;
+    };
+    is_task(entry, message).then(|| {
+        entry.meta["task_id"]
+            .as_u64()
+            .or_else(|| task_reply_id(&message.content))
+    })?
+}
 
 #[derive(Serialize)]
 struct Tool<'a> {
@@ -244,14 +312,36 @@ impl<'a> Progress<'a> {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn history(entries: &[SequencedEntry], before: Option<u64>, limit: usize) -> Value {
+    history_for_channel(entries, None, &TaskDeliveries::default(), before, limit)
+}
+
+pub(super) fn history_for_channel(
+    entries: &[SequencedEntry],
+    target_channel: Option<&str>,
+    deliveries: &TaskDeliveries,
+    before: Option<u64>,
+    limit: usize,
+) -> Value {
     let mut tapes: HashMap<_, Vec<_>> = HashMap::new();
     for entry in entries {
         tapes.entry(entry.tape.as_str()).or_default().push(entry);
     }
     let mut items = Vec::new();
-    for entries in tapes.values() {
-        items.extend(tape_history(entries, before, limit));
+    for (tape, entries) in tapes {
+        if tape.ends_with(LEDGER_SUFFIX) {
+            items.extend(ledger_history(&entries, target_channel, before, limit));
+        } else {
+            items.extend(tape_history(
+                tape,
+                &entries,
+                target_channel,
+                deliveries,
+                before,
+                limit,
+            ));
+        }
     }
     items.sort_unstable_by_key(|(seq, _)| *seq);
     let more = items.len() > limit;
@@ -260,13 +350,101 @@ pub(super) fn history(entries: &[SequencedEntry], before: Option<u64>, limit: us
     json!({"items": items, "more": more})
 }
 
-fn tape_history(
+fn default_channel_for_tape(tape: &str) -> &str {
+    logical_tape(tape).unwrap_or(tape)
+}
+
+fn entry_channel<'a>(entry: &'a TapeEntry, default_channel: &'a str) -> &'a str {
+    entry.meta["channel"].as_str().unwrap_or(default_channel)
+}
+
+fn matches_target(channel: &str, target: Option<&str>) -> bool {
+    target.is_none_or(|target| channel == target)
+}
+
+fn ledger_history(
     entries: &[&SequencedEntry],
+    target_channel: Option<&str>,
+    before: Option<u64>,
+    limit: usize,
+) -> VecDeque<(u64, Value)> {
+    let mut items = VecDeque::new();
+    if target_channel != Some(DESKTOP_TAPE) {
+        return items;
+    }
+    let first_hidden =
+        entries.partition_point(|entry| before.is_none_or(|before| entry.seq < before));
+    for row in &entries[..first_hidden] {
+        let entry = &row.entry;
+        let visible = match &entry.kind {
+            EntryKind::Event { name, data } if name == DESKTOP_CLARIFICATION_OWNER_EVENT => {
+                let text = data["text"].as_str().unwrap_or("");
+                let mut item = json!({
+                    "id": row.seq,
+                    "at": entry.at,
+                    "role": "owner",
+                    "text": text,
+                });
+                if let Some(files) = data["attachments"].as_array()
+                    && !files.is_empty()
+                {
+                    item["attachments"] = Value::Array(files.clone());
+                }
+                Some(item)
+            }
+            EntryKind::Event { name, data }
+                if name == CLARIFICATION_OPEN_EVENT
+                    && data["asked_channel"].as_str() == Some(DESKTOP_TAPE) =>
+            {
+                data["prompt_text"]
+                    .as_str()
+                    .filter(|text| !text.trim().is_empty())
+                    .map(|text| {
+                        json!({
+                            "id": row.seq,
+                            "at": entry.at,
+                            "role": "cortana",
+                            "text": text,
+                        })
+                    })
+            }
+            EntryKind::Event { name, data } if name == DESKTOP_CLARIFICATION_REPLY_EVENT => {
+                data["text"]
+                    .as_str()
+                    .filter(|text| !text.trim().is_empty())
+                    .map(|text| {
+                        json!({
+                            "id": row.seq,
+                            "at": entry.at,
+                            "role": "cortana",
+                            "text": text,
+                        })
+                    })
+            }
+            _ => None,
+        };
+        if let Some(item) = visible {
+            if items.len() > limit {
+                items.pop_front();
+            }
+            items.push_back((row.seq, item));
+        }
+    }
+    items
+}
+
+fn tape_history(
+    tape: &str,
+    entries: &[&SequencedEntry],
+    target_channel: Option<&str>,
+    deliveries: &TaskDeliveries,
     before: Option<u64>,
     limit: usize,
 ) -> VecDeque<(u64, Value)> {
     let mut items = VecDeque::new();
     let mut progress = Progress::default();
+    let default_channel = default_channel_for_tape(tape);
+    let mut active_channel = default_channel;
     // Attachment events may follow the last visible page item.
     let attachments: HashMap<_, _> = entries
         .iter()
@@ -293,6 +471,9 @@ fn tape_history(
                 run: Some(id),
                 ..Default::default()
             };
+            if let Some(channel) = entry.meta["channel"].as_str() {
+                active_channel = channel;
+            }
         }
         let item =
             |role, text: &str| json!({"id": row.seq, "at": entry.at, "role": role, "text": text});
@@ -308,6 +489,11 @@ fn tape_history(
             EntryKind::Message(Message::User(_))
                 if entry.meta["source"] == crate::approvals::SOURCE =>
             {
+                if let Some(channel) = entry.meta["channel"].as_str() {
+                    active_channel = channel;
+                } else if !same_run || progress.started_at == 0 {
+                    active_channel = default_channel;
+                }
                 if !same_run {
                     progress = Progress {
                         run: entry_run,
@@ -321,8 +507,20 @@ fn tape_history(
                 None
             }
             EntryKind::Message(Message::User(text)) => {
+                let channel = entry_channel(entry, default_channel);
+                let switched = channel != active_channel;
+                active_channel = channel;
                 let text = if let Some(text) = strip_interjection_frame(text) {
-                    progress.next_step_at = entry.at;
+                    if switched {
+                        progress = Progress {
+                            run: entry_run,
+                            started_at: entry.at,
+                            next_step_at: entry.at,
+                            ..Default::default()
+                        };
+                    } else {
+                        progress.next_step_at = entry.at;
+                    }
                     text
                 } else {
                     progress = Progress {
@@ -334,77 +532,116 @@ fn tape_history(
                     };
                     text
                 };
-                let mut visible = item("owner", text);
-                if let Some(data) = attachments.get(&entry.id)
-                    && let Some(caption) = data["caption"].as_str()
-                {
-                    let files = public_items(data);
-                    if !files.is_empty() {
-                        visible["text"] = json!(caption);
-                        visible["attachments"] = json!(files);
+                if !matches_target(channel, target_channel) {
+                    None
+                } else if let Some(display) = entry.meta["display_text"].as_str() {
+                    let mut visible = item("owner", display);
+                    if let Some(files) = entry.meta["display_attachments"].as_array() {
+                        if !files.is_empty() {
+                            visible["attachments"] = Value::Array(files.clone());
+                        }
+                    } else if let Some(data) = attachments.get(&entry.id) {
+                        let files = public_items(data);
+                        if !files.is_empty() {
+                            visible["attachments"] = json!(files);
+                        }
                     }
+                    Some(visible)
+                } else {
+                    let mut visible = item("owner", text);
+                    if let Some(data) = attachments.get(&entry.id)
+                        && let Some(caption) = data["caption"].as_str()
+                    {
+                        let files = public_items(data);
+                        if !files.is_empty() {
+                            visible["text"] = json!(caption);
+                            visible["attachments"] = json!(files);
+                        }
+                    }
+                    Some(visible)
                 }
-                Some(visible)
             }
             EntryKind::Message(Message::Assistant(message)) if is_task(entry, message) => {
-                (!message.content.trim().is_empty()).then(|| {
+                let task_id = entry.meta["task_id"]
+                    .as_u64()
+                    .or_else(|| task_reply_id(&message.content));
+                let reply_id = entry.meta["task_reply_id"].as_u64();
+                let show = match target_channel {
+                    Some(target) => deliveries.shows_on_channel(
+                        task_id,
+                        reply_id,
+                        entry_channel(entry, default_channel),
+                        target,
+                    ),
+                    None => true,
+                };
+                (show && !message.content.trim().is_empty()).then(|| {
                     let mut visible = item("cortana", &message.content);
                     visible["source"] = json!("task");
-                    if let Some(id) = entry.meta["task_id"]
-                        .as_u64()
-                        .or_else(|| task_reply_id(&message.content))
-                    {
+                    if let Some(id) = task_id {
                         visible["task"] = json!(id);
                     }
-                    if let Some(reply_id) = entry.meta["task_reply_id"].as_u64() {
+                    if let Some(reply_id) = reply_id {
                         visible["task_reply_id"] = json!(reply_id);
                     }
                     visible
                 })
             }
             EntryKind::Message(Message::Assistant(message)) => {
-                // The page cursor applies to visible messages, not their supporting records.
-                let tail = &entries[index + 1..];
-                let following = after_step(tail, progress.run);
-                let has_tools = !message.tool_calls.is_empty();
-                let results = if has_tools {
-                    batch_results(tail, progress.run)
+                if !matches_target(active_channel, target_channel) {
+                    None
                 } else {
-                    HashMap::new()
-                };
-                progress.record_step(entry.at, message, &results, following);
-                let terminal = !message.content.trim().is_empty()
-                    && !(has_tools && matches!(following, Following::Step));
-                if has_tools {
-                    progress.tools.extend(message.tool_calls.iter().map(|call| {
-                        Tool {
-                            name: &call.name,
-                            is_error: results
-                                .get(call.id.as_str())
-                                .is_none_or(|(result, _)| result.is_error),
+                    // The page cursor applies to visible messages, not their supporting records.
+                    let tail = &entries[index + 1..];
+                    let following = after_step(tail, progress.run);
+                    let has_tools = !message.tool_calls.is_empty();
+                    let results = if has_tools {
+                        batch_results(tail, progress.run)
+                    } else {
+                        HashMap::new()
+                    };
+                    progress.record_step(entry.at, message, &results, following);
+                    let terminal = !message.content.trim().is_empty()
+                        && !(has_tools && matches!(following, Following::Step));
+                    if has_tools {
+                        progress.tools.extend(message.tool_calls.iter().map(|call| {
+                            Tool {
+                                name: &call.name,
+                                is_error: results
+                                    .get(call.id.as_str())
+                                    .is_none_or(|(result, _)| result.is_error),
+                            }
+                        }));
+                    }
+                    let visible = terminal.then(|| {
+                        let mut visible = assistant(&message.content, &progress.tools);
+                        if let Some(trace) = progress.take_trace(following, has_tools) {
+                            visible["trace"] = json!(trace);
                         }
-                    }));
-                }
-                let visible = terminal.then(|| {
-                    let mut visible = assistant(&message.content, &progress.tools);
-                    if let Some(trace) = progress.take_trace(following, has_tools) {
-                        visible["trace"] = json!(trace);
+                        visible
+                    });
+                    if !has_tools || terminal {
+                        progress.tools.clear();
+                        progress.steps.clear();
                     }
                     visible
-                });
-                if !has_tools || terminal {
-                    progress.tools.clear();
-                    progress.steps.clear();
                 }
-                visible
             }
-            EntryKind::Event { name, data } if name == REPLY_EVENT => data.as_str().map(|text| {
-                let mut visible = item("cortana", &conversation_reply_text(text));
-                visible["source"] = json!("reply");
-                visible
-            }),
+            EntryKind::Event { name, data } if name == REPLY_EVENT => {
+                let channel = entry_channel(entry, default_channel);
+                if !matches_target(channel, target_channel) {
+                    None
+                } else {
+                    data.as_str().map(|text| {
+                        let mut visible = item("cortana", &conversation_reply_text(text));
+                        visible["source"] = json!("reply");
+                        visible
+                    })
+                }
+            }
             EntryKind::Event { name, .. } if name == "run" => {
                 progress = Progress::default();
+                active_channel = default_channel;
                 None
             }
             EntryKind::Anchor { name, .. } if name == "compact" && entry_run.is_some() => {
@@ -414,6 +651,7 @@ fn tape_history(
             }
             EntryKind::Anchor { .. } if !same_run => {
                 progress = Progress::default();
+                active_channel = default_channel;
                 None
             }
             _ => None,

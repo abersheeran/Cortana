@@ -4,7 +4,7 @@ mod batch;
 mod topic;
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, Weak},
 };
@@ -13,7 +13,8 @@ use async_trait::async_trait;
 use cortana_channel_telegram::Prompt;
 use cortana_core::{BoxError, EntryKind, Error, Hook, Message, RunContext, RunOutput, Tape};
 use cortana_files::{ApprovalRequest, FileAction};
-use cortana_live::{origin, task_id, thread};
+use cortana_live::{is_task, origin, task_id, thread};
+use cortana_topic::Topics;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use tokio::{
@@ -22,10 +23,11 @@ use tokio::{
 };
 
 use crate::{
-    app::App,
+    app::{App, Conversations},
     claude_prompts::{ApprovalChoice, ApprovalOptions, close},
     hub::TURN_STATE_KEY,
     mcp_prompts::clip,
+    owner_scope::OwnerScope,
     prompt_surface::{HtmlAsking, HtmlSurface, PromptContext},
 };
 
@@ -39,7 +41,12 @@ const MAX_PENDING_PER_CONVERSATION: usize = 8;
 pub(super) const SOURCE: &str = "approval";
 
 #[derive(Clone, Default)]
-pub(super) struct PendingApprovals(Arc<Mutex<State>>);
+pub(super) struct PendingApprovals {
+    state: Arc<Mutex<State>>,
+    owner_scope: Option<Arc<OwnerScope>>,
+    conversations: Option<Arc<Conversations>>,
+    topics: Option<Topics>,
+}
 
 type TaskChangeHook = Arc<dyn Fn(u64, usize) + Send + Sync>;
 
@@ -48,7 +55,8 @@ struct State {
     next: u64,
     active: HashMap<String, ActiveRun>,
     open: HashMap<String, OpenApproval>,
-    topic_allows: HashMap<String, TopicAllows>,
+    blocking_threads: HashMap<String, usize>,
+    topic_allows: HashMap<(String, String), TopicAllows>,
     grant_sequence: u64,
     batches: Batches,
     on_task_change: Option<TaskChangeHook>,
@@ -96,6 +104,7 @@ impl RunSource {
 
 struct ActiveRun {
     conversation: String,
+    thread: String,
     source: RunSource,
     updates: Vec<Delivery>,
 }
@@ -104,6 +113,7 @@ struct OpenApproval {
     conversation: String,
     source: RunSource,
     tape: String,
+    thread: String,
     key: Key,
     shown: watch::Receiver<bool>,
     // Present until the owner responds. Dropping the sender closes the unanswered card.
@@ -331,7 +341,11 @@ impl ApprovalUpdate {
     }
 
     pub(super) fn add_pending_count(&mut self, approvals: &PendingApprovals) {
-        let remaining = approvals.0.lock().unwrap().remaining(&self.pending_tape);
+        let remaining = approvals
+            .state
+            .lock()
+            .unwrap()
+            .remaining(&self.pending_tape);
         if remaining > 0 {
             self.text.push_str(&format!(
                 "\nRemaining pending approvals in this topic: {remaining}"
@@ -418,6 +432,135 @@ impl State {
 }
 
 impl PendingApprovals {
+    pub(super) fn with_scope(
+        owner_scope: Arc<OwnerScope>,
+        conversations: Arc<Conversations>,
+        topics: Topics,
+    ) -> Self {
+        Self {
+            state: Arc::default(),
+            owner_scope: Some(owner_scope),
+            conversations: Some(conversations),
+            topics: Some(topics),
+        }
+    }
+
+    pub(super) fn revoke_shared_telegram_grants(&self) {
+        self.state.lock().unwrap().revoke_shared_telegram_grants();
+    }
+
+    #[cfg(test)]
+    pub(super) fn grant_topic_in_scope(&self, tape: &str, auth_scope: &str, scope: TopicScope) {
+        self.state.lock().unwrap().grant(tape, auth_scope, scope);
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_mcp_site_grant_in_scope(
+        &self,
+        tape: &str,
+        auth_scope: &str,
+        server: &str,
+        site: &str,
+    ) -> bool {
+        self.state.lock().unwrap().allows(
+            tape,
+            auth_scope,
+            |grant| matches!(grant, TopicScope::McpSite(allowed) if allowed.server == server && allowed.site == site),
+        )
+    }
+
+    /// Track a blocking approval prompt on `thread` until the returned guard is dropped.
+    pub(super) fn enter_blocking_thread(&self, thread: &str) -> BlockingThreadGuard {
+        let mut state = self.state.lock().unwrap();
+        *state.blocking_threads.entry(thread.to_owned()).or_insert(0) += 1;
+        BlockingThreadGuard {
+            state: self.state.clone(),
+            thread: thread.to_owned(),
+        }
+    }
+
+    /// Count open unanswered approval cards (both deferred and blocking) grouped by owning topic tape.
+    pub(super) fn pending_threads(&self) -> HashMap<String, usize> {
+        let state = self.state.lock().unwrap();
+        let mut counts = state.blocking_threads.clone();
+        for open in state.open.values() {
+            if open.cancel.is_some() {
+                *counts.entry(open.thread.clone()).or_insert(0) += 1;
+            }
+        }
+        counts
+    }
+
+    fn auth_scope_for_channel(&self, channel: &str) -> String {
+        match &self.owner_scope {
+            Some(owner_scope) => owner_scope.sync_auth_scope(channel),
+            None => channel.to_owned(),
+        }
+    }
+
+    async fn resolve_task_channel(&self, run: &RunContext) -> String {
+        match (&self.owner_scope, &self.topics) {
+            (Some(owner_scope), Some(topics)) => owner_scope
+                .resolve_task_destination(topics, origin(run), thread(run))
+                .await
+                .unwrap_or_else(|_| {
+                    OwnerScope::fallback_task_destination(origin(run), thread(run))
+                }),
+            _ => origin(run).to_owned(),
+        }
+    }
+
+    fn active_channel(&self, run: &RunContext) -> String {
+        if is_task(run) {
+            if let Some(source) = RunSource::from_run(run)
+                && let Some(active) = self
+                    .state
+                    .lock()
+                    .unwrap()
+                    .active
+                    .get(run.tape.name())
+                    .filter(|active| active.source == source)
+            {
+                return active.conversation.clone();
+            }
+            return origin(run).to_owned();
+        }
+        self.conversations
+            .as_ref()
+            .map(|conversations| conversations.active_origin(run))
+            .unwrap_or_else(|| origin(run).to_owned())
+    }
+
+    fn auth_scope(&self, run: &RunContext) -> String {
+        let channel = self.active_channel(run);
+        self.auth_scope_for_channel(&channel)
+    }
+
+    pub(super) fn set_active_conversation(&self, tape: &str, turn: &str, conversation: &str) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(active) = state
+            .active
+            .get_mut(tape)
+            .filter(|run| matches!(&run.source, RunSource::Turn(id) if id == turn))
+        {
+            active.conversation = conversation.to_owned();
+        }
+    }
+
+    pub(super) fn sync_task_conversation(&self, run: &RunContext, conversation: &str) {
+        let Some(source @ RunSource::Task { .. }) = RunSource::from_run(run) else {
+            return;
+        };
+        let mut state = self.state.lock().unwrap();
+        if let Some(active) = state
+            .active
+            .get_mut(run.tape.name())
+            .filter(|active| active.source == source)
+        {
+            active.conversation = conversation.to_owned();
+        }
+    }
+
     pub(super) async fn request<D, R>(
         &self,
         app: &Arc<App>,
@@ -430,9 +573,10 @@ impl PendingApprovals {
     {
         let source =
             RunSource::from_run(run).ok_or("The approval's originating run is unavailable.")?;
+        let active_channel = card.surface.conversation();
         let target = Target {
             app: Arc::downgrade(app),
-            conversation: origin(run).to_owned(),
+            conversation: active_channel,
             thread: thread(run).to_owned(),
             reply_to: card.context.reply_to,
         };
@@ -448,6 +592,7 @@ impl PendingApprovals {
                     self.reserve(
                         app,
                         target.conversation.clone(),
+                        target.thread.clone(),
                         &tape,
                         &run.run_id,
                         source.clone(),
@@ -506,6 +651,20 @@ impl PendingApprovals {
             } else {
                 None
             };
+            if target.conversation.starts_with("telegram:")
+                && let Some(app) = target.app.upgrade()
+            {
+                let unauthorized = app.hub.is_channel_revoked(&target.conversation)
+                    || matches!(
+                        app.owner_scope
+                            .resolve_tape_topic(&app.topics, &target.conversation, &target.thread)
+                            .await,
+                        Ok(crate::owner_scope::TapeTopic::Forbidden) | Err(_)
+                    );
+                if unauthorized {
+                    return;
+                }
+            }
             if !entry.mark_answered(scope) {
                 return;
             }
@@ -554,24 +713,29 @@ impl PendingApprovals {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn reserve(
         &self,
         app: &App,
         conversation: String,
+        thread: String,
         tape: &Tape,
         run_id: &str,
         source: RunSource,
         key: Key,
     ) -> Result<Reserved, String> {
-        let mut state = self.0.lock().unwrap();
-        if !state
+        let mut state = self.state.lock().unwrap();
+        let Some(active) = state
             .active
-            .get(tape.name())
-            .is_some_and(|run| run.source == source)
-            || matches!(source, RunSource::Task { id, .. } if !app.live.is_task_running(id))
-        {
+            .get_mut(tape.name())
+            .filter(|run| run.source == source)
+        else {
+            return Err("The approval's originating run is no longer active.".into());
+        };
+        if matches!(source, RunSource::Task { id, .. } if !app.live.is_task_running(id)) {
             return Err("The approval's originating run is no longer active.".into());
         }
+        active.conversation = conversation.clone();
         if let Some((id, open)) = state
             .open
             .iter()
@@ -605,6 +769,7 @@ impl PendingApprovals {
                 conversation,
                 source,
                 tape: tape.name().to_owned(),
+                thread,
                 key,
                 shown: show_status,
                 cancel: Some(cancel),
@@ -624,7 +789,7 @@ impl PendingApprovals {
     }
 
     pub(super) fn on_task_change(&self, callback: Arc<dyn Fn(u64, usize) + Send + Sync>) {
-        self.0.lock().unwrap().on_task_change = Some(callback);
+        self.state.lock().unwrap().on_task_change = Some(callback);
     }
 
     pub(super) fn register_turn(
@@ -634,7 +799,7 @@ impl PendingApprovals {
         turn: &str,
     ) -> RegisteredTurn {
         let source = RunSource::Turn(turn.to_owned());
-        self.register(tape, conversation, source.clone());
+        self.register(tape, conversation, tape, source.clone());
         RegisteredTurn {
             approvals: self.clone(),
             tape: tape.to_owned(),
@@ -643,11 +808,12 @@ impl PendingApprovals {
         }
     }
 
-    fn register(&self, tape: &str, conversation: &str, source: RunSource) {
-        self.0.lock().unwrap().active.insert(
+    fn register(&self, tape: &str, conversation: &str, thread: &str, source: RunSource) {
+        self.state.lock().unwrap().active.insert(
             tape.to_owned(),
             ActiveRun {
                 conversation: conversation.to_owned(),
+                thread: thread.to_owned(),
                 source,
                 updates: Vec::new(),
             },
@@ -656,7 +822,7 @@ impl PendingApprovals {
 
     fn unregister(&self, tape: &str, source: &RunSource, finished: bool) {
         let flush = {
-            let mut state = self.0.lock().unwrap();
+            let mut state = self.state.lock().unwrap();
             if !state
                 .active
                 .get(tape)
@@ -665,7 +831,7 @@ impl PendingApprovals {
                 return;
             }
             if matches!(source, RunSource::Task { .. }) {
-                state.topic_allows.remove(tape);
+                state.remove_tape_grants(tape);
             }
             let updates = state
                 .active
@@ -691,7 +857,7 @@ impl PendingApprovals {
             return;
         };
         let flush = {
-            let mut state = self.0.lock().unwrap();
+            let mut state = self.state.lock().unwrap();
             // Removing the completed card and adding its update are one operation. In particular
             // two simultaneous completions cannot each see an empty set of other pending cards.
             let Some(removed) = state.open.remove(id) else {
@@ -723,7 +889,7 @@ impl PendingApprovals {
     async fn flush_when_ready(&self, tape: &str, flush: Flush) {
         let target = loop {
             let deadline = {
-                let state = self.0.lock().unwrap();
+                let state = self.state.lock().unwrap();
                 let Some(batch) = state
                     .batches
                     .entries
@@ -763,7 +929,7 @@ impl PendingApprovals {
 
     fn take_batch(&self, tape: &str, id: u64) -> Option<ApprovalUpdate> {
         let batch = {
-            let mut state = self.0.lock().unwrap();
+            let mut state = self.state.lock().unwrap();
             if state.batches.entries.get(tape)?.id != id {
                 return None;
             }
@@ -772,9 +938,14 @@ impl PendingApprovals {
         Some(batch.update())
     }
 
-    pub(super) async fn flush_topic(&self, conversation: &str, thread: &str) {
+    pub(super) async fn flush_topic(
+        &self,
+        conversation: &str,
+        thread: &str,
+        allow_cross_channel: bool,
+    ) {
         let batches = self
-            .0
+            .state
             .lock()
             .unwrap()
             .batches
@@ -782,15 +953,17 @@ impl PendingApprovals {
             .iter()
             .filter_map(|(tape, batch)| {
                 let target = batch.target();
-                (target.conversation == conversation && target.thread == thread).then(|| {
-                    (
-                        tape.clone(),
-                        Flush {
-                            id: batch.id,
-                            immediate: true,
-                        },
-                    )
-                })
+                (target.thread == thread
+                    && (allow_cross_channel || target.conversation == conversation))
+                    .then(|| {
+                        (
+                            tape.clone(),
+                            Flush {
+                                id: batch.id,
+                                immediate: true,
+                            },
+                        )
+                    })
             })
             .collect::<Vec<_>>();
         for (tape, flush) in batches {
@@ -798,18 +971,24 @@ impl PendingApprovals {
         }
     }
 
-    pub(super) fn grant_topic(&self, run: &RunContext, scope: TopicScope) {
+    pub(super) fn grant_topic_for_channel(
+        &self,
+        run: &RunContext,
+        channel: &str,
+        scope: TopicScope,
+    ) {
         let Some(source) = RunSource::from_run(run) else {
             return;
         };
         let tape = run.tape.name();
-        let mut state = self.0.lock().unwrap();
+        let auth_scope = self.auth_scope_for_channel(channel);
+        let mut state = self.state.lock().unwrap();
         if state
             .active
             .get(tape)
             .is_some_and(|active| active.source == source)
         {
-            state.grant(tape, origin(run), scope);
+            state.grant(tape, &auth_scope, scope);
         }
     }
 
@@ -821,40 +1000,44 @@ impl PendingApprovals {
     ) -> bool {
         let tape = run.tape.name();
         // Avoid opening scripts for topics that have never received a grant.
-        if !self.0.lock().unwrap().topic_allows.contains_key(tape) {
+        if !self.state.lock().unwrap().has_grants_for_tape(tape) {
             return false;
         }
+        let auth_scope = self.auth_scope(run);
         ShellTopicScope::for_command(cwd, line).is_some_and(|scope| {
-            self.0.lock().unwrap().allows(
+            self.state.lock().unwrap().allows(
                 tape,
-                origin(run),
+                &auth_scope,
                 |grant| matches!(grant, TopicScope::Shell(allowed) if *allowed == scope),
             )
         })
     }
 
     pub(super) fn file_allowed(&self, run: &RunContext, path: &Path) -> bool {
-        self.0.lock().unwrap().allows(
+        let auth_scope = self.auth_scope(run);
+        self.state.lock().unwrap().allows(
             run.tape.name(),
-            origin(run),
+            &auth_scope,
             |grant| matches!(grant, TopicScope::File(scope) if scope.matches(path)),
         )
     }
 
     pub(super) fn send_file_allowed(&self, run: &RunContext, path: &Path) -> bool {
-        self.0.lock().unwrap().allows(
+        let auth_scope = self.auth_scope(run);
+        self.state.lock().unwrap().allows(
             run.tape.name(),
-            origin(run),
+            &auth_scope,
             |grant| matches!(grant, TopicScope::SendFile(scope) if scope.matches(path)),
         )
     }
 
-    /// Whether the run's tape and origin have a topic grant for this MCP server and site.
+    /// Whether the run's tape and authorization scope have a topic grant for this MCP server and site.
     pub(super) fn mcp_site_allowed(&self, run: &RunContext, server: &str, site: &str) -> bool {
-        self.0
+        let auth_scope = self.auth_scope(run);
+        self.state
             .lock()
             .unwrap()
-            .allows_mcp_site(run.tape.name(), origin(run), server, site)
+            .allows_mcp_site(run.tape.name(), &auth_scope, server, site)
     }
 
     pub(super) fn enqueue_turn(
@@ -866,7 +1049,7 @@ impl PendingApprovals {
         reply_to: Option<i64>,
         update: ApprovalUpdate,
     ) -> Result<(), ApprovalUpdate> {
-        let mut state = self.0.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
         let Some(run) = state
             .active
             .get_mut(tape)
@@ -888,34 +1071,73 @@ impl PendingApprovals {
     }
 
     pub(super) fn cancel_turn(&self, conversation: &str, turn: &str) {
-        self.cancel(|name, source| {
+        self.cancel(|_, _, name, source| {
             name == conversation && matches!(source, RunSource::Turn(id) if id == turn)
         });
     }
 
-    pub(super) fn cancel_task(&self, task: u64) {
-        self.cancel(|_, source| matches!(source, RunSource::Task { id, .. } if *id == task));
-    }
-
-    pub(super) fn cancel_conversation(&self, conversation: &str) {
-        let mut state = self.0.lock().unwrap();
-        state
-            .topic_allows
-            .retain(|_, allows| allows.conversation != conversation);
-        state.cancel(|name, _| name == conversation);
-    }
-
-    pub(super) fn discard_batches(&self, conversation: &str, thread: Option<&str>) {
-        self.0.lock().unwrap().batches.entries.retain(|_, batch| {
-            let target = batch.target();
-            target.conversation != conversation
-                || thread.is_some_and(|thread| thread != target.thread)
+    pub(super) fn cancel_turn_on_tape(
+        &self,
+        conversation: &str,
+        tape: &str,
+        turn: &str,
+        allow_cross_channel: bool,
+    ) {
+        self.cancel(|entry_tape, _, name, source| {
+            entry_tape == tape
+                && (allow_cross_channel || name == conversation)
+                && matches!(source, RunSource::Turn(id) if id == turn)
         });
     }
 
-    fn cancel(&self, matches: impl Fn(&str, &RunSource) -> bool) {
+    pub(super) fn cancel_task(&self, task: u64) {
+        self.cancel(|_, _, _, source| matches!(source, RunSource::Task { id, .. } if *id == task));
+    }
+
+    pub(super) fn cancel_conversation(&self, conversation: &str) {
+        let mut state = self.state.lock().unwrap();
+        state.revoke_channel_grants(conversation);
+        state.cancel(|_, _, name, _| name == conversation);
+    }
+
+    pub(super) fn cancel_owner_channel(&self, conversation: &str, owner_threads: &HashSet<String>) {
+        self.cancel(|tape, thread, name, _| {
+            name == conversation
+                && (owner_threads.contains(thread)
+                    || tape == crate::owner_scope::OWNER_SPACE
+                    || tape.starts_with("owner~")
+                    || thread == crate::owner_scope::OWNER_SPACE
+                    || thread.starts_with("owner~"))
+        });
+    }
+
+    pub(super) fn discard_batches(
+        &self,
+        conversation: &str,
+        thread: Option<&str>,
+        allow_cross_channel: bool,
+    ) {
+        self.state
+            .lock()
+            .unwrap()
+            .batches
+            .entries
+            .retain(|_, batch| {
+                batch.deliveries.retain(|delivery| match thread {
+                    Some(thread) if allow_cross_channel => delivery.target.thread != thread,
+                    Some(thread) => {
+                        delivery.target.thread != thread
+                            || delivery.target.conversation != conversation
+                    }
+                    None => delivery.target.conversation != conversation,
+                });
+                !batch.deliveries.is_empty()
+            });
+    }
+
+    fn cancel(&self, matches: impl Fn(&str, &str, &str, &RunSource) -> bool) {
         let ready = {
-            let mut state = self.0.lock().unwrap();
+            let mut state = self.state.lock().unwrap();
             state.cancel(matches);
             state
                 .batches
@@ -931,12 +1153,12 @@ impl PendingApprovals {
 
     #[cfg(test)]
     pub(super) fn batch_window(&self, slide: std::time::Duration, limit: std::time::Duration) {
-        self.0.lock().unwrap().batches.window = batch::Window { slide, limit };
+        self.state.lock().unwrap().batches.window = batch::Window { slide, limit };
     }
 
     #[cfg(test)]
     pub(super) fn buffered_updates(&self, tape: &str) -> usize {
-        self.0
+        self.state
             .lock()
             .unwrap()
             .batches
@@ -947,7 +1169,7 @@ impl PendingApprovals {
 
     #[cfg(test)]
     pub(super) fn queued_updates(&self, tape: &str) -> usize {
-        self.0
+        self.state
             .lock()
             .unwrap()
             .active
@@ -965,26 +1187,35 @@ impl State {
         })
     }
 
-    fn cancel(&mut self, matches: impl Fn(&str, &RunSource) -> bool) {
+    fn cancel(&mut self, matches: impl Fn(&str, &str, &str, &RunSource) -> bool) {
+        let mut revoke_tapes = Vec::new();
         self.active.retain(|tape, run| {
-            let cancel = matches(&run.conversation, &run.source);
+            let cancel = matches(tape, &run.thread, &run.conversation, &run.source);
             if cancel && matches!(run.source, RunSource::Task { .. }) {
-                self.topic_allows.remove(tape);
+                revoke_tapes.push(tape.clone());
             }
             !cancel
         });
+        for tape in revoke_tapes {
+            self.remove_tape_grants(&tape);
+        }
         let mut affected = Vec::new();
         self.open.retain(|_, open| {
-            let drop_entry = matches(&open.conversation, &open.source);
+            let drop_entry = matches(&open.tape, &open.thread, &open.conversation, &open.source);
             if drop_entry && let RunSource::Task { id, .. } = open.source {
                 affected.push(id);
             }
             !drop_entry
         });
-        self.batches.entries.retain(|_, batch| {
-            batch
-                .deliveries
-                .retain(|delivery| !matches(&delivery.target.conversation, &delivery.source));
+        self.batches.entries.retain(|tape, batch| {
+            batch.deliveries.retain(|delivery| {
+                !matches(
+                    tape,
+                    &delivery.target.thread,
+                    &delivery.target.conversation,
+                    &delivery.source,
+                )
+            });
             !batch.deliveries.is_empty()
         });
         affected.sort_unstable();
@@ -1055,7 +1286,7 @@ struct Reservation {
 
 impl Reservation {
     fn mark_answered(&self, scope: Option<TopicScope>) -> bool {
-        let mut state = self.approvals.0.lock().unwrap();
+        let mut state = self.approvals.state.lock().unwrap();
         let Some(open) = state.open.get_mut(&self.id) else {
             return false;
         };
@@ -1072,6 +1303,7 @@ impl Reservation {
                 open.conversation.clone(),
                 open.source.clone(),
             );
+            let auth_scope = self.approvals.auth_scope_for_channel(&conversation);
             // A finished task's pending action may still execute, but its topic grants have ended.
             if matches!(source, RunSource::Turn(_))
                 || state
@@ -1079,7 +1311,7 @@ impl Reservation {
                     .get(&tape)
                     .is_some_and(|active| active.source == source)
             {
-                state.grant(&tape, &conversation, scope);
+                state.grant(&tape, &auth_scope, scope);
             }
         }
         if let Some(id) = task_id {
@@ -1092,7 +1324,7 @@ impl Reservation {
 impl Drop for Reservation {
     fn drop(&mut self) {
         let ready = {
-            let mut state = self.approvals.0.lock().unwrap();
+            let mut state = self.approvals.state.lock().unwrap();
             let removed = state.open.remove(&self.id);
             if let Some(RunSource::Task { id, .. }) = removed.as_ref().map(|open| &open.source) {
                 state.notify_task_change(*id);
@@ -1105,6 +1337,23 @@ impl Drop for Reservation {
         };
         if let Some((tape, flush)) = ready {
             self.approvals.spawn_flush(tape, flush);
+        }
+    }
+}
+
+pub(super) struct BlockingThreadGuard {
+    state: Arc<Mutex<State>>,
+    thread: String,
+}
+
+impl Drop for BlockingThreadGuard {
+    fn drop(&mut self) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(count) = state.blocking_threads.get_mut(&self.thread) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                state.blocking_threads.remove(&self.thread);
+            }
         }
     }
 }
@@ -1132,18 +1381,29 @@ impl Drop for RegisteredTurn {
 #[async_trait]
 impl Hook for PendingApprovals {
     async fn on_run_start(&self, run: &RunContext, _: &str) -> Result<(), BoxError> {
+        if let (Some(owner_scope), Some(topics)) = (&self.owner_scope, &self.topics) {
+            owner_scope.warm(topics).await;
+        }
         if let Some(source @ RunSource::Task { .. }) = RunSource::from_run(run) {
-            self.register(run.tape.name(), origin(run), source);
+            let channel = self.resolve_task_channel(run).await;
+            self.register(run.tape.name(), &channel, thread(run), source);
         }
         Ok(())
     }
 
     async fn on_step_start(&self, run: &RunContext) -> Result<(), BoxError> {
+        if let (Some(owner_scope), Some(topics)) = (&self.owner_scope, &self.topics) {
+            owner_scope.warm(topics).await;
+        }
         let Some(source) = RunSource::from_run(run) else {
             return Ok(());
         };
+        if matches!(source, RunSource::Task { .. }) {
+            let channel = self.resolve_task_channel(run).await;
+            self.sync_task_conversation(run, &channel);
+        }
         let updates = self
-            .0
+            .state
             .lock()
             .unwrap()
             .active
@@ -1151,9 +1411,19 @@ impl Hook for PendingApprovals {
             .filter(|active| active.source == source)
             .map(|active| std::mem::take(&mut active.updates))
             .unwrap_or_default();
-        for Delivery { mut update, .. } in updates {
+        let active_channel = self.active_channel(run);
+        for Delivery {
+            target, mut update, ..
+        } in updates
+        {
             update.add_pending_count(self);
             update.meta.insert("run_id".into(), json!(run.run_id));
+            let channel = if active_channel.is_empty() {
+                target.conversation
+            } else {
+                active_channel.clone()
+            };
+            update.meta.insert("channel".into(), json!(channel));
             run.tape
                 .append(
                     EntryKind::Message(Message::User(update.text)),
@@ -1206,7 +1476,7 @@ mod tests {
         let line = CommandLine::parse(command);
         let grant = || TopicScope::Shell(ShellTopicScope::for_command(&dir.0, &line).unwrap());
         let registered = approvals.register_turn(interactive.tape.name(), "desktop", "turn");
-        approvals.grant_topic(&interactive, grant());
+        approvals.grant_topic_for_channel(&interactive, "desktop", grant());
         registered.finish(true);
         assert!(approvals.shell_allowed(
             &interactive,
@@ -1224,8 +1494,8 @@ mod tests {
         let mut task = turn("cortana:task:22", "desktop");
         Arc::make_mut(&mut task.state).insert(cortana_live::TASK_ID.into(), json!(22));
         let source = RunSource::from_run(&task).unwrap();
-        approvals.register(task.tape.name(), "desktop", source.clone());
-        approvals.grant_topic(&task, grant());
+        approvals.register(task.tape.name(), "desktop", "desktop", source.clone());
+        approvals.grant_topic_for_channel(&task, "desktop", grant());
         assert!(approvals.shell_allowed(&task, &dir.0, &line));
         approvals.unregister(task.tape.name(), &source, true);
         assert!(!approvals.shell_allowed(&task, &dir.0, &line));

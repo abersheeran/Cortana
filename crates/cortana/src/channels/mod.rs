@@ -23,8 +23,14 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
 use crate::{
-    CLI_TAPE, app::App, claude_prompts::Owners, desktop::DESKTOP_TAPE, hub::task_reply_id,
-    prompt_surface::HtmlSurface, terminal,
+    CLI_TAPE,
+    app::App,
+    claude_prompts::Owners,
+    desktop::DESKTOP_TAPE,
+    hub::task_reply_id,
+    owner_scope::{BLOCKED_OWNER_DESTINATION, TapeTopic},
+    prompt_surface::HtmlSurface,
+    terminal,
 };
 
 pub(super) use supervisor::Channels;
@@ -91,11 +97,12 @@ impl Channel for Telegram {
     }
 
     fn owns(&self, tape: &str) -> bool {
-        chat_id(tape).is_some()
+        chat_id(tape).is_some_and(|id| self.client.allows_chat(id))
     }
 
     fn html_surface(&self, tape: &str) -> Option<HtmlSurface<'static>> {
-        Some(HtmlSurface::Telegram(self.client.clone(), chat_id(tape)?))
+        self.owns(tape)
+            .then(|| HtmlSurface::Telegram(self.client.clone(), chat_id(tape).expect("owned chat")))
     }
 
     async fn deliver(
@@ -177,10 +184,24 @@ pub(super) struct RouterOutbox(pub Arc<Owners>);
 impl Outbox for RouterOutbox {
     fn accepts(&self, tape: &str) -> bool {
         match tape {
+            BLOCKED_OWNER_DESTINATION => false,
             DESKTOP_TAPE => self.0.desktop.is_some(),
             CLI_TAPE => self.0.terminal.is_some(),
             _ => self.0.telegram().is_some_and(|channel| channel.owns(tape)),
         }
+    }
+
+    async fn resolve_destination(&self, origin: &str, thread: &str, _created_at: i64) -> String {
+        let Some(app) = self.0.app() else {
+            return crate::owner_scope::OwnerScope::fallback_task_destination(origin, thread);
+        };
+        app.owner_scope
+            .resolve_task_destination(&app.topics, origin, thread)
+            .await
+            .unwrap_or_else(|error| {
+                tracing::debug!(%error, "Could not resolve cross-channel task destination");
+                crate::owner_scope::OwnerScope::fallback_task_destination(origin, thread)
+            })
     }
 
     async fn send(&self, origin: &str, thread: &str, text: &str) -> Result<(), BoxError> {
@@ -202,24 +223,79 @@ impl Outbox for RouterOutbox {
                     .filter(|channel| channel.owns(origin))
                     .ok_or("The origin channel is unavailable")?;
                 if let Some((topics, hub)) = self.0.topic_services() {
-                    let id = topics
-                        .find_by_tape(origin, thread)
-                        .await?
-                        .map(|topic| topic.id);
+                    let (space, id) = if let Some(app) = self.0.app() {
+                        if app.hub.is_channel_revoked(origin) {
+                            return Err(
+                                "Telegram delivery is no longer authorized for this chat.".into()
+                            );
+                        }
+                        match app
+                            .owner_scope
+                            .resolve_tape_topic(topics, origin, thread)
+                            .await?
+                        {
+                            TapeTopic::Found { space, topic } => (space, Some(topic.id)),
+                            TapeTopic::Forbidden => {
+                                return Err(
+                                    "Telegram delivery is no longer authorized for this chat."
+                                        .into(),
+                                );
+                            }
+                            TapeTopic::NotFound => (origin.to_owned(), None),
+                        }
+                    } else {
+                        (
+                            origin.to_owned(),
+                            topics
+                                .find_by_tape_readonly(origin, thread)
+                                .await?
+                                .map(|topic| topic.id),
+                        )
+                    };
                     let trigger = match id {
                         Some(id) => {
                             topics
-                                .lookup_task_trigger(origin, task_id.unwrap_or(0), id)
+                                .lookup_task_trigger_in(&space, origin, task_id.unwrap_or(0), id)
                                 .await?
                         }
                         None => None,
                     };
+                    let owners = self.0.clone();
+                    let space_check = space.clone();
                     let sent = hub
                         .conversation(origin)
-                        .send_task_result(id, channel.deliver(origin, text, trigger))
+                        .send_task_result(id, async move {
+                            // Re-verify authorization after acquiring `reply_lock` so a concurrent
+                            // revocation or demotion cannot leak a parked task reply.
+                            let live_channel = owners
+                                .telegram()
+                                .filter(|ch| ch.owns(origin))
+                                .ok_or("The origin channel is unavailable")?;
+                            if let Some(app) = owners.app() {
+                                if app.hub.is_channel_revoked(origin) {
+                                    return Err(
+                                        "Telegram delivery is no longer authorized for this chat."
+                                            .into(),
+                                    );
+                                }
+                                if space_check == crate::owner_scope::OWNER_SPACE
+                                    && !chat_id(origin).is_some_and(|uid| {
+                                        app.owner_scope.can_share_telegram_sync(uid)
+                                    })
+                                {
+                                    return Err(
+                                        "Telegram delivery is no longer authorized for this chat."
+                                            .into(),
+                                    );
+                                }
+                            }
+                            live_channel.deliver(origin, text, trigger).await
+                        })
                         .await?;
                     if let Some(id) = id
-                        && let Err(error) = topics.record_reply(origin, id, &sent, trigger).await
+                        && let Err(error) = topics
+                            .record_reply_in(&space, origin, id, &sent, trigger)
+                            .await
                     {
                         tracing::warn!(%error, "Could not record Telegram task reply IDs");
                     }
@@ -255,4 +331,22 @@ pub(super) async fn fake_telegram() -> (Arc<dyn Channel>, crate::test_support::B
     let client = Client::new(&config).unwrap();
     let identity = client.get_me().await.unwrap();
     (Arc::new(Telegram { client, identity }), api)
+}
+
+#[cfg(test)]
+pub(crate) async fn telegram_channel_from_client(client: Client) -> Arc<dyn Channel> {
+    let identity = client.get_me().await.unwrap();
+    Arc::new(Telegram { client, identity })
+}
+
+#[cfg(test)]
+pub(crate) async fn handle_telegram_message(
+    app: &Arc<App>,
+    message: cortana_channel_telegram::Incoming,
+    chat: cortana_channel_telegram::Chat,
+) -> Option<String> {
+    use cortana_channel_telegram::Handler;
+    TelegramHandler::new(app.clone())
+        .handle(message, chat)
+        .await
 }

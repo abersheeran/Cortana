@@ -708,19 +708,33 @@ async fn seed(ledger: &Tape, id: u64, age_hours: u64) {
 }
 
 #[tokio::test]
-async fn explicit_routes_wake_dormant_topics_and_auto_considers_the_latest() {
+async fn dormant_topics_are_not_blindly_reused_but_explicit_routes_and_evidence_revive_them() {
     let judge = Script::new([Ok("continue")]);
     let (store, topics) = setup(judge.clone(), JudgeKind::OpenAi);
-    let ledger = Tape::new("conv~topics", store);
+    let ledger = Tape::new("conv~topics", store.clone());
     seed(&ledger, 1, 27).await;
     seed(&ledger, 2, 25).await;
+    user(
+        &Tape::new("conv~t2", store),
+        "Investigate OAuth token refresh PR #42",
+    )
+    .await;
     assert!(topics.list("conv", false).await.unwrap().is_empty());
     assert!(topics.get("conv", 2).await.unwrap().unwrap().dormant);
-    let route = topics
-        .route("conv", "morning", "Continue", RouteHint::Auto)
+    // Concrete evidence matching dormant topic 2 triggers strict revival review and wakes it.
+    let revived = topics
+        .route(
+            "conv",
+            "oauth-check",
+            "Any update on the OAuth token refresh PR #42?",
+            RouteHint::Auto,
+        )
         .await
         .unwrap();
-    assert_eq!(route.topic_id, 2);
+    assert_eq!(revived.topic_id, 2);
+    assert!(!revived.is_new);
+    assert_eq!(judge.requests.lock().unwrap().len(), 1);
+    // Explicit routing still wakes a dormant topic immediately.
     assert_eq!(
         topics
             .route("conv", "old", "Earlier", RouteHint::Topic(1))
@@ -736,7 +750,6 @@ async fn explicit_routes_wake_dormant_topics_and_auto_considers_the_latest() {
             .await
             .is_err()
     );
-    assert_eq!(judge.requests.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]

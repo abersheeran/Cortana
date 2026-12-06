@@ -1,6 +1,9 @@
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, Mutex, RwLock},
+    sync::{
+        Arc, Mutex, RwLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -85,6 +88,8 @@ pub struct Client(Arc<Inner>);
 struct Inner {
     bot: Bot,
     allowed_users: RwLock<HashSet<i64>>,
+    enforce_allowlist: AtomicBool,
+    allowlist_version: watch::Sender<u64>,
     sending: watch::Sender<bool>,
     prompts: Mutex<Prompts>,
 }
@@ -101,7 +106,9 @@ impl Client {
     pub fn new(config: &TelegramConfig) -> Result<Self, Error> {
         Ok(Self(Arc::new(Inner {
             bot: Bot::new(config)?,
+            enforce_allowlist: AtomicBool::new(!config.allowed_users.is_empty()),
             allowed_users: RwLock::new(config.allowed_users.clone()),
+            allowlist_version: watch::Sender::new(0),
             sending: watch::Sender::new(true),
             prompts: Mutex::default(),
         })))
@@ -128,9 +135,85 @@ impl Client {
         })
     }
 
-    /// Replace the allowlist used by already-running pollers and their clones.
+    /// Replace the allowlist used by already-running pollers and their clones,
+    /// closing any open prompts in chats that are no longer authorized.
     pub fn set_allowed_users(&self, users: HashSet<i64>) {
-        *self.0.allowed_users.write().unwrap() = users;
+        {
+            *self.0.allowed_users.write().unwrap() = users.clone();
+            self.0.enforce_allowlist.store(true, Ordering::SeqCst);
+        }
+        self.0
+            .allowlist_version
+            .send_modify(|version| *version = version.wrapping_add(1));
+        let removed_keys: Vec<MessageKey> = {
+            let mut prompts = self.0.prompts.lock().unwrap();
+            let removed: Vec<MessageKey> = prompts
+                .pending
+                .keys()
+                .copied()
+                .filter(|(chat_id, _)| {
+                    users.is_empty() || (*chat_id > 0 && !users.contains(chat_id))
+                })
+                .collect();
+            for key in &removed {
+                prompts.pending.remove(key);
+            }
+            removed
+        };
+        if !removed_keys.is_empty()
+            && let Ok(runtime) = Handle::try_current()
+        {
+            for (chat_id, message_id) in removed_keys {
+                let bot = self.bot().clone();
+                runtime.spawn(async move { bot.remove_keyboard(chat_id, message_id).await });
+            }
+        }
+    }
+
+    /// Whether this client currently enforces a user allowlist.
+    pub fn has_allowlist(&self) -> bool {
+        self.0.enforce_allowlist.load(Ordering::SeqCst)
+    }
+
+    /// Whether the live allowlist currently contains at least one user.
+    pub fn has_allowed_users(&self) -> bool {
+        !self.0.allowed_users.read().unwrap().is_empty()
+    }
+
+    /// Whether `user` is currently in the allowlist.
+    pub fn is_allowed(&self, user: i64) -> bool {
+        self.allows(user)
+    }
+
+    /// Whether `chat_id` is permitted under the live allowlist.
+    ///
+    /// When the allowlist is enforced and empty, every chat (including group chats)
+    /// is denied. When non-empty, private chats require `chat_id` to be listed while
+    /// group chats (`chat_id <= 0`) remain permitted for listed members.
+    pub fn allows_chat(&self, chat_id: i64) -> bool {
+        if !self.has_allowlist() {
+            return true;
+        }
+        let allowed = self.0.allowed_users.read().unwrap();
+        if allowed.is_empty() {
+            return false;
+        }
+        chat_id <= 0 || allowed.contains(&chat_id)
+    }
+
+    /// Subscribe to live allowlist updates.
+    pub fn subscribe_allowlist(&self) -> watch::Receiver<u64> {
+        self.0.allowlist_version.subscribe()
+    }
+
+    /// Subscribe to outbound sending-state updates.
+    pub fn subscribe_sending(&self) -> watch::Receiver<bool> {
+        self.0.sending.subscribe()
+    }
+
+    /// Whether the client still permits new outbound sends and prompts.
+    pub fn is_sending(&self) -> bool {
+        *self.0.sending.borrow()
     }
 
     /// Reject new outbound sends and approvals. In-flight chat handler replies
@@ -170,6 +253,9 @@ impl Client {
         text: &str,
         reply_to: Option<i64>,
     ) -> Result<Vec<i64>, Error> {
+        if !self.allows_chat(chat_id) {
+            return Err("Telegram delivery is no longer authorized for this chat".into());
+        }
         let mut sending = self.0.sending.subscribe();
         tokio::select! {
             biased;
@@ -194,6 +280,11 @@ impl Client {
         media: &OutboundMedia,
         reply_to: Option<i64>,
     ) -> Result<SentMedia, ApiError> {
+        if !self.allows_chat(chat_id) {
+            return Err(ApiError::local(
+                "Telegram delivery is no longer authorized for this chat",
+            ));
+        }
         let mut sending = self.0.sending.subscribe();
         tokio::select! {
             biased;
@@ -231,6 +322,9 @@ impl Client {
         reply_to: Option<i64>,
     ) -> Result<Asking, Error> {
         prompt.validate()?;
+        if !self.allows_chat(chat_id) {
+            return Err("Telegram approvals are no longer authorized for this chat".into());
+        }
         let client = self.clone();
         let html = prompt.html.clone();
         let buttons = prompt.buttons.clone();
@@ -260,7 +354,7 @@ impl Client {
         buttons: &[Vec<Button>],
         reply_to: Option<i64>,
     ) -> Result<Asking, Error> {
-        if !*self.0.sending.borrow() {
+        if !*self.0.sending.borrow() || !self.allows_chat(chat_id) {
             return Err("Telegram approvals are unavailable".into());
         }
         let message_id = self
@@ -271,10 +365,11 @@ impl Client {
         let (sender, replies) = mpsc::unbounded_channel();
         let closed = {
             let mut prompts = self.0.prompts.lock().unwrap();
-            if !prompts.closed {
+            let disallowed = !self.allows_chat(chat_id);
+            if !prompts.closed && !disallowed {
                 prompts.pending.insert(key, sender);
             }
-            prompts.closed
+            prompts.closed || disallowed
         };
         if closed {
             self.bot().remove_keyboard(chat_id, message_id).await;

@@ -15,7 +15,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use tokio::{task::JoinSet, time};
+use tokio::{sync::watch, task::JoinSet, time};
 
 use api::{Bot, CallbackQuery, Message, User};
 
@@ -103,6 +103,7 @@ pub struct Quoted {
 #[derive(Clone)]
 pub struct Chat {
     id: i64,
+    sender: Option<i64>,
     client: Client,
 }
 
@@ -111,6 +112,7 @@ impl Client {
     pub fn chat(&self, id: i64) -> Chat {
         Chat {
             id,
+            sender: None,
             client: self.clone(),
         }
     }
@@ -122,9 +124,45 @@ impl Chat {
         self.id
     }
 
+    /// Return a chat-level handle without binding to a specific message sender.
+    pub fn without_sender(&self) -> Self {
+        Self {
+            id: self.id,
+            sender: None,
+            client: self.client.clone(),
+        }
+    }
+
+    /// Return whether this chat/sender is still permitted under the client's live allowlist.
+    pub fn is_authorized(&self) -> bool {
+        if let Some(sender) = self.sender {
+            !self.client.has_allowlist() || self.client.is_allowed(sender)
+        } else {
+            self.client.allows_chat(self.id)
+        }
+    }
+
+    /// Return whether outbound sending is still enabled on the underlying client.
+    pub fn is_sending(&self) -> bool {
+        self.client.is_sending()
+    }
+
+    /// Subscribe to live allowlist updates for the underlying client.
+    pub fn subscribe_allowlist(&self) -> watch::Receiver<u64> {
+        self.client.subscribe_allowlist()
+    }
+
+    /// Subscribe to outbound sending-state updates for the underlying client.
+    pub fn subscribe_sending(&self) -> watch::Receiver<bool> {
+        self.client.subscribe_sending()
+    }
+
     /// Send Markdown to this chat as Telegram HTML, splitting long messages at
     /// Telegram's limit and returning each sent message ID in order.
     pub async fn send(&self, text: &str, reply_to: Option<i64>) -> Result<Vec<i64>, Error> {
+        if !self.is_authorized() {
+            return Err("Telegram delivery is no longer authorized for this chat".into());
+        }
         Ok(send_text(self.client.bot(), self.id, reply_to, text).await?)
     }
 
@@ -134,6 +172,11 @@ impl Chat {
         file_id: &str,
         max_bytes: usize,
     ) -> Result<DownloadedFile, ApiError> {
+        if !self.is_authorized() {
+            return Err(ApiError::local(
+                "Telegram delivery is no longer authorized for this chat",
+            ));
+        }
         self.client.download(file_id, max_bytes).await
     }
 
@@ -143,21 +186,35 @@ impl Chat {
         media: &OutboundMedia,
         reply_to: Option<i64>,
     ) -> Result<SentMedia, ApiError> {
+        if !self.is_authorized() {
+            return Err(ApiError::local(
+                "Telegram delivery is no longer authorized for this chat",
+            ));
+        }
         self.client.bot().send_media(self.id, reply_to, media).await
     }
 
     /// Set or clear the bot's reaction on one message in this chat.
     pub async fn react(&self, message_id: i64, emoji: Option<&str>) -> Result<(), Error> {
+        if emoji.is_some() && !self.is_authorized() {
+            return Err("Telegram delivery is no longer authorized for this chat".into());
+        }
         self.client.react(self.id, message_id, emoji).await
     }
 
     /// Send a typing action to this chat.
     pub async fn typing(&self) -> Result<(), Error> {
+        if !self.is_authorized() {
+            return Err("Telegram delivery is no longer authorized for this chat".into());
+        }
         self.client.typing(self.id).await
     }
 
     /// Open an inline prompt in this chat, optionally quoting its trigger.
     pub async fn ask(&self, prompt: &Prompt, reply_to: Option<i64>) -> Result<Asking, Error> {
+        if !self.is_authorized() {
+            return Err("Telegram delivery is no longer authorized for this chat".into());
+        }
         self.client.ask_with_reply(self.id, prompt, reply_to).await
     }
 }
@@ -445,14 +502,7 @@ fn enqueue(
         Entry::Occupied(mut entry) => entry.get_mut().push_back(job),
         Entry::Vacant(entry) => {
             entry.insert(VecDeque::new());
-            workers.spawn(process(
-                Chat {
-                    id,
-                    client: client.clone(),
-                },
-                handler.clone(),
-                job,
-            ));
+            workers.spawn(process(client.chat(id), handler.clone(), job));
         }
     }
 }
@@ -465,14 +515,7 @@ fn advance_chat(
     id: i64,
 ) {
     if let Some(job) = chats.get_mut(&id).expect("worker chat").pop_front() {
-        workers.spawn(process(
-            Chat {
-                id,
-                client: client.clone(),
-            },
-            handler.clone(),
-            job,
-        ));
+        workers.spawn(process(client.chat(id), handler.clone(), job));
     } else {
         chats.remove(&id);
     }
@@ -758,13 +801,27 @@ async fn process(chat: Chat, handler: Arc<dyn Handler>, job: Work) -> i64 {
         reply_to, action, ..
     } = job;
     let chat_id = chat.id();
-    let reply = match action {
-        Action::Reply(text) => Some(text),
-        Action::Handle(message) => handler.handle(message, chat.clone()).await,
+    let result = match action {
+        Action::Reply(text) => send_text(chat.client.bot(), chat_id, reply_to, &text)
+            .await
+            .map(|_| ())
+            .map_err(Error::from),
+        Action::Handle(message) => {
+            let chat = Chat {
+                id: chat.id,
+                sender: Some(message.user_id),
+                client: chat.client,
+            };
+            if !chat.is_authorized() {
+                return chat_id;
+            }
+            match handler.handle(message, chat.clone()).await {
+                Some(reply) => chat.send(&reply, reply_to).await.map(|_| ()),
+                None => Ok(()),
+            }
+        }
     };
-    if let Some(reply) = reply
-        && let Err(error) = chat.send(&reply, reply_to).await
-    {
+    if let Err(error) = result {
         tracing::warn!(channel = "telegram", %error, "Telegram reply failed");
     }
     chat_id

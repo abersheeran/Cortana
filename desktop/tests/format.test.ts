@@ -10,8 +10,8 @@ describe('desktop formatting', () => {
   });
 
   it('labels each known tape without exposing a Telegram ID', () => {
-    expect(['desktop', 'cli', 'telegram:sample', 'cortana:task:12', 'cortana:dream', 'other'].map(tapeLabel))
-      .toEqual(['桌面', '终端', 'Telegram 会话', '任务 #12', '记忆整理', 'other']);
+    expect(['desktop', 'owner', 'cli', 'telegram:sample', 'cortana:task:12', 'cortana:dream', 'other'].map(tapeLabel))
+      .toEqual(['桌面', '主对话', '终端', 'Telegram 会话', '任务 #12', '记忆整理', 'other']);
     expect(originLabel('telegram:sample')).toBe('Telegram');
   });
 

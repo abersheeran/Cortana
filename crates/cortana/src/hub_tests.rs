@@ -1,6 +1,6 @@
 use super::*;
 
-fn turn(name: &str, id: u64, caption: &str, text: &str) -> QueuedTurn {
+fn turn(hub: &Hub, name: &str, id: u64, caption: &str, text: &str) -> QueuedTurn {
     let topic = TopicInfo {
         id,
         tape: format!("{name}~t{id}"),
@@ -9,8 +9,12 @@ fn turn(name: &str, id: u64, caption: &str, text: &str) -> QueuedTurn {
     };
     QueuedTurn {
         id: format!("turn-{id}"),
+        channel: name.into(),
+        conv: hub.conversation(name),
         text: text.into(),
         caption: caption.into(),
+        display_text: None,
+        display_attachments: None,
         attachments: Vec::new(),
         topic,
         tg_message_id: None,
@@ -19,26 +23,33 @@ fn turn(name: &str, id: u64, caption: &str, text: &str) -> QueuedTurn {
         surface: Surface::Terminal,
         command: false,
         internal_approval: None,
+        interjected_emitted: AtomicBool::new(false),
     }
 }
 
-fn approval(name: &str, id: u64) -> Arc<QueuedTurn> {
+fn approval(hub: &Hub, name: &str, id: u64) -> Arc<QueuedTurn> {
     Arc::new(QueuedTurn {
         internal_approval: Some(Map::new()),
-        ..turn(name, id, "", "Internal approval details")
+        ..turn(hub, name, id, "", "Internal approval details")
     })
 }
 
-fn command(name: &str, id: u64) -> Arc<QueuedTurn> {
+fn command(hub: &Hub, name: &str, id: u64) -> Arc<QueuedTurn> {
     Arc::new(QueuedTurn {
         command: true,
-        ..turn(name, id, "/dream", "/dream")
+        ..turn(hub, name, id, "/dream", "/dream")
     })
 }
 
 fn running(trigger: Arc<QueuedTurn>) -> RunningTurn {
+    let active_channel = trigger.channel.clone();
+    let active_turn_id = trigger.id.clone();
+    let active_surface = trigger.surface.clone();
     RunningTurn {
         trigger,
+        active_channel,
+        active_turn_id,
+        active_surface,
         title: "Refreshed title".into(),
         pending: VecDeque::new(),
         absorbed: Vec::new(),
@@ -55,30 +66,25 @@ fn running(trigger: Arc<QueuedTurn>) -> RunningTurn {
 async fn active_work_skips_commands_and_stopped_turns_and_keeps_queued_work() {
     let hub = Hub::default();
     let telegram = "telegram:42";
-    hub.conversation(telegram)
-        .state
-        .lock()
-        .unwrap()
-        .topics
-        .insert(
-            1,
-            TopicSlot {
-                inbox: [
-                    command(telegram, 1),
-                    approval(telegram, 1),
-                    Arc::new(turn(telegram, 1, "", "Later owner request")),
-                ]
-                .into(),
-                ..Default::default()
-            },
-        );
+    hub.space(telegram).topics.lock().unwrap().insert(
+        1,
+        TopicSlot {
+            inbox: [
+                command(&hub, telegram, 1),
+                approval(&hub, telegram, 1),
+                Arc::new(turn(&hub, telegram, 1, "", "Later owner request")),
+            ]
+            .into(),
+            ..Default::default()
+        },
+    );
     let name = "desktop";
-    let desktop = hub.conversation(name);
-    desktop.state.lock().unwrap().topics.extend([
+    let desktop = hub.space(name);
+    desktop.topics.lock().unwrap().extend([
         (
             4,
             TopicSlot {
-                inbox: [command(name, 4)].into(),
+                inbox: [command(&hub, name, 4)].into(),
                 ..Default::default()
             },
         ),
@@ -87,19 +93,25 @@ async fn active_work_skips_commands_and_stopped_turns_and_keeps_queued_work() {
             TopicSlot {
                 running: Some(RunningTurn {
                     cancelled: true,
-                    ..running(Arc::new(turn(name, 3, "", "Stopped request")))
+                    ..running(Arc::new(turn(&hub, name, 3, "", "Stopped request")))
                 }),
-                inbox: [Arc::new(turn(name, 3, " ", "Queued after stop"))].into(),
+                inbox: [Arc::new(turn(&hub, name, 3, " ", "Queued after stop"))].into(),
                 ..Default::default()
             },
         ),
         (
             2,
             TopicSlot {
-                running: Some(running(command(name, 2))),
+                running: Some(running(command(&hub, name, 2))),
                 inbox: [
-                    command(name, 2),
-                    Arc::new(turn(name, 2, "Caption after command", "Attachment text")),
+                    command(&hub, name, 2),
+                    Arc::new(turn(
+                        &hub,
+                        name,
+                        2,
+                        "Caption after command",
+                        "Attachment text",
+                    )),
                 ]
                 .into(),
                 ..Default::default()
@@ -110,7 +122,7 @@ async fn active_work_skips_commands_and_stopped_turns_and_keeps_queued_work() {
             TopicSlot {
                 running: Some(RunningTurn {
                     cancelled: true,
-                    ..running(Arc::new(turn(name, 1, "", "Stopped request")))
+                    ..running(Arc::new(turn(&hub, name, 1, "", "Stopped request")))
                 }),
                 ..Default::default()
             },
@@ -152,12 +164,12 @@ async fn active_work_skips_commands_and_stopped_turns_and_keeps_queued_work() {
 async fn active_work_uses_refreshed_titles_and_only_owner_messages() {
     let hub = Hub::default();
     let name = "desktop";
-    let conv = hub.conversation(name);
-    let internal = approval(name, 2);
+    let space = hub.space(name);
+    let internal = approval(&hub, name, 2);
     let mut active = running(internal.clone());
     active.absorbed.push(internal.clone());
     active.pending.push_back(internal.clone());
-    conv.state.lock().unwrap().topics.insert(
+    space.topics.lock().unwrap().insert(
         2,
         TopicSlot {
             running: Some(active),
@@ -176,28 +188,40 @@ async fn active_work_uses_refreshed_titles_and_only_owner_messages() {
         }]
     );
 
-    let update = |update: fn(&mut RunningTurn)| {
-        let mut state = conv.state.lock().unwrap();
-        let active = state.topics.get_mut(&2).unwrap().running.as_mut().unwrap();
+    let update = |update: &dyn Fn(&mut RunningTurn)| {
+        let mut topics = space.topics.lock().unwrap();
+        let active = topics.get_mut(&2).unwrap().running.as_mut().unwrap();
         update(active);
     };
-    update(|active| {
+    update(&|active| {
         active.absorbed.extend([
-            Arc::new(turn("desktop", 2, "", "Older owner input")),
-            Arc::new(turn("desktop", 2, "Absorbed caption", "Attachment text")),
-            approval("desktop", 2),
+            Arc::new(turn(&hub, "desktop", 2, "", "Older owner input")),
+            Arc::new(turn(
+                &hub,
+                "desktop",
+                2,
+                "Absorbed caption",
+                "Attachment text",
+            )),
+            approval(&hub, "desktop", 2),
         ]);
     });
     assert_eq!(hub.active_work()[0].request, "Absorbed caption");
-    update(|active| {
+    update(&|active| {
         active.pending.extend([
-            Arc::new(turn("desktop", 2, "\t ", "Pending owner text")),
-            approval("desktop", 2),
+            Arc::new(turn(&hub, "desktop", 2, "\t ", "Pending owner text")),
+            approval(&hub, "desktop", 2),
         ]);
     });
     assert_eq!(hub.active_work()[0].request, "Pending owner text");
-    update(|active| {
-        active.trigger = Arc::new(turn("desktop", 2, "Trigger caption", "Attachment text"));
+    update(&|active| {
+        active.trigger = Arc::new(turn(
+            &hub,
+            "desktop",
+            2,
+            "Trigger caption",
+            "Attachment text",
+        ));
     });
     assert_eq!(hub.active_work()[0].request, "Trigger caption");
 }

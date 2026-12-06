@@ -40,6 +40,13 @@ pub(super) enum HtmlAsking {
 }
 
 impl HtmlSurface<'_> {
+    pub(super) fn conversation(&self) -> String {
+        match self {
+            Self::Telegram(_, chat_id) => format!("telegram:{chat_id}"),
+            Self::Desktop(_) => crate::desktop::DESKTOP_TAPE.to_owned(),
+        }
+    }
+
     pub(super) fn follow_up_surface(&self) -> Surface {
         match self {
             Self::Telegram(client, chat_id) => {
