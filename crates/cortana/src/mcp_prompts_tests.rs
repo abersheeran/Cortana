@@ -256,7 +256,7 @@ fn site_choices_use_two_telegram_rows_and_number_the_terminal_choices_in_order()
     assert_eq!(
         rows,
         [
-            vec![("允许", "allow"), ("本话题允许此网站", "topic")],
+            vec![("允许", "allow"), ("暂时允许此网站", "session")],
             vec![("始终允许此网站", "site"), ("拒绝", "deny")],
         ]
     );
@@ -282,7 +282,7 @@ fn site_choices_use_two_telegram_rows_and_number_the_terminal_choices_in_order()
     assert_eq!(
         body,
         format!(
-            "MCP 工具请求\n1. 允许\n2. 本话题允许此网站\n3. 始终允许此网站\n4. 拒绝\n{TERMINAL_HINT}"
+            "MCP 工具请求\n1. 允许\n2. 暂时允许此网站\n3. 始终允许此网站\n4. 拒绝\n{TERMINAL_HINT}"
         )
     );
     assert!(matches!(
@@ -408,7 +408,7 @@ fn site_and_explicit_ask_cards_offer_only_the_applicable_choices() {
     request.target.site = Some("example.test:8443");
 
     for (site, can_remember, site_known, choices) in [
-        (true, true, true, &["allow", "topic", "site", "deny"][..]),
+        (true, true, true, &["allow", "session", "site", "deny"][..]),
         (true, true, false, &["allow", "deny"][..]),
         (true, false, true, &["allow", "deny"][..]),
         (false, true, false, &["allow", "always", "deny"][..]),
@@ -428,14 +428,17 @@ fn site_and_explicit_ask_cards_offer_only_the_applicable_choices() {
             choices
         );
         let text = card(Format::Html, &request);
+        assert!(!text.contains("话题"));
+        assert!(!text.contains("本次会话"));
         assert_eq!(text.contains("原因：规则要求每次询问"), !can_remember);
         assert_eq!(
             text.contains(
-                "本话题允许此网站：本话题内放行 example.test:8443 及其子域名上的常规操作"
+                "暂时允许此网站：仅在当前上下文或该后台任务内放行 example.test:8443 及其子域名上的常规操作（切换上下文后会重新询问）"
             ),
             site && can_remember && site_known
         );
         if !can_remember {
+            assert!(options.reply(Reply::Button("session".into())).is_none());
             assert!(options.reply(Reply::Button("topic".into())).is_none());
             assert!(options.reply(Reply::Button("site".into())).is_none());
             assert!(options.reply(Reply::Button("always".into())).is_none());

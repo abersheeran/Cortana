@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useReducer, useRef, useState } from 'react';
 import type { BackendState, Preferences } from '../shared/desktop.js';
-import type { Answer, StopTarget } from '../shared/protocol.js';
+import { isTaskEvent, type Answer, type StopTarget } from '../shared/protocol.js';
 import { encodeAttachment, type DraftAttachment } from './attachments';
 import { api } from './api';
 import { channelReducer } from './channels';
 import { conversationReducer, initialConversation } from './conversation';
 import { errorText } from './format';
+import { initialTasksState, tasksReducer } from './tasks';
 
 export function useDesktop() {
   const [backend, setBackend] = useState<BackendState | null>(null);
@@ -14,6 +15,9 @@ export function useDesktop() {
   const [loginItemAvailable, setLoginItemAvailable] = useState(false);
   const [channels, dispatchChannels] = useReducer(channelReducer, null);
   const [channelError, setChannelError] = useState('');
+  const [tasksState, dispatchTasks] = useReducer(tasksReducer, initialTasksState);
+  const [tasksError, setTasksError] = useState('');
+  const [tasksLoading, setTasksLoading] = useState(false);
   const [chat, dispatch] = useReducer(conversationReducer, initialConversation);
   const [historyError, setHistoryError] = useState('');
   const [restoreError, setRestoreError] = useState('');
@@ -24,22 +28,51 @@ export function useDesktop() {
   const sequence = useRef(0);
   const paging = useRef<number | null>(null);
   const historyReady = useRef(false);
+  const tasksLoaded = useRef(false);
+
+  const refreshTasks = useCallback(async () => {
+    const session = current.current?.generation;
+    const connected = () => current.current?.generation === session && current.current?.phase === 'ready';
+    if (!connected()) return null;
+    setTasksLoading(true);
+    try {
+      const result = await api.request('tasks');
+      if (connected()) {
+        tasksLoaded.current = true;
+        dispatchTasks({ type: 'snapshot', seq: result.seq, tasks: result.tasks });
+        setTasksError('');
+        return result;
+      }
+    } catch (error) {
+      if (connected()) setTasksError(errorText(error));
+    } finally {
+      if (current.current?.generation === session) setTasksLoading(false);
+    }
+    return null;
+  }, []);
 
   useEffect(() => {
     let alive = true;
     const lifecycle = (next: BackendState) => {
       if (next.generation !== current.current?.generation) {
         dispatch({ type: 'reset' });
+        dispatchTasks({ type: 'reset' });
         setHistoryError('');
         setRestoreError('');
+        setTasksError('');
+        setTasksLoading(false);
         activeAnswers.current.clear();
         setAnswering([]);
         paging.current = null;
         historyReady.current = false;
+        tasksLoaded.current = false;
         setChannelError('');
       }
       current.current = next;
-      if (next.phase === 'exited' || next.phase === 'fatal' || next.phase === 'stopping') dispatch({ type: 'disconnect', at: Date.now() });
+      if (next.phase === 'exited' || next.phase === 'fatal' || next.phase === 'stopping') {
+        dispatch({ type: 'disconnect', at: Date.now() });
+        dispatchTasks({ type: 'disconnect' });
+      }
       dispatchChannels({ type: 'snapshot', snapshot: next.channels });
       setBackend(next);
     };
@@ -53,7 +86,12 @@ export function useDesktop() {
         if (update.event.event === 'channel') {
           const { event: _, ...channel } = update.event;
           dispatchChannels({ type: 'event', channel });
-        } else dispatch({ type: 'event', event: update.event, sequence: update.sequence, at: Date.now() });
+        } else if (isTaskEvent(update.event)) {
+          dispatchTasks({ type: 'event', event: update.event });
+          if (update.event.event === 'task_finished' && tasksLoaded.current) void refreshTasks();
+        } else {
+          dispatch({ type: 'event', event: update.event, sequence: update.sequence, at: Date.now() });
+        }
       }
     });
     void api.snapshot().then((value) => {
@@ -66,7 +104,7 @@ export function useDesktop() {
       if (alive) setStartupError(errorText(error));
     });
     return () => { alive = false; unsubscribe(); };
-  }, []);
+  }, [refreshTasks]);
 
   const isReady = backend?.phase === 'ready';
   const generation = backend?.generation;
@@ -172,6 +210,7 @@ export function useDesktop() {
 
   return {
     backend, prefs, updatePrefs, loginItemAvailable, channels, channelError, refreshChannels,
+    tasksState, tasksError, tasksLoading, refreshTasks,
     chat, history, historyError, restoreError, loadHistory, loadOlder,
     send, stop, answer, answering, target, clearTarget, startupError,
   };

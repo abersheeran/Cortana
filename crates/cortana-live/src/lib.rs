@@ -12,7 +12,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use cortana_core::{Agent, BoxError, Hook, Tool};
+use cortana_core::{Agent, BoxError, Hook, RunEvent, Tool};
 
 use activity::Activity;
 use clock::Clock;
@@ -21,8 +21,30 @@ use tasks::Tasks;
 pub use activity::Turn;
 pub use clock::UtcOffset;
 pub use tasks::{
-    ORIGIN, RunningTaskSummary, TASK_ID, THREAD, TaskSnapshot, is_task, origin, task_id, thread,
+    ORIGIN, RunningTaskSummary, TASK_ID, THREAD, TaskOutcome, TaskRunInfo, TaskSnapshot, is_task,
+    origin, task_id, task_tape, thread,
 };
+
+/// Observes live task occurrence lifecycles and streaming kernel events.
+pub trait TaskObserver: Send + Sync {
+    /// Called when a task occurrence starts its model run.
+    ///
+    /// May return an event callback passed to `RunOptions::on_event` for the duration of the run.
+    fn on_start(&self, info: &TaskRunInfo) -> Option<Box<dyn FnMut(RunEvent) + Send>> {
+        let _ = info;
+        None
+    }
+
+    /// Called after an occurrence records its reply event on `cortana:task:{id}`.
+    fn on_reply(&self, id: u64, reply_id: u64) {
+        let _ = (id, reply_id);
+    }
+
+    /// Called after a started occurrence exits and is removed from the active task set.
+    fn on_end(&self, id: u64, outcome: TaskOutcome) {
+        let _ = (id, outcome);
+    }
+}
 
 /// Settings supplied by the application.
 pub struct LiveConfig {
@@ -62,6 +84,7 @@ struct Inner {
     idle: Duration,
     sleeper: Arc<dyn Sleeper>,
     task_cancelled: OnceLock<Box<dyn Fn(u64) + Send + Sync>>,
+    task_observer: OnceLock<Arc<dyn TaskObserver>>,
 }
 
 impl Live {
@@ -74,6 +97,7 @@ impl Live {
             idle: config.idle,
             sleeper,
             task_cancelled: OnceLock::new(),
+            task_observer: OnceLock::new(),
         })))
     }
 
@@ -116,6 +140,12 @@ impl Live {
     /// same task only removes future occurrences and leaves the running one alone.
     pub fn on_task_cancel(&self, callback: impl Fn(u64) + Send + Sync + 'static) {
         let _ = self.0.task_cancelled.set(Box::new(callback));
+    }
+
+    /// Register the host observer for task execution progress and lifecycle events.
+    /// Register once before starting the scheduler.
+    pub fn on_task_observer(&self, observer: Arc<dyn TaskObserver>) {
+        let _ = self.0.task_observer.set(observer);
     }
 
     /// Recheck the outbox after a change in delivery routes. Wait for any workers

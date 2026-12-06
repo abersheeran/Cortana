@@ -226,14 +226,15 @@ fn ordinary_file_cards_explain_the_directory_scope() {
     let scope = FileTopicScope::for_path(&paths, request.resolved_path).unwrap();
     let chat = run("cli", None);
     let html = card(Format::Html, &chat, &request, "确认写入", Some(&scope)).unwrap();
-    assert!(html.contains("本话题允许：目录 /work/&lt;notes&gt; 及其子树"));
+    assert!(html.contains("暂时允许：目录 /work/&lt;notes&gt; 及其子树"));
+    assert!(!html.contains("话题"));
     assert!(matches!(
         approval(ApprovalOptions::Topic.terminal_reply("2".into()), None),
         Authorization::Allow { .. }
     ));
     assert!(
         ApprovalOptions::Once
-            .reply(Reply::Button("topic".into()))
+            .reply(Reply::Button("session".into()))
             .is_none()
     );
     let html = card(
@@ -245,5 +246,5 @@ fn ordinary_file_cards_explain_the_directory_scope() {
     )
     .unwrap();
     assert!(html.contains("修改或重定向 API Key/凭据"));
-    assert!(!html.contains("本话题允许"));
+    assert!(!html.contains("暂时允许"));
 }

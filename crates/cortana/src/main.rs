@@ -20,6 +20,7 @@ mod prompt_surface;
 mod send_file;
 mod shell_prompts;
 mod skill_commands;
+mod task_progress;
 mod terminal;
 mod tool_policy;
 mod transcripts;

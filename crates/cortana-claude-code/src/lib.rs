@@ -4,10 +4,15 @@
 mod protocol;
 mod registry;
 
-use std::{path::PathBuf, sync::Arc};
+pub use protocol::{origin_only_url, summarize_shell_command};
+
+use std::{
+    path::PathBuf,
+    sync::{Arc, OnceLock},
+};
 
 use async_trait::async_trait;
-use cortana_core::{BoxError, RunContext, Tool, tool};
+use cortana_core::{BoxError, RunContext, Tool, ToolContext, tool};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -135,6 +140,70 @@ pub trait Approver: Send + Sync {
     ) -> Option<String>;
 }
 
+/// Resolution of a synchronous owner approval or question wait.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitOutcome {
+    /// The owner allowed the tool call or answered the question.
+    Allowed,
+    /// The owner denied the tool call or skipped the question.
+    Denied,
+    /// The wait ended because Claude Code exited or the turn was cancelled.
+    Interrupted,
+}
+
+/// Structured, allowlist-summarized progress reported by a running Claude Code turn.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Activity {
+    /// Claude Code reported its session ID.
+    Session {
+        /// Claude Code's session identifier.
+        session_id: String,
+    },
+    /// Claude Code invoked an internal tool (target reduced to an allowlisted safe summary).
+    ToolStarted {
+        /// Tool invocation identifier (`tool_use.id`), or empty if absent.
+        tool_id: String,
+        /// Tool name reported by Claude Code.
+        name: String,
+        /// Allowlisted target summary (never file contents, diffs, raw args, or secrets).
+        summary: Option<String>,
+    },
+    /// Claude Code finished an internal tool invocation.
+    ToolFinished {
+        /// Matching `tool_use_id`.
+        tool_id: String,
+        /// Whether the tool result reported an error.
+        is_error: bool,
+    },
+    /// Claude Code reported its latest main-session context token count.
+    ContextTokens {
+        /// Total input + cache context tokens on the latest top-level assistant message.
+        tokens: u64,
+    },
+    /// Claude Code paused waiting for the owner to approve a tool or answer a question.
+    WaitingOwner {
+        /// Matching `tool_use_id` when supplied by Claude Code.
+        tool_id: Option<String>,
+        /// Tool name or `AskUserQuestion`.
+        tool: String,
+        /// Allowlisted summary of the pending owner request.
+        summary: Option<String>,
+    },
+    /// The owner responded or the wait ended.
+    Resumed {
+        /// Matching `tool_use_id` when supplied by Claude Code.
+        tool_id: Option<String>,
+        /// How the wait ended.
+        outcome: WaitOutcome,
+    },
+}
+
+/// Observes safe, redacted intermediate progress from local Claude Code turns.
+pub trait Observer: Send + Sync {
+    /// Handle one activity item for the `claude_code` tool call identified by `ctx`.
+    fn on_activity(&self, ctx: &ToolContext, activity: Activity);
+}
+
 /// A cheap-to-clone handle to the Claude Code tools and their session registry.
 #[derive(Clone)]
 pub struct ClaudeCode(Arc<Inner>);
@@ -144,6 +213,7 @@ struct Inner {
     args: Vec<String>,
     sessions: Registry,
     approver: Arc<dyn Approver>,
+    observer: OnceLock<Arc<dyn Observer>>,
 }
 
 impl ClaudeCode {
@@ -159,7 +229,14 @@ impl ClaudeCode {
             args: config.args,
             sessions: Registry::open(config.sessions_path)?,
             approver,
+            observer: OnceLock::new(),
         })))
+    }
+
+    /// Register a host observer for structured, redacted Claude Code turn activity.
+    /// Register once before starting turns.
+    pub fn on_activity(&self, observer: Arc<dyn Observer>) {
+        let _ = self.0.observer.set(observer);
     }
 
     /// List saved sessions in most recently used order.
@@ -198,7 +275,7 @@ impl ClaudeCode {
                 }}),
                 move |ctx, args| {
                     let code = code.clone();
-                    async move { code.turn(&ctx.run, serde_json::from_value(args)?).await }
+                    async move { code.turn(&ctx, serde_json::from_value(args)?).await }
                 },
             ),
             tool(

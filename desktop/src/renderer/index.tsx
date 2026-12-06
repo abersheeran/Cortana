@@ -11,6 +11,7 @@ import { MemoryScreen } from './screens/memory';
 import { RecordsScreen } from './screens/records';
 import { SettingsScreen } from './screens/settings';
 import { ClaudeScreen, TasksScreen } from './screens/work';
+import { runningTaskCount } from './tasks';
 import { useDesktop } from './use-desktop';
 import './styles.css';
 
@@ -122,7 +123,8 @@ function App() {
   const phase = backend?.phase ?? 'starting';
   const ready = backend?.phase === 'ready';
   const timezone = backend?.status?.timezone ?? '+00:00';
-  const { busy, sleeping, queued, tasks_running: runningTasks } = chat.activity;
+  const { busy, sleeping, queued, tasks_running } = chat.activity;
+  const runningTasks = runningTaskCount(desktop.tasksState, tasks_running);
   const canStop = ready && (busy || queued > 0 || chat.items.some((item) =>
     (item.type === 'owner' && item.state === 'queued') || (item.type === 'turn' && item.state === 'running')));
   const presence: Presence = phase === 'starting' || phase === 'stopping' ? phase : !ready ? 'offline'
@@ -264,7 +266,9 @@ function App() {
           featureMenuOpen={menuOpen} sleepPending={sleep.pending} canStop={canStop} stopping={stopping}
           onStopAll={() => void requestStop()} onStopTurn={(turn) => void stop({ turn }).catch((error) => notify(errorText(error), true))}
           onTasks={() => navigate('tasks')} onMemory={() => navigate('memory')} />
-          : view === 'tasks' ? <TasksScreen timezone={timezone} notify={notify} actions={headerActions} />
+          : view === 'tasks' ? <TasksScreen timezone={timezone} notify={notify} actions={headerActions}
+            tasksState={desktop.tasksState} tasksError={desktop.tasksError} tasksLoading={desktop.tasksLoading}
+            refreshTasks={desktop.refreshTasks} ready={ready} />
             : view === 'claude' ? <ClaudeScreen notify={notify} actions={headerActions} />
               : view === 'memory' ? <MemoryScreen sleeping={sleeping} sleep={{ ...sleep, run: () => void runSleep() }}
                 notify={notify} actions={headerActions} />

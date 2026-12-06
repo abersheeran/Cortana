@@ -334,6 +334,54 @@ pub struct TaskSnapshot {
     pub cancellable: bool,
     /// Whether an occurrence produced a result that still needs delivery.
     pub pending_delivery: bool,
+    /// Whether the task tape already contains at least one recorded occurrence.
+    pub has_history: bool,
+}
+
+/// Metadata for a task occurrence starting its model run.
+#[derive(Debug, Clone)]
+pub struct TaskRunInfo {
+    /// Task ID in the shared schedule.
+    pub id: u64,
+    /// Conversation that created the task and receives its result.
+    pub origin: String,
+    /// Instruction to run.
+    pub prompt: String,
+    /// How the task was scheduled: `now`, `at`, or `delay`.
+    pub start: &'static str,
+    /// Interval for a repeating task, in minutes.
+    pub every_minutes: Option<NonZeroU64>,
+    /// Time created, in Unix milliseconds.
+    pub created: i64,
+    /// Next scheduled time, in Unix milliseconds.
+    pub next: i64,
+    /// Whether this occurrence resumed an interrupted earlier run.
+    pub resumed: bool,
+    /// Whether this process can cancel the task.
+    pub cancellable: bool,
+}
+
+/// Terminal outcome reported for a started task occurrence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TaskOutcome {
+    /// The model run finished normally.
+    Completed,
+    /// The model run returned an error.
+    Failed(String),
+    /// The task was explicitly cancelled while running.
+    Cancelled,
+    /// The occurrence stopped before completion (for example route loss or shutdown).
+    Interrupted,
+}
+
+impl Start {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Now => "now",
+            Self::At(_) => "at",
+            Self::Delay(_) => "delay",
+        }
+    }
 }
 
 impl Task {
@@ -537,7 +585,8 @@ pub(super) fn tools(live: &Live) -> Vec<Arc<dyn Tool>> {
     ]
 }
 
-fn task_tape(id: u64) -> String {
+/// Return the dedicated tape name that stores a scheduled task's occurrences.
+pub fn task_tape(id: u64) -> String {
     format!("cortana:task:{id}")
 }
 
@@ -721,16 +770,13 @@ impl Live {
                 origin: task.origin,
                 thread: task.thread,
                 prompt: task.prompt,
-                start: match task.start {
-                    Start::Now => "now",
-                    Start::At(_) => "at",
-                    Start::Delay(_) => "delay",
-                },
+                start: task.start.as_str(),
                 every_minutes: task.every_minutes,
                 created: task.created,
                 next: task.next,
                 running,
                 pending_delivery: history.pending_delivery(),
+                has_history: !matches!(history.current, Occurrence::Fresh),
             });
         }
         tasks.sort_by_key(|task| (task.next, task.id));
@@ -823,6 +869,8 @@ impl Live {
                         let flight = Flight {
                             live: self.clone(),
                             id,
+                            observed: false,
+                            outcome: None,
                             _finished: finished,
                         };
                         let (agent, outbox) = (agent.clone(), outbox.clone());
@@ -835,19 +883,27 @@ impl Live {
                             active: false,
                         });
                         workers.spawn(async move {
-                            let flight = flight;
+                            let mut flight = flight;
                             let channel = channel(&task.origin).to_owned();
-                            if flight
+                            let result = flight
                                 .live
-                                .run_task(task, &agent, &*outbox, &mut stopping, recover_task)
-                                .await
-                                .is_err()
-                            {
+                                .clone()
+                                .run_task(
+                                    task,
+                                    &agent,
+                                    &*outbox,
+                                    &mut stopping,
+                                    recover_task,
+                                    &mut flight,
+                                )
+                                .await;
+                            if let Err(error) = result {
                                 if let Some(task) =
                                     flight.live.0.tasks.running.lock().unwrap().get_mut(&id)
                                 {
                                     task.active = false;
                                 }
+                                flight.notify_end(TaskOutcome::Failed(error.to_string()));
                                 tracing::error!(id, channel, "Could not process scheduled task");
                                 tokio::select! {
                                     _ = stopping.wait_for(|stop| *stop) => (),
@@ -887,6 +943,7 @@ impl Live {
         outbox: &dyn Outbox,
         stopping: &mut watch::Receiver<bool>,
         recover: bool,
+        flight: &mut Flight,
     ) -> Result<(), BoxError> {
         let id = task.id;
         let tape = agent.tape(task_tape(id));
@@ -936,6 +993,9 @@ impl Live {
             }
         }
         for pending in history.earlier_replies {
+            if let Some(observer) = self.0.task_observer.get() {
+                observer.on_reply(id, pending.id);
+            }
             self.deliver(&task, agent, outbox, stopping, pending, false)
                 .await?;
         }
@@ -953,6 +1013,7 @@ impl Live {
                     turn = self.0.activity.turn(tape.name(), false) => turn,
                 };
                 let offset = self.0.clock.0;
+                let resumed = matches!(occurrence, Occurrence::Interrupted { .. });
                 let (scheduled, prompt) = if let Occurrence::Interrupted {
                     scheduled,
                     has_prompt,
@@ -974,7 +1035,21 @@ impl Live {
                 if let (Some(minutes), Some(scheduled)) = (task.every_minutes, scheduled) {
                     self.advance(id, minutes, scheduled).await?;
                 }
-                let options = RunOptions {
+                let mut event_sink = self.0.task_observer.get().and_then(|observer| {
+                    flight.observed = true;
+                    observer.on_start(&TaskRunInfo {
+                        id: task.id,
+                        origin: task.origin.clone(),
+                        prompt: task.prompt.clone(),
+                        start: task.start.as_str(),
+                        every_minutes: task.every_minutes,
+                        created: task.created,
+                        next: task.next,
+                        resumed,
+                        cancellable: true,
+                    })
+                });
+                let mut options = RunOptions {
                     state: Arc::new(Map::from_iter([
                         (ORIGIN.to_owned(), json!(task.origin)),
                         (TASK_ID.to_owned(), json!(task.id)),
@@ -985,14 +1060,27 @@ impl Live {
                     ])),
                     ..Default::default()
                 };
+                if let Some(sink) = event_sink.as_deref_mut() {
+                    options.on_event = Some(sink);
+                }
                 let text = tokio::select! {
                     biased;
                     _ = stopping.wait_for(|stop| *stop) => return Ok(()),
-                    result = agent.run(&tape, &prompt, options) => task_reply(id, result),
+                    result = agent.run(&tape, &prompt, options) => {
+                        flight.outcome = Some(match &result {
+                            Ok(_) => TaskOutcome::Completed,
+                            Err(error) => TaskOutcome::Failed(error.to_string()),
+                        });
+                        task_reply(id, result)
+                    }
                 };
+                drop(event_sink);
                 Self::save_reply(&tape, text).await?
             }
         };
+        if let Some(observer) = self.0.task_observer.get() {
+            observer.on_reply(id, reply.id);
+        }
         let delivered = self
             .deliver(&task, agent, outbox, stopping, reply, true)
             .await?;
@@ -1147,11 +1235,41 @@ fn channel(origin: &str) -> &str {
 struct Flight {
     live: Live,
     id: u64,
+    observed: bool,
+    outcome: Option<TaskOutcome>,
     _finished: watch::Sender<()>,
+}
+
+impl Flight {
+    fn notify_end(&mut self, outcome: TaskOutcome) {
+        if self.observed {
+            self.observed = false;
+            self.outcome = None;
+            if let Some(observer) = self.live.0.task_observer.get() {
+                observer.on_end(self.id, outcome);
+            }
+        }
+    }
 }
 
 impl Drop for Flight {
     fn drop(&mut self) {
-        self.live.0.tasks.running.lock().unwrap().remove(&self.id);
+        let was_active = self
+            .live
+            .0
+            .tasks
+            .running
+            .lock()
+            .unwrap()
+            .remove(&self.id)
+            .is_some_and(|run| run.active);
+        if self.observed {
+            let outcome = self.outcome.take().unwrap_or(if was_active {
+                TaskOutcome::Interrupted
+            } else {
+                TaskOutcome::Cancelled
+            });
+            self.notify_end(outcome);
+        }
     }
 }

@@ -468,8 +468,9 @@ async fn ask_mode_file_write_uses_the_originating_desktop_prompt_and_waits_to_cr
     assert!(html.contains("<pre>&lt;draft&gt;</pre>"));
     assert_eq!(
         prompt["buttons"],
-        json!([[{"label":"允许","data":"allow"},{"label":"本话题允许","data":"topic"},{"label":"拒绝","data":"deny"}]])
+        json!([[{"label":"允许","data":"allow"},{"label":"暂时允许","data":"session"},{"label":"拒绝","data":"deny"}]])
     );
+    assert!(!prompt["html"].as_str().unwrap().contains("话题"));
     assert!(!path.parent().unwrap().exists());
     gui.result(
         "answer",
@@ -787,8 +788,9 @@ async fn shell_approvals_and_stop_close_prompts_without_dropping_queued_turns() 
     assert!(prompt["hint"].as_str().unwrap().contains("告诉 Cortana"));
     assert_eq!(
         prompt["buttons"],
-        json!([[{"label":"允许","data":"allow"},{"label":"本话题允许","data":"topic"},{"label":"拒绝","data":"deny"}]])
+        json!([[{"label":"允许","data":"allow"},{"label":"暂时允许","data":"session"},{"label":"拒绝","data":"deny"}]])
     );
+    assert!(!prompt["html"].as_str().unwrap().contains("话题"));
     assert_eq!(
         gui.result("prompts", None).await["prompts"],
         json!([prompt])
@@ -969,7 +971,9 @@ async fn cancelled_background_task_abandons_its_prompt() {
             "event":"prompt_closed", "prompt_id":prompt["prompt_id"], "html":null,
         })
     );
-    assert_eq!(gui.result("tasks", None).await, json!({"tasks":[]}));
+    let tasks = gui.result("tasks", None).await;
+    assert_eq!(tasks["tasks"], json!([]));
+    assert!(tasks["seq"].as_u64().is_some_and(|seq| seq > 0));
     assert!(!temp.0.join("home/cancelled-task").exists());
     gui.close().await;
 }
@@ -2796,4 +2800,527 @@ async fn telegram_shutdown_cancels_topic_workers_after_the_ten_second_grace() {
         1
     );
     assert_eq!(api.matching("sendMessage", |_| true), 0);
+}
+
+#[tokio::test]
+async fn task_progress_streams_steps_approvals_snapshots_and_task_trace_without_topic_leaks() {
+    let temp = Temp::new();
+    let created = now();
+    fs::write(
+        temp.0.join("tasks.json"),
+        json!({
+            "next_id": 2,
+            "tasks": [{
+                "id": 1,
+                "origin": "desktop",
+                "thread": "desktop~t7",
+                "prompt": "Check workspace and run command",
+                "created": created,
+                "start": "now",
+                "next": created,
+                "every_minutes": null
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let release_step2 = Arc::new(Notify::new());
+    let script = Script::new([
+        Step::Calls(vec![call("shell", json!({"command": "echo ok"}))]),
+        Step::Stream(release_step2.clone(), "All checks passed"),
+    ]);
+    let (mut gui, _) = Gui::start(&temp, script, true).await;
+
+    // Wait for blocking shell approval prompt (ApprovalMode::Ask) to open on Desktop.
+    let prompt = gui.event("prompt").await;
+    let mid_tasks = gui.result("tasks", None).await;
+    assert!(mid_tasks["seq"].as_u64().is_some_and(|seq| seq > 0));
+    let task = &mid_tasks["tasks"][0];
+    assert_eq!(task["id"], 1);
+    assert_eq!(task["running"], true);
+    assert_eq!(task["has_history"], true);
+    assert_eq!(task["active_run"]["waiting_approval"], true);
+    assert_eq!(task["active_run"]["pending_approvals"], 0);
+    for forbidden in ["thread", "topic", "topic_title"] {
+        assert!(task.get(forbidden).is_none());
+        assert!(task["active_run"].get(forbidden).is_none());
+    }
+    let live_steps = task["active_run"]["steps"].as_array().unwrap();
+    assert!(!live_steps.is_empty());
+    assert_eq!(live_steps[0]["tools"][0]["name"], "shell");
+
+    // Approve blocking shell command and wait for waiting_approval to clear.
+    gui.result(
+        "answer",
+        Some(json!({"prompt_id": prompt["prompt_id"], "button": "allow"})),
+    )
+    .await;
+    let cleared = gui
+        .find(|frame| {
+            frame["event"] == "task_approval"
+                && frame["task"] == 1
+                && frame["waiting_approval"] == false
+        })
+        .await;
+    assert_eq!(cleared["pending_approvals"], 0);
+    release_step2.notify_one();
+
+    let message = gui
+        .find(|frame| frame["event"] == "message" && frame["kind"] == "task")
+        .await;
+    assert_eq!(message["task"], 1);
+    let reply_id = message["task_reply_id"]
+        .as_u64()
+        .expect("live task message carries task_reply_id");
+
+    let finished = gui
+        .find(|frame| frame["event"] == "task_finished" && frame["task"] == 1)
+        .await;
+    assert_eq!(finished["outcome"], "completed");
+
+    // Verify monotonic sequence numbers across all captured task events and zero topic/thread leaks.
+    let task_events: Vec<&Value> = gui
+        .saved
+        .iter()
+        .filter(|frame| {
+            frame["event"]
+                .as_str()
+                .is_some_and(|name| name.starts_with("task_"))
+        })
+        .collect();
+    assert!(!task_events.is_empty());
+    let mut prev_seq = 0;
+    for event in &task_events {
+        let seq = event["seq"].as_u64().expect("task event carries seq");
+        assert!(seq > prev_seq, "non-monotonic seq {seq} <= {prev_seq}");
+        prev_seq = seq;
+        for forbidden in ["thread", "topic", "topic_title"] {
+            assert!(
+                event.get(forbidden).is_none(),
+                "leaked {forbidden}: {event}"
+            );
+        }
+    }
+
+    // Reconstruct persisted task trace by exact reply_id.
+    let trace_res = gui
+        .result("task_trace", Some(json!({"id": 1, "reply_id": reply_id})))
+        .await;
+    let trace = &trace_res["trace"];
+    assert_eq!(trace["status"], "ok");
+    assert_eq!(trace["reply_id"], reply_id);
+    assert!(trace["steps"].as_array().unwrap().len() >= 2);
+    assert_eq!(trace["steps"][0]["tools"][0]["name"], "shell");
+    for forbidden in ["thread", "topic", "topic_title"] {
+        assert!(trace.get(forbidden).is_none());
+    }
+
+    // Also verify desktop history exposes task + task_reply_id on the delivered task message.
+    let history = gui.result("history", None).await;
+    let task_item = history["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["source"] == "task")
+        .expect("task history item");
+    assert_eq!(task_item["task"], 1);
+    assert_eq!(task_item["task_reply_id"], reply_id);
+
+    gui.close().await;
+}
+
+#[tokio::test]
+async fn deferred_task_approval_and_concurrent_tasks_do_not_cross_steps() {
+    struct ConcurrentTasksModel {
+        alpha_step: AtomicUsize,
+        beta_step: AtomicUsize,
+        release_alpha: Arc<Notify>,
+        release_beta: Arc<Notify>,
+        beta_waiting: Arc<Notify>,
+    }
+
+    #[async_trait]
+    impl Model for ConcurrentTasksModel {
+        async fn complete(
+            &self,
+            request: &LlmRequest,
+            on_delta: &mut (dyn FnMut(Delta) + Send),
+        ) -> Result<LlmResponse, BoxError> {
+            let prompt = request
+                .messages
+                .iter()
+                .filter_map(|msg| match msg {
+                    Message::User(text) => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            let mut message = AssistantMessage::default();
+            if prompt.contains("Alpha task") {
+                match self.alpha_step.fetch_add(1, Ordering::SeqCst) {
+                    0 => {
+                        message.tool_calls = vec![call(
+                            "shell",
+                            json!({"command": "printf done > alpha.marker"}),
+                        )];
+                    }
+                    _ => {
+                        on_delta(Delta::Text("Alpha running".into()));
+                        self.release_alpha.notified().await;
+                        message.content = "Alpha finished".into();
+                    }
+                }
+            } else if prompt.contains("Beta task") {
+                match self.beta_step.fetch_add(1, Ordering::SeqCst) {
+                    0 => {
+                        message.tool_calls = vec![call("list_tasks", json!({}))];
+                    }
+                    _ => {
+                        on_delta(Delta::Text("Beta running".into()));
+                        self.beta_waiting.notify_one();
+                        self.release_beta.notified().await;
+                        message.content = "Beta finished".into();
+                    }
+                }
+            } else {
+                message.content = "Unexpected prompt".into();
+            }
+            Ok(LlmResponse {
+                message,
+                usage: Usage {
+                    input_tokens: 20,
+                    output_tokens: 5,
+                },
+            })
+        }
+    }
+
+    let temp = Temp::new();
+    let created = now();
+    fs::write(
+        temp.0.join("tasks.json"),
+        json!({
+            "next_id": 3,
+            "tasks": [
+                {
+                    "id": 1,
+                    "origin": "desktop",
+                    "thread": "desktop~t1",
+                    "prompt": "Alpha task with deferred shell",
+                    "created": created,
+                    "start": "now",
+                    "next": created,
+                    "every_minutes": null
+                },
+                {
+                    "id": 2,
+                    "origin": "desktop",
+                    "thread": "desktop~t2",
+                    "prompt": "Beta task listing tasks",
+                    "created": created,
+                    "start": "now",
+                    "next": created,
+                    "every_minutes": null
+                }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let release_alpha = Arc::new(Notify::new());
+    let release_beta = Arc::new(Notify::new());
+    let beta_waiting = Arc::new(Notify::new());
+    let model = Arc::new(ConcurrentTasksModel {
+        alpha_step: AtomicUsize::new(0),
+        beta_step: AtomicUsize::new(0),
+        release_alpha: release_alpha.clone(),
+        release_beta: release_beta.clone(),
+        beta_waiting: beta_waiting.clone(),
+    });
+    let (mut gui, _) = Gui::start_auto(&temp, model).await;
+
+    // Wait for task #1 deferred approval prompt AND task #2 reaching its second step.
+    let prompt = gui.event("prompt").await;
+    time::timeout(Duration::from_secs(5), beta_waiting.notified())
+        .await
+        .unwrap();
+
+    let snapshot = gui.result("tasks", None).await;
+    let tasks = snapshot["tasks"].as_array().unwrap();
+    assert_eq!(tasks.len(), 2);
+    let alpha = tasks.iter().find(|t| t["id"] == 1).unwrap();
+    let beta = tasks.iter().find(|t| t["id"] == 2).unwrap();
+
+    // Deferred approval keeps waiting_approval=false while incrementing pending_approvals=1.
+    assert_eq!(alpha["running"], true);
+    assert_eq!(alpha["active_run"]["waiting_approval"], false);
+    assert_eq!(alpha["active_run"]["pending_approvals"], 1);
+    assert_eq!(alpha["active_run"]["steps"][0]["tools"][0]["name"], "shell");
+
+    // Task #2 runs concurrently with its own isolated steps and zero pending approvals.
+    assert_eq!(beta["running"], true);
+    assert_eq!(beta["active_run"]["waiting_approval"], false);
+    assert_eq!(beta["active_run"]["pending_approvals"], 0);
+    assert_eq!(
+        beta["active_run"]["steps"][0]["tools"][0]["name"],
+        "list_tasks"
+    );
+
+    // Approve Alpha's deferred prompt and verify pending_approvals drops to 0.
+    gui.result(
+        "answer",
+        Some(json!({"prompt_id": prompt["prompt_id"], "button": "allow"})),
+    )
+    .await;
+    let cleared = gui
+        .find(|frame| {
+            frame["event"] == "task_approval"
+                && frame["task"] == 1
+                && frame["pending_approvals"] == 0
+        })
+        .await;
+    assert_eq!(cleared["waiting_approval"], false);
+
+    release_alpha.notify_one();
+    release_beta.notify_one();
+    gui.find(|frame| frame["event"] == "task_finished" && frame["task"] == 1)
+        .await;
+    gui.find(|frame| frame["event"] == "task_finished" && frame["task"] == 2)
+        .await;
+    gui.close().await;
+}
+
+#[tokio::test]
+async fn task_claude_code_streams_redacted_substeps_and_approval_wait() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = Temp::new();
+    let workspace = temp.0.join("repo");
+    fs::create_dir(&workspace).unwrap();
+    let fake_cli = temp.0.join("fake-claude.sh");
+    fs::write(
+        &fake_cli,
+        r#"#!/bin/sh
+set -eu
+IFS= read -r _init
+IFS= read -r _prompt
+printf '%s\n' '{"type":"system","subtype":"init","session_id":"sess-obs-1"}'
+printf '%s\n' '{"type":"assistant","parent_tool_use_id":null,"message":{"id":"msg-1","content":[{"type":"tool_use","id":"tu-1","name":"Edit","input":{"file_path":"src/server.py","old_string":"SECRET_OLD_BODY","new_string":"SECRET_NEW_BODY"}}],"usage":{"input_tokens":4200,"cache_read_input_tokens":800}}}'
+printf '%s\n' '{"type":"assistant","parent_tool_use_id":null,"message":{"id":"msg-1","content":[{"type":"tool_use","id":"tu-2","name":"Bash","input":{"command":"curl -u synth_user:synth_pass_999 -H \"Authorization: Token synth_raw_tok_123\" -H \"Cookie: a=1; sid=synth_cookie_xyz\" https://example.test"}}],"usage":{"input_tokens":4200,"cache_read_input_tokens":800}}}'
+printf '%s\n' '{"type":"control_request","request_id":"req-1","request":{"subtype":"can_use_tool","tool_use_id":"tu-2","tool_name":"Bash","input":{"command":"curl -u synth_user:synth_pass_999 -H \"Authorization: Token synth_raw_tok_123\" -H \"Cookie: a=1; sid=synth_cookie_xyz\" https://example.test"}}}'
+IFS= read -r _reply
+printf '%s\n' '{"type":"user","parent_tool_use_id":null,"message":{"content":[{"type":"tool_result","tool_use_id":"tu-1","is_error":false,"content":"SECRET_TOOL_RESULT_CONTENT"}]}}'
+printf '%s\n' '{"type":"user","parent_tool_use_id":null,"message":{"content":[{"type":"tool_result","tool_use_id":"tu-2","is_error":false,"content":"SECRET_BASH_OUTPUT"}]}}'
+printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"session_id":"sess-obs-1","result":"Patched server.py cleanly."}'
+"#,
+    )
+    .unwrap();
+    let mut perms = fs::metadata(&fake_cli).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&fake_cli, perms).unwrap();
+
+    fs::write(
+        temp.0.join("config.toml"),
+        format!(
+            "timezone = \"+08:00\"\n[model]\nname = \"scripted\"\n[sleep]\nidle_minutes = 0\n[claude_code]\ncommand = {}\n",
+            json!(fake_cli.display().to_string()),
+        ),
+    )
+    .unwrap();
+    let created = now();
+    fs::write(
+        temp.0.join("tasks.json"),
+        json!({
+            "next_id": 2,
+            "tasks": [{
+                "id": 1,
+                "origin": "desktop",
+                "thread": "desktop~t9",
+                "prompt": "Fix server via Claude Code",
+                "created": created,
+                "start": "now",
+                "next": created,
+                "every_minutes": null
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let script = Script::new([
+        Step::Calls(vec![call(
+            "claude_code",
+            json!({
+                "cwd": workspace.display().to_string(),
+                "prompt": "Fix server.py",
+                "title": "Fix server"
+            }),
+        )]),
+        Step::Reply("Claude Code finished patching server.py."),
+    ]);
+    let (mut gui, ready) = Gui::start(&temp, script, false).await;
+    assert_eq!(ready["features"]["claude_code"], true);
+
+    // Wait for Claude Code's permission prompt while the child process is genuinely alive and waiting.
+    let prompt = gui.event("prompt").await;
+    let snapshot = gui.result("tasks", None).await;
+    let task = &snapshot["tasks"][0];
+    assert_eq!(task["running"], true);
+    assert_eq!(task["active_run"]["waiting_approval"], true);
+    let claude_tool = &task["active_run"]["steps"][0]["tools"][0];
+    assert_eq!(claude_tool["name"], "claude_code");
+    assert_eq!(claude_tool["summary"], workspace.display().to_string());
+    assert!(claude_tool.get("arguments").is_none());
+    assert!(claude_tool.get("output").is_none());
+    let activities = claude_tool["activities"].as_array().unwrap();
+    // Correlated tool_use_id keeps Bash as a single row transitioning into waiting_approval (no duplicate).
+    assert_eq!(activities.len(), 2);
+    assert!(activities.iter().any(|item| item["kind"] == "tool"
+        && item["name"] == "Edit"
+        && item["summary"] == "src/server.py"));
+    assert!(activities.iter().any(|item| item["id"] == "tu-2"
+        && item["kind"] == "tool"
+        && item["status"] == "waiting_approval"
+        && item["name"] == "Bash"
+        && item["summary"] == "curl"));
+    let snapshot_text = snapshot.to_string();
+    for secret in [
+        "SECRET_OLD_BODY",
+        "SECRET_NEW_BODY",
+        "SECRET_TOOL_RESULT_CONTENT",
+        "SECRET_BASH_OUTPUT",
+        "synth_pass_999",
+        "synth_raw_tok_123",
+        "synth_cookie_xyz",
+    ] {
+        assert!(!snapshot_text.contains(secret), "leaked {secret}");
+    }
+
+    // Approve Claude Code Bash request and wait for task completion.
+    gui.result(
+        "answer",
+        Some(json!({"prompt_id": prompt["prompt_id"], "button": "allow"})),
+    )
+    .await;
+    let finished = gui
+        .find(|frame| frame["event"] == "task_finished" && frame["task"] == 1)
+        .await;
+    assert_eq!(finished["outcome"], "completed");
+
+    // Verify no saved task_* event leaked secrets or internal topic fields.
+    for frame in &gui.saved {
+        if frame["event"]
+            .as_str()
+            .is_some_and(|name| name.starts_with("task_"))
+        {
+            let text = frame.to_string();
+            for secret in [
+                "SECRET_OLD_BODY",
+                "SECRET_NEW_BODY",
+                "SECRET_TOOL_RESULT_CONTENT",
+                "SECRET_BASH_OUTPUT",
+                "synth_pass_999",
+                "synth_raw_tok_123",
+                "synth_cookie_xyz",
+            ] {
+                assert!(
+                    !text.contains(secret),
+                    "task event leaked {secret}: {frame}"
+                );
+            }
+            for forbidden in ["thread", "topic", "topic_title"] {
+                assert!(frame.get(forbidden).is_none());
+            }
+        }
+    }
+
+    // Verify persisted task_trace exists for the completed run and does NOT persist raw sub-steps or secrets.
+    let trace_res = gui.result("task_trace", Some(json!({"id": 1}))).await;
+    assert_eq!(trace_res["trace"]["status"], "ok");
+    let trace_text = trace_res.to_string();
+    for secret in [
+        "SECRET_OLD_BODY",
+        "SECRET_NEW_BODY",
+        "SECRET_TOOL_RESULT_CONTENT",
+        "SECRET_BASH_OUTPUT",
+        "synth_pass_999",
+        "synth_raw_tok_123",
+        "synth_cookie_xyz",
+    ] {
+        assert!(!trace_text.contains(secret), "trace leaked {secret}");
+    }
+    gui.close().await;
+}
+
+#[tokio::test]
+async fn task_trace_rpc_returns_ambiguous_for_multi_occurrence_only_if_single() {
+    let temp = Temp::new();
+    let (mut gui, _) = Gui::start(&temp, Script::new([]), false).await;
+    let tape = gui.server.app.agent.tape(cortana_live::task_tape(42));
+    for occurrence in 1..=2_u64 {
+        let run_id = format!("run-{occurrence}");
+        tape.append(
+            EntryKind::Anchor {
+                name: "task".into(),
+                state: Value::Null,
+            },
+            json!({"scheduled_at": occurrence * 1000}),
+        )
+        .await
+        .unwrap();
+        tape.append(
+            EntryKind::Message(Message::User(format!("Run {occurrence}"))),
+            json!({"run_id": run_id}),
+        )
+        .await
+        .unwrap();
+        tape.append(
+            EntryKind::Message(Message::Assistant(AssistantMessage {
+                content: format!("Result {occurrence}"),
+                ..Default::default()
+            })),
+            json!({"run_id": run_id}),
+        )
+        .await
+        .unwrap();
+        tape.append(
+            EntryKind::Event {
+                name: "run".into(),
+                data: json!({"run_id": run_id, "status": "ok"}),
+            },
+            json!({"run_id": run_id}),
+        )
+        .await
+        .unwrap();
+        tape.append(
+            EntryKind::Event {
+                name: "task_reply".into(),
+                data: json!(format!("[Task #42] Result {occurrence}")),
+            },
+            Value::Null,
+        )
+        .await
+        .unwrap();
+    }
+
+    let ambiguous = gui
+        .result(
+            "task_trace",
+            Some(json!({"id": 42, "only_if_single": true})),
+        )
+        .await;
+    assert_eq!(
+        ambiguous["trace"],
+        json!({"status": "ok", "ambiguous": true, "runs": 2, "steps": []})
+    );
+
+    let latest = gui.result("task_trace", Some(json!({"id": 42}))).await;
+    assert_eq!(latest["trace"]["status"], "ok");
+    let reply_id = latest["trace"]["reply_id"].as_u64().unwrap();
+    let exact = gui
+        .result("task_trace", Some(json!({"id": 42, "reply_id": reply_id})))
+        .await;
+    assert_eq!(exact["trace"]["reply_id"], reply_id);
+    assert_eq!(exact["trace"]["steps"].as_array().unwrap().len(), 1);
+    gui.close().await;
 }

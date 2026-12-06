@@ -15,13 +15,15 @@ use std::{
 
 use async_trait::async_trait;
 use cortana_claude_code::{
-    Approval, Approver, ClaudeCode, ClaudeCodeConfig, Permission, Question, SessionInfo,
+    Activity, Approval, Approver, ClaudeCode, ClaudeCodeConfig, Observer, Permission, Question,
+    SessionInfo, WaitOutcome,
 };
 use cortana_core::{BoxError, InMemoryTapeStore, RunContext, Tape, ToolCall, ToolContext};
 use serde_json::{Value, json};
 use tokio::{sync::Notify, time};
 
 const LIMIT: Duration = Duration::from_secs(5);
+const REAL_CLI_LIMIT: Duration = Duration::from_secs(120);
 const ARGS: &[&str] = &[
     "-p",
     "--input-format",
@@ -162,6 +164,14 @@ async fn invoke(code: &ClaudeCode, name: &str, args: Value) -> Result<Value, Box
     };
     let result = tool.call(&ctx, args).await?;
     Ok(serde_json::from_str(&result)?)
+}
+
+async fn turn_within(code: &ClaudeCode, args: Value, limit: Duration) -> Result<Value, BoxError> {
+    time::timeout(limit, invoke(code, "claude_code", args))
+        .await
+        .map_err(|_| -> BoxError {
+            format!("claude_code turn timed out after {}s", limit.as_secs()).into()
+        })?
 }
 
 async fn turn(code: &ClaudeCode, args: Value) -> Result<Value, BoxError> {
@@ -566,6 +576,549 @@ async fn drains_stderr_and_reports_only_its_tail_without_a_result() {
     assert!(error.ends_with("last diagnostic"));
     assert!(!error.contains("discard this"));
     assert!(error.len() < 4250);
+}
+
+#[tokio::test]
+async fn reports_redacted_tool_and_approval_activities_from_stream_json() {
+    #[derive(Default)]
+    struct Capture(Mutex<Vec<(String, Activity)>>);
+
+    impl Observer for Capture {
+        fn on_activity(&self, ctx: &ToolContext, activity: Activity) {
+            self.0.lock().unwrap().push((ctx.call.id.clone(), activity));
+        }
+    }
+
+    let temp = Temp::new();
+    let script = [
+        init(),
+        emit(json!({
+            "type": "assistant",
+            "message": {
+                "usage": {"input_tokens": 120, "cache_read_input_tokens": 30},
+                "content": [
+                    {"type": "text", "text": "Inspecting src/main.rs with token sk-secret1234567890"},
+                    {"type": "tool_use", "id": "tu_1", "name": "Write", "input": {
+                        "file_path": "/tmp/work/app.rs",
+                        "content": "const PRIVATE_BODY: &str = \"never-leak-this\";",
+                    }},
+                    {"type": "tool_use", "id": "tu_2", "name": "Bash", "input": {
+                        "command": "TOKEN=topsecret cargo test",
+                    }},
+                ],
+            }
+        })),
+        control(
+            "perm-1",
+            json!({
+                "subtype": "can_use_tool",
+                "tool_name": "Bash",
+                "input": {"command": "API_KEY=secret123 cargo test"},
+                "description": "Run tests",
+                "tool_use_id": "tu_2",
+            }),
+        ),
+        emit(json!({
+            "type": "user",
+            "message": {
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "tu_1", "content": "raw secret stdout", "is_error": false},
+                    {"type": "tool_result", "tool_use_id": "tu_2", "content": "boom stderr", "is_error": true},
+                ],
+            }
+        })),
+        result("Completed"),
+    ]
+    .concat();
+    temp.fake(&script);
+
+    let owner = Arc::new(Owner {
+        approvals: Mutex::new(VecDeque::from([Approval::Allow])),
+        ..Default::default()
+    });
+    let code = temp.open(owner);
+    let capture = Arc::new(Capture::default());
+    code.on_activity(capture.clone());
+
+    turn(&code, temp.turn("Check activity")).await.unwrap();
+
+    let events = capture.0.lock().unwrap();
+    assert!(events.iter().all(|(call_id, _)| call_id == "call"));
+    let activities: Vec<&Activity> = events.iter().map(|(_, activity)| activity).collect();
+    assert!(activities.contains(&&Activity::Session {
+        session_id: "test-sid".into(),
+    }));
+    assert!(activities.contains(&&Activity::ContextTokens { tokens: 150 }));
+    assert!(activities.contains(&&Activity::ToolStarted {
+        tool_id: "tu_1".into(),
+        name: "Write".into(),
+        summary: Some("/tmp/work/app.rs".into()),
+    }));
+    assert!(activities.contains(&&Activity::ToolFinished {
+        tool_id: "tu_1".into(),
+        is_error: false,
+    }));
+    assert!(activities.contains(&&Activity::ToolFinished {
+        tool_id: "tu_2".into(),
+        is_error: true,
+    }));
+    let wait_index = activities
+        .iter()
+        .position(|activity| {
+            matches!(
+                activity,
+                Activity::WaitingOwner {
+                    tool_id,
+                    tool,
+                    summary,
+                } if tool_id.as_deref() == Some("tu_2")
+                    && tool == "Bash"
+                    && summary.as_deref() == Some("cargo test")
+            )
+        })
+        .expect("correlated waiting owner activity");
+    let resume_index = activities
+        .iter()
+        .position(|activity| {
+            matches!(
+                activity,
+                Activity::Resumed {
+                    tool_id,
+                    outcome: WaitOutcome::Allowed,
+                } if tool_id.as_deref() == Some("tu_2")
+            )
+        })
+        .expect("allowed resumed activity");
+    assert!(wait_index < resume_index);
+
+    let serialized = format!("{activities:?}");
+    for forbidden in [
+        "Inspecting src/main.rs",
+        "never-leak-this",
+        "topsecret",
+        "secret123",
+        "sk-secret1234567890",
+        "raw secret stdout",
+        "boom stderr",
+    ] {
+        assert!(
+            !serialized.contains(forbidden),
+            "activity leaked forbidden text {forbidden}: {serialized}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn observer_tracks_denied_interrupted_subagent_and_chunked_protocol_events() {
+    #[derive(Default)]
+    struct Capture(Mutex<Vec<Activity>>);
+
+    impl Observer for Capture {
+        fn on_activity(&self, _: &ToolContext, activity: Activity) {
+            self.0.lock().unwrap().push(activity);
+        }
+    }
+
+    // 1. Subagent isolation + multi-line assistant + denied approval + synthetic bash secrets.
+    let temp = Temp::new();
+    let script = [
+        init(),
+        // Main session assistant chunk 1 (usage = 240, Agent tool_use).
+        emit(json!({
+            "type": "assistant",
+            "parent_tool_use_id": null,
+            "message": {
+                "id": "msg_1",
+                "usage": {"input_tokens": 200, "cache_read_input_tokens": 40},
+                "content": [
+                    {"type": "tool_use", "id": "tu_agent", "name": "Agent", "input": {"subagent_type": "Explore", "prompt": "private subagent prompt"}},
+                ],
+            }
+        })),
+        // Subagent assistant + user messages MUST NOT overwrite context_tokens or emit main activities.
+        emit(json!({
+            "type": "assistant",
+            "parent_tool_use_id": "tu_agent",
+            "message": {
+                "id": "msg_sub_1",
+                "usage": {"input_tokens": 99_999},
+                "content": [
+                    {"type": "tool_use", "id": "tu_sub_bash", "name": "Bash", "input": {"command": "mysql -psynth_db_pass"}},
+                ],
+            }
+        })),
+        emit(json!({
+            "type": "user",
+            "parent_tool_use_id": "tu_agent",
+            "message": {
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "tu_sub_bash", "is_error": false},
+                ],
+            }
+        })),
+        // Main session chunk 2 of same msg_1 with zero usage (must not overwrite 240).
+        emit(json!({
+            "type": "assistant",
+            "parent_tool_use_id": null,
+            "message": {
+                "id": "msg_1",
+                "content": [
+                    {"type": "tool_use", "id": "tu_deny", "name": "Bash", "input": {
+                        "command": "curl -u synth_user:synth_pass_999 -H 'Authorization: Token synth_raw_tok_123' -H 'Cookie: a=1; sid=synth_cookie_xyz' https://example.test",
+                    }},
+                ],
+            }
+        })),
+        control(
+            "perm-deny",
+            json!({
+                "subtype": "can_use_tool",
+                "tool_name": "Bash",
+                "tool_use_id": "tu_deny",
+                "input": {"command": "PASSWORD=\"synth part1 part2\" ./deploy.sh"},
+            }),
+        ),
+        emit(json!({
+            "type": "user",
+            "parent_tool_use_id": null,
+            "message": {
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "tu_deny", "is_error": true},
+                    {"type": "tool_result", "tool_use_id": "tu_agent", "is_error": false},
+                ],
+            }
+        })),
+        result("Done"),
+    ]
+    .concat();
+    temp.fake(&script);
+
+    let owner = Arc::new(Owner {
+        approvals: Mutex::new(VecDeque::from([Approval::Deny(Some("no".into()))])),
+        ..Default::default()
+    });
+    let code = temp.open(owner);
+    let capture = Arc::new(Capture::default());
+    code.on_activity(capture.clone());
+
+    turn(&code, temp.turn("Subagent and deny")).await.unwrap();
+
+    let activities = capture.0.lock().unwrap().clone();
+    // Subagent's 99_999 context_tokens must NOT appear in activities or saved session.
+    assert!(!activities.contains(&Activity::ContextTokens { tokens: 99_999 }));
+    assert!(activities.contains(&Activity::ContextTokens { tokens: 240 }));
+    assert_eq!(list(&code).await[0]["context_tokens"], 240);
+    // Subagent tool_use / tool_result must NOT appear in main activities.
+    assert!(!activities.iter().any(|a| matches!(
+        a,
+        Activity::ToolStarted { tool_id, .. } | Activity::ToolFinished { tool_id, .. }
+            if tool_id == "tu_sub_bash"
+    )));
+    // Denied wait emits Denied (never Allowed).
+    assert!(activities.contains(&Activity::WaitingOwner {
+        tool_id: Some("tu_deny".into()),
+        tool: "Bash".into(),
+        summary: Some("deploy.sh".into()),
+    }));
+    assert!(activities.contains(&Activity::Resumed {
+        tool_id: Some("tu_deny".into()),
+        outcome: WaitOutcome::Denied,
+    }));
+    let serialized = format!("{activities:?}");
+    for secret in [
+        "synth_user",
+        "synth_pass_999",
+        "synth_raw_tok_123",
+        "synth_cookie_xyz",
+        "synth_db_pass",
+        "part1",
+        "part2",
+        "private subagent prompt",
+    ] {
+        assert!(
+            !serialized.contains(secret),
+            "leaked {secret}: {serialized}"
+        );
+    }
+
+    // 2. Child exit while waiting for approval emits WaitOutcome::Interrupted.
+    let exit_temp = Temp::new();
+    exit_temp.fake(&format!(
+        "{}{}exit 1\n",
+        init(),
+        emit(json!({
+            "type": "control_request",
+            "request_id": "perm-exit",
+            "request": {
+                "subtype": "can_use_tool",
+                "tool_name": "Write",
+                "tool_use_id": "tu_exit",
+                "input": {"file_path": "/tmp/exit.txt"},
+            }
+        }))
+    ));
+    let exit_capture = Arc::new(Capture::default());
+    let exit_code = exit_temp.open(Arc::new(Waiting(Notify::new())));
+    exit_code.on_activity(exit_capture.clone());
+    assert!(
+        turn(&exit_code, exit_temp.turn("Exit while waiting"))
+            .await
+            .is_err()
+    );
+    let exit_activities = exit_capture.0.lock().unwrap().clone();
+    assert!(exit_activities.contains(&Activity::Resumed {
+        tool_id: Some("tu_exit".into()),
+        outcome: WaitOutcome::Interrupted,
+    }));
+
+    // 3. Cancellation while waiting for approval emits WaitOutcome::Interrupted.
+    let cancel_temp = Temp::new();
+    cancel_temp.fake(&format!(
+        "{}{}exec sleep 120\n",
+        init(),
+        emit(json!({
+            "type": "control_request",
+            "request_id": "perm-cancel",
+            "request": {
+                "subtype": "can_use_tool",
+                "tool_name": "Write",
+                "tool_use_id": "tu_cancel",
+                "input": {"file_path": "/tmp/cancel.txt"},
+            }
+        }))
+    ));
+    let waiting = Arc::new(Waiting(Notify::new()));
+    let cancel_capture = Arc::new(Capture::default());
+    let cancel_code = cancel_temp.open(waiting.clone());
+    cancel_code.on_activity(cancel_capture.clone());
+    let mut pending = Box::pin(turn(&cancel_code, cancel_temp.turn("Cancel while waiting")));
+    time::timeout(LIMIT, async {
+        tokio::select! {
+            _ = waiting.0.notified() => (),
+            result = &mut pending => panic!("ended early: {result:?}"),
+        }
+    })
+    .await
+    .unwrap();
+    drop(pending);
+    let cancel_activities = cancel_capture.0.lock().unwrap().clone();
+    assert!(cancel_activities.contains(&Activity::Resumed {
+        tool_id: Some("tu_cancel".into()),
+        outcome: WaitOutcome::Interrupted,
+    }));
+}
+
+#[tokio::test]
+async fn timeout_dropping_turn_kills_child_process() {
+    struct OnInit(Arc<Notify>);
+
+    impl Observer for OnInit {
+        fn on_activity(&self, _: &ToolContext, activity: Activity) {
+            if matches!(activity, Activity::Session { .. }) {
+                self.0.notify_one();
+            }
+        }
+    }
+
+    let temp = Temp::new();
+    temp.fake(&format!(
+        "printf '%s\\n' \"$$\" > child.pid\n{}exec sleep 60\n",
+        init(),
+    ));
+    let code = temp.open(Arc::new(Owner::default()));
+    let started = Arc::new(Notify::new());
+    code.on_activity(Arc::new(OnInit(started.clone())));
+
+    let mut run = Box::pin(invoke(&code, "claude_code", temp.turn("Slow turn")));
+    time::timeout(LIMIT, async {
+        tokio::select! {
+            result = &mut run => panic!("slow fake CLI finished unexpectedly: {result:?}"),
+            _ = started.notified() => {}
+        }
+    })
+    .await
+    .unwrap();
+    let timed_out = time::timeout(Duration::from_millis(50), run).await;
+    assert!(timed_out.is_err(), "expected slow turn to time out");
+
+    let pid = temp.file("child.pid").trim().to_owned();
+    assert!(!pid.is_empty(), "expected fake CLI to record its PID");
+
+    time::timeout(LIMIT, async {
+        while Command::new("/bin/kill")
+            .args(["-0", &pid])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+        {
+            time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("child process was still alive after turn timeout dropped");
+    assert_eq!(list(&code).await[0]["running"], false);
+}
+
+/// Real local Claude CLI observer integration verification in an isolated temp workspace.
+///
+/// Kept `#[ignore]` so `cargo test --workspace` remains offline. Run explicitly with:
+/// `cargo test -p cortana-claude-code --test cli real_cli_observer_in_isolated_temp_workspace -- --ignored --nocapture`
+#[tokio::test]
+#[ignore = "invokes the real local claude CLI against a live model"]
+async fn real_cli_observer_in_isolated_temp_workspace() {
+    #[derive(Default)]
+    struct Capture(Mutex<Vec<Activity>>);
+
+    impl Observer for Capture {
+        fn on_activity(&self, _: &ToolContext, activity: Activity) {
+            self.0.lock().unwrap().push(activity);
+        }
+    }
+
+    struct RealApprover;
+
+    #[async_trait]
+    impl Approver for RealApprover {
+        async fn approve(&self, _: &RunContext, _: &SessionInfo, request: &Permission) -> Approval {
+            if request.tool == "Write" {
+                Approval::Deny(Some("Denied in isolated observer verification".into()))
+            } else {
+                Approval::Allow
+            }
+        }
+
+        async fn answer(&self, _: &RunContext, _: &SessionInfo, _: &Question) -> Option<String> {
+            None
+        }
+    }
+
+    let bin = std::env::var_os("CORTANA_REAL_CLAUDE_BIN")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("claude"));
+    let temp = Temp::new();
+    fs::write(temp.0.join("hello.txt"), "probe-data-123\n").unwrap();
+
+    let code = ClaudeCode::open(
+        ClaudeCodeConfig {
+            command: bin,
+            args: vec![
+                "--no-session-persistence".into(),
+                "--setting-sources".into(),
+                "user".into(),
+                "--settings".into(),
+                r#"{"disableAllHooks":true}"#.into(),
+                "--strict-mcp-config".into(),
+                "--disable-slash-commands".into(),
+                "--no-chrome".into(),
+                "--permission-mode".into(),
+                "manual".into(),
+                "--tools".into(),
+                "Read,Write".into(),
+                "--model".into(),
+                "haiku".into(),
+            ],
+            sessions_path: temp.registry(),
+        },
+        Arc::new(RealApprover),
+    )
+    .unwrap();
+    let capture = Arc::new(Capture::default());
+    code.on_activity(capture.clone());
+
+    let reply = turn_within(
+        &code,
+        json!({
+            "prompt": "First use Read to read hello.txt. Then use Write to create out.txt with content hello. After Write is denied, reply DONE.",
+            "cwd": temp.0,
+            "title": "Real CLI observer verification",
+        }),
+        REAL_CLI_LIMIT,
+    )
+    .await
+    .expect("real Claude CLI turn");
+
+    let diagnostic_category = {
+        let lower = reply["result"]
+            .as_str()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if lower.contains("not logged in")
+            || lower.contains("unauthorized")
+            || lower.contains("authentication")
+            || lower.contains("api key")
+        {
+            "auth"
+        } else if lower.contains("429")
+            || lower.contains("rate limit")
+            || lower.contains("overloaded")
+            || lower.contains("quota")
+        {
+            "rate_limit_or_quota"
+        } else if lower.contains("timeout")
+            || lower.contains("timed out")
+            || lower.contains("connection")
+            || lower.contains("network")
+            || lower.contains("econn")
+        {
+            "network_or_timeout"
+        } else {
+            "other"
+        }
+    };
+    assert_eq!(
+        reply["status"],
+        "success",
+        "real Claude CLI returned non-success (category={diagnostic_category}, duration_s={}, denied_count={})",
+        reply["duration_seconds"],
+        reply["denied"].as_array().map_or(0, Vec::len),
+    );
+    let activities = capture.0.lock().unwrap().clone();
+    assert!(
+        activities
+            .iter()
+            .any(|a| matches!(a, Activity::Session { session_id } if !session_id.is_empty())),
+        "expected Session activity: {activities:?}"
+    );
+    assert!(
+        activities
+            .iter()
+            .any(|a| matches!(a, Activity::ContextTokens { tokens } if *tokens > 0)),
+        "expected ContextTokens activity: {activities:?}"
+    );
+    let write_id = activities.iter().find_map(|a| match a {
+        Activity::ToolStarted { tool_id, name, .. } if name == "Write" && !tool_id.is_empty() => {
+            Some(tool_id.clone())
+        }
+        _ => None,
+    });
+    let write_id = write_id.unwrap_or_else(|| panic!("expected Write ToolStarted: {activities:?}"));
+    assert!(
+        activities.iter().any(|a| matches!(
+            a,
+            Activity::WaitingOwner { tool_id, tool, .. }
+                if tool == "Write" && tool_id.as_deref() == Some(write_id.as_str())
+        )),
+        "expected correlated WaitingOwner for Write {write_id}: {activities:?}"
+    );
+    assert!(
+        activities.iter().any(|a| matches!(
+            a,
+            Activity::Resumed {
+                tool_id,
+                outcome: WaitOutcome::Denied,
+            } if tool_id.as_deref() == Some(write_id.as_str())
+        )),
+        "expected Denied Resumed for Write {write_id}: {activities:?}"
+    );
+    assert!(
+        activities.iter().any(|a| matches!(
+            a,
+            Activity::ToolFinished { tool_id, is_error: true } if tool_id == &write_id
+        )),
+        "expected ToolFinished(is_error: true) for Write {write_id}: {activities:?}"
+    );
 }
 
 struct Waiting(Notify);

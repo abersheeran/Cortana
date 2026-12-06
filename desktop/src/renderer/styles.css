@@ -518,6 +518,8 @@ input[type="checkbox"] { margin: 0; accent-color: var(--accent-fill); }
   box-shadow: 0 0 0 3px var(--accent-wash);
   animation: breathe 2s ease-in-out infinite;
 }
+.progress[data-waiting="true"] .progress-mark { color: var(--warn); }
+.progress[data-status="running"][data-waiting="true"] .progress-mark::before { box-shadow: 0 0 0 3px var(--warn-wash); }
 .progress[data-status="error"] :is(.progress-mark, .progress-summary),
 .progress[data-has-errors="true"] .progress-mark,
 .progress-errors { color: var(--danger); }
@@ -620,6 +622,13 @@ input[type="checkbox"] { margin: 0; accent-color: var(--accent-fill); }
 }
 .step-tool-head { padding-block: 6px; }
 .step-tool-head code { color: var(--text); overflow-wrap: anywhere; }
+.step-tool-summary {
+  min-width: 0;
+  color: var(--secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .step-tool-status { color: var(--muted); }
 .step-tool-duration { margin-inline-start: auto; color: var(--muted); white-space: nowrap; }
 .step-tool-hint { padding: 4px 8px 7px; border-top: 1px solid var(--line); color: var(--muted); font-size: 11px; }
@@ -645,6 +654,79 @@ input[type="checkbox"] { margin: 0; accent-color: var(--accent-fill); }
 }
 .step-io { font-size: 11.5px; }
 .step-error { padding: 5px 8px; border-radius: 6px; color: var(--danger); background: var(--danger-wash); }
+.tool-activities { border-top: 1px solid var(--line); }
+.tool-activity-meta { margin-inline-start: auto; color: var(--muted); }
+.tool-activity-list {
+  list-style: none;
+  margin: 0;
+  padding: 2px 8px 7px;
+  display: grid;
+  gap: 4px;
+}
+.tool-activity-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 11px;
+  color: var(--secondary);
+}
+.tool-activity-dot {
+  flex: 0 0 6px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+.tool-activity-item[data-status="running"] .tool-activity-dot { animation: breathe 2s ease-in-out infinite; }
+.tool-activity-item[data-status="waiting_approval"] .tool-activity-dot,
+.tool-activity-item[data-status="waiting_approval"] .tool-activity-status { color: var(--warn); }
+.tool-activity-item[data-status="waiting_approval"] .tool-activity-dot { background: var(--warn); }
+.tool-activity-item[data-status="error"] .tool-activity-dot,
+.tool-activity-item[data-status="denied"] .tool-activity-dot { background: var(--danger); }
+.tool-activity-item[data-status="error"] .tool-activity-status,
+.tool-activity-item[data-status="denied"] .tool-activity-status { color: var(--danger); }
+.tool-activity-item[data-status="interrupted"] .tool-activity-dot { background: var(--faint); }
+.tool-activity-name { flex: none; color: var(--text); font-size: 11px; }
+.tool-activity-summary, .tool-activity-note {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tool-activity-note { color: var(--muted); white-space: normal; overflow-wrap: anywhere; }
+.tool-activity-status { margin-inline-start: auto; flex: none; color: var(--muted); }
+.tool-activity-duration { flex: none; color: var(--muted); white-space: nowrap; }
+.progress[data-compact="true"] {
+  --step-inset: 6px;
+}
+.progress[data-compact="true"] .progress-toggle { padding: 4px 7px; font-size: 11.5px; }
+.progress[data-compact="true"] .progress-toolbar { padding: 4px 7px; gap: 4px 8px; }
+.progress[data-compact="true"] .step-toggle { padding: 4px 7px; gap: 5px; }
+.progress[data-compact="true"] :is(.step-facts, .step-section, .step-tool, .step-error) {
+  margin: 4px 6px 6px;
+}
+.progress[data-compact="true"] .step-tool-head,
+.progress[data-compact="true"] .step-io-head { padding: 4px 6px; }
+.progress[data-compact="true"] .step-tool-summary {
+  flex: 1 1 100%;
+  order: 4;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.progress[data-compact="true"] .tool-activity-list { padding: 2px 6px 6px; gap: 5px; }
+.progress[data-compact="true"] .tool-activity-item { flex-wrap: wrap; row-gap: 1px; }
+.progress[data-compact="true"] .tool-activity-summary {
+  flex: 1 1 100%;
+  order: 4;
+  padding-inline-start: 12px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.task-trace-loader { display: grid; gap: 4px; justify-items: start; }
+.task-trace-note { font-size: 11.5px; color: var(--muted); }
 
 .prose { min-width: 0; font-size: 13px; line-height: 1.68; overflow-wrap: anywhere; }
 .prose :where(p, ul, ol, blockquote, pre, table, .code-block, hr) { margin-block: 0 .8em; }
@@ -904,8 +986,10 @@ button.attachment-card:hover { border-color: var(--accent); background: var(--ac
 .activity-reply-status { display: flex; justify-content: space-between; gap: 6px; min-width: 0; color: var(--muted); font-size: 11px; }
 .activity-duration { flex-shrink: 0; white-space: nowrap; }
 .activity-queued > .activity-summary { flex: 1; padding-inline-start: 5px; }
-.activity-task { display: grid; gap: 1px; padding: 7px 9px; }
-.activity-task h4 { margin: 0; font-size: 12px; font-weight: 640; }
+.activity-task { display: grid; gap: 2px; padding: 7px 9px; }
+.activity-task-head { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.activity-task-head h4 { margin: 0; font-size: 12px; font-weight: 640; }
+.activity-task-head .activity-duration { margin-inline-start: auto; color: var(--muted); font-size: 11px; }
 .activity-task .task-preview {
   display: -webkit-box;
   -webkit-box-orient: vertical;
@@ -915,6 +999,18 @@ button.attachment-card:hover { border-color: var(--accent); background: var(--ac
   color: var(--secondary);
   font-size: 12px;
 }
+.activity-task-progress { display: grid; gap: 4px; margin-top: 4px; min-width: 0; }
+.activity-task-progress .progress { width: 100%; }
+.activity-task-sub {
+  margin: 0;
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.task-live-progress, .task-history-trace { margin-top: 8px; display: grid; gap: 6px; }
+.task-approval-note { font-size: 11.5px; color: var(--warn); }
 .activity-memory h3 { display: flex; align-items: center; gap: 6px; }
 .activity-pulse { width: 7px; height: 7px; border-radius: 50%; background: var(--accent); animation: step-pulse 2.4s ease-in-out infinite; }
 .activity-prompts h3 {

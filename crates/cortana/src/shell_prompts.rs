@@ -142,12 +142,14 @@ impl Owners {
                 };
             }
             Destination::Html(surface) => {
+                let _wait = self.blocking_approval_guard(run);
                 html_approval_with(surface, &body, TELEGRAM_HINT, options, &context, |choice| {
                     self.record_topic_choice(run, choice, topic_scope);
                 })
                 .await
             }
             Destination::Terminal(terminal) => {
+                let _wait = self.blocking_approval_guard(run);
                 let decision = terminal_approval(terminal, body, TERMINAL_HINT, options).await;
                 if let Ok(choice) = &decision {
                     self.record_topic_choice(run, choice, topic_scope);

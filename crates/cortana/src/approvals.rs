@@ -41,6 +41,8 @@ pub(super) const SOURCE: &str = "approval";
 #[derive(Clone, Default)]
 pub(super) struct PendingApprovals(Arc<Mutex<State>>);
 
+type TaskChangeHook = Arc<dyn Fn(u64, usize) + Send + Sync>;
+
 #[derive(Default)]
 struct State {
     next: u64,
@@ -49,6 +51,28 @@ struct State {
     topic_allows: HashMap<String, TopicAllows>,
     grant_sequence: u64,
     batches: Batches,
+    on_task_change: Option<TaskChangeHook>,
+}
+
+impl State {
+    fn task_open_count(&self, task_id: u64) -> usize {
+        self.open
+            .values()
+            .filter(|open| {
+                open.cancel.is_some()
+                    && matches!(open.source, RunSource::Task { id, .. } if id == task_id)
+            })
+            .count()
+    }
+
+    /// Notify the task tracker while `State` is locked so concurrent approval count transitions
+    /// reach `TaskTracker` in the exact order they occurred. The hook must not re-enter
+    /// `PendingApprovals`.
+    fn notify_task_change(&self, task_id: u64) {
+        if let Some(cb) = &self.on_task_change {
+            cb(task_id, self.task_open_count(task_id));
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -571,6 +595,10 @@ impl PendingApprovals {
         let id = format!("{run_id}-{:x}", state.next);
         let (cancel, cancelled) = oneshot::channel();
         let (shown, show_status) = watch::channel(false);
+        let task_changed = match source {
+            RunSource::Task { id, .. } => Some(id),
+            RunSource::Turn(_) => None,
+        };
         state.open.insert(
             id.clone(),
             OpenApproval {
@@ -582,6 +610,9 @@ impl PendingApprovals {
                 cancel: Some(cancel),
             },
         );
+        if let Some(task_id) = task_changed {
+            state.notify_task_change(task_id);
+        }
         Ok(Reserved::New {
             entry: Reservation {
                 approvals: self.clone(),
@@ -590,6 +621,10 @@ impl PendingApprovals {
             cancelled,
             shown,
         })
+    }
+
+    pub(super) fn on_task_change(&self, callback: Arc<dyn Fn(u64, usize) + Send + Sync>) {
+        self.0.lock().unwrap().on_task_change = Some(callback);
     }
 
     pub(super) fn register_turn(
@@ -659,8 +694,11 @@ impl PendingApprovals {
             let mut state = self.0.lock().unwrap();
             // Removing the completed card and adding its update are one operation. In particular
             // two simultaneous completions cannot each see an empty set of other pending cards.
-            if state.open.remove(id).is_none() {
+            let Some(removed) = state.open.remove(id) else {
                 return;
+            };
+            if let RunSource::Task { id, .. } = removed.source {
+                state.notify_task_change(id);
             }
             if let Some(run) = state.active.get_mut(tape)
                 && match run.source {
@@ -935,14 +973,25 @@ impl State {
             }
             !cancel
         });
-        self.open
-            .retain(|_, open| !matches(&open.conversation, &open.source));
+        let mut affected = Vec::new();
+        self.open.retain(|_, open| {
+            let drop_entry = matches(&open.conversation, &open.source);
+            if drop_entry && let RunSource::Task { id, .. } = open.source {
+                affected.push(id);
+            }
+            !drop_entry
+        });
         self.batches.entries.retain(|_, batch| {
             batch
                 .deliveries
                 .retain(|delivery| !matches(&delivery.target.conversation, &delivery.source));
             !batch.deliveries.is_empty()
         });
+        affected.sort_unstable();
+        affected.dedup();
+        for id in affected {
+            self.notify_task_change(id);
+        }
     }
 }
 
@@ -1013,6 +1062,10 @@ impl Reservation {
         if open.cancel.take().is_none() {
             return false;
         }
+        let task_id = match open.source {
+            RunSource::Task { id, .. } => Some(id),
+            RunSource::Turn(_) => None,
+        };
         if let Some(scope) = scope {
             let (tape, conversation, source) = (
                 open.tape.clone(),
@@ -1029,6 +1082,9 @@ impl Reservation {
                 state.grant(&tape, &conversation, scope);
             }
         }
+        if let Some(id) = task_id {
+            state.notify_task_change(id);
+        }
         true
     }
 }
@@ -1037,7 +1093,11 @@ impl Drop for Reservation {
     fn drop(&mut self) {
         let ready = {
             let mut state = self.approvals.0.lock().unwrap();
-            state.open.remove(&self.id).and_then(|open| {
+            let removed = state.open.remove(&self.id);
+            if let Some(RunSource::Task { id, .. }) = removed.as_ref().map(|open| &open.source) {
+                state.notify_task_change(*id);
+            }
+            removed.and_then(|open| {
                 state
                     .ready_batch(&open.tape)
                     .map(|flush| (open.tape, flush))

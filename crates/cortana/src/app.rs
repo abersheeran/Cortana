@@ -37,6 +37,7 @@ use crate::{
     prompt_surface::PromptContext,
     send_file::SendFile,
     skill_commands,
+    task_progress::TaskTracker,
     tool_policy::{FileTools, ToolPolicy},
 };
 
@@ -46,6 +47,7 @@ pub(super) struct App {
     pub(super) topics: Topics,
     pub(super) hub: Hub,
     pub(super) approvals: PendingApprovals,
+    pub(super) task_progress: TaskTracker,
     pub(super) attachments: AttachmentStore,
     conversations: Arc<Conversations>,
     mcp: Option<Mcp>,
@@ -158,10 +160,19 @@ impl App {
         let topics = Topics::new(store.clone(), topic_config);
         let hub = Hub::default();
         let approvals = PendingApprovals::default();
+        let task_progress = TaskTracker::default();
         live.on_task_cancel({
             let approvals = approvals.clone();
             move |id| approvals.cancel_task(id)
         });
+        live.on_task_observer(Arc::new(task_progress.clone()));
+        approvals.on_task_change(Arc::new({
+            let task_progress = task_progress.clone();
+            move |id, count| task_progress.set_pending_approvals(id, count)
+        }));
+        if let Some(claude_code) = &settings.claude_code {
+            claude_code.on_activity(Arc::new(task_progress.clone()));
+        }
         let logins = Arc::new(Logins::default());
         let conversations = Arc::new(Conversations {
             active: Mutex::default(),
@@ -209,6 +220,7 @@ impl App {
                     .hook(),
             )
             .hook(conversations.clone())
+            .hook(Arc::new(task_progress.clone()))
             .hook(Arc::new(attachments.clone()))
             .hook(LoopGuard::wrap_up().hook())
             .hook(Arc::new(approvals.clone()));
@@ -238,6 +250,7 @@ impl App {
             topics,
             hub,
             approvals,
+            task_progress,
             attachments,
             conversations,
             mcp: settings.mcp,

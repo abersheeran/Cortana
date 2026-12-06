@@ -97,15 +97,31 @@ interface TraceTiming {
   duration_ms?: number;
 }
 
+export interface ToolActivity {
+  id: string;
+  kind: 'tool' | 'note' | 'approval' | (string & {});
+  name: string;
+  summary?: string;
+  status: 'running' | 'done' | 'error' | 'waiting_approval' | 'denied' | 'interrupted' | (string & {});
+  started_at: number;
+  finished_at?: number;
+  duration_ms?: number;
+  is_error?: boolean;
+}
+
 export interface StepToolTrace extends TraceTiming {
   call_id: string;
   name: string;
+  summary?: string;
   status: 'running' | FinishedStep;
   is_error?: boolean;
   arguments?: string;
   arguments_truncated?: boolean;
   output?: string;
   output_truncated?: boolean;
+  session_id?: string;
+  context_tokens?: number;
+  activities?: ToolActivity[];
 }
 
 export interface StepTrace extends TraceTiming {
@@ -126,6 +142,24 @@ export interface TurnTrace extends TraceTiming {
   steps: StepTrace[];
 }
 
+export interface TaskTrace extends TurnTrace {
+  reply_id?: number;
+  resumed?: boolean;
+  ambiguous?: boolean;
+  runs?: number;
+}
+
+export interface TaskActiveRun {
+  run_id?: string | null;
+  started_at: number;
+  resumed?: boolean;
+  delivering?: boolean;
+  waiting_approval: boolean;
+  pending_approvals: number;
+  usage?: TokenUsage;
+  steps: StepTrace[];
+}
+
 export interface HistoryItem {
   id: number;
   at: number;
@@ -134,6 +168,8 @@ export interface HistoryItem {
   attachments?: PublicAttachment[];
   tools?: { name: string; is_error: boolean }[];
   source?: 'reply' | 'task';
+  task?: number | null;
+  task_reply_id?: number | null;
   trace?: TurnTrace;
 }
 
@@ -170,9 +206,121 @@ export type OwnerMessage = {
   text: string;
   turn?: string;
   task?: number | null;
+  task_reply_id?: number | null;
 };
 
 type PromptEvent = { event: 'prompt' } & Prompt;
+
+export type TaskOutcome = 'completed' | 'failed' | 'cancelled' | 'interrupted' | (string & {});
+
+export type TaskProtocolEvent =
+  | {
+      event: 'task_started';
+      seq: number;
+      task: number;
+      run_id?: string | null;
+      origin: string;
+      prompt: string;
+      start: 'at' | 'delay' | 'now';
+      every_minutes: number | null;
+      created: number;
+      next: number | null;
+      cancellable: boolean;
+      resumed?: boolean;
+      started_at: number;
+      pending_approvals: number;
+    }
+  | { event: 'task_step_started'; seq: number; task: number; run_id?: string | null; step: number; at: number; compacted?: boolean }
+  | {
+      event: 'task_step_updated';
+      seq: number;
+      task: number;
+      run_id?: string | null;
+      step: number;
+      llm_duration_ms?: number;
+      usage?: TokenUsage;
+      reasoning?: string;
+      note?: string;
+    }
+  | {
+      event: 'task_step_finished';
+      seq: number;
+      task: number;
+      run_id?: string | null;
+      step: number;
+      at: number;
+      duration_ms: number;
+      llm_duration_ms?: number;
+      status: FinishedStep;
+      usage?: TokenUsage;
+      error?: string;
+    }
+  | {
+      event: 'task_tool_started';
+      seq: number;
+      task: number;
+      run_id?: string | null;
+      step: number;
+      call_id: string;
+      name: string;
+      summary?: string;
+      arguments?: string;
+      arguments_truncated?: boolean;
+      at: number;
+    }
+  | {
+      event: 'task_tool_finished';
+      seq: number;
+      task: number;
+      run_id?: string | null;
+      step: number;
+      call_id: string;
+      name: string;
+      is_error: boolean;
+      summary?: string;
+      output?: string;
+      output_truncated?: boolean;
+      activities?: ToolActivity[];
+      at: number;
+      duration_ms?: number;
+    }
+  | {
+      event: 'task_tool_activity';
+      seq: number;
+      task: number;
+      run_id?: string | null;
+      step: number;
+      call_id: string;
+      waiting_approval: boolean;
+      activities?: ToolActivity[];
+      session_id?: string;
+      context_tokens?: number;
+    }
+  | {
+      event: 'task_phase';
+      seq: number;
+      task: number;
+      run_id?: string | null;
+      phase: 'delivering' | (string & {});
+      at: number;
+    }
+  | {
+      event: 'task_approval';
+      seq: number;
+      task: number;
+      run_id?: string | null;
+      waiting_approval: boolean;
+      pending_approvals: number;
+    }
+  | {
+      event: 'task_finished';
+      seq: number;
+      task: number;
+      run_id?: string | null;
+      at: number;
+      outcome: TaskOutcome;
+      error?: string;
+    };
 
 export type ProtocolEvent =
   | ({ event: 'ready'; channels: Channels } & Status)
@@ -190,15 +338,27 @@ export type ProtocolEvent =
   | { event: 'tool_finished'; turn: string; call_id: string; name: string; is_error: boolean; output: string;
         step?: number; at?: number; duration_ms?: number; output_truncated?: boolean }
   | { event: 'turn_finished'; turn: string; text: string | null; error: string | null; cancelled: boolean }
+  | TaskProtocolEvent
   | OwnerMessage
   | PromptEvent
   | { event: 'prompt_updated'; prompt_id: string; html: string; buttons: Buttons }
   | { event: 'prompt_closed'; prompt_id: string; html: string | null };
 
+export const taskEventNames = new Set<string>([
+  'task_started', 'task_step_started', 'task_step_updated', 'task_step_finished',
+  'task_tool_started', 'task_tool_finished', 'task_tool_activity', 'task_phase', 'task_approval', 'task_finished',
+] satisfies TaskProtocolEvent['event'][]);
+
+export function isTaskEvent(event: ProtocolEvent): event is TaskProtocolEvent {
+  return taskEventNames.has(event.event);
+}
+
 export const eventNames = new Set<string>([
   'ready', 'fatal', 'channel', 'activity', 'turn_started', 'interjected', 'text', 'reasoning',
-  'step_started', 'step_finished', 'tool_started', 'tool_finished', 'turn_finished', 'message', 'prompt',
-  'prompt_updated', 'prompt_closed',
+  'step_started', 'step_finished', 'tool_started', 'tool_finished', 'turn_finished',
+  'task_started', 'task_step_started', 'task_step_updated', 'task_step_finished',
+  'task_tool_started', 'task_tool_finished', 'task_tool_activity', 'task_phase', 'task_approval', 'task_finished',
+  'message', 'prompt', 'prompt_updated', 'prompt_closed',
 ] satisfies ProtocolEvent['event'][]);
 
 export interface Task {
@@ -212,6 +372,8 @@ export interface Task {
   running: boolean;
   cancellable: boolean;
   pending_delivery: boolean;
+  has_history?: boolean;
+  active_run?: TaskActiveRun;
 }
 
 export interface ClaudeSession {
@@ -310,8 +472,9 @@ type Methods = {
   channel_update: [ChannelUpdate, SavedChannel];
   channel_restart: [{ name: string }, SavedChannel | null];
   sleep: [undefined, { summary: string }];
-  tasks: [undefined, { tasks: Task[] }];
+  tasks: [undefined, { seq?: number; tasks: Task[] }];
   task_cancel: [{ id: number }, { cancelled: boolean }];
+  task_trace: [{ id: number; reply_id?: number; only_if_single?: boolean }, { trace: TaskTrace | null }];
   claude_sessions: [undefined, { enabled: boolean; sessions: ClaudeSession[] }];
   mcp_status: [undefined, McpStatus];
   mcp_revoke: [{ key: string; all?: never } | { all: true; key?: never }, { removed: string[] }];
@@ -330,7 +493,7 @@ export type RequestArgs<M extends Method> = Params<M> extends undefined ? []
 export const methods = {
   send: true, stop: true, history: true, answer: true, prompts: true, state: true,
   status: true, channels: true, channel_update: true, channel_restart: true,
-  sleep: true, tasks: true, task_cancel: true, claude_sessions: true,
+  sleep: true, tasks: true, task_cancel: true, task_trace: true, claude_sessions: true,
   mcp_status: true, mcp_revoke: true, mcp_prompts: true, tapes: true,
   transcript_search: true, transcript_read: true,
 } satisfies Record<Method, true>;

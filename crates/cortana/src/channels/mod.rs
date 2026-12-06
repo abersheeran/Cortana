@@ -187,7 +187,12 @@ impl Outbox for RouterOutbox {
         let task_id = task_reply_id(text);
         match origin {
             DESKTOP_TAPE if let Some(desktop) = &self.0.desktop => {
-                desktop.task_message(text, task_id)
+                let reply_id = task_id.and_then(|id| {
+                    self.0
+                        .app()
+                        .and_then(|app| app.task_progress.latest_reply(id))
+                });
+                desktop.task_message(text, task_id, reply_id)
             }
             CLI_TAPE if self.0.terminal.is_some() => terminal::print_message(text),
             _ => {

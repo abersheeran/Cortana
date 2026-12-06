@@ -74,6 +74,15 @@ impl Owners {
         self.topics.get()
     }
 
+    pub(super) fn blocking_approval_guard(
+        &self,
+        run: &RunContext,
+    ) -> Option<crate::task_progress::BlockingApprovalGuard> {
+        let id = task_id(run)?;
+        let app = self.app()?;
+        Some(app.task_progress.enter_blocking_approval(id))
+    }
+
     pub(super) fn record_topic_choice(
         &self,
         run: &RunContext,
@@ -158,6 +167,7 @@ impl Approver for Owners {
             ApprovalOptions::Once
         };
         let context = self.prompt_context(run).await;
+        let _wait = self.blocking_approval_guard(run);
         let decision = match self.destination(run) {
             Some(Destination::Html(surface)) => {
                 let body = format::permission(Format::Html, session, request, &context);
@@ -200,6 +210,7 @@ impl Approver for Owners {
         question: &Question,
     ) -> Option<String> {
         let context = self.prompt_context(run).await;
+        let _wait = self.blocking_approval_guard(run);
         let answer = match self.destination(run) {
             Some(Destination::Html(surface)) => {
                 html_question(surface, session, question, &context).await
@@ -269,10 +280,10 @@ impl ApprovalOptions {
         let deny = button("拒绝", "deny");
         match self {
             Self::Once => vec![vec![allow, deny]],
-            Self::Topic => vec![vec![allow, button("本话题允许", "topic"), deny]],
+            Self::Topic => vec![vec![allow, button("暂时允许", "session"), deny]],
             Self::Always => vec![vec![allow, button("始终允许", "always"), deny]],
             Self::Site(_) => vec![
-                vec![allow, button("本话题允许此网站", "topic")],
+                vec![allow, button("暂时允许此网站", "session")],
                 vec![button("始终允许此网站", "site"), deny],
             ],
         }
@@ -282,7 +293,7 @@ impl ApprovalOptions {
         match reply {
             Reply::Button(data) => match data.as_str() {
                 "allow" => Some(ApprovalChoice::Allow),
-                "topic" if matches!(self, Self::Topic | Self::Site(_)) => {
+                "session" | "topic" if matches!(self, Self::Topic | Self::Site(_)) => {
                     Some(ApprovalChoice::AllowTopic)
                 }
                 "always" if matches!(self, Self::Always) => Some(ApprovalChoice::AllowAlways),
@@ -322,7 +333,7 @@ impl ApprovalChoice {
     pub(super) fn outcome(&self) -> String {
         match self {
             Self::Allow => "已允许".to_owned(),
-            Self::AllowTopic => "已允许（本话题）".to_owned(),
+            Self::AllowTopic => "已暂时允许".to_owned(),
             Self::AllowAlways => "已始终允许".to_owned(),
             Self::AllowSite(site) => format!("已始终允许此网站：{site}"),
             Self::Deny(None) => "已拒绝".to_owned(),

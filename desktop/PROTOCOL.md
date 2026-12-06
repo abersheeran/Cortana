@@ -112,7 +112,7 @@ Messages that reach the owner outside a turn's final reply.
 ```
 
 - `reply`: the `reply` tool during a turn. It has `turn`.
-- `task`: a task result delivered to this conversation. `task` contains the task ID or `null` when unavailable.
+- `task`: a task result delivered to this conversation. `task` contains the task ID or `null` when unavailable, and optional `task_reply_id` binds the message to the exact task reply entry for `task_trace`.
 - `notice`: an MCP notice for this conversation.
 
 ### `history`
@@ -129,7 +129,7 @@ The result is `{"items": [...], "more": bool}` with items from the entire deskto
 - An owner message read as an interjection appears without the app's interjection frame.
 - An owner message with attachments has an `attachments` array in the same shape as the `send` result. Its `text` holds the original caption, which can be empty.
 - `tools` lists the tool calls Cortana made before an ordinary reply in the same run, in order. It is omitted when empty and on `reply` / `task` items.
-- `source` is `reply` for the `reply` tool, `task` for a delivered task result, and omitted for a normal reply.
+- `source` is `reply` for the `reply` tool, `task` for a delivered task result, and omitted for a normal reply. Task history items may also include `task` (task ID) and `task_reply_id` (reply entry ID on the task tape).
 
 An ordinary reply may include an optional `trace` object. It appears for multiple recorded steps or when a step includes reasoning, tools, context compaction, a note, or an error.
 
@@ -278,19 +278,44 @@ Each state change emits `{"event":"channel",...}`, with the channel fields at th
 
 ### `tasks`
 
-Params: none. Result: `{"tasks": [...]}` with every task in the shared task file, including tasks from Telegram and the terminal, sorted by next run.
+Params: none. Result: `{"seq": 12, "tasks": [...]}` with every task in the shared task file, including tasks from Telegram and the terminal, sorted by next run. `seq` is the monotonic task-progress sequence captured atomically with the response frame under the same ordering lock as `task_*` events; clients buffer `task_*` events until the first `tasks` snapshot resolves and apply only events with `event.seq > snapshot.seq`.
 
 ```json
 {"id": 4, "origin": "desktop", "prompt": "Check the backup", "start": "at", "every_minutes": null,
  "created": 1700000000000, "next": 1700003600000, "running": false, "cancellable": true,
- "pending_delivery": false}
+ "pending_delivery": false, "has_history": true}
 ```
 
 - `start` is `now` (background), `at` (a local time), or `delay` (after some minutes).
 - `running` says whether this process is running it now.
 - `cancellable` is `true` when this backend can deliver to the origin, including Telegram while it runs under the desktop lease.
 - `pending_delivery` marks a saved result awaiting delivery. Reconciliation can resend it without rerunning the task.
-- `origin` is the source conversation.
+- `has_history` is `true` when the task's tape (`cortana:task:{id}`) already has persisted entries.
+- `active_run` is present when `running` is `true` and live progress is tracked in memory. It contains `run_id`, `started_at`, optional `resumed`, optional `delivering` (true once model execution finished and result delivery is in progress), `waiting_approval` (true only when the task is genuinely blocked awaiting synchronous owner approval or a Claude Code question), `pending_approvals` (count of open non-blocking deferred approvals for this task), optional `usage`, and `steps`. Task step/tool entries use minimal disclosure: tools include `call_id`, `name`, optional allowlist-extracted `summary`, `status`, timings, and optional in-memory redacted `activities`, `session_id`, and `context_tokens` on `claude_code` calls; raw tool `arguments`, `output`, `reasoning`, and `note` are omitted.
+- `origin` is the source conversation. Internal topic/thread identifiers are never included.
+
+### Task progress events
+
+Every task progress event carries a monotonic `seq`, `task` (task ID), and optional `run_id`, serialized in wire order under a single tracker lock. They are emitted only to Desktop (never forwarded to Telegram) and never include internal topic/thread fields.
+
+| Event | Key fields | Meaning |
+| --- | --- | --- |
+| `task_started` | `seq`, `task`, `run_id`, `origin`, `prompt`, `start`, `every_minutes`, `created`, `next`, `cancellable`, `resumed`, `started_at`, `pending_approvals` | A task occurrence began running in this process. |
+| `task_step_started` | `seq`, `task`, `run_id`, `step`, `at`, optional `compacted` | A model step started within the task run. |
+| `task_step_updated` | `seq`, `task`, `run_id`, `step`, optional `llm_duration_ms`, `usage` | Model response latency and token usage for the current step (omits raw reasoning and free-text notes). |
+| `task_step_finished` | `seq`, `task`, `run_id`, `step`, `at`, `duration_ms`, `status`, optional `llm_duration_ms`, `usage`, `error` | The step ended (`done`, `error`, or `interrupted`), with sanitized short `error` if failed. |
+| `task_tool_started` | `seq`, `task`, `run_id`, `step`, `call_id`, `name`, optional `summary`, `at` | A tool call started inside the task step (`summary` uses structural allowlist fields only; raw `arguments` are omitted). |
+| `task_tool_finished` | `seq`, `task`, `run_id`, `step`, `call_id`, `name`, `is_error`, `at`, optional `duration_ms`, optional `activities` | The tool call finished (raw `output` is omitted; `activities` is included when ending the parent tool closed still-open sub-activities). |
+| `task_tool_activity` | `seq`, `task`, `run_id`, `step`, `call_id`, `waiting_approval`, optional `activities`, optional `session_id`, optional `context_tokens` | Structured, allowlist-redacted in-memory sub-steps for a running `claude_code` tool call (bounded to 40 entries, never persisted to SQLite; `activities` is omitted on metadata-only `session_id`/`context_tokens` updates; item statuses include `running`, `done`, `error`, `waiting_approval`, `denied`, `interrupted`). |
+| `task_phase` | `seq`, `task`, `run_id`, `phase`, `at` | Run-level phase transition such as `"delivering"` after model steps complete. |
+| `task_approval` | `seq`, `task`, `run_id`, `waiting_approval`, `pending_approvals` | The task's blocking approval wait flag or non-blocking deferred approval count changed. |
+| `task_finished` | `seq`, `task`, `run_id`, `outcome`, `at`, optional `error` | The task run ended (`completed`, `failed`, `cancelled`, or `interrupted`) after clearing its active flight. |
+
+### `task_trace`
+
+Params: `id`, optional `reply_id`, optional `only_if_single` (default `false`). Result: `{"trace": ...}` or `{"trace": null}`.
+
+Reconstructs persisted execution steps from `cortana:task:{id}` using `Anchor("task")` occurrence boundaries, stitching resumed multi-`run_id` occurrences under the same anchor sequentially (`resumed: true`). Returned steps and tools follow the same minimal-disclosure contract as live task progress (allowlist tool `summary`, sanitized short `error`, no raw `arguments`, `output`, `reasoning`, or `note`). When `reply_id` is supplied, returns the occurrence containing that `task_reply` event. When `reply_id` is omitted and `only_if_single` is `true` (used for legacy task messages without `task_reply_id`), returns `{"status": "ok", "ambiguous": true, "runs": N, "steps": []}` if multiple occurrences exist rather than guessing.
 
 ### `task_cancel`
 

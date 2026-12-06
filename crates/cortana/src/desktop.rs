@@ -84,11 +84,18 @@ impl Desktop {
         self.emit(json!({"event": "message", "kind": "notice", "text": text, "at": now()}))
     }
 
-    pub(super) fn task_message(&self, text: &str, task: Option<u64>) -> Result<(), BoxError> {
-        self.emit(
-            json!({"event": "message", "kind": "task", "text": text, "at": now(),
-            "task": task}),
-        )
+    pub(super) fn task_message(
+        &self,
+        text: &str,
+        task: Option<u64>,
+        task_reply_id: Option<u64>,
+    ) -> Result<(), BoxError> {
+        let mut frame =
+            json!({"event": "message", "kind": "task", "text": text, "at": now(), "task": task});
+        if let Some(reply_id) = task_reply_id {
+            frame["task_reply_id"] = json!(reply_id);
+        }
+        self.emit(frame)
     }
 
     /// Emit a channel state change without touching the conversation queue.
@@ -97,7 +104,7 @@ impl Desktop {
         let _ = self.emit(channel);
     }
 
-    fn respond(&self, id: u64, result: Result<Value, BoxError>) {
+    pub(super) fn respond(&self, id: u64, result: Result<Value, BoxError>) {
         let _ = self.emit(match result {
             Ok(result) => json!({"id": id, "result": result}),
             Err(error) => {
@@ -190,6 +197,7 @@ impl Server {
         self.app
             .hub
             .attach(DESKTOP_TAPE, Surface::Desktop(self.desktop.clone()));
+        self.app.task_progress.attach_desktop(self.desktop.clone());
         let mut ready = self.status();
         ready["event"] = json!("ready");
         self.desktop.emit(ready)?;
@@ -350,6 +358,11 @@ impl Server {
                 };
                 if matches!(method.as_str(), "send" | "stop") {
                     let _ = commands.send((method, params, response));
+                } else if method == "tasks" {
+                    let server = self.clone();
+                    requests.spawn(async move {
+                        server.respond_tasks(params, response).await;
+                    });
                 } else {
                     let server = self.clone();
                     requests.spawn(async move {
@@ -435,16 +448,19 @@ impl Server {
                     .map_err(|_| ChannelError::invalid("channel_restart 的参数无效。"))?;
                 Ok(self.channels.restart(&request.name).await?)
             }
-            "tasks" => {
-                no_params(params)?;
-                let tasks = self.app.live.tasks(&*self.outbox, &self.app.agent).await?;
-                let items = tasks.into_iter().map(|task| json!({
-                    "id": task.id, "origin": task.origin, "prompt": task.prompt,
-                    "start": task.start, "every_minutes": task.every_minutes, "created": task.created,
-                    "next": task.next, "running": task.running, "cancellable": task.cancellable,
-                    "pending_delivery": task.pending_delivery,
-                })).collect::<Vec<_>>();
-                Ok(json!({"tasks": items}))
+            "task_trace" => {
+                let request = decode::<TaskTraceParams>(params)?;
+                let entries = self
+                    .app
+                    .agent
+                    .tape(cortana_live::task_tape(request.id.get()))
+                    .entries()
+                    .await?;
+                Ok(history::task_trace(
+                    &entries,
+                    request.reply_id.map(NonZeroU64::get),
+                    request.only_if_single,
+                ))
             }
             "task_cancel" => {
                 let request = decode::<CancelParams>(params)?;
@@ -529,6 +545,79 @@ impl Server {
                 Ok(json!(page))
             }
             _ => Err(format!("Unknown method: {method}").into()),
+        }
+    }
+
+    async fn respond_tasks(&self, params: Value, mut response: PendingResponse) {
+        if let Err(error) = no_params(params) {
+            response.complete(Err(error));
+            return;
+        }
+        let Some(request_id) = response.id else {
+            return;
+        };
+        const MAX_ATTEMPTS: usize = 3;
+        for attempt in 0..MAX_ATTEMPTS {
+            let end_version = self.app.task_progress.end_version();
+            let tasks = match self.app.live.tasks(&*self.outbox, &self.app.agent).await {
+                Ok(tasks) => tasks,
+                Err(error) => {
+                    response.complete(Err(error));
+                    return;
+                }
+            };
+            let force = attempt + 1 == MAX_ATTEMPTS;
+            let emitted = self.app.task_progress.try_emit_tasks_snapshot(
+                &self.desktop,
+                request_id,
+                end_version,
+                force,
+                |seq, mut active| {
+                    let mut items = Vec::with_capacity(tasks.len() + active.len());
+                    for task in tasks {
+                        let live = active.remove(&task.id);
+                        let running = live.is_some()
+                            || (task.running && self.app.live.is_task_running(task.id));
+                        if task.running
+                            && !running
+                            && task.every_minutes.is_none()
+                            && !task.pending_delivery
+                        {
+                            // One-shot task finished and was deleted while reading disk state.
+                            continue;
+                        }
+                        let mut item = json!({
+                            "id": task.id, "origin": task.origin, "prompt": task.prompt,
+                            "start": task.start, "every_minutes": task.every_minutes, "created": task.created,
+                            "next": task.next, "running": running, "cancellable": task.cancellable,
+                            "pending_delivery": task.pending_delivery,
+                            "has_history": task.has_history || live.is_some(),
+                        });
+                        if let Some(snapshot) = live {
+                            item["active_run"] = json!(snapshot.active_run);
+                        }
+                        items.push(item);
+                    }
+                    // Include any task that started executing between `live.tasks()` and `emit_tasks_snapshot()`.
+                    let mut extra: Vec<_> = active.into_values().collect();
+                    extra.sort_by_key(|snapshot| (snapshot.info.next, snapshot.info.id));
+                    for snapshot in extra {
+                        let info = snapshot.info;
+                        items.push(json!({
+                            "id": info.id, "origin": info.origin, "prompt": info.prompt,
+                            "start": info.start, "every_minutes": info.every_minutes, "created": info.created,
+                            "next": info.next, "running": true, "cancellable": info.cancellable,
+                            "pending_delivery": false, "has_history": true,
+                            "active_run": snapshot.active_run,
+                        }));
+                    }
+                    json!({"seq": seq, "tasks": items})
+                },
+            );
+            if emitted {
+                response.id = None;
+                return;
+            }
         }
     }
 
@@ -733,6 +822,15 @@ struct ChannelParams {
 #[serde(deny_unknown_fields)]
 struct CancelParams {
     id: NonZeroU64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TaskTraceParams {
+    id: NonZeroU64,
+    reply_id: Option<NonZeroU64>,
+    #[serde(default)]
+    only_if_single: bool,
 }
 
 #[derive(Deserialize)]

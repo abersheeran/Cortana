@@ -56,7 +56,7 @@ impl McpSiteTopicScope {
     /// The scope shown on an approval card.
     pub(crate) fn description(&self) -> String {
         format!(
-            "本话题允许此网站：本话题内放行 {} 及其子域名上的常规操作",
+            "暂时允许此网站：仅在当前上下文或该后台任务内放行 {} 及其子域名上的常规操作（切换上下文后会重新询问）",
             self.site
         )
     }
@@ -120,7 +120,7 @@ impl ShellTopicScope {
                 command.replace(['\r', '\n'], " ↵ ")
             ),
         };
-        format!("本话题允许：{scope}")
+        format!("暂时允许：{scope}")
     }
 }
 
@@ -226,7 +226,7 @@ impl FileTopicScope {
             Self::Subtree(root) => format!("目录 {} 及其子树", cortana_files::shown_path(root)),
             Self::File(file) => format!("仅文件 {}", cortana_files::shown_path(file)),
         };
-        format!("本话题允许：{scope}")
+        format!("暂时允许：{scope}")
     }
 }
 

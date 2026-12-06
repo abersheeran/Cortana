@@ -675,20 +675,19 @@ async fn synchronous_topic_shell_and_file_grants_are_used_by_later_calls() {
             .unwrap()
             .contains("中的命令 printf approved")
     );
-    assert_eq!(shell["buttons"][0][1]["data"], "topic");
-    answer(&mut gui, &shell, "topic").await;
+    assert_eq!(shell["buttons"][0][1]["data"], "session");
+    assert_eq!(shell["buttons"][0][1]["label"], "暂时允许");
+    assert!(!shell["html"].as_str().unwrap().contains("话题"));
+    answer(&mut gui, &shell, "session").await;
     let closed = gui.event("prompt_closed").await;
-    assert!(
-        closed["html"]
-            .as_str()
-            .unwrap()
-            .contains("已允许（本话题）")
-    );
+    assert!(closed["html"].as_str().unwrap().contains("已暂时允许"));
+    assert!(!closed["html"].as_str().unwrap().contains("话题"));
 
     let file = gui.event("prompt").await;
     assert!(file["html"].as_str().unwrap().contains("及其子树"));
-    assert_eq!(file["buttons"][0][1]["data"], "topic");
-    answer(&mut gui, &file, "topic").await;
+    assert!(!file["html"].as_str().unwrap().contains("话题"));
+    assert_eq!(file["buttons"][0][1]["data"], "session");
+    answer(&mut gui, &file, "session").await;
     let sensitive = gui.event("prompt").await;
     assert!(sensitive["html"].as_str().unwrap().contains(".env"));
     assert_eq!(sensitive["buttons"][0].as_array().unwrap().len(), 2);
@@ -755,7 +754,7 @@ async fn deferred_script_topic_grants_match_the_digest_on_every_call() {
         "Waiting for approval."
     );
     fs::write(&file, "printf run >> marker\n").unwrap();
-    answer(&mut gui, &prompt, "topic").await;
+    answer(&mut gui, &prompt, "session").await;
     assert_eq!(
         gui.event("turn_finished").await["text"],
         "First run approved."
@@ -774,7 +773,7 @@ async fn deferred_script_topic_grants_match_the_digest_on_every_call() {
     fs::write(&file, "printf changed >> marker\n").unwrap();
     gui.send("script-3", "Check the changed script").await;
     let changed = gui.event("prompt").await;
-    assert_eq!(changed["buttons"][0][1]["data"], "topic");
+    assert_eq!(changed["buttons"][0][1]["data"], "session");
     assert_eq!(
         gui.event("turn_finished").await["text"],
         "The changed script needs approval."
@@ -1020,7 +1019,7 @@ async fn desktop_mcp_cards_return_pending_and_deduplicate_only_the_same_subject(
         panic!("tool must return pending")
     };
     let card = gui.event("prompt").await;
-    assert_eq!(card["buttons"][0][1]["data"], "topic");
+    assert_eq!(card["buttons"][0][1]["data"], "session");
     assert_eq!(card["buttons"][1][0]["data"], "site");
     assert!(
         matches!(Owner::approve(&*owners, &run, &request).await, Approval::AlreadyPending { id } if id == site.id)
@@ -1185,11 +1184,12 @@ async fn desktop_mcp_topic_site_choices_are_scoped_to_the_originating_topic_or_t
             panic!("expected a pending site approval")
         };
         let card = gui.event("prompt").await;
-        assert!(
-            card.to_string()
-                .contains("本话题内放行 example.test:8443 及其子域名上的常规操作")
-        );
-        answer(&mut gui, &card, "topic").await;
+        assert!(card.to_string().contains(
+            "仅在当前上下文或该后台任务内放行 example.test:8443 及其子域名上的常规操作（切换上下文后会重新询问）"
+        ));
+        assert!(!card.to_string().contains("话题"));
+        assert!(!card.to_string().contains("本次会话"));
+        answer(&mut gui, &card, "session").await;
         assert!(matches!(
             pending.decision.await.unwrap(),
             DeferredDecision::Allow

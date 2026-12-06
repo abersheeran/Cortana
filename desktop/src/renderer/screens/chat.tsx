@@ -8,8 +8,9 @@ import { incomingFiles, useDraftAttachments, type DraftAttachment } from '../att
 import { Badge, CopyButton, duringComposition, ErrorLine, Icon, Markdown, PresenceMark, PromptHtml } from '../components';
 import { turnStartedAt, type ChatItem, type Conversation, type HistoryPage, type Owner, type PromptCard, type Turn } from '../conversation';
 import { errorText, localTime } from '../format';
+import { runningTaskCount, type TasksState } from '../tasks';
 import { ActivityRail, StopRepliesButton } from './activity';
-import { hasProgress, TurnProgress } from './progress';
+import { hasProgress, TaskTraceLoader, TurnProgress } from './progress';
 
 const commands = [
   { command: '/dream', label: '整理记忆' },
@@ -250,14 +251,14 @@ function OwnerMessage({ text, at, timezone, id, status, error, attachments }: {
   </article>;
 }
 
-function Reply({ id, at, timezone, text, task, taskResult = false, running, children }: {
-  id: string; at: number; timezone: string; text: string; task?: number | null; taskResult?: boolean;
-  running?: boolean; children?: ReactNode;
+function Reply({ id, at, timezone, text, task, taskReplyId, taskResult = false, running, children }: {
+  id: string; at: number; timezone: string; text: string; task?: number | null; taskReplyId?: number | null;
+  taskResult?: boolean; running?: boolean; children?: ReactNode;
 }) {
-  // Task results in history carry their ID in the persisted text.
+  // Task results in history carry their ID in the persisted text or explicit task field.
   const prefix = taskResult ? /^\[Task #(\d+)\]\s*/.exec(text) : null;
   const body = prefix ? text.slice(prefix[0].length) : text;
-  const taskId = task ?? prefix?.[1];
+  const taskId = task ?? (prefix ? Number(prefix[1]) : null);
   return <article className="message assistant" id={id} aria-label={taskResult ? '后台任务结果' : 'Cortana 回复'}>
     <header className="message-head">
       <PresenceMark small state={running ? 'busy' : 'idle'} /><span>Cortana</span>
@@ -266,6 +267,8 @@ function Reply({ id, at, timezone, text, task, taskResult = false, running, chil
       <Time at={at} timezone={timezone} />
     </header>
     {children}
+    {taskResult && taskId != null && <TaskTraceLoader taskId={taskId} replyId={taskReplyId}
+      onlyIfSingle={taskReplyId == null} timezone={timezone} />}
     {body && <Markdown text={body} />}
   </article>;
 }
@@ -298,7 +301,7 @@ function Message({ item, timezone, prompt, hasPendingPrompt, onOpenPrompts }: {
         return <aside className="chat-notice" role="status" id={item.key}><Markdown text={item.message.text} /></aside>;
       }
       return <Reply id={item.key} at={item.at} timezone={timezone} text={item.message.text}
-        task={item.message.task} taskResult={item.message.kind === 'task'} />;
+        task={item.message.task} taskReplyId={item.message.task_reply_id} taskResult={item.message.kind === 'task'} />;
     case 'prompt':
       if (!prompt) return null;
       if (prompt.open) return <button type="button" className="button quiet inline-prompt waiting" id={item.key}
@@ -318,14 +321,14 @@ function HistoryMessage({ item, timezone }: { item: HistoryItem; timezone: strin
       tools: item.tools.map((tool, index) => ({ ...tool, call_id: String(index), status: tool.is_error ? 'error' : 'done' })),
     }] } : undefined;
   const trace = item.trace ?? legacy;
-  return <Reply {...props} taskResult={item.source === 'task'}>
+  return <Reply {...props} task={item.task} taskReplyId={item.task_reply_id} taskResult={item.source === 'task'}>
     {trace && <TurnProgress trace={trace} timezone={timezone} />}
   </Reply>;
 }
 
 export function ChatScreen({ chat, timezone, history, historyError, restoreError, loadOlder, loadHistory,
   send, answer, answering, target, clearTarget, menuButton, featureMenuOpen, sleepPending,
-  canStop, stopping, onStopAll, onStopTurn, onTasks, onMemory }: {
+  canStop, stopping, onStopAll, onStopTurn, onTasks, onMemory, tasksState, tasksError, refreshTasks }: {
   chat: Conversation; timezone: string; history?: HistoryPage; historyError: string; restoreError: string;
   loadOlder: () => Promise<boolean>; loadHistory: () => Promise<unknown>;
   send: (text: string, attachments?: DraftAttachment[]) => Promise<boolean>;
@@ -333,6 +336,7 @@ export function ChatScreen({ chat, timezone, history, historyError, restoreError
   answering: string[]; target: { key: string } | null; clearTarget: () => void;
   menuButton: ReactNode; featureMenuOpen: boolean; sleepPending: boolean; canStop: boolean; stopping: boolean;
   onStopAll: () => void; onStopTurn: (id: string) => void; onTasks: () => void; onMemory: () => void;
+  tasksState?: TasksState; tasksError?: string; refreshTasks?: () => Promise<unknown>;
 }) {
   const scroll = useRef<HTMLElement>(null);
   const sticky = useRef(true);
@@ -358,7 +362,7 @@ export function ChatScreen({ chat, timezone, history, historyError, restoreError
     }
   }
   const queuedCount = Math.max(chat.activity.queued, queuedOwners.length);
-  const runningTasks = chat.activity.tasks_running;
+  const runningTasks = runningTaskCount(tasksState, chat.activity.tasks_running);
   const organizingMemory = chat.activity.sleeping || sleepPending;
   const busy = chat.activity.busy || runningTurns.length > 0 || queuedCount > 0;
   const hasActivity = pending.length > 0 || runningTurns.length > 0 || queuedCount > 0 || runningTasks > 0 || organizingMemory;
@@ -601,7 +605,8 @@ export function ChatScreen({ chat, timezone, history, historyError, restoreError
     <ActivityRail open={railOpen} pending={pending} promptsRef={promptsRef} answer={answer} answering={answering}
       replies={{ runningTurns, queuedOwners, queuedCount, owners, waitingTurns }} runningTasks={runningTasks} organizingMemory={organizingMemory}
       canStop={canStop} stopping={stopping} onStopAll={onStopAll} onStopTurn={onStopTurn} onJump={jumpToTurn}
-      onTasks={onTasks} onMemory={onMemory} onCollapse={() => closeRail()} />
+      onTasks={onTasks} onMemory={onMemory} onCollapse={() => closeRail()}
+      timezone={timezone} tasksState={tasksState} tasksError={tasksError} refreshTasks={refreshTasks} />
     {dropping && <div className="attachment-drop" role="status"><Icon name="paperclip" />释放以添加附件</div>}
   </div>;
 }

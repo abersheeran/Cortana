@@ -354,7 +354,7 @@ sites = true
 mount = true
 ```
 
-With `sites = true`, 「本话题允许此网站」 grants access in memory for the current topic or task. 「始终允许此网站」 saves the grant across topics and restarts. Both cover the site and its subdomains at the same port. If the current page changes while its approval is pending, Cortana asks you to retry on the intended page.
+With `sites = true`, 「暂时允许此网站」 grants access in memory for the current topic or task. 「始终允许此网站」 saves the grant across topics and restarts. Both cover the site and its subdomains at the same port. If the current page changes while its approval is pending, Cortana asks you to retry on the intended page.
 
 The built-in policy hides `browser_run_code_unsafe` and `browser_close`, asks on every `browser_file_upload` and `browser_drop`, and allows observation and viewport tools. Routine `browser_tabs` actions include listing tabs, opening a blank tab, selecting by index, and closing a tab opened for the current topic or task. Opening a tab at a URL uses that URL's site. Closing other tabs requires approval under the default policy. Saved approvals for individual tools only apply when `sites` is off.
 

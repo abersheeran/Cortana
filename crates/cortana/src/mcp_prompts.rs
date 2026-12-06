@@ -63,19 +63,23 @@ impl Owner for Owners {
                         Err(error) => Approval::Deny(Some(error)),
                     };
                 }
+                let _wait = self.blocking_approval_guard(run);
                 html_approval_with(surface, &body, TELEGRAM_HINT, options, &context, |choice| {
                     self.record_topic_choice(run, choice, topic_scope);
                 })
                 .await
             }
-            Some(Destination::Terminal(terminal)) => terminal_approval(
-                terminal,
-                card(Format::Plain, request, topic_scope.as_ref()),
-                TERMINAL_HINT,
-                options,
-            )
-            .await
-            .inspect(|choice| self.record_topic_choice(run, choice, topic_scope)),
+            Some(Destination::Terminal(terminal)) => {
+                let _wait = self.blocking_approval_guard(run);
+                terminal_approval(
+                    terminal,
+                    card(Format::Plain, request, topic_scope.as_ref()),
+                    TERMINAL_HINT,
+                    options,
+                )
+                .await
+                .inspect(|choice| self.record_topic_choice(run, choice, topic_scope))
+            }
             None => return Approval::Deny(Some(unavailable(run))),
         };
         match decision {

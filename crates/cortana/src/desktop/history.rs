@@ -11,6 +11,7 @@ use crate::{
     attachments::{EVENT as ATTACHMENT_EVENT, public_items},
     hub::{MOVE_IGNORE_FRAME, task_reply_id},
     mcp_prompts::clip,
+    task_progress::{sanitize_error_summary, summarize_task_tool},
 };
 
 pub(crate) const REPLY_EVENT: &str = "desktop_reply";
@@ -349,6 +350,15 @@ fn tape_history(
                 (!message.content.trim().is_empty()).then(|| {
                     let mut visible = item("cortana", &message.content);
                     visible["source"] = json!("task");
+                    if let Some(id) = entry.meta["task_id"]
+                        .as_u64()
+                        .or_else(|| task_reply_id(&message.content))
+                    {
+                        visible["task"] = json!(id);
+                    }
+                    if let Some(reply_id) = entry.meta["task_reply_id"].as_u64() {
+                        visible["task_reply_id"] = json!(reply_id);
+                    }
                     visible
                 })
             }
@@ -477,6 +487,395 @@ fn batch_results<'a>(entries: &[&'a SequencedEntry], run: Option<&str>) -> ToolR
             EntryKind::Event { name, .. } if name == "run" => break,
             EntryKind::Event { .. } => (),
             EntryKind::Message(Message::Assistant(message)) if is_task(entry, message) => (),
+            _ => break,
+        }
+    }
+    results
+}
+
+#[derive(Serialize)]
+struct TaskToolTrace<'a> {
+    call_id: &'a str,
+    name: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    summary: Option<String>,
+    status: &'static str,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    is_error: bool,
+    #[serde(flatten)]
+    timing: Timing,
+}
+
+impl<'a> TaskToolTrace<'a> {
+    fn from_call(call: &'a ToolCall, at: u64, result: Option<(&ToolResult, u64)>) -> Self {
+        Self {
+            call_id: &call.id,
+            name: &call.name,
+            summary: summarize_task_tool(&call.name, &call.arguments),
+            status: match result {
+                Some((result, _)) if result.is_error => "error",
+                Some(_) => "done",
+                None => "interrupted",
+            },
+            is_error: result.is_none_or(|(result, _)| result.is_error),
+            timing: Timing::between(at, result.map_or(0, |(_, finished)| finished)),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct TaskStepTrace<'a> {
+    step: usize,
+    status: &'static str,
+    #[serde(flatten)]
+    timing: Timing,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    llm_duration_ms: Option<u64>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    compacted: bool,
+    tools: Vec<TaskToolTrace<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+#[derive(Serialize)]
+struct TaskTrace<'a> {
+    status: &'static str,
+    #[serde(flatten)]
+    timing: Timing,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    usage: Option<Usage>,
+    steps: Vec<TaskStepTrace<'a>>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    resumed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reply_id: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scheduled_at: Option<i64>,
+}
+
+/// Reconstruct the execution trace of one scheduled task occurrence from `cortana:task:{id}`.
+///
+/// Each occurrence begins at `Anchor("task")` and may contain multiple `run_id`s when an
+/// interrupted occurrence was resumed after restart. Uses allowlist-only minimal disclosure for
+/// tool summaries and omits raw tool arguments, outputs, chain-of-thought reasoning, and notes.
+pub(super) fn task_trace(
+    entries: &[TapeEntry],
+    reply_id: Option<u64>,
+    only_if_single: bool,
+) -> Value {
+    let anchors: Vec<usize> = entries
+        .iter()
+        .enumerate()
+        .filter_map(|(index, entry)| {
+            matches!(&entry.kind, EntryKind::Anchor { name, .. } if name == "task").then_some(index)
+        })
+        .collect();
+    if anchors.is_empty() {
+        return json!({"trace": Value::Null});
+    }
+    if reply_id.is_none() && only_if_single && anchors.len() > 1 {
+        return json!({
+            "trace": {
+                "status": "ok",
+                "ambiguous": true,
+                "runs": anchors.len(),
+                "steps": [],
+            }
+        });
+    }
+    let slice_for = |occurrence_index: usize| {
+        let start = anchors[occurrence_index];
+        let end = anchors
+            .get(occurrence_index + 1)
+            .copied()
+            .unwrap_or(entries.len());
+        (&entries[start], &entries[start + 1..end])
+    };
+    let selected = if let Some(target_reply_id) = reply_id {
+        (0..anchors.len()).find_map(|index| {
+            let (anchor, body) = slice_for(index);
+            body.iter()
+                .any(|entry| {
+                    entry.id == target_reply_id
+                        && matches!(&entry.kind, EntryKind::Event { name, .. } if name == "task_reply")
+                })
+                .then_some((anchor, body))
+        })
+    } else {
+        Some(slice_for(anchors.len() - 1))
+    };
+    let Some((anchor, body)) = selected else {
+        return json!({"trace": Value::Null});
+    };
+
+    let scheduled_at = anchor.meta.get("scheduled_at").and_then(Value::as_i64);
+    let mut run_ids: Vec<&str> = Vec::new();
+    let mut steps: Vec<TaskStepTrace<'_>> = Vec::new();
+    let mut current_run: Option<&str> = None;
+    let mut next_step_at: u64 = 0;
+    let mut compacted = false;
+    let mut total_usage = Usage::default();
+    let mut started_at: u64 = 0;
+    let mut finished_at: u64 = 0;
+    let mut last_run: Option<(u64, &Value)> = None;
+    let mut found_reply_id: Option<u64> = None;
+    let mut reply_at: u64 = 0;
+    let mut had_step_in_run = false;
+
+    for (index, entry) in body.iter().enumerate() {
+        let entry_run = entry.meta["run_id"].as_str();
+        if let Some(id) = entry_run
+            && !id.is_empty()
+            && !run_ids.contains(&id)
+        {
+            run_ids.push(id);
+        }
+        let same_run = entry_run.is_some() && entry_run == current_run;
+        if let Some(id) = entry_run
+            && !same_run
+        {
+            current_run = Some(id);
+            next_step_at = entry.at;
+            compacted = false;
+            last_run = None;
+            had_step_in_run = false;
+        }
+        match &entry.kind {
+            EntryKind::Message(Message::User(_)) => {
+                if started_at == 0 {
+                    started_at = entry.at;
+                }
+                next_step_at = entry.at;
+            }
+            EntryKind::Anchor { name, .. } if name == "compact" && entry_run.is_some() => {
+                compacted = true;
+                next_step_at = entry.at;
+            }
+            EntryKind::Message(Message::Assistant(message)) => {
+                if started_at == 0 {
+                    started_at = entry.at;
+                }
+                let tail = &body[index + 1..];
+                let following = after_task_step(tail, current_run);
+                let has_tools = !message.tool_calls.is_empty();
+                let results = if has_tools {
+                    task_batch_results(tail, current_run)
+                } else {
+                    HashMap::new()
+                };
+                let tools: Vec<_> = message
+                    .tool_calls
+                    .iter()
+                    .map(|call| {
+                        TaskToolTrace::from_call(
+                            call,
+                            entry.at,
+                            results.get(call.id.as_str()).copied(),
+                        )
+                    })
+                    .collect();
+                let interrupted = tools.iter().any(|tool| tool.status == "interrupted");
+                let run_status = match following {
+                    Following::RunEnd { data, .. } => data["status"].as_str(),
+                    _ => None,
+                };
+                let run_error = run_status == Some("error");
+                let run_interrupted = run_status == Some("interrupted");
+                // When every tool in this step finished and a subsequent model call failed or was
+                // interrupted, keep the completed tool step as "done" and append a dedicated
+                // error/interrupted step.
+                let split_next = has_tools && !interrupted && (run_error || run_interrupted);
+                let step_finished_at = if !has_tools {
+                    match following {
+                        Following::RunEnd { at, .. } if run_error || run_interrupted => at,
+                        _ => entry.at,
+                    }
+                } else if split_next || (!run_error && !interrupted) {
+                    if tools.iter().all(|tool| tool.timing.finished_at.is_some()) {
+                        tools
+                            .iter()
+                            .filter_map(|tool| tool.timing.finished_at)
+                            .max()
+                            .unwrap_or(0)
+                    } else {
+                        0
+                    }
+                } else {
+                    match following {
+                        Following::RunEnd { at, .. } => at,
+                        _ => 0,
+                    }
+                };
+                let step_status = if split_next {
+                    "done"
+                } else if run_error {
+                    "error"
+                } else if interrupted || run_interrupted {
+                    "interrupted"
+                } else {
+                    "done"
+                };
+                let step_error = if split_next {
+                    None
+                } else {
+                    match following {
+                        Following::RunEnd { data, .. } if run_error => {
+                            data["error"].as_str().and_then(sanitize_error_summary)
+                        }
+                        _ => None,
+                    }
+                };
+                let step = TaskStepTrace {
+                    step: steps.len() + 1,
+                    status: step_status,
+                    timing: Timing::between(next_step_at, step_finished_at),
+                    llm_duration_ms: Timing::between(next_step_at, entry.at).duration_ms,
+                    compacted: std::mem::take(&mut compacted),
+                    tools,
+                    error: step_error,
+                };
+                let after_this = step.timing.finished_at.unwrap_or(entry.at);
+                if let Some(end) = step.timing.finished_at {
+                    finished_at = finished_at.max(end);
+                }
+                steps.push(step);
+                next_step_at = after_this;
+                had_step_in_run = true;
+
+                if split_next && let Following::RunEnd { at: end_at, data } = following {
+                    let tail_step = TaskStepTrace {
+                        step: steps.len() + 1,
+                        status: if run_error { "error" } else { "interrupted" },
+                        timing: Timing::between(after_this, end_at),
+                        llm_duration_ms: None,
+                        compacted: false,
+                        tools: Vec::new(),
+                        error: run_error
+                            .then(|| data["error"].as_str().and_then(sanitize_error_summary))
+                            .flatten(),
+                    };
+                    finished_at = finished_at.max(end_at);
+                    next_step_at = end_at;
+                    steps.push(tail_step);
+                }
+            }
+            EntryKind::Event { name, data } if name == "run" => {
+                if started_at == 0 {
+                    started_at = entry.at;
+                }
+                finished_at = finished_at.max(entry.at);
+                last_run = Some((entry.at, data));
+                if let Ok(usage) = serde_json::from_value::<Usage>(data["usage"].clone()) {
+                    total_usage.input_tokens =
+                        total_usage.input_tokens.saturating_add(usage.input_tokens);
+                    total_usage.output_tokens = total_usage
+                        .output_tokens
+                        .saturating_add(usage.output_tokens);
+                }
+                if !had_step_in_run
+                    && let Some(raw_status @ ("error" | "interrupted")) = data["status"].as_str()
+                {
+                    let status = if raw_status == "error" {
+                        "error"
+                    } else {
+                        "interrupted"
+                    };
+                    steps.push(TaskStepTrace {
+                        step: steps.len() + 1,
+                        status,
+                        timing: Timing::between(next_step_at, entry.at),
+                        llm_duration_ms: None,
+                        compacted: std::mem::take(&mut compacted),
+                        tools: Vec::new(),
+                        error: (status == "error")
+                            .then(|| data["error"].as_str().and_then(sanitize_error_summary))
+                            .flatten(),
+                    });
+                    had_step_in_run = true;
+                }
+            }
+            EntryKind::Event { name, .. } if name == "task_reply" => {
+                found_reply_id = Some(entry.id);
+                reply_at = entry.at;
+            }
+            _ => (),
+        }
+    }
+
+    if steps.is_empty() {
+        return json!({"trace": Value::Null});
+    }
+
+    let status = match last_run.and_then(|(_, data)| data["status"].as_str()) {
+        Some("error") => "error",
+        Some("ok") => "ok",
+        Some("interrupted") => "interrupted",
+        _ => {
+            if steps.last().is_some_and(|step| step.status == "error") {
+                "error"
+            } else if found_reply_id.is_some()
+                && steps.last().is_some_and(|step| step.status == "done")
+            {
+                "ok"
+            } else {
+                "interrupted"
+            }
+        }
+    };
+    let end = if finished_at > 0 {
+        finished_at
+    } else {
+        reply_at
+    };
+    let trace = TaskTrace {
+        status,
+        timing: Timing::between(started_at, end),
+        usage: (total_usage != Usage::default()).then_some(total_usage),
+        steps,
+        resumed: run_ids.len() > 1,
+        reply_id: found_reply_id,
+        scheduled_at,
+    };
+    json!({"trace": trace})
+}
+
+fn after_task_step<'a>(entries: &'a [TapeEntry], run: Option<&str>) -> Following<'a> {
+    for entry in entries {
+        let entry_run = entry.meta["run_id"].as_str();
+        if entry_run.is_some() && entry_run != run {
+            break;
+        }
+        match &entry.kind {
+            EntryKind::Message(Message::Assistant(_)) => return Following::Step,
+            EntryKind::Event { name, data } if name == "run" => {
+                if data["run_id"].as_str().is_none_or(|id| Some(id) == run) {
+                    return Following::RunEnd { at: entry.at, data };
+                }
+                break;
+            }
+            EntryKind::Anchor { name, .. } if name == "task" => break,
+            _ => (),
+        }
+    }
+    Following::Missing
+}
+
+fn task_batch_results<'a>(entries: &'a [TapeEntry], run: Option<&str>) -> ToolResults<'a> {
+    let mut results = HashMap::new();
+    for entry in entries {
+        if entry.meta["run_id"]
+            .as_str()
+            .is_some_and(|id| Some(id) != run)
+        {
+            break;
+        }
+        match &entry.kind {
+            EntryKind::Message(Message::Tool(result)) => {
+                results.insert(result.call_id.as_str(), (result, entry.at));
+            }
+            EntryKind::Event { name, .. } if name == "run" => break,
+            EntryKind::Event { .. } => (),
             _ => break,
         }
     }
@@ -903,8 +1302,404 @@ mod tests {
             json!([
                 {"id":1,"at":0,"role":"owner","text":"Hi"},
                 {"id":2,"at":0,"role":"cortana","text":"Hello"},
-                {"id":3,"at":0,"role":"cortana","text":"[Task #1] Task result","source":"task"},
+                {"id":3,"at":0,"role":"cortana","text":"[Task #1] Task result","source":"task","task":1},
             ])
         );
+    }
+
+    #[test]
+    fn task_trace_handles_repeats_resumes_legacy_ambiguity_and_step1_errors() {
+        let call = |id: &str, name: &str, arguments: Value| ToolCall {
+            id: id.into(),
+            name: name.into(),
+            arguments,
+        };
+        let tool_ok = |id: &str, name: &str, content: &str| {
+            EntryKind::Message(Message::Tool(ToolResult {
+                call_id: id.into(),
+                name: name.into(),
+                content: content.into(),
+                is_error: false,
+                images: Vec::new(),
+            }))
+        };
+        let entries = vec![
+            // Occurrence 1 (completed, reply id = 7)
+            TapeEntry {
+                id: 1,
+                at: 100,
+                kind: EntryKind::Anchor {
+                    name: "task".into(),
+                    state: Value::Null,
+                },
+                meta: json!({"scheduled_at": 100}),
+            },
+            TapeEntry {
+                id: 2,
+                at: 105,
+                kind: EntryKind::Message(Message::User("Run check".into())),
+                meta: json!({"run_id": "r1"}),
+            },
+            TapeEntry {
+                id: 3,
+                at: 120,
+                kind: assistant(
+                    "Secret note synth_note_999",
+                    Some(json!({"reasoning": "Private thought synth_reason_888"})),
+                    vec![call(
+                        "c1",
+                        "shell",
+                        json!({"command": "PASSWORD=\"synth part1 part2\" cargo test -- --nocapture"}),
+                    )],
+                ),
+                meta: json!({"run_id": "r1"}),
+            },
+            TapeEntry {
+                id: 4,
+                at: 150,
+                kind: tool_ok("c1", "shell", "SECRET_OUTPUT=synth_out_777"),
+                meta: json!({"run_id": "r1"}),
+            },
+            TapeEntry {
+                id: 5,
+                at: 170,
+                kind: assistant("Done 1", None, vec![]),
+                meta: json!({"run_id": "r1"}),
+            },
+            TapeEntry {
+                id: 6,
+                at: 175,
+                kind: EntryKind::Event {
+                    name: "run".into(),
+                    data: json!({"run_id": "r1", "status": "ok", "usage": {"input_tokens": 10, "output_tokens": 5}}),
+                },
+                meta: json!({"run_id": "r1"}),
+            },
+            TapeEntry {
+                id: 7,
+                at: 180,
+                kind: EntryKind::Event {
+                    name: "task_reply".into(),
+                    data: json!("[Task #1] Done 1"),
+                },
+                meta: Value::Null,
+            },
+            // Occurrence 2 (interrupted in r2, resumed in r3, reply id = 14)
+            TapeEntry {
+                id: 8,
+                at: 200,
+                kind: EntryKind::Anchor {
+                    name: "task".into(),
+                    state: Value::Null,
+                },
+                meta: json!({"scheduled_at": 200}),
+            },
+            TapeEntry {
+                id: 9,
+                at: 205,
+                kind: EntryKind::Message(Message::User("Run check 2".into())),
+                meta: json!({"run_id": "r2"}),
+            },
+            TapeEntry {
+                id: 10,
+                at: 220,
+                kind: assistant(
+                    "Starting",
+                    None,
+                    vec![call(
+                        "c2",
+                        "shell",
+                        json!({"command": "curl -u synth_user:synth_pass_999 https://example.test"}),
+                    )],
+                ),
+                meta: json!({"run_id": "r2"}),
+            },
+            // Crash before tool result or run event; resumed as r3 under same Anchor("task")
+            TapeEntry {
+                id: 11,
+                at: 300,
+                kind: EntryKind::Message(Message::User("Resume note".into())),
+                meta: json!({"run_id": "r3"}),
+            },
+            TapeEntry {
+                id: 12,
+                at: 330,
+                kind: assistant("Recovered", None, vec![]),
+                meta: json!({"run_id": "r3"}),
+            },
+            TapeEntry {
+                id: 13,
+                at: 340,
+                kind: EntryKind::Event {
+                    name: "run".into(),
+                    data: json!({"run_id": "r3", "status": "ok", "usage": {"input_tokens": 20, "output_tokens": 8}}),
+                },
+                meta: json!({"run_id": "r3"}),
+            },
+            TapeEntry {
+                id: 14,
+                at: 345,
+                kind: EntryKind::Event {
+                    name: "task_reply".into(),
+                    data: json!("[Task #1] Recovered"),
+                },
+                meta: Value::Null,
+            },
+        ];
+
+        // Exact selection of occurrence 1 by reply_id = 7, with allowlist-only minimal disclosure
+        let first = task_trace(&entries, Some(7), false);
+        assert_eq!(first["trace"]["status"], "ok");
+        assert_eq!(first["trace"]["reply_id"], 7);
+        assert_eq!(first["trace"]["steps"].as_array().unwrap().len(), 2);
+        assert!(first["trace"].get("resumed").is_none());
+        let step1 = &first["trace"]["steps"][0];
+        assert!(step1.get("reasoning").is_none());
+        assert!(step1.get("note").is_none());
+        assert_eq!(step1["tools"][0]["summary"], "cargo test");
+        assert!(step1["tools"][0].get("arguments").is_none());
+        assert!(step1["tools"][0].get("output").is_none());
+        let first_json = first.to_string();
+        for forbidden in [
+            "synth_note_999",
+            "synth_reason_888",
+            "synth_out_777",
+            "part1",
+            "PASSWORD",
+        ] {
+            assert!(
+                !first_json.contains(forbidden),
+                "task_trace leaked `{forbidden}` in {first_json}"
+            );
+        }
+
+        // Latest occurrence (occurrence 2) stitches r2 + r3 sequentially and marks resumed: true
+        let latest = task_trace(&entries, None, false);
+        assert_eq!(latest["trace"]["status"], "ok");
+        assert_eq!(latest["trace"]["resumed"], true);
+        assert_eq!(latest["trace"]["reply_id"], 14);
+        let steps = latest["trace"]["steps"].as_array().unwrap();
+        assert_eq!(steps.len(), 2);
+        assert_eq!(steps[0]["step"], 1);
+        assert_eq!(steps[0]["status"], "interrupted");
+        assert_eq!(steps[0]["tools"][0]["status"], "interrupted");
+        assert_eq!(steps[0]["tools"][0]["summary"], "curl");
+        assert!(!latest.to_string().contains("synth_pass_999"));
+        assert_eq!(steps[1]["step"], 2);
+        assert_eq!(steps[1]["status"], "done");
+
+        // Legacy ambiguity protection: only_if_single returns ambiguous marker when >1 occurrences exist
+        let ambiguous = task_trace(&entries, None, true);
+        assert_eq!(
+            ambiguous["trace"],
+            json!({"status": "ok", "ambiguous": true, "runs": 2, "steps": []})
+        );
+        assert_eq!(
+            task_trace(&entries[..7], None, true)["trace"]["reply_id"],
+            7
+        );
+
+        // Step-1 error without assistant message synthesizes an error step honestly
+        let failed = vec![
+            TapeEntry {
+                id: 1,
+                at: 500,
+                kind: EntryKind::Anchor {
+                    name: "task".into(),
+                    state: Value::Null,
+                },
+                meta: json!({"scheduled_at": 500}),
+            },
+            TapeEntry {
+                id: 2,
+                at: 505,
+                kind: EntryKind::Message(Message::User("Fail".into())),
+                meta: json!({"run_id": "r_err"}),
+            },
+            TapeEntry {
+                id: 3,
+                at: 530,
+                kind: EntryKind::Event {
+                    name: "run".into(),
+                    data: json!({"run_id": "r_err", "status": "error", "error": "upstream timeout"}),
+                },
+                meta: json!({"run_id": "r_err"}),
+            },
+        ];
+        let err_trace = task_trace(&failed, None, false);
+        assert_eq!(err_trace["trace"]["status"], "error");
+        assert_eq!(err_trace["trace"]["steps"][0]["status"], "error");
+        assert_eq!(err_trace["trace"]["steps"][0]["error"], "请求超时");
+
+        // Subsequent model error after a completed tool step must not mark the finished tool step failed
+        // and must never echo raw upstream secrets from the error body.
+        let post_tool_err = vec![
+            TapeEntry {
+                id: 1,
+                at: 600,
+                kind: EntryKind::Anchor {
+                    name: "task".into(),
+                    state: Value::Null,
+                },
+                meta: json!({"scheduled_at": 600}),
+            },
+            TapeEntry {
+                id: 2,
+                at: 605,
+                kind: EntryKind::Message(Message::User("Check".into())),
+                meta: json!({"run_id": "r_post"}),
+            },
+            TapeEntry {
+                id: 3,
+                at: 620,
+                kind: assistant(
+                    "",
+                    None,
+                    vec![call("c_ok", "file_read", json!({"path": "/tmp/a.txt"}))],
+                ),
+                meta: json!({"run_id": "r_post"}),
+            },
+            TapeEntry {
+                id: 4,
+                at: 660,
+                kind: tool_ok("c_ok", "file_read", "ok"),
+                meta: json!({"run_id": "r_post"}),
+            },
+            TapeEntry {
+                id: 5,
+                at: 710,
+                kind: EntryKind::Event {
+                    name: "run".into(),
+                    data: json!({"run_id": "r_post", "status": "error", "error": "OpenAI HTTP 429 rate limited: {\"api_key\":\"sk-synth123456\"}"}),
+                },
+                meta: json!({"run_id": "r_post"}),
+            },
+        ];
+        let split = task_trace(&post_tool_err, None, false);
+        assert_eq!(split["trace"]["status"], "error");
+        let split_steps = split["trace"]["steps"].as_array().unwrap();
+        assert_eq!(split_steps.len(), 2);
+        assert_eq!(split_steps[0]["status"], "done");
+        assert_eq!(split_steps[0]["finished_at"], 660);
+        assert!(split_steps[0].get("error").is_none());
+        assert_eq!(split_steps[1]["status"], "error");
+        assert_eq!(split_steps[1]["started_at"], 660);
+        assert_eq!(split_steps[1]["finished_at"], 710);
+        assert_eq!(split_steps[1]["error"], "接口请求过于频繁（HTTP 429）");
+        assert!(!split.to_string().contains("sk-synth123456"));
+
+        // Subsequent model-step interruption after a completed tool step keeps step 1 "done"
+        // and records a separate "interrupted" step 2.
+        let post_tool_int = vec![
+            TapeEntry {
+                id: 1,
+                at: 600,
+                kind: EntryKind::Anchor {
+                    name: "task".into(),
+                    state: Value::Null,
+                },
+                meta: json!({"scheduled_at": 600}),
+            },
+            TapeEntry {
+                id: 2,
+                at: 605,
+                kind: EntryKind::Message(Message::User("Check".into())),
+                meta: json!({"run_id": "r_int"}),
+            },
+            TapeEntry {
+                id: 3,
+                at: 620,
+                kind: assistant(
+                    "",
+                    None,
+                    vec![call(
+                        "c_ok",
+                        "shell",
+                        json!({"command": "echo sk-synth1234567890"}),
+                    )],
+                ),
+                meta: json!({"run_id": "r_int"}),
+            },
+            TapeEntry {
+                id: 4,
+                at: 660,
+                kind: tool_ok("c_ok", "shell", "ok"),
+                meta: json!({"run_id": "r_int"}),
+            },
+            TapeEntry {
+                id: 5,
+                at: 715,
+                kind: EntryKind::Event {
+                    name: "run".into(),
+                    data: json!({"run_id": "r_int", "status": "interrupted"}),
+                },
+                meta: json!({"run_id": "r_int"}),
+            },
+        ];
+        let split_int = task_trace(&post_tool_int, None, false);
+        assert_eq!(split_int["trace"]["status"], "interrupted");
+        assert!(!split_int.to_string().contains("sk-synth1234567890"));
+        let int_steps = split_int["trace"]["steps"].as_array().unwrap();
+        assert_eq!(int_steps.len(), 2);
+        assert_eq!(int_steps[0]["status"], "done");
+        assert_eq!(int_steps[0]["finished_at"], 660);
+        assert_eq!(int_steps[0]["tools"][0]["summary"], "echo");
+        assert_eq!(int_steps[1]["status"], "interrupted");
+        assert_eq!(int_steps[1]["started_at"], 660);
+        assert_eq!(int_steps[1]["finished_at"], 715);
+
+        // Switching to a new run_id resets prior run's terminal status so an interrupted follow-up
+        // run is not misreported as ok.
+        let resumed_interrupted = vec![
+            TapeEntry {
+                id: 1,
+                at: 800,
+                kind: EntryKind::Anchor {
+                    name: "task".into(),
+                    state: Value::Null,
+                },
+                meta: json!({"scheduled_at": 800}),
+            },
+            TapeEntry {
+                id: 2,
+                at: 805,
+                kind: EntryKind::Message(Message::User("Part 1".into())),
+                meta: json!({"run_id": "r_first"}),
+            },
+            TapeEntry {
+                id: 3,
+                at: 820,
+                kind: assistant("Part 1 done", None, vec![]),
+                meta: json!({"run_id": "r_first"}),
+            },
+            TapeEntry {
+                id: 4,
+                at: 825,
+                kind: EntryKind::Event {
+                    name: "run".into(),
+                    data: json!({"run_id": "r_first", "status": "ok"}),
+                },
+                meta: json!({"run_id": "r_first"}),
+            },
+            TapeEntry {
+                id: 5,
+                at: 900,
+                kind: EntryKind::Message(Message::User("Part 2".into())),
+                meta: json!({"run_id": "r_second"}),
+            },
+            TapeEntry {
+                id: 6,
+                at: 920,
+                kind: assistant(
+                    "",
+                    None,
+                    vec![call("c_hang", "shell", json!({"command": "cargo build"}))],
+                ),
+                meta: json!({"run_id": "r_second"}),
+            },
+        ];
+        let int_trace = task_trace(&resumed_interrupted, None, false);
+        assert_eq!(int_trace["trace"]["status"], "interrupted");
+        assert_eq!(int_trace["trace"]["resumed"], true);
     }
 }

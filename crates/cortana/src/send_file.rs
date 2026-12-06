@@ -348,6 +348,7 @@ impl Delivery {
                 Pending::Existing(id) => Approval::Existing(id),
             });
         }
+        let _wait = self.owners.blocking_approval_guard(run);
         match html_approval_with(
             surface,
             &body.text,

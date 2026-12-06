@@ -1,15 +1,34 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import type { Task } from '../../shared/protocol.js';
 import { api } from '../api';
 import { Badge, Confirm, CopyButton, Empty, ErrorLine, Fields, HeaderActions, Icon, Markdown, useResource, type Notify } from '../components';
 import { dateTime, errorText, originLabel, relativeTime, repeatInterval, shellQuote } from '../format';
+import type { TasksState } from '../tasks';
+import { TaskTraceLoader, TurnProgress } from './progress';
 
 export const taskKind = { at: '定时', delay: '延时', now: '后台' };
 export const loadTasks = () => api.request('tasks');
 const loadSessions = () => api.request('claude_sessions');
 
-export function TasksScreen({ timezone, notify, actions }: { timezone: string; notify: Notify; actions: HTMLElement | null }) {
-  const { data, error, loading, refresh } = useResource(loadTasks, 10_000);
+export function TasksScreen({
+  timezone, notify, actions, tasksState, tasksError = '', tasksLoading = false, refreshTasks, ready = true,
+}: {
+  timezone: string; notify: Notify; actions: HTMLElement | null;
+  tasksState?: TasksState; tasksError?: string; tasksLoading?: boolean; refreshTasks?: () => Promise<unknown>; ready?: boolean;
+}) {
+  const managed = tasksState !== undefined && refreshTasks !== undefined;
+  const resource = useResource(loadTasks, 10_000, !managed);
+  useEffect(() => {
+    if (!managed || !ready) return;
+    void refreshTasks();
+    const timer = window.setInterval(() => void refreshTasks(), 10_000);
+    return () => window.clearInterval(timer);
+  }, [managed, ready, refreshTasks]);
+  const loaded = managed ? tasksState.loaded : resource.data !== undefined;
+  const tasks = managed ? tasksState.tasks : resource.data?.tasks ?? [];
+  const error = managed ? tasksError : resource.error;
+  const loading = managed ? tasksLoading : resource.loading;
+  const refresh = managed ? refreshTasks : resource.refresh;
   const [confirm, setConfirm] = useState<Task | null>(null);
   const [cancelling, setCancelling] = useState<number | null>(null);
 
@@ -33,33 +52,55 @@ export function TasksScreen({ timezone, notify, actions }: { timezone: string; n
       <button className="button" onClick={() => void refresh()} disabled={loading}><Icon name="refresh" />刷新</button>
     </HeaderActions>
     <ErrorLine>{error}</ErrorLine>
-    {!data && loading && <Empty>载入任务…</Empty>}
-    {data && !data.tasks.length && <Empty>目前没有待执行的任务。</Empty>}
-    {data?.tasks.map((task) => <article className="surface task-card" key={task.id}>
-      <header className="row-heading card-header">
-        <span className="item-icon"><Icon name="tasks" /></span>
-        <div className="grow">
-          <h2>任务 #{task.id}</h2>
-          <p className="card-subtitle">{originLabel(task.origin)} · {taskKind[task.start]}
-            {task.every_minutes != null && ' · ' + repeatInterval(task.every_minutes)}
-          </p>
-        </div>
-        <Badge tone={task.running || task.pending_delivery ? 'warning' : ''}>
-          {task.running ? '运行中' : task.pending_delivery ? '待投递' : '等待执行'}
-        </Badge>
-        <div className="task-time"><span>下次执行</span>
-          {task.next == null ? <strong>{task.start === 'now' && !task.pending_delivery ? '立即' : '—'}</strong>
-            : <time dateTime={new Date(task.next).toISOString()}>{dateTime(task.next, timezone)}</time>}
-        </div>
-      </header>
-      <details className="task-prompt">
-        <summary><span className="task-preview">{task.prompt}</span><span className="task-expanded">任务说明</span></summary>
-        <Markdown text={task.prompt} />
-      </details>
-      {task.cancellable && <div className="actions end">
-        <button className="button quiet danger-text" onClick={() => setConfirm(task)} disabled={cancelling === task.id}>取消任务</button>
-      </div>}
-    </article>)}
+    {!loaded && loading && <Empty>载入任务…</Empty>}
+    {loaded && !tasks.length && <Empty>目前没有待执行的任务。</Empty>}
+    {tasks.map((task) => {
+      const run = task.active_run;
+      const badgeText = task.running
+        ? (run?.waiting_approval ? '等待确认' : run?.delivering ? '投递中' : '运行中')
+        : task.pending_delivery ? '待投递' : '等待执行';
+      return <article className="surface task-card" key={task.id} data-task-id={task.id}>
+        <header className="row-heading card-header">
+          <span className="item-icon"><Icon name="tasks" /></span>
+          <div className="grow">
+            <h2>任务 #{task.id}</h2>
+            <p className="card-subtitle">{originLabel(task.origin)} · {taskKind[task.start]}
+              {task.every_minutes != null && ' · ' + repeatInterval(task.every_minutes)}
+            </p>
+          </div>
+          <Badge tone={task.running || task.pending_delivery ? 'warning' : ''}>{badgeText}</Badge>
+          <div className="task-time"><span>下次执行</span>
+            {task.next == null ? <strong>{task.start === 'now' && !task.pending_delivery ? '立即' : '—'}</strong>
+              : <time dateTime={new Date(task.next).toISOString()}>{dateTime(task.next, timezone)}</time>}
+          </div>
+        </header>
+        <details className="task-prompt">
+          <summary><span className="task-preview">{task.prompt}</span><span className="task-expanded">任务说明</span></summary>
+          <Markdown text={task.prompt} />
+        </details>
+        {task.running && run && <div className="task-live-progress">
+          {!run.waiting_approval && run.pending_approvals > 0 && <p className="meta task-approval-note">
+            有 {run.pending_approvals} 项待确认审批，任务仍在后台继续执行。
+          </p>}
+          <TurnProgress
+            trace={{ status: 'running', started_at: run.started_at, usage: run.usage, steps: run.steps }}
+            timezone={timezone}
+            waiting={run.waiting_approval}
+            delivering={!!run.delivering}
+            pendingApprovals={run.pending_approvals}
+            resumed={run.resumed}
+            defaultOpen={true}
+            ariaLabel={`任务 #${task.id} 执行进度`}
+          />
+        </div>}
+        {!task.running && task.has_history && <div className="task-history-trace">
+          <TaskTraceLoader taskId={task.id} timezone={timezone} label="查看最近执行步骤" />
+        </div>}
+        {task.cancellable && <div className="actions end">
+          <button className="button quiet danger-text" onClick={() => setConfirm(task)} disabled={cancelling === task.id}>取消任务</button>
+        </div>}
+      </article>;
+    })}
     {confirm && <Confirm title={`取消任务 #${confirm.id}？`} action="取消任务" onCancel={() => setConfirm(null)}
       onConfirm={() => void cancel(confirm)}>如果任务正在运行，会同时停止本次执行。</Confirm>}
   </section>;
