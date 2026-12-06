@@ -79,8 +79,11 @@ async function complete(request, response, plain, mediaHold, requests, attachmen
   response.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' });
 
   const system = messages[0]?.role === 'system' ? messages[0].content : '';
-  const newInput = textOf(messages.at(-1)?.content).split('New message:\n').at(-1)?.trim();
-  const independent = [turns.parallel, turns.third, turns.fourth, turns.queued, turns.replyProgress].includes(newInput);
+  const judgePrompt = textOf(messages.at(-1)?.content);
+  const newInput = judgePrompt.split('New message:\n').at(-1)?.trim();
+  const unrelatedCrossChannelAllow = newInput === turns.allow && judgePrompt.includes(turns.telegramAllow);
+  const independent = unrelatedCrossChannelAllow
+    || [turns.parallel, turns.third, turns.fourth, turns.queued, turns.replyProgress, turns.telegramAllow].includes(newInput);
   if (system.startsWith("Decide whether the owner's new message") ||
       system.startsWith('The owner sent a new message while Cortana is working')) {
     requests.push('topic');
