@@ -16,6 +16,7 @@
     "e2e:real": "npm run build && playwright test real-backend.spec.ts --grep-invert @package",
     "e2e:package": "playwright test real-backend.spec.ts --grep @package",
     "start": "node scripts/launch.mjs",
+    "setup-signing": "node scripts/setup-signing.mjs",
     "package": "node scripts/package.mjs"
   },
   "build": {
@@ -40,12 +41,30 @@
       "target": [
         "dir"
       ],
-      "identity": "-",
+      "entitlements": "build/entitlements.mac.plist",
+      "entitlementsInherit": "build/entitlements.mac.plist",
       "hardenedRuntime": false,
       "notarize": false,
-      "signIgnore": ["/Contents/Resources/bin/cortana$"],
       "category": "public.app-category.productivity",
-      "icon": "build/icon.icns"
+      "icon": "build/icon.icns",
+      "extendInfo": {
+        "NSAppleEventsUsageDescription": "Cortana 需要发送 Apple 事件，以按你的指示操作其他应用。",
+        "NSLocalNetworkUsageDescription": "Cortana 需要连接局域网，以访问你指定的设备和服务。",
+        "NSDesktopFolderUsageDescription": "Cortana 需要访问「桌面」文件夹，以处理你指定的文件。",
+        "NSDocumentsFolderUsageDescription": "Cortana 需要访问「文稿」文件夹，以处理你指定的文件。",
+        "NSDownloadsFolderUsageDescription": "Cortana 需要访问「下载」文件夹，以处理你指定的文件。",
+        "NSRemovableVolumesUsageDescription": "Cortana 需要访问可移动宗卷，以处理你指定的文件。",
+        "NSNetworkVolumesUsageDescription": "Cortana 需要访问网络宗卷，以处理你指定的文件。",
+        "NSCalendarsUsageDescription": "Cortana 需要访问日历，以按你的指示查看或管理日程。",
+        "NSCalendarsFullAccessUsageDescription": "Cortana 需要读取和编辑日历，以按你的指示查看、创建或更新日程。",
+        "NSRemindersUsageDescription": "Cortana 需要访问提醒事项，以按你的指示查看或管理待办。",
+        "NSRemindersFullAccessUsageDescription": "Cortana 需要读取和编辑提醒事项，以按你的指示查看、创建或更新待办。",
+        "NSContactsUsageDescription": "Cortana 需要访问通讯录，以查找你指定的联系人。",
+        "NSPhotoLibraryUsageDescription": "Cortana 需要访问照片图库，以处理你指定的照片和视频。",
+        "NSMicrophoneUsageDescription": "Cortana 需要使用麦克风，以录制你要求采集的声音。",
+        "NSCameraUsageDescription": "Cortana 需要使用摄像头，以拍摄你要求采集的画面。",
+        "NSAudioCaptureUsageDescription": "Cortana 需要录制系统音频，以处理你指定的应用声音。"
+      }
     }
   },
   "dependencies": {

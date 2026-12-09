@@ -14,7 +14,11 @@ npm start
 
 `npm start` 将 Rust 后端构建到仓库的 `target/desktop/release/cortana`，再构建并启动 Electron。
 
-构建后端后，运行 `npm run package`。在 Finder 中打开生成的 `release/mac-*/Cortana.app`（Intel 上是 `release/mac/Cortana.app`），也可以先把它移到「应用程序」。这个应用包使用适合本机使用的临时签名（ad hoc）。它使用内置的 `Contents/Resources/bin/cortana`，从登录 shell 补全环境，并默认读取 `~/.cortana/config.toml`。需要打包其他已构建的后端时，通过 `CORTANA_BIN` 指定它的可执行文件路径。
+首次打包前运行 `npm run setup-signing`，在登录钥匙串创建并信任 10 年期的 `Cortana Local Signing` 证书。再次执行时会复用该证书。打包优先使用它，其次使用钥匙串中唯一有效的 `Developer ID Application` 证书。已有签名证书时，也可以运行 `CORTANA_SIGN_IDENTITY="<证书名或 SHA-1>" npm run package` 指定身份。CI 可以通过 `CSC_LINK` 和 `CSC_KEY_PASSWORD` 提供已有的 `.p12`。
+
+构建后端后，运行 `npm run package`。在 Finder 中打开生成的 `release/mac-*/Cortana.app`（Intel 上是 `release/mac/Cortana.app`），也可以先把它移到「应用程序」。应用和内置的 `Contents/Resources/bin/cortana` 使用同一持久签名身份，以便更新时沿用 macOS 系统授权。首次从旧版 ad-hoc 签名切换时，请在「系统设置」重新授权一次。也可以先运行 `tccutil reset All dev.abersheeran.cortana` 清除 Cortana 之前的 TCC 授权记录，再重新授权。Apple 建议使用由 Apple 签发的签名身份，以可靠保留本地网络权限。[Apple 本地网络隐私说明](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy)
+
+打包版从登录 shell 补全环境，默认读取 `~/.cortana/config.toml`。需要打包其他已构建的后端时，通过 `CORTANA_BIN` 指定其可执行文件路径。
 
 关闭窗口后，启用的通道和它们发起的任务会继续运行。点击 Dock 图标回到窗口。打包版可在「设置」开启「登录时启动（在后台）」，登录 macOS 后启动 Cortana 并保持窗口隐藏。
 
@@ -69,19 +73,25 @@ npm run e2e
 
 `npm run e2e` 使用 `e2e/fake-backend.mjs`，截图按主题和窗口尺寸写入 Playwright 输出目录。可以用 `npm run e2e -- --output /tmp/cortana-e2e` 指定临时目录。
 
-真实后端测试需要支持协议 v4 的后端可执行文件。用独立目录构建并打包，可避免覆盖正在运行的应用。以下命令从仓库根目录开始。
+签名集成测试在 macOS 上使用独立临时钥匙串。真实后端测试需要支持协议 v4 的可执行文件。以下命令从仓库根目录开始，在独立目录构建和打包。离线验证或 CI 没有证书时，可显式指定 `CORTANA_SIGN_IDENTITY=-` 使用 ad-hoc 签名。
 
 ```sh
-cortana_test_root=$(mktemp -d)
-CARGO_TARGET_DIR="$cortana_test_root/target" cargo build --release -p cortana
-cd desktop
-export CORTANA_RELEASE_BIN="$cortana_test_root/target/release/cortana"
-npm run test:real
-npm run e2e:real
-CORTANA_BIN="$CORTANA_RELEASE_BIN" CORTANA_PACKAGE_OUT="$cortana_test_root/release" npm run package
-cortana_bundle_dir=mac
-if [ "$(uname -m)" = arm64 ]; then cortana_bundle_dir=mac-arm64; fi
-CORTANA_PACKAGE_APP="$cortana_test_root/release/$cortana_bundle_dir/Cortana.app" npm run e2e:package
+(
+  set -e
+  cortana_test_root=$(mktemp -d)
+  trap 'rm -rf "$cortana_test_root"' EXIT
+  CARGO_TARGET_DIR="$cortana_test_root/target" cargo build --release -p cortana
+  cd desktop
+  export CORTANA_RELEASE_BIN="$cortana_test_root/target/release/cortana"
+  npm run test:real
+  npm run e2e:real -- --output "$cortana_test_root/e2e-real"
+  CORTANA_SIGN_IDENTITY=- CORTANA_BIN="$CORTANA_RELEASE_BIN" \
+    CORTANA_PACKAGE_OUT="$cortana_test_root/release" npm run package
+  cortana_bundle_dir=mac
+  if [ "$(uname -m)" = arm64 ]; then cortana_bundle_dir=mac-arm64; fi
+  CORTANA_PACKAGE_APP="$cortana_test_root/release/$cortana_bundle_dir/Cortana.app" \
+    npm run e2e:package -- --output "$cortana_test_root/e2e-package"
+)
 ```
 
 | 环境变量 | 用途 | 默认路径 |
