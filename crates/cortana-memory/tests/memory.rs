@@ -238,6 +238,14 @@ async fn memory_search_requires_all_terms_and_reports_numbered_matching_lines() 
 
     let search = memory.search_tool();
     assert_eq!(search.spec().name, "memory_search");
+    assert!(search.spec().description.contains("1-3 distinct keywords"));
+    assert!(
+        memory
+            .tool()
+            .spec()
+            .description
+            .contains("labeled by entity/topic")
+    );
     let first = "/memories/a.md\n  2\tCafé\n  4\tIris\n  5\tIRIS at the café\n";
     assert_eq!(
         call(&*search, json!({"query":"  CAFÉ\t iRiS  "}))
@@ -643,15 +651,20 @@ async fn hook_registers_tape_and_refreshes_the_index_and_short_term_notes_every_
         "`transcript_read`",
         "Short-term memory is what you write down during conversations and tasks, in /memories/SHORT-TERM.md.",
         "It stays unverified until you sleep, and outside sleep it is the only note you can edit.",
-        "Keep entries brief and selective:",
-        "not transient runtime details",
-        "When it has content, its beginning appears after MEMORY.md below.",
-        "Long-term memory is the notes and wiki you consolidate while you sleep.",
-        "MEMORY.md below is its index.",
-        "View notes with `memory` and search all notes with `memory_search`.",
         "update an existing SHORT-TERM.md",
+        "When it has content, its beginning appears after MEMORY.md below.",
+        "Long-term memory is the structured notes and wiki you consolidate while you sleep",
+        "MEMORY.md below is its index.",
+        "What to save in SHORT-TERM.md:",
+        "people and relationship context",
+        "project decisions, direction changes, and why alternatives were chosen or rejected",
+        "reusable tool/workflow skills",
+        "Do not save transient runtime details",
+        "How to retrieve:",
         "Your context holds only the current topic",
-        "search transcripts and memory before drawing conclusions or asking the owner.",
+        "check memory and transcripts before drawing conclusions or asking the owner.",
+        "open linked pages with `memory` (`view`)",
+        "call `memory_search` with 1–3 distinct keywords",
         "Keep conversation mechanics and internal record references out of replies to the owner.",
     ] {
         assert!(requests[0].system.contains(phrase), "missing {phrase}");
@@ -801,6 +814,12 @@ async fn searches_only_registered_transcript_text_and_reads_numbered_entries() {
     let search = &*tools[0];
     let read = &*tools[1];
     assert_eq!(search.spec().name, "transcript_search");
+    assert!(
+        search
+            .spec()
+            .description
+            .contains("short, distinctive keywords")
+    );
     let found = call(search, json!({"query":"uTf\t JoB"})).await.unwrap();
     let hits = found.lines().collect::<Vec<_>>();
     assert_eq!(hits.len(), 4);
@@ -1216,12 +1235,21 @@ async fn dream_edits_notes_and_checkpoints_only_successful_tape_coverage() {
             "Do not edit SHORT-TERM.md",
             "The note writes listed in this input show which notes changed since the last consolidation.",
             "Drop and prune what belongs in transcripts, code, docs, or git history instead",
-            "Write current state, not a changelog",
+            "Keep current state accurate, not a raw changelog",
+            "concise evolution milestones",
+            "Knowledge types and page structure",
+            "never create empty scaffolds",
+            "People & relationships",
+            "Projects & evolution",
+            "Key evolution & decisions",
+            "Tools, workflows & skills",
             "Give each fact one home.",
             "Markdown relative links",
-            "Promote only stable, high-signal orientation into MEMORY.md",
-            "add index pages where useful",
+            "Organize MEMORY.md as a compact, domain-sectioned map",
+            "Write for exact keyword retrieval",
+            "add domain index pages where useful",
             "Never make a page more detailed than its sources",
+            "Adopt the domain structure gradually",
             "Prefer correcting, pruning, and merging over adding",
             "make no edits and finish",
         ] {

@@ -33,7 +33,7 @@ impl Memory {
         let search_store = store.clone();
         let search = tool(
             "transcript_search",
-            "Search original transcripts for all words in a query. By default this searches registered conversations and task runs; pass tape=\"cortana:dream\" to search dreaming records. Filter by conversation to search its topic tapes together. Results are newest first. Omit the query to see the latest activity.",
+            "Search original transcripts for entries containing all words in a query (prefer short, distinctive keywords over full sentences). By default this searches registered conversations and task runs; pass tape=\"cortana:dream\" to search dreaming records. Filter by conversation to search its topic tapes together. Results are newest first. Omit the query to see the latest activity.",
             json!({
                 "type": "object", "properties": {
                     "query": {"type": "string"},

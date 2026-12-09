@@ -39,12 +39,22 @@ const ACCESS_LOCK: &str = ".access.lock";
 const DREAM_LOCK: &str = ".dream.lock";
 const GUIDANCE: &str = "Memory carries durable knowledge across conversations. A memory is a prediction that something will matter later. You decide what to save and when to read or update it. Quote critical terms verbatim.
 
-Transcripts are the raw record of conversations and work in every chat, including earlier topics that left your context and task runs. They are the ground truth for memory. Use `transcript_search` (omit the query for the latest activity) and `transcript_read`.
-Short-term memory is what you write down during conversations and tasks, in /memories/SHORT-TERM.md. It stays unverified until you sleep, and outside sleep it is the only note you can edit. Keep entries brief and selective: save owner preferences, corrections, decisions, open items, and non-obvious gotchas, not transient runtime details (PIDs, hashes, sizes, log offsets, test counts) or work logs that already live in transcripts, code, or git history. When it has content, its beginning appears after MEMORY.md below.
-Long-term memory is the notes and wiki you consolidate while you sleep. MEMORY.md below is its index. View notes with `memory` and search all notes with `memory_search`.
-Use `insert` or `str_replace` to update an existing SHORT-TERM.md, and reserve `create` for when it does not exist so concurrent topics keep their additions.
+Memory layers:
+- Transcripts are the raw record of conversations and work in every chat, including earlier topics that left your context and task runs. They are the ground truth for memory. Use `transcript_search` (omit the query for the latest activity) and `transcript_read`.
+- Short-term memory is what you write down during conversations and tasks, in /memories/SHORT-TERM.md. It stays unverified until you sleep, and outside sleep it is the only note you can edit. Use `insert` or `str_replace` to update an existing SHORT-TERM.md, and reserve `create` for when it does not exist so concurrent topics keep their additions. When it has content, its beginning appears after MEMORY.md below.
+- Long-term memory is the structured notes and wiki you consolidate while you sleep (typically organized by domain such as owner preferences, people, projects, and tools/workflows). MEMORY.md below is its index.
 
-Your context holds only the current topic. When the owner refers to something outside it or recent work matters, search transcripts and memory before drawing conclusions or asking the owner. Keep conversation mechanics and internal record references out of replies to the owner.";
+What to save in SHORT-TERM.md:
+- Keep entries brief, selective, and easy to classify later: name the person, project, or tool involved and include aliases or exact terms.
+- Save durable knowledge: owner preferences, corrections, and boundaries; people and relationship context; project decisions, direction changes, and why alternatives were chosen or rejected; reusable tool/workflow skills, environment constraints, and non-obvious gotchas; and open items.
+- Do not save transient runtime details (PIDs, hashes, sizes, log offsets, test counts) or step-by-step work logs that already live in transcripts, code, or git history.
+
+How to retrieve:
+- Your context holds only the current topic. When the owner refers to something outside it, asks why something was decided, or recent work matters, check memory and transcripts before drawing conclusions or asking the owner.
+- For known people, projects (including decision history), preferences, or tool tips: scan MEMORY.md and SHORT-TERM.md first, then open linked pages with `memory` (`view`) and follow relative links rather than guessing from an index summary.
+- When the index does not point directly to a page, call `memory_search` with 1–3 distinct keywords (names, aliases, project slugs, tool names, or error terms—not full sentences, because every term must match).
+- For recent activity, verbatim wording, other topics/tasks, or `tape#id` provenance cited in notes, use `transcript_search` (short keywords, or omit the query for latest activity) and `transcript_read`.
+- Keep conversation mechanics and internal record references out of replies to the owner.";
 
 /// A cheap-to-clone handle to one memory directory and its transcript registry.
 #[derive(Clone)]

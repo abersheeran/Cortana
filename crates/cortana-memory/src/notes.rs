@@ -40,10 +40,10 @@ impl Memory {
             "memory",
             match scope {
                 WriteScope::ShortTerm => {
-                    "View short-term and long-term notes under /memories. Outside sleep, write only to /memories/SHORT-TERM.md. Keep entries brief and focused on durable knowledge. Prefer insert or str_replace when updating SHORT-TERM.md to preserve additions from other topics, and use create only when it does not exist."
+                    "View short-term and long-term notes under /memories (use `view` to open pages linked from MEMORY.md or inspect directories). Outside sleep, write only to /memories/SHORT-TERM.md. Keep entries brief, selective, and labeled by entity/topic (preferences, people, project decisions/why, reusable tool tips, open items). Prefer insert or str_replace when updating SHORT-TERM.md to preserve additions from other topics, and use create only when it does not exist."
                 }
                 WriteScope::LongTerm => {
-                    "View notes and edit long-term notes under /memories. During sleep, do not edit /memories/SHORT-TERM.md. Use str_replace or insert for targeted edits, or create to add a file or rewrite a cluttered page cleanly."
+                    "View notes and edit long-term notes under /memories. During sleep, do not edit /memories/SHORT-TERM.md. Use str_replace or insert for targeted edits, rename to reorganize pages cleanly, or create to add a file or rewrite a cluttered page cleanly."
                 }
             },
             json!({
@@ -80,7 +80,7 @@ impl Memory {
         let memory = self.clone();
         tool(
             "memory_search",
-            "Search short-term and long-term notes for all whitespace-separated terms, ignoring case. Returns paths and up to three matching lines per note.",
+            "Search short-term and long-term notes for files containing all whitespace-separated terms, ignoring case. Prefer 1-3 distinct keywords (names, aliases, project slugs, tool names, or error terms) rather than full sentences. Returns paths and up to three matching lines per note.",
             json!({
                 "type": "object", "required": ["query"], "properties": {
                     "query": {"type": "string"},
