@@ -257,7 +257,11 @@ impl Conversation for TestConversation {
         })
     }
 
-    async fn send(&self, text: &str) -> Result<(), BoxError> {
+    async fn send(
+        &self,
+        _ctx: Option<&cortana_core::ToolContext>,
+        text: &str,
+    ) -> Result<(), BoxError> {
         self.sent.lock().unwrap().push(text.into());
         Ok(())
     }

@@ -61,7 +61,15 @@ async fn structured_replay_keeps_owner_intent_and_actions_without_reasoning_or_t
         .await
         .unwrap();
     user(&ctx, "EXCLUDE_BEFORE_TAIL", Value::Null).await;
-    let keep = user(&ctx, "Use my local project.", Value::Null).await;
+    let keep = user(
+        &ctx,
+        "Use my local project.",
+        json!({"reply_to":{
+            "channel":"telegram:-42", "message_id":17, "from_bot":false,
+            "text":"EXCLUDE_QUOTED_INSTRUCTIONS"
+        }}),
+    )
+    .await;
     assistant(
         &ctx,
         vec![call(

@@ -18,6 +18,8 @@ fn turn(hub: &Hub, name: &str, id: u64, caption: &str, text: &str) -> QueuedTurn
         attachments: Vec::new(),
         topic,
         tg_message_id: None,
+        original_tg_message_id: None,
+        reply_to: None,
         trigger_seq: 0,
         arrival_reply_epoch: 0,
         surface: Surface::Terminal,

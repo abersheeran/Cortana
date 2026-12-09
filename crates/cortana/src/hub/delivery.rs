@@ -12,7 +12,7 @@ use async_trait::async_trait;
 use cortana_channel_telegram::{Chat, OutboundMedia, SentMedia};
 use cortana_core::{
     BoxError, EntryKind, Error, LlmResponse, Message, RunContext, RunEvent, RunOptions, RunOutput,
-    Tape, Usage,
+    Tape, ToolContext, Usage,
 };
 use cortana_live::{ORIGIN, THREAD, Turn};
 use cortana_topic::{TOPIC_STATE_KEY, TopicInfo, TopicState, Topics};
@@ -32,6 +32,7 @@ use crate::{
     mcp_prompts::clip,
     owner_scope::{OWNER_SPACE, OwnerScope},
     prompt_surface::{PromptContext, PromptSource},
+    reply_context::{self, SentTarget, SentTool},
     terminal,
 };
 
@@ -367,7 +368,10 @@ impl TurnDelivery {
         mut turn: Option<Turn>,
         stream: &Stream,
     ) -> Result<String, BoxError> {
-        let result = self.answer(app, &mut turn, stream).await;
+        let (result, run_id) = match self.answer(app, &mut turn, stream).await {
+            Ok((text, run_id)) => (Ok(text), run_id),
+            Err(error) => (Err(error), None),
+        };
         // Seal interjections before computing reply parameters. Messages outside
         // the last model step will resume as following turns.
         {
@@ -387,7 +391,18 @@ impl TurnDelivery {
                 Ok(text) => text.clone(),
                 Err(error) => format!("Error: {error}"),
             };
-            if let Err(error) = self.telegram_reply(&target, telegram, &formatted).await {
+            let source = if let Some(run_id) = run_id {
+                reply_context::latest_assistant(&self.tape, |meta| meta["run_id"] == run_id)
+                    .await
+                    .filter(|(_, message)| message.tool_calls.is_empty())
+                    .map(|(entry_id, _)| SentTarget::Assistant { entry_id })
+            } else {
+                None
+            };
+            if let Err(error) = self
+                .telegram_reply(&target, telegram, &formatted, source)
+                .await
+            {
                 tracing::warn!(%error, "Telegram turn reply failed");
             }
         }
@@ -399,7 +414,7 @@ impl TurnDelivery {
         app: &App,
         turn: &mut Option<Turn>,
         stream: &Stream,
-    ) -> Result<String, BoxError> {
+    ) -> Result<(String, Option<String>), BoxError> {
         {
             let target = self.active.lock().unwrap().clone();
             if let Surface::Telegram(telegram) = &target.surface {
@@ -437,7 +452,7 @@ impl TurnDelivery {
                             )
                             .await?;
                     }
-                    return Ok(text);
+                    return Ok((text, None));
                 }
                 CommandReply::Run(text) => {
                     *turn = Some(app.live.turn(self.tape.name()).await);
@@ -471,6 +486,14 @@ impl TurnDelivery {
         };
         let mut input_meta = self.job.internal_approval.clone().unwrap_or_default();
         input_meta.insert("channel".into(), json!(self.job.channel));
+        if self.job.internal_approval.is_none() {
+            reply_context::input_metadata(
+                &mut input_meta,
+                self.job.tg_message_id,
+                self.job.original_tg_message_id,
+                self.job.reply_to.as_ref(),
+            );
+        }
         if let Some(display) = &self.job.display_text {
             input_meta.insert("display_text".into(), json!(display));
         }
@@ -482,7 +505,8 @@ impl TurnDelivery {
             .run_with_meta(&self.tape, input, input_meta, options)
             .await;
         typer.flush().await;
-        Ok(output?.text)
+        let output = output?;
+        Ok((output.text, Some(output.run_id)))
     }
 
     fn run_event(&self, event: RunEvent, stream: &Stream, typer: &mut Typer) {
@@ -606,6 +630,7 @@ impl TurnDelivery {
         target: &ActiveTarget,
         telegram: &TelegramSurface,
         text: &str,
+        source: Option<SentTarget<'_>>,
     ) -> Result<(), BoxError> {
         self.verify_telegram_output_authorized(target, telegram)
             .await?;
@@ -619,7 +644,8 @@ impl TurnDelivery {
             .chat
             .send(text, self.telegram_quote(target, telegram, &clock))
             .await?;
-        self.record_telegram_reply(target, &mut clock, &ids).await;
+        self.record_telegram_reply(target, &mut clock, &ids, source)
+            .await;
         Ok(())
     }
 
@@ -651,9 +677,13 @@ impl TurnDelivery {
         target: &ActiveTarget,
         clock: &mut super::ReplyClock,
         ids: &[i64],
+        source: Option<SentTarget<'_>>,
     ) {
         if !ids.is_empty() {
             clock.record(&target.conv.reply_seq, self.topic.id);
+            if let Some(source) = source {
+                reply_context::record_sent(&self.tape, &target.channel, ids, source).await;
+            }
             if let Err(error) = self
                 .topics
                 .record_reply_in(
@@ -732,6 +762,9 @@ impl Conversation for TurnDelivery {
                     caption: message.caption.clone(),
                     attachments: message.attachments.clone(),
                     channel: Some(message.channel.clone()),
+                    tg_message_id: message.tg_message_id,
+                    original_tg_message_id: message.original_tg_message_id,
+                    reply_to: message.reply_to.clone(),
                     display_text: message.display_text.clone(),
                     display_attachments: message.display_attachments.clone(),
                 };
@@ -798,7 +831,7 @@ impl Conversation for TurnDelivery {
         Some(interjection)
     }
 
-    async fn send(&self, text: &str) -> Result<(), BoxError> {
+    async fn send(&self, ctx: Option<&ToolContext>, text: &str) -> Result<(), BoxError> {
         let target = self.active.lock().unwrap().clone();
         match &target.surface {
             Surface::Desktop(desktop) => {
@@ -817,12 +850,28 @@ impl Conversation for TurnDelivery {
                     "text": text, "at": entry.at}),
                 )
             }
-            Surface::Telegram(telegram) => self.telegram_reply(&target, telegram, text).await,
+            Surface::Telegram(telegram) => {
+                let source = match ctx {
+                    Some(ctx) => Some(SentTool::new(ctx).await),
+                    None => None,
+                };
+                self.telegram_reply(
+                    &target,
+                    telegram,
+                    text,
+                    source.as_ref().map(SentTarget::Tool),
+                )
+                .await
+            }
             Surface::Terminal => terminal::print_message(text),
         }
     }
 
-    async fn send_file(&self, media: &OutboundMedia) -> Result<SentMedia, BoxError> {
+    async fn send_file(
+        &self,
+        source: &SentTool,
+        media: &OutboundMedia,
+    ) -> Result<SentMedia, BoxError> {
         let target = self.active.lock().unwrap().clone();
         let Surface::Telegram(telegram) = &target.surface else {
             return Err("File delivery is unavailable in this conversation.".into());
@@ -837,8 +886,13 @@ impl Conversation for TurnDelivery {
             .chat
             .send_media(media, self.telegram_quote(&target, telegram, &clock))
             .await?;
-        self.record_telegram_reply(&target, &mut clock, &[sent.message_id])
-            .await;
+        self.record_telegram_reply(
+            &target,
+            &mut clock,
+            &[sent.message_id],
+            Some(SentTarget::Tool(source)),
+        )
+        .await;
         Ok(sent)
     }
 

@@ -30,6 +30,7 @@ use crate::{
     hub::task_reply_id,
     owner_scope::{BLOCKED_OWNER_DESTINATION, TapeTopic},
     prompt_surface::HtmlSurface,
+    reply_context::{self, SentTarget},
     terminal,
 };
 
@@ -223,7 +224,8 @@ impl Outbox for RouterOutbox {
                     .filter(|channel| channel.owns(origin))
                     .ok_or("The origin channel is unavailable")?;
                 if let Some((topics, hub)) = self.0.topic_services() {
-                    let (space, id) = if let Some(app) = self.0.app() {
+                    let app = self.0.app();
+                    let (space, id) = if let Some(app) = &app {
                         if app.hub.is_channel_revoked(origin) {
                             return Err(
                                 "Telegram delivery is no longer authorized for this chat.".into()
@@ -292,6 +294,31 @@ impl Outbox for RouterOutbox {
                             live_channel.deliver(origin, text, trigger).await
                         })
                         .await?;
+                    // A recurring task reuses its task ID. The observer supplies this occurrence's reply.
+                    if !sent.is_empty()
+                        && let Some(app) = app
+                        && let Some(task_id) = task_id
+                        && let Some(reply_id) = app.task_progress.latest_reply(task_id)
+                    {
+                        let tape = app.agent.tape(thread);
+                        if let Some((entry_id, message)) =
+                            reply_context::latest_assistant(&tape, |meta| {
+                                meta["source"] == "task"
+                                    && meta["task_id"] == task_id
+                                    && meta["task_reply_id"] == reply_id
+                            })
+                            .await
+                            && message.content == text
+                        {
+                            reply_context::record_sent(
+                                &tape,
+                                origin,
+                                &sent,
+                                SentTarget::Assistant { entry_id },
+                            )
+                            .await;
+                        }
+                    }
                     if let Some(id) = id
                         && let Err(error) = topics
                             .record_reply_in(&space, origin, id, &sent, trigger)

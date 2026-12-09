@@ -249,6 +249,9 @@ pub struct PendingClarification {
     /// Serialized attachment metadata preserved from the original message.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub original_attachments: Vec<serde_json::Value>,
+    /// Serialized reply target metadata preserved from the original message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_reply_to: Option<serde_json::Value>,
     /// Plausible candidates presented to the owner.
     pub candidates: Vec<ClarificationCandidate>,
     /// Natural-language question sent to the owner.

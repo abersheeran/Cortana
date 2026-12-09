@@ -6533,6 +6533,7 @@ async fn clarification_state_machine_dedup_topic_override_and_stale_or_expired_s
                 original_message_id: "4998".into(),
                 original_text: "过期消息A".into(),
                 original_attachments: Vec::new(),
+                original_reply_to: None,
                 prompt_text: "请问你要继续哪件事？".into(),
                 candidates: vec![cortana_topic::ClarificationCandidate {
                     topic_id: 1,
@@ -6593,6 +6594,7 @@ async fn clarification_state_machine_dedup_topic_override_and_stale_or_expired_s
                 original_message_id: "4999".into(),
                 original_text: "过期消息B".into(),
                 original_attachments: Vec::new(),
+                original_reply_to: None,
                 prompt_text: "请问你要继续哪件事？".into(),
                 candidates: vec![cortana_topic::ClarificationCandidate {
                     topic_id: 1,

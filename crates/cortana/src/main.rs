@@ -18,6 +18,7 @@ mod owner_scope;
 mod policy;
 mod prompt_args;
 mod prompt_surface;
+mod reply_context;
 mod send_file;
 mod shell_prompts;
 mod skill_commands;

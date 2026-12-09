@@ -149,11 +149,16 @@ pub(super) async fn ensure_compact_messages(
     Ok(())
 }
 
-impl Context for CompactContext {
-    fn messages(&self, entries: &[TapeEntry]) -> Vec<Message> {
+impl CompactContext {
+    /// Visit model messages in replay order with their original tape entries.
+    /// Handoffs and synthetic tool results have no corresponding entry.
+    pub fn visit_messages<'a>(
+        &self,
+        entries: &'a [TapeEntry],
+        mut visit: impl FnMut(Option<&'a TapeEntry>, &Message),
+    ) {
         let (window, checkpoint) = window_and_checkpoint(entries);
         let prune = latest_prune(window.after_anchor(entries));
-        let mut messages = Vec::new();
         if let Some(index) = window.anchor_index
             && window.has_handoff_message
             && let EntryKind::Anchor { name, state } = &entries[index].kind
@@ -162,48 +167,63 @@ impl Context for CompactContext {
                 || format!("[handoff: {name}]\n{state}"),
                 |state| state.handoff(),
             );
-            messages.push(Message::User(handoff));
+            visit(None, &Message::User(handoff));
         }
         let mut remaining = entries[window.replay_start..]
             .iter()
             .filter_map(|entry| match &entry.kind {
-                EntryKind::Message(message) => Some((entry.id, message)),
+                EntryKind::Message(message) => Some((entry, message)),
                 _ => None,
             })
             .peekable();
 
-        while let Some((_, message)) = remaining.next() {
+        while let Some((entry, message)) = remaining.next() {
             if matches!(message, Message::Tool(_)) {
                 continue;
             }
-            messages.push(message.clone());
+            visit(Some(entry), message);
             if let Message::Assistant(assistant) = message
                 && !assistant.tool_calls.is_empty()
             {
                 let mut results = HashMap::new();
-                while let Some((id, Message::Tool(result))) =
+                while let Some((entry, message @ Message::Tool(result))) =
                     remaining.next_if(|(_, message)| matches!(message, Message::Tool(_)))
                 {
                     results
                         .entry(result.call_id.as_str())
-                        .or_insert((id, result));
+                        .or_insert((entry, message, result));
                 }
 
                 for call in &assistant.tool_calls {
-                    let result = match results.remove(call.id.as_str()) {
-                        Some((id, result)) => replay_result(prune, id, result),
-                        None => ToolResult {
-                            call_id: call.id.clone(),
-                            name: call.name.clone(),
-                            content: "tool call interrupted: no result recorded".into(),
-                            is_error: true,
-                            images: Vec::new(),
-                        },
-                    };
-                    messages.push(Message::Tool(result));
+                    match results.remove(call.id.as_str()) {
+                        Some((entry, message, result)) => {
+                            if let Some(pruned) = pruned_result(prune, entry.id, result) {
+                                visit(Some(entry), &Message::Tool(pruned));
+                            } else {
+                                visit(Some(entry), message);
+                            }
+                        }
+                        None => visit(
+                            None,
+                            &Message::Tool(ToolResult {
+                                call_id: call.id.clone(),
+                                name: call.name.clone(),
+                                content: "tool call interrupted: no result recorded".into(),
+                                is_error: true,
+                                images: Vec::new(),
+                            }),
+                        ),
+                    }
                 }
             }
         }
+    }
+}
+
+impl Context for CompactContext {
+    fn messages(&self, entries: &[TapeEntry]) -> Vec<Message> {
+        let mut messages = Vec::new();
+        self.visit_messages(entries, |_, message| messages.push(message.clone()));
         messages
     }
 }
@@ -234,20 +254,20 @@ fn latest_prune(entries: &[TapeEntry]) -> Option<ToolPrune<'_>> {
     })
 }
 
-fn replay_result(prune: Option<ToolPrune<'_>>, id: u64, result: &ToolResult) -> ToolResult {
+fn pruned_result(prune: Option<ToolPrune<'_>>, id: u64, result: &ToolResult) -> Option<ToolResult> {
     if let Some(prune) = prune
         && id <= prune.through_entry_id
         && result.content.len() >= prune.min_bytes
     {
-        return ToolResult {
+        return Some(ToolResult {
             call_id: result.call_id.clone(),
             name: result.name.clone(),
             content: pruned_content(id, result, prune.tape),
             is_error: result.is_error,
             images: result.images.clone(),
-        };
+        });
     }
-    result.clone()
+    None
 }
 
 pub(super) fn pruned_content(id: u64, result: &ToolResult, tape: Option<&str>) -> String {

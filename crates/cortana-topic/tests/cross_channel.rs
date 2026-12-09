@@ -738,6 +738,9 @@ async fn multi_candidate_ambiguity_and_clarification_persistence_work_for_openai
         original_message_id: "50".into(),
         original_text: "审得怎么样了？".into(),
         original_attachments: vec![json!({"name": "diff.patch"})],
+        original_reply_to: Some(json!({
+            "channel":"telegram:1001", "message_id":49, "from_bot":true, "text":"quoted context"
+        })),
         candidates: vec![
             ClarificationCandidate {
                 topic_id: t1.topic_id,
@@ -753,6 +756,10 @@ async fn multi_candidate_ambiguity_and_clarification_persistence_work_for_openai
         prompt_text: "你是指「审 PR #42 鉴权逻辑」，还是「审 PR #43 内存泄漏」？".into(),
         created_at: now(),
     };
+    let mut legacy = serde_json::to_value(&pending).unwrap();
+    legacy.as_object_mut().unwrap().remove("original_reply_to");
+    let legacy: PendingClarification = serde_json::from_value(legacy).unwrap();
+    assert_eq!(legacy.original_reply_to, None);
     openai
         .set_clarification("owner", pending.clone())
         .await

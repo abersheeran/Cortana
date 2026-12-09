@@ -35,6 +35,7 @@ use crate::{
     channels::chat_id,
     desktop::DESKTOP_TAPE,
     owner_scope::{OWNER_SPACE, RoutingScope, TapeTopic},
+    reply_context::ReplyTo,
 };
 
 pub(super) use delivery::{Surface, task_reply_id};
@@ -202,6 +203,8 @@ struct QueuedTurn {
     attachments: Vec<Attachment>,
     topic: TopicInfo,
     tg_message_id: Option<i64>,
+    original_tg_message_id: Option<i64>,
+    reply_to: Option<ReplyTo>,
     trigger_seq: u64,
     arrival_reply_epoch: u64,
     surface: Surface,
@@ -244,6 +247,7 @@ struct ClarificationRouted {
     display_text: Option<String>,
     display_attachments: Option<Vec<PublicAttachment>>,
     attachments: Vec<Attachment>,
+    reply_to: Option<ReplyTo>,
 }
 
 enum ScopeAuth {
@@ -739,10 +743,14 @@ impl Hub {
             }
 
             // Resolve any Telegram quoted message against the active routing space.
+            let mut reply_to = quoted
+                .as_ref()
+                .map(|quote| ReplyTo::new(&scope.channel, quote));
+            let mut original_tg_message_id = None;
             let mut quoted_clarification_id: Option<String> = None;
             let resolved_hint = if !command
                 && matches!(hint, RouteHint::Auto)
-                && let Some(quoted) = quoted.clone()
+                && let Some(quoted) = quoted.as_ref()
             {
                 match app
                     .topics
@@ -772,13 +780,15 @@ impl Hub {
                         if is_dormant {
                             RouteHint::QuotedDormant {
                                 topic_id,
-                                text: quoted.text,
+                                text: quoted.text.clone(),
                             }
                         } else {
                             RouteHint::Topic(topic_id)
                         }
                     }
-                    None => RouteHint::Quoted { text: quoted.text },
+                    None => RouteHint::Quoted {
+                        text: quoted.text.clone(),
+                    },
                 }
             } else {
                 hint.clone()
@@ -869,7 +879,19 @@ impl Hub {
                                 display_text,
                                 display_attachments,
                                 attachments,
+                                reply_to: original_reply_to,
                             } = *routed;
+                            reply_to =
+                                original_reply_to.or(reply_to.filter(|_| !quoted_clarification));
+                            if pending.asked_channel == scope.channel
+                                && let Some(current_id) = tg_message_id
+                            {
+                                original_tg_message_id = pending
+                                    .original_message_id
+                                    .parse::<i64>()
+                                    .ok()
+                                    .filter(|&original_id| original_id != current_id);
+                            }
                             routed_override = Some((
                                 topic,
                                 text,
@@ -1009,6 +1031,7 @@ impl Hub {
                                 &caption,
                                 &attachments,
                                 tg_message_id,
+                                reply_to.as_ref(),
                                 candidates,
                             )
                             .await?
@@ -1068,6 +1091,8 @@ impl Hub {
                     attachments: final_attachments,
                     topic,
                     tg_message_id,
+                    original_tg_message_id,
+                    reply_to,
                     trigger_seq,
                     arrival_reply_epoch,
                     surface: surface.clone(),
@@ -1108,6 +1133,7 @@ impl Hub {
         caption: &str,
         attachments: &[Attachment],
         tg_message_id: Option<i64>,
+        reply_to: Option<&ReplyTo>,
         candidates: Vec<ClarificationCandidate>,
     ) -> Result<OpenClarificationOutcome, BoxError> {
         let prompt_text = format_clarification_prompt(&candidates);
@@ -1122,6 +1148,7 @@ impl Hub {
             original_message_id: id.to_owned(),
             original_text: caption.to_owned(),
             original_attachments,
+            original_reply_to: reply_to.map(|reply| json!(reply)),
             candidates,
             prompt_text: prompt_text.clone(),
             created_at: now_ms(),
@@ -1364,6 +1391,10 @@ impl Hub {
         } else {
             caption.to_owned()
         });
+        let original_reply_to = pending
+            .original_reply_to
+            .as_ref()
+            .and_then(|reply| serde_json::from_value(reply.clone()).ok());
 
         match resolution {
             ClarificationResolution::Topic(topic_id) => {
@@ -1422,6 +1453,7 @@ impl Hub {
                     display_text,
                     display_attachments,
                     attachments: merged_attachments,
+                    reply_to: original_reply_to,
                 })))
             }
             ClarificationResolution::Neither => {
@@ -1493,6 +1525,7 @@ impl Hub {
                     display_text,
                     display_attachments,
                     attachments: merged_attachments,
+                    reply_to: original_reply_to,
                 })))
             }
             ClarificationResolution::Unrelated => {
@@ -1643,6 +1676,8 @@ impl Hub {
                 attachments: Vec::new(),
                 topic,
                 tg_message_id: reply_to,
+                original_tg_message_id: None,
+                reply_to: None,
                 trigger_seq: conv.owner_seq.load(SeqCst),
                 arrival_reply_epoch: conv.reply_seq.load(SeqCst),
                 surface,

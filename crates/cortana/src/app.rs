@@ -10,7 +10,7 @@ use cortana_channel_telegram::{OutboundMedia, SentMedia};
 use cortana_claude_code::ClaudeCode;
 use cortana_core::{
     Agent, BoxError, EntryKind, Error, Hook, LlmRequest, LlmResponse, Message, Model, RunContext,
-    RunOutput, TapeStore, Tool, ToolCall, ToolDecision, ToolResult, tool,
+    RunOutput, TapeStore, Tool, ToolCall, ToolContext, ToolDecision, ToolResult, tool,
 };
 #[cfg(test)]
 use cortana_core::{RunEvent, RunOptions};
@@ -23,7 +23,7 @@ use cortana_memory::{DreamReport, Memory};
 use cortana_shell::Shell;
 use cortana_skills::Skills;
 use cortana_topic::{CompactContext, Compactor, JudgeKind, Topics, TopicsConfig, run_topic};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tokio::{task::AbortHandle, time};
 
 use crate::{
@@ -36,6 +36,7 @@ use crate::{
     owner_scope::{OWNER_SPACE, OwnerScope, TapeTopic, TelegramPolicy},
     prompt_args,
     prompt_surface::PromptContext,
+    reply_context::{self, ReplyContext, ReplyTo, SentTool},
     send_file::SendFile,
     skill_commands,
     task_progress::TaskTracker,
@@ -116,10 +117,14 @@ pub(super) trait Conversation: Send + Sync {
     fn interjection(&self, accept: &dyn Fn(&str) -> bool) -> Option<Interjection>;
 
     /// Send a message to the owner during the response.
-    async fn send(&self, text: &str) -> Result<(), BoxError>;
+    async fn send(&self, ctx: Option<&ToolContext>, text: &str) -> Result<(), BoxError>;
 
     /// Send a file to the owner in this conversation, when the channel supports it.
-    async fn send_file(&self, _media: &OutboundMedia) -> Result<SentMedia, BoxError> {
+    async fn send_file(
+        &self,
+        _source: &SentTool,
+        _media: &OutboundMedia,
+    ) -> Result<SentMedia, BoxError> {
         Err("File delivery is unavailable in this conversation.".into())
     }
 
@@ -274,6 +279,7 @@ impl App {
             .hook(conversations.clone())
             .hook(Arc::new(task_progress.clone()))
             .hook(Arc::new(attachments.clone()))
+            .hook(Arc::new(ReplyContext))
             .hook(LoopGuard::wrap_up().hook())
             .hook(Arc::new(approvals.clone()));
         if settings.claude_code.is_some() {
@@ -860,7 +866,7 @@ impl Conversations {
                         .and_then(|fields| fields.get("text"))
                         .and_then(Value::as_str)
                         .ok_or("reply expects an object with a single string field named text")?;
-                    conversation.send(text).await?;
+                    conversation.send(Some(&ctx), text).await?;
                     Ok("Sent.".into())
                 }
             },
@@ -906,6 +912,9 @@ pub(super) struct Interjection {
     pub caption: String,
     pub attachments: Vec<Attachment>,
     pub channel: Option<String>,
+    pub tg_message_id: Option<i64>,
+    pub original_tg_message_id: Option<i64>,
+    pub reply_to: Option<ReplyTo>,
     pub display_text: Option<String>,
     pub display_attachments: Option<Vec<PublicAttachment>>,
 }
@@ -925,19 +934,25 @@ impl Hook for Conversations {
                 .unwrap_or_else(|| origin(run).to_owned());
             command(text).is_none() && !self.logins.is_callback(&current_origin, text)
         }) {
-            let mut meta = json!({"run_id": run.run_id});
+            let mut meta = Map::from_iter([("run_id".into(), json!(run.run_id))]);
             if let Some(id) = &message.id {
-                meta["message_id"] = json!(id);
+                meta.insert("message_id".into(), json!(id));
             }
             if let Some(channel) = &message.channel {
-                meta["channel"] = json!(channel);
+                meta.insert("channel".into(), json!(channel));
             }
             if let Some(display) = &message.display_text {
-                meta["display_text"] = json!(display);
+                meta.insert("display_text".into(), json!(display));
             }
             if let Some(files) = &message.display_attachments {
-                meta["display_attachments"] = json!(files);
+                meta.insert("display_attachments".into(), json!(files));
             }
+            reply_context::input_metadata(
+                &mut meta,
+                message.tg_message_id,
+                message.original_tg_message_id,
+                message.reply_to.as_ref(),
+            );
             let entry = run
                 .tape
                 .append(
@@ -945,7 +960,7 @@ impl Hook for Conversations {
                         "{INTERJECTION_FRAME}{}",
                         message.text
                     ))),
-                    meta,
+                    Value::Object(meta),
                 )
                 .await?;
             if !message.attachments.is_empty() {

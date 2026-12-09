@@ -36,7 +36,7 @@ pub(super) async fn respond(
         ["install", source] | ["install", source, _] => {
             if let Some(conversation) = conversation
                 && conversation
-                    .send("正在安装并检查 skill，可能需要几分钟。")
+                    .send(None, "正在安装并检查 skill，可能需要几分钟。")
                     .await
                     .is_err()
             {

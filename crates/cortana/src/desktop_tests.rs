@@ -577,6 +577,90 @@ async fn ready_status_and_request_validation() {
 }
 
 #[tokio::test]
+async fn desktop_replays_telegram_reply_context_without_changing_history() {
+    use crate::{
+        owner_scope::TelegramPolicy,
+        reply_context::{SentTarget, record_sent},
+    };
+
+    let temp = Temp::new();
+    let model = Script::new([Step::Reply("Desktop answer")]);
+    let (mut gui, _) = Gui::start(&temp, model.clone(), false).await;
+    let app = &gui.server.app;
+    let channel = format!("telegram:{USER}");
+    app.set_telegram_policy(TelegramPolicy {
+        enabled: true,
+        sole_allowed_user: Some(USER),
+    })
+    .await;
+    let scope = app
+        .owner_scope
+        .resolve_telegram(&app.topics, USER, USER, true)
+        .await
+        .unwrap();
+    assert_eq!(scope.space, OWNER_SPACE);
+    app.agent.tape("owner~topics").event("topic_open", json!({
+        "topic":1, "tape":OWNER_SPACE, "at":now(), "fallback_title":"Telegram topic", "channel":channel
+    })).await.unwrap();
+    let tape = app.agent.tape(OWNER_SPACE);
+    tape.append(
+        EntryKind::Message(Message::User("Telegram question".into())),
+        json!({
+            "run_id":"telegram-run", "channel":channel, "tg_message_id":10
+        }),
+    )
+    .await
+    .unwrap();
+    let answer = tape
+        .append(
+            EntryKind::Message(Message::Assistant(AssistantMessage {
+                content: "Earlier Telegram answer".into(),
+                ..Default::default()
+            })),
+            json!({"run_id":"telegram-run"}),
+        )
+        .await
+        .unwrap();
+    record_sent(
+        &tape,
+        &channel,
+        &[11],
+        SentTarget::Assistant {
+            entry_id: answer.id,
+        },
+    )
+    .await;
+    tape.append(EntryKind::Message(Message::User("Telegram follow-up".into())), json!({
+        "run_id":"telegram-follow-up", "channel":channel, "tg_message_id":12,
+        "reply_to":{"channel":channel, "message_id":11, "from_bot":true, "text":"Telegram quote text"}
+    })).await.unwrap();
+
+    gui.send("desktop-follow-up", "Continue on Desktop").await;
+    assert_eq!(gui.event("turn_finished").await["text"], "Desktop answer");
+    {
+        let requests = model.requests.lock().unwrap();
+        let messages = &requests[0].messages;
+        assert!(matches!(&messages[1], Message::Assistant(assistant)
+            if assistant.content == "[telegram_msg_id: 11]\nEarlier Telegram answer"));
+        assert!(matches!(&messages[2], Message::User(text)
+            if text.contains("> Telegram quote text") && text.ends_with("Telegram follow-up")));
+        assert_eq!(
+            messages.last().unwrap(),
+            &Message::User("Continue on Desktop".into())
+        );
+    }
+    let history = gui.result("history", None).await;
+    let items = history["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["text"], "Continue on Desktop");
+    assert_eq!(items[1]["text"], "Desktop answer");
+    assert!(!history.to_string().contains("telegram_msg_id"));
+    assert!(!history.to_string().contains("telegram_sent"));
+    assert!(!history.to_string().contains("Telegram quote text"));
+    gui.close().await;
+}
+
+#[tokio::test]
 async fn streams_turns_and_only_interjects_before_a_command_barrier() {
     let temp = Temp::new();
     let release = Arc::new(Notify::new());
@@ -1935,7 +2019,19 @@ async fn external_lease_holder_releases_to_desktop_without_running_the_same_task
         .entries()
         .await
         .unwrap();
-    assert_eq!(origin.len(), 1);
+    let origin_messages: Vec<_> = origin
+        .iter()
+        .filter(|entry| matches!(entry.kind, EntryKind::Message(_)))
+        .collect();
+    assert_eq!(origin_messages.len(), 1);
+    let sent_events: Vec<_> = origin
+        .iter()
+        .filter(|entry| {
+            matches!(&entry.kind, EntryKind::Event { name, data }
+                if name == "telegram_sent" && data["entry_id"] == origin_messages[0].id)
+        })
+        .collect();
+    assert_eq!(sent_events.len(), 1);
     let entries = gui
         .server
         .app

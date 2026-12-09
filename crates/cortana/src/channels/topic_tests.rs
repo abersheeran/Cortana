@@ -33,7 +33,8 @@ const BOT: i64 = USER + 1;
 const PNG: &str =
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGM4IScHAAK2AQU0pnWqAAAAAElFTkSuQmCC";
 
-struct Judge;
+#[derive(Default)]
+struct Judge(Mutex<Vec<LlmRequest>>);
 
 #[async_trait]
 impl Model for Judge {
@@ -42,6 +43,7 @@ impl Model for Judge {
         request: &LlmRequest,
         _: &mut (dyn FnMut(Delta) + Send),
     ) -> Result<LlmResponse, BoxError> {
+        self.0.lock().unwrap().push(request.clone());
         let input = request
             .messages
             .last()
@@ -56,6 +58,10 @@ impl Model for Judge {
             "Internal title"
         } else if matches!(input, "beta" | "gamma" | "schedule") || input.starts_with("wait ") {
             "new"
+        } else if input.starts_with("How far along?")
+            && request.system.contains("numbered candidate")
+        {
+            "ambiguous 1,2"
         } else if request.system.contains("numbered candidate") {
             "invalid choice"
         } else {
@@ -75,10 +81,34 @@ fn answer(text: &str) -> LlmResponse {
     }
 }
 
+fn latest_user(request: &LlmRequest) -> &str {
+    request
+        .messages
+        .iter()
+        .rev()
+        .find_map(|message| match message {
+            Message::User(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .unwrap()
+}
+
+fn incoming_body(text: &str) -> &str {
+    let text = crate::app::strip_interjection_frame(text).unwrap_or(text);
+    if let Some((_, body)) = text
+        .strip_prefix("[Telegram reply context.")
+        .and_then(|text| text.split_once("\n[End Telegram reply context]\n\n"))
+    {
+        body
+    } else {
+        text
+    }
+}
+
 #[derive(Default)]
 struct ModelScript {
     gates: HashMap<&'static str, Arc<Notify>>,
-    started: Mutex<Vec<String>>,
+    requests: Mutex<Vec<LlmRequest>>,
 }
 
 impl ModelScript {
@@ -95,7 +125,13 @@ impl ModelScript {
     async fn saw(&self, text: &str) {
         time::timeout(Duration::from_secs(5), async {
             loop {
-                if self.started.lock().unwrap().iter().any(|seen| seen == text) {
+                if self
+                    .requests
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|request| incoming_body(latest_user(request)) == text)
+                {
                     break;
                 }
                 time::sleep(Duration::from_millis(5)).await;
@@ -113,24 +149,26 @@ impl Model for ModelScript {
         request: &LlmRequest,
         delta: &mut (dyn FnMut(Delta) + Send),
     ) -> Result<LlmResponse, BoxError> {
-        let latest = request
-            .messages
-            .iter()
-            .rev()
-            .find_map(|message| match message {
-                Message::User(text) => Some(text.as_str()),
-                _ => None,
-            })
-            .unwrap();
-        self.started.lock().unwrap().push(latest.into());
-        let tool_call = match latest {
+        let latest = latest_user(request);
+        let input = incoming_body(latest);
+        self.requests.lock().unwrap().push(request.clone());
+        let mut gate_key = input;
+        let tool_call = match input {
             "alpha" => Some(("task_list", json!({}))),
             "schedule" if !matches!(request.messages.last(), Some(Message::Tool(_))) => {
                 Some(("task_create", json!({"prompt":"offline work"})))
             }
+            "send a progress update" => {
+                if matches!(request.messages.last(), Some(Message::Tool(_))) {
+                    gate_key = "after progress";
+                    Some(("task_list", json!({})))
+                } else {
+                    Some(("reply", json!({"text": "Working on it"})))
+                }
+            }
             _ => None,
         };
-        if let Some(gate) = self.gates.get(latest) {
+        if let Some(gate) = self.gates.get(gate_key) {
             delta(Delta::Reasoning("tool planning".into()));
             gate.notified().await;
         }
@@ -148,7 +186,7 @@ impl Model for ModelScript {
         } else if latest.starts_with(INTERJECTION_FRAME) {
             "alpha and follow-up".into()
         } else {
-            format!("reply {latest}")
+            format!("reply {input}")
         };
         delta(Delta::Text(text.clone()));
         Ok(answer(&text))
@@ -158,6 +196,7 @@ impl Model for ModelScript {
 struct Bot {
     _temp: Temp,
     app: Arc<App>,
+    judge: Arc<Judge>,
     api: BotApi,
     updates: Arc<Mutex<Vec<Value>>>,
     next: AtomicI64,
@@ -218,10 +257,11 @@ impl Bot {
         )
         .unwrap();
         let owners = Arc::new(Owners::default());
+        let judge = Arc::new(Judge::default());
         let app = Arc::new(
             App::new(
                 model.clone(),
-                Arc::new(Judge),
+                judge.clone(),
                 Arc::new(InMemoryTapeStore::default()),
                 Memory::open(temp.0.join("memory")).unwrap(),
                 AppSettings {
@@ -298,6 +338,7 @@ impl Bot {
         Self {
             _temp: temp,
             app,
+            judge,
             api,
             updates,
             next: AtomicI64::new(1),
@@ -312,15 +353,17 @@ impl Bot {
     }
 
     fn message(&self, text: &str, reply_to: Option<(i64, bool)>) -> i64 {
+        self.message_in(USER, text, reply_to.map(|(quote, bot)| json!({
+            "message_id":quote, "from":{"id":if bot { BOT } else { USER }}, "text":"quoted text",
+        })))
+    }
+
+    fn message_in(&self, chat: i64, text: &str, reply_to: Option<Value>) -> i64 {
         let id = self.next.fetch_add(1, SeqCst);
-        let mut update = json!({"update_id":id, "message":{
-            "message_id":id, "chat":{"id":USER,"type":"private"}, "from":{"id":USER},"text":text,
+        let update = json!({"update_id":id, "message":{
+            "message_id":id, "chat":{"id":chat,"type":if chat > 0 { "private" } else { "group" }},
+            "from":{"id":USER}, "text":text, "reply_to_message":reply_to,
         }});
-        if let Some((quote, bot)) = reply_to {
-            update["message"]["reply_to_message"] = json!({
-                "message_id":quote, "from":{"id":if bot { BOT } else { USER }}, "text":"quoted text",
-            });
-        }
         self.updates.lock().unwrap().push(update);
         id
     }
@@ -360,6 +403,16 @@ impl Bot {
                         }
             })
             .await;
+    }
+
+    async fn queued_interjection(&self) {
+        time::timeout(Duration::from_secs(5), async {
+            while self.app.hub.activity(&self.app, &self.origin())["queued"] != 1 {
+                time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
     }
 
     async fn close(self) {
@@ -429,7 +482,7 @@ impl Model for MediaModel {
         };
         assert!(request.tools.iter().any(|tool| tool.name == "send_file"));
         let mut response = answer("");
-        let (name, arguments) = if latest.starts_with("queue attachment") {
+        let (name, arguments) = if incoming_body(latest).starts_with("queue attachment") {
             (
                 "task_create",
                 json!({"prompt":format!("fixture-upload {path}")}),
@@ -460,6 +513,384 @@ impl Bot {
         }}));
         id
     }
+}
+
+#[tokio::test]
+async fn telegram_reply_context_distinguishes_identical_answers_and_user_messages() {
+    use crate::{
+        desktop::Desktop,
+        hub::{Submission, Surface},
+        owner_scope::{OWNER_SPACE, TelegramPolicy},
+    };
+    use cortana_topic::RouteHint;
+
+    let model = Arc::new(ModelScript::default());
+    let bot = Bot::start(model.clone()).await;
+    bot.app
+        .set_telegram_policy(TelegramPolicy {
+            enabled: true,
+            sole_allowed_user: Some(USER),
+        })
+        .await;
+    let earlier_user = bot.message("identical question", None);
+    bot.eyes(earlier_user, false).await;
+    let later_user = bot.message("identical question", None);
+    bot.eyes(later_user, false).await;
+    let sent = bot.api.records("sendMessage");
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0].body["text"], sent[1].body["text"]);
+    let (earlier_answer, _) = bot
+        .sent(|call| call.body["text"] == "reply identical question")
+        .await;
+
+    let long_answer_quote = format!(
+        "Telegram's answer text {}\nTAIL_MARKER_LONG_QUOTE",
+        "a".repeat(2600)
+    );
+    let to_bot = bot.message_in(
+        USER,
+        "explain that answer",
+        Some(json!({
+            "message_id":earlier_answer, "from":{"id":BOT, "is_bot":true}, "text":long_answer_quote
+        })),
+    );
+    bot.eyes(to_bot, false).await;
+    let to_user = bot.message_in(
+        USER,
+        "explain that question",
+        Some(json!({
+            "message_id":earlier_user, "from":{"id":USER}, "text":"Telegram's question text"
+        })),
+    );
+    bot.eyes(to_user, false).await;
+    {
+        let requests = model.requests.lock().unwrap();
+        assert_eq!(requests.len(), 4);
+        assert_eq!(latest_user(&requests[0]), "identical question");
+        assert_eq!(latest_user(&requests[1]), "identical question");
+        assert!(
+            matches!(&requests[1].messages[1], Message::Assistant(message)
+            if message.content == "reply identical question")
+        );
+        let messages = &requests[2].messages;
+        assert!(matches!(&messages[1], Message::Assistant(message)
+            if message.content == format!("[telegram_msg_id: {earlier_answer}]\nreply identical question")));
+        assert!(matches!(&messages[3], Message::Assistant(message)
+            if message.content == "reply identical question"));
+        let user = latest_user(&requests[2]);
+        assert!(user.contains(&format!(
+            "Cortana's message [telegram_msg_id: {earlier_answer}]"
+        )));
+        assert!(user.contains("historical reference only"));
+        assert!(user.contains("> Telegram's answer text "));
+        assert!(user.contains("> TAIL_MARKER_LONG_QUOTE\n"));
+        assert_eq!(incoming_body(user), "explain that answer");
+
+        assert_eq!(
+            requests[3].messages[0],
+            Message::User(format!(
+                "[telegram_msg_id: {earlier_user}]\nidentical question"
+            ))
+        );
+        assert_eq!(
+            requests[3].messages[2],
+            Message::User("identical question".into())
+        );
+        let user = latest_user(&requests[3]);
+        assert!(user.contains(&format!(
+            "an earlier user message in this conversation [telegram_msg_id: {earlier_user}]"
+        )));
+        assert!(user.contains("> Telegram's question text"));
+    }
+    {
+        let judge = bot.judge.0.lock().unwrap();
+        let routes: Vec<_> = judge
+            .iter()
+            .filter(|request| latest_user(request).contains("New message:\n"))
+            .collect();
+        assert_eq!(routes.len(), 1, "known active quotes route directly");
+        assert!(latest_user(routes[0]).contains("New message:\nidentical question"));
+        assert!(
+            judge
+                .iter()
+                .all(|request| !latest_user(request).contains("[telegram_msg_id:"))
+        );
+    }
+    let entries = bot.app.agent.tape(OWNER_SPACE).entries().await.unwrap();
+    let incoming: Vec<_> = entries
+        .iter()
+        .filter_map(|entry| match &entry.kind {
+            EntryKind::Message(Message::User(text)) if entry.meta["reply_to"].is_object() => {
+                Some((text.as_str(), &entry.meta))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(incoming.len(), 2);
+    assert_eq!(incoming[0].0, "explain that answer");
+    assert_eq!(incoming[0].1["tg_message_id"], to_bot);
+    assert_eq!(
+        incoming[0].1["reply_to"],
+        json!({
+            "channel":bot.origin(), "message_id":earlier_answer, "from_bot":true, "text":long_answer_quote
+        })
+    );
+    let (desktop, _frames) = Desktop::channel();
+    bot.app.hub.attach(DESKTOP_TAPE, Surface::Desktop(desktop));
+    bot.app
+        .hub
+        .submit(
+            &bot.app,
+            DESKTOP_TAPE,
+            Submission::new("desk-1".into(), "continue here".into(), RouteHint::Auto),
+        )
+        .await
+        .unwrap();
+    time::timeout(Duration::from_secs(5), bot.app.hub.wait_idle(DESKTOP_TAPE))
+        .await
+        .unwrap();
+    {
+        let requests = model.requests.lock().unwrap();
+        let desktop = &requests[4];
+        assert_eq!(latest_user(desktop), "continue here");
+        assert!(matches!(&desktop.messages[1], Message::Assistant(message)
+            if message.content == format!("[telegram_msg_id: {earlier_answer}]\nreply identical question")));
+        assert_eq!(
+            desktop.messages[0],
+            Message::User(format!(
+                "[telegram_msg_id: {earlier_user}]\nidentical question"
+            ))
+        );
+    }
+    bot.close().await;
+}
+
+#[tokio::test]
+async fn telegram_reply_context_keeps_captions_on_revive_and_facts_for_unregistered_group_quotes() {
+    let model = Arc::new(ModelScript::default());
+    let bot = Bot::start(model.clone()).await;
+    let channel = bot.origin();
+    let old = now() - 48 * 3_600 * 1_000;
+    let ledger = bot.app.agent.tape(format!("{channel}~topics"));
+    ledger.event("topic_open", json!({
+        "topic":1, "tape":channel, "at":old, "fallback_title":"Saved photo", "channel":channel
+    })).await.unwrap();
+    ledger
+        .event(
+            "topic_sent",
+            json!({
+                "topic":1, "messages":[710], "at":old, "channel":channel
+            }),
+        )
+        .await
+        .unwrap();
+    let tape = bot.app.agent.tape(channel.as_str());
+    let entry = tape
+        .append(
+            EntryKind::Message(Message::Assistant(answer("saved photo").message)),
+            Value::Null,
+        )
+        .await
+        .unwrap();
+    crate::reply_context::record_sent(
+        &tape,
+        &channel,
+        &[710],
+        SentTarget::Assistant { entry_id: entry.id },
+    )
+    .await;
+    assert!(
+        bot.app
+            .topics
+            .get(&channel, 1)
+            .await
+            .unwrap()
+            .unwrap()
+            .dormant
+    );
+
+    let revive = bot.message_in(USER, "continue the photo", Some(json!({
+        "message_id":710, "from":{"id":BOT, "is_bot":true}, "caption":"Telegram carried the photo caption",
+        "photo":[{"file_id":"no-download","file_unique_id":"no-download","width":1,"height":1}]
+    })));
+    bot.eyes(revive, false).await;
+    assert_eq!(
+        bot.app
+            .topics
+            .lookup_external_message(&channel, revive)
+            .await
+            .unwrap(),
+        Some(1)
+    );
+
+    let group = -90;
+    let start = bot.message_in(group, "@ExampleBot group warmup", None);
+    bot.eyes(start, false).await;
+    let other_bot = bot.message_in(
+        group,
+        "@ExampleBot discuss this",
+        Some(json!({
+            "message_id":710, "from":{"id":BOT+1, "is_bot":true}, "text":"another bot's message"
+        })),
+    );
+    bot.eyes(other_bot, false).await;
+    let non_bot = bot.message_in(
+        group,
+        "@ExampleBot what about this",
+        Some(json!({
+            "message_id":711, "from":{"id":USER+5, "is_bot":false},
+            "photo":[{"file_id":"old-media","file_unique_id":"old-media","width":1,"height":1}]
+        })),
+    );
+    bot.eyes(non_bot, false).await;
+
+    {
+        let judge = bot.judge.0.lock().unwrap();
+        assert!(judge.iter().any(|request| {
+            request.system.contains("OLD, DORMANT")
+                && latest_user(request).contains("explicitly replied to / quoted")
+                && latest_user(request)
+                    .contains("Quoted message:\nTelegram carried the photo caption")
+        }));
+        assert!(judge.iter().any(|request| {
+            latest_user(request).contains("Quoted message:\nanother bot's message")
+                && !latest_user(request).contains("[telegram_msg_id:")
+        }));
+    }
+    {
+        let requests = model.requests.lock().unwrap();
+        let revived = &requests[0];
+        assert!(matches!(&revived.messages[0], Message::Assistant(message)
+            if message.content == "[telegram_msg_id: 710]\nsaved photo"));
+        assert!(latest_user(revived).contains("Cortana's message [telegram_msg_id: 710]"));
+        assert!(latest_user(revived).contains("> Telegram carried the photo caption"));
+        let external = latest_user(&requests[2]);
+        assert!(external.contains("a bot message [telegram_msg_id: 710]"));
+        assert!(external.contains("> another bot's message"));
+        let media = latest_user(&requests[3]);
+        assert!(media.contains("a non-bot message [telegram_msg_id: 711]"));
+        assert!(media.contains("Telegram provided no message text or caption."));
+        for message in [external, media] {
+            assert!(message.contains("not matched in the current conversation window"));
+            assert!(!message.contains("Cortana") && !message.contains("owner"));
+        }
+    }
+    assert!(bot.api.records("getFile").is_empty());
+    bot.close().await;
+}
+
+#[tokio::test]
+async fn telegram_reply_context_is_preserved_when_clarification_resumes_the_original_input() {
+    let model = Arc::new(ModelScript::default());
+    let bot = Bot::start(model.clone()).await;
+    let origin = bot.origin();
+    for text in ["first topic", "beta"] {
+        let id = bot.message(text, None);
+        bot.eyes(id, false).await;
+    }
+    for original_quote in [true, false] {
+        let trigger = bot.message_in(USER, "How far along?", original_quote.then(|| json!({
+            "message_id":901, "from":{"id":BOT, "is_bot":true}, "text":"quoted original status"
+        })));
+        let (prompt_id, _) = bot
+            .sent(|call| {
+                call.body["reply_parameters"]["message_id"] == trigger
+                    && call.body["text"]
+                        .as_str()
+                        .is_some_and(|text| text.contains("你是指下面哪一件"))
+            })
+            .await;
+        bot.eyes(trigger, false).await;
+        let pending = bot
+            .app
+            .topics
+            .pending_clarification(&origin)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(pending.original_reply_to.is_some(), original_quote);
+        let resume = bot.message_in(USER, "1", Some(json!({
+            "message_id":prompt_id, "from":{"id":BOT, "is_bot":true},"text":"clarification question itself"
+        })));
+        bot.eyes(resume, false).await;
+        {
+            let requests = model.requests.lock().unwrap();
+            let input = latest_user(requests.last().unwrap());
+            assert_eq!(incoming_body(input), "How far along?\n\n1");
+            assert!(!input.contains("clarification question itself"));
+            assert_eq!(input.contains("[telegram_msg_id: 901]"), original_quote);
+            assert_eq!(input.contains("> quoted original status"), original_quote);
+        }
+        let tape = bot.app.agent.tape(pending.candidates[0].tape.as_str());
+        let entries = tape.entries().await.unwrap();
+        let restored = entries
+            .iter()
+            .find(|entry| entry.meta["tg_message_id"] == resume)
+            .unwrap();
+        assert_eq!(restored.meta["tg_message_ids"], json!([trigger]));
+        assert_eq!(restored.meta["reply_to"].is_object(), original_quote);
+        assert_eq!(
+            restored.kind,
+            EntryKind::Message(Message::User("How far along?\n\n1".into()))
+        );
+    }
+    bot.close().await;
+}
+
+#[tokio::test]
+async fn telegram_reply_context_survives_tool_interjection_and_requeue_after_the_last_step() {
+    let model = ModelScript::new(&["after progress", "progress follow-up"]);
+    let bot = Bot::start(model.clone()).await;
+    let first = bot.message("send a progress update", None);
+    let (progress, _) = bot.sent(|call| call.body["text"] == "Working on it").await;
+    // The second step waits after the tool has delivered the ID.
+    let absorbed = bot.message("progress follow-up", Some((progress, true)));
+    bot.queued_interjection().await;
+    model.gates["after progress"].notify_one();
+    model.saw("progress follow-up").await;
+    let requeued = bot.message("late follow-up", Some((progress, true)));
+    bot.queued_interjection().await;
+    model.gates["progress follow-up"].notify_one();
+    bot.eyes(first, false).await;
+    bot.eyes(absorbed, false).await;
+    bot.eyes(requeued, false).await;
+    {
+        let requests = model.requests.lock().unwrap();
+        assert_eq!(requests.len(), 4);
+        for request in &requests[2..] {
+            assert!(request.messages.iter().any(|message| matches!(message, Message::Tool(result)
+                if result.name == "reply" && result.content == format!("[telegram_msg_id: {progress}]\nSent."))));
+            assert!(
+                request
+                    .messages
+                    .iter()
+                    .any(|message| matches!(message, Message::Tool(result)
+                if result.name == "task_list" && !result.content.contains("[telegram_msg_id:")))
+            );
+            assert!(
+                latest_user(request)
+                    .contains(&format!("Cortana's message [telegram_msg_id: {progress}]"))
+            );
+        }
+        assert!(
+            latest_user(&requests[2])
+                .starts_with(&format!("{INTERJECTION_FRAME}[Telegram reply context."))
+        );
+        assert!(latest_user(&requests[3]).starts_with("[Telegram reply context."));
+        assert_eq!(incoming_body(latest_user(&requests[3])), "late follow-up");
+    }
+    let entries = bot.app.agent.tape(bot.origin()).entries().await.unwrap();
+    for id in [absorbed, requeued] {
+        let entry = entries
+            .iter()
+            .find(|entry| entry.meta["tg_message_id"] == id)
+            .unwrap();
+        assert_eq!(entry.meta["reply_to"]["message_id"], progress);
+        assert!(
+            matches!(&entry.kind, EntryKind::Message(Message::User(text)) if !text.contains("Telegram reply context"))
+        );
+    }
+    bot.close().await;
 }
 
 #[tokio::test]
@@ -532,6 +963,24 @@ async fn telegram_owner_media_and_task_uploads_use_the_origin_and_record_reply_i
     .await;
 
     bot.app.hub.wait_idle(&origin).await;
+    {
+        let requests = model.0.lock().unwrap();
+        let quoted = requests
+            .iter()
+            .find(|request| incoming_body(latest_user(request)).starts_with("queue attachment"))
+            .unwrap();
+        assert!(latest_user(quoted).contains("Cortana's message [telegram_msg_id: 1000]"));
+        assert!(latest_user(quoted).contains("Telegram provided no message text or caption."));
+        assert!(quoted.messages.iter().any(|message| matches!(message, Message::Tool(result)
+            if result.name == "send_file" && result.content.starts_with("[telegram_msg_id: 1000]\n"))));
+    }
+    let entries = tape.entries().await.unwrap();
+    assert!(entries.iter().any(
+        |entry| matches!(&entry.kind, EntryKind::Event { name, data }
+        if name == "telegram_sent" && data["message_ids"] == json!([1001])
+        && data["channel"] == origin && data["call_id"] == "fixture" && data["run_id"].is_string()
+        && data["assistant_entry_id"].is_null())
+    ));
     let requests = model.0.lock().unwrap().len();
     bot.photo(USER, None, "missing", None);
     bot.sent(|call| {
@@ -760,6 +1209,22 @@ async fn telegram_task_result_quotes_its_topic_trigger_and_maps_every_reply() {
         bot.app.hub.activity(&bot.app, &bot.origin())["turns"],
         json!([busy.to_string()])
     );
+    let follow_up = bot.message("continue the task result", Some((reply, true)));
+    bot.eyes(follow_up, false).await;
+    {
+        let requests = model.requests.lock().unwrap();
+        let request = requests.last().unwrap();
+        assert!(
+            latest_user(request).contains(&format!("Cortana's message [telegram_msg_id: {reply}]"))
+        );
+        assert!(
+            request
+                .messages
+                .iter()
+                .any(|message| matches!(message, Message::Assistant(message)
+            if message.content == format!("[telegram_msg_id: {reply}]\n[Task #1] task complete")))
+        );
+    }
     model.gates["busy"].notify_one();
     bot.eyes(busy, false).await;
     bot.close().await;
@@ -902,11 +1367,11 @@ async fn telegram_stop_targets_the_quoted_message_or_all_running_and_queued_repl
     assert_eq!(state["queued"], 0);
     assert!(
         !model
-            .started
+            .requests
             .lock()
             .unwrap()
             .iter()
-            .any(|text| text == "wait E")
+            .any(|request| matches!(incoming_body(latest_user(request)), "wait E" | "/stop"))
     );
     bot.message("/stop", None);
     bot.sent(|call| call.body["text"] == "当前没有在进行的回复。")

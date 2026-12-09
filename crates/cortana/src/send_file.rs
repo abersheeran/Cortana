@@ -10,7 +10,7 @@ use std::{
 
 use async_trait::async_trait;
 use cortana_channel_telegram::{OutboundMedia, SendMediaKind, SentMedia};
-use cortana_core::{BoxError, RunContext, Tape, Tool, ToolSource, tool};
+use cortana_core::{BoxError, RunContext, Tape, Tool, ToolContext, ToolSource, tool};
 use cortana_files::{
     CheckedPath, Decision, DeferredApproval, DeferredResult, check_path, shown_path,
 };
@@ -33,6 +33,7 @@ use crate::{
     },
     owner_scope::{OWNER_SPACE, TapeTopic},
     policy::{LocalPolicy, Verdict},
+    reply_context::{self, SentTarget, SentTool},
 };
 
 const MAX_SEND_BYTES: u64 = 50 * 1024 * 1024;
@@ -82,7 +83,7 @@ impl SendFile {
                                 "basis": null, "message_id": null, "is_error": true, "interrupted": false,
                             })),
                         };
-                        delivery.send(&ctx.run, args, audit).await
+                        delivery.send(&ctx, args, audit).await
                     }
                 },
             ),
@@ -184,14 +185,17 @@ struct Route {
 impl Delivery {
     async fn send(
         self: &Arc<Self>,
-        run: &RunContext,
+        ctx: &ToolContext,
         args: Args,
         mut audit: Audit,
     ) -> Result<String, BoxError> {
+        let run = &ctx.run;
         let plan = self.prepare(run, args, &mut audit).await;
         let result = match plan {
             Ok((operation, Approval::Allow)) => {
-                self.execute(run, operation, &mut audit, None).await
+                let source = SentTool::new(ctx).await;
+                self.execute(run, operation, &mut audit, &source, None)
+                    .await
             }
             Ok((_, Approval::Existing(id))) => {
                 audit.data = None;
@@ -200,6 +204,7 @@ impl Delivery {
             Ok((operation, Approval::Pending(deferred, route))) => {
                 let message = pending_message(&deferred.id, false);
                 let (delivery, run) = (self.clone(), run.clone());
+                let source = SentTool::new(ctx).await;
                 tokio::spawn(async move {
                     let Ok(decision) = deferred.decision.await else {
                         return;
@@ -211,7 +216,7 @@ impl Delivery {
                                 true,
                                 None,
                                 delivery
-                                    .execute(&run, operation, &mut audit, Some(route))
+                                    .execute(&run, operation, &mut audit, &source, Some(route))
                                     .await,
                             )
                         }
@@ -290,6 +295,7 @@ impl Delivery {
         run: &RunContext,
         operation: Operation,
         audit: &mut Audit,
+        source: &SentTool,
         route: Option<Route>,
     ) -> Result<String, BoxError> {
         let media = tokio::task::spawn_blocking(move || {
@@ -317,13 +323,13 @@ impl Delivery {
             if !verify_telegram_authorized(&self.owners, run, &active_target).await? {
                 return Err("Telegram file delivery is no longer authorized for this chat.".into());
             }
-            active.send_file(&media).await?
+            active.send_file(source, &media).await?
         } else if let Some(route) = route {
-            self.deliver_file(route, &media).await?
+            self.deliver_file(route, source, &media).await?
         } else if task {
             let context = self.owners.prompt_context(run).await;
             let route = self.route(run, context.reply_to).await?;
-            self.deliver_file(route, &media).await?
+            self.deliver_file(route, source, &media).await?
         } else {
             return Err("File delivery is unavailable in this conversation.".into());
         };
@@ -505,6 +511,7 @@ impl Delivery {
     async fn deliver_file(
         &self,
         route: Route,
+        source: &SentTool,
         media: &OutboundMedia,
     ) -> Result<SentMedia, BoxError> {
         let Route {
@@ -574,6 +581,15 @@ impl Delivery {
                     .await
             })
             .await?;
+        if let Some(app) = self.owners.app() {
+            reply_context::record_sent(
+                &app.agent.tape(thread),
+                &origin,
+                &[sent.message_id],
+                SentTarget::Tool(source),
+            )
+            .await;
+        }
         if let Some(id) = topic
             && let Err(error) = topics
                 .record_reply_in(&space, &origin, id, &[sent.message_id], reply_to)
