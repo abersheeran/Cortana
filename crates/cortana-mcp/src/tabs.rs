@@ -16,7 +16,8 @@ use crate::{gateway::Inner, server::Server, sites, tools::listing};
 /// Playwright's tab management tool.
 pub(crate) const BROWSER_TABS: &str = "browser_tabs";
 const BLANK: &str = "about:blank";
-const CLEANUP_TIMEOUT: Duration = Duration::from_secs(10);
+/// Time available for best-effort browser tab housekeeping.
+pub(crate) const CLEANUP_TIMEOUT: Duration = Duration::from_secs(10);
 /// Time available to clean up each browser before shutting down its connection.
 pub(crate) const SHUTDOWN_TAB_CLEANUP_TIMEOUT: Duration = Duration::from_secs(1);
 
@@ -120,22 +121,50 @@ impl Call {
     }
 }
 
+// A fenced code sample or snapshot can contain literal report headings.
+fn report_lines<'a>(
+    lines: impl Iterator<Item = &'a str>,
+) -> impl Iterator<Item = (&'a str, Option<&'a str>)> {
+    let mut fence = None;
+    lines.map(move |line| {
+        let text = line.trim_end_matches(['\r', '\n']);
+        let code = text.trim_start_matches(' ');
+        if text.len() - code.len() <= 3
+            && let Some(marker @ (b'`' | b'~')) = code.bytes().next()
+        {
+            let length = code.bytes().take_while(|&byte| byte == marker).count();
+            if length >= 3 {
+                if fence.is_none() {
+                    if marker != b'`' || !code[length..].contains('`') {
+                        fence = Some((marker, length));
+                    }
+                } else if fence.is_some_and(|(open, width)| {
+                    marker == open && length >= width && code[length..].trim().is_empty()
+                }) {
+                    fence = None;
+                }
+            }
+        }
+        let heading = text.strip_prefix("### ").filter(|_| fence.is_none());
+        (line, heading)
+    })
+}
+
 fn section<'a>(blocks: &'a [ContentBlock], heading: &str) -> Option<Vec<&'a str>> {
+    let lines = blocks
+        .iter()
+        .filter_map(ContentBlock::as_text)
+        .flat_map(|text| text.text.lines());
     let mut found = None;
     let mut inside = false;
-    for block in blocks {
-        let ContentBlock::Text(text) = block else {
-            continue;
-        };
-        for line in text.text.lines() {
-            if let Some(name) = line.strip_prefix("### ") {
-                inside = name == heading;
-                if inside {
-                    found = Some(Vec::new());
-                }
-            } else if inside {
-                found.as_mut().unwrap().push(line);
+    for (line, name) in report_lines(lines) {
+        if let Some(name) = name {
+            inside = name == heading;
+            if inside {
+                found = Some(Vec::new());
             }
+        } else if inside {
+            found.as_mut().unwrap().push(line);
         }
     }
     found
@@ -195,18 +224,89 @@ fn has_scheme(url: &str) -> bool {
     })
 }
 
+/// Updates tab lists in a successful `new` result after closing the startup tab.
+pub(crate) fn rewrite_tab_sections(content: &mut [ContentBlock], closed: &[ContentBlock]) -> bool {
+    let Some(lines) = section(closed, "Result") else {
+        return false;
+    };
+    let Some(tabs) = parse(&lines) else {
+        return false;
+    };
+    let replacement = lines.join("\n");
+    let replacement = replacement.trim();
+    let remove_open_tabs = tabs.len() <= 1;
+    let mut changed = false;
+    for block in content {
+        if let ContentBlock::Text(text) = block
+            && let Some(rewritten) = rewrite_tab_text(&text.text, replacement, remove_open_tabs)
+        {
+            text.text = rewritten;
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn rewrite_tab_text(source: &str, replacement: &str, remove_open_tabs: bool) -> Option<String> {
+    let mut offset = 0;
+    let mut headings = report_lines(source.split_inclusive('\n'))
+        .filter_map(|(line, heading)| {
+            let start = offset;
+            offset += line.len();
+            heading.map(|title| (start, offset, title))
+        })
+        .peekable();
+    let mut rewritten = String::new();
+    let mut copied = 0;
+    while let Some((start, body_start, title)) = headings.next() {
+        if !matches!(title, "Result" | "Open tabs") {
+            continue;
+        }
+        let end = headings.peek().map_or(source.len(), |&(next, ..)| next);
+        let body = &source[body_start..end];
+        if parse(&body.lines().collect::<Vec<_>>()).is_none() {
+            continue;
+        }
+        rewritten.push_str(&source[copied..start]);
+        copied = end;
+        if title == "Open tabs" && remove_open_tabs {
+            if end == source.len() {
+                rewritten.truncate(rewritten.trim_end_matches(['\r', '\n']).len());
+            }
+        } else {
+            let leading = body.len() - body.trim_start().len();
+            rewritten.push_str(&source[start..body_start + leading]);
+            rewritten.push_str(replacement);
+            rewritten.push_str(&body[body.trim_end().len()..]);
+        }
+    }
+    if copied == 0 {
+        return None;
+    }
+    rewritten.push_str(&source[copied..]);
+    (rewritten != source).then_some(rewritten)
+}
+
 /// The exact matches anchor a second pass within each intervening range.
-fn reconcile(prev: &[TrackedTab], live: &[TabInfo<'_>]) -> Vec<TrackedTab> {
+fn reconcile(
+    prev: &[TrackedTab],
+    live: &[TabInfo<'_>],
+    active: Option<(usize, usize)>,
+) -> Vec<TrackedTab> {
     let mut tabs: Vec<_> = live.iter().map(|tab| tracked(tab.url, None)).collect();
     let exact = matches(prev, live, |i, j| prev[i].url == live[j].url);
     let prev_sites: Vec<_> = prev.iter().map(|tab| sites::from_url(&tab.url)).collect();
     let live_sites: Vec<_> = live.iter().map(|tab| sites::from_url(tab.url)).collect();
     let (mut from_i, mut from_j) = (0, 0);
+    let same_count = prev.len() == live.len();
     for (i, j) in exact.into_iter().chain([(prev.len(), live.len())]) {
+        let unique_gap = live.len() >= prev.len() && i - from_i == 1 && j - from_j == 1;
         for (a, b) in matches(&prev[from_i..i], &live[from_j..j], |a, b| {
             let (a, b) = (from_i + a, from_j + b);
+            let same_slot = same_count && a == b;
             (prev_sites[a].is_some() && prev_sites[a] == live_sites[b])
-                || (prev.len() == live.len() && a == b && prev[a].url == BLANK)
+                || (same_slot && prev[a].url == BLANK)
+                || (active == Some((a, b)) && (same_slot || unique_gap))
         }) {
             tabs[from_j + b].owner.clone_from(&prev[from_i + a].owner);
         }
@@ -358,6 +458,14 @@ impl TabState {
             if ok && matches!(call, Call::New) {
                 self.current_index = Some(tabs.len());
                 tabs.push(tracked(url, owner));
+            } else if ok
+                && matches!(call, Call::Navigate)
+                && let [tab] = tabs.as_mut_slice()
+                && tab.url == BLANK
+                && tab.owner.is_none()
+            {
+                self.current_index = Some(0);
+                *tab = tracked(url, owner);
             } else if let Some(tab) = self.current_index.and_then(|i| tabs.get_mut(i)) {
                 tab.url = url.to_owned();
             } else {
@@ -367,7 +475,8 @@ impl TabState {
                 }
             }
         } else {
-            let opened = self.tabs.is_some() || ok && matches!(call, Call::New | Call::Navigate);
+            let opened = self.tabs.is_some()
+                || ok && (matches!(call, Call::New | Call::Navigate) || url == BLANK);
             self.tabs = Some(vec![tracked(url, owner.filter(|_| opened))]);
             self.current_index = Some(0);
         }
@@ -376,6 +485,10 @@ impl TabState {
     fn update(&mut self, call: Call, ok: bool, live: &[TabInfo<'_>], owner: Option<&str>) {
         let current = live.iter().position(|tab| tab.current);
         let prev = self.tabs.as_deref().unwrap_or_default();
+        let active = match call {
+            Call::Navigate | Call::Other => self.current_index.zip(current),
+            _ => None,
+        };
         let tabs = match call {
             // A failed new call can report the existing group even if it never created a tab.
             Call::New
@@ -384,7 +497,7 @@ impl TabState {
                 let index = current.unwrap_or(live.len() - 1);
                 let mut others = live.to_vec();
                 let new = others.remove(index);
-                let mut tabs = reconcile(prev, &others);
+                let mut tabs = reconcile(prev, &others, None);
                 tabs.insert(index, tracked(new.url, owner));
                 tabs
             }
@@ -400,23 +513,64 @@ impl TabState {
                         .map(|((_, old), live)| tracked(live.url, old.owner.as_deref()))
                         .collect()
                 } else {
-                    reconcile(prev, live)
+                    reconcile(prev, live, None)
                 }
             }
-            Call::List | Call::Navigate
-                if ok
-                    && live.len() == 1
-                    && (matches!(self.tabs.as_deref(), Some([]))
-                        || (matches!(call, Call::List)
-                            && self.tabs.is_none()
-                            && live[0].url == BLANK)) =>
-            {
-                vec![tracked(live[0].url, owner)]
+            Call::List | Call::Navigate if ok && live.len() == 1 => {
+                let opened = matches!(self.tabs.as_deref(), Some([]))
+                    || match call {
+                        Call::List => {
+                            live[0].url == BLANK
+                                && (self.tabs.is_none()
+                                    || owner.is_some()
+                                        && !prev.is_empty()
+                                        && prev
+                                            .iter()
+                                            .all(|tab| owned_by(tab, owner) && tab.url != BLANK))
+                        }
+                        Call::Navigate => {
+                            matches!(prev, [tab] if tab.url == BLANK && tab.owner.is_none())
+                        }
+                        _ => false,
+                    };
+                if opened {
+                    vec![tracked(live[0].url, owner)]
+                } else {
+                    reconcile(prev, live, active)
+                }
             }
-            _ => reconcile(prev, live),
+            _ => reconcile(prev, live, active),
         };
         self.tabs = Some(tabs);
         self.current_index = current;
+    }
+
+    /// Whether opening a new tab could leave a lone startup tab behind.
+    pub(crate) fn can_prune_startup_blank(&self, owner: Option<&str>) -> bool {
+        owner.is_some()
+            && match self.tabs.as_deref() {
+                None => true,
+                Some([tab]) => {
+                    tab.url == BLANK && (tab.owner.is_none() || tab.owner.as_deref() == owner)
+                }
+                _ => false,
+            }
+    }
+
+    /// Identifies the startup tab when it precedes the new active tab owned by this tape.
+    pub(crate) fn startup_blank_to_close(&self, owner: Option<&str>) -> Option<usize> {
+        match self.tabs.as_deref() {
+            Some([first, second])
+                if owner.is_some()
+                    && self.current_index == Some(1)
+                    && first.url == BLANK
+                    && (first.owner.is_none() || first.owner.as_deref() == owner)
+                    && second.owner.as_deref() == owner =>
+            {
+                Some(0)
+            }
+            _ => None,
+        }
     }
 
     /// Whether the close target is tracked as belonging to this tape.
@@ -551,9 +705,10 @@ fn visible(inner: &Inner, server: &Server) -> bool {
 fn spawned_blank(prev: &[TrackedTab], live: &[TrackedTab], target: Option<&str>) -> bool {
     matches!(live, [tab] if tab.url == BLANK)
         && !prev.is_empty()
+        && prev.iter().any(|tab| owned_by(tab, target))
         && prev
             .iter()
-            .all(|tab| owned_by(tab, target) && tab.url != BLANK)
+            .all(|tab| tab.owner.is_some() && tab.url != BLANK)
 }
 
 async fn cleanup(inner: &Inner, server: &Server, target: Option<&str>, timeout: Duration) {

@@ -3,6 +3,8 @@ use super::*;
 const A: &str = "https://a.test/";
 const B: &str = "https://b.test/";
 const C: &str = "https://c.test/";
+const D: &str = "https://d.test/";
+const E: &str = "https://e.test/";
 
 fn report(block: &str, title: &str) -> Option<Vec<(String, bool)>> {
     let blocks = [ContentBlock::text(block)];
@@ -77,6 +79,91 @@ fn parses_empty_groups_and_rejects_partial_or_malformed_lists() {
     }
 }
 
+#[test]
+fn rewriting_a_single_remaining_tab_preserves_the_rest_of_the_new_result() {
+    let before = format!("- 0: []({BLANK})\n- 1: (current) [new]({A})");
+    let after = format!("- 0: (current) [new]({A})");
+    let note = "### Note\n```inline```";
+    let code = "### Ran Playwright code\n```js\nawait page.goto('https://a.test/');\n```";
+    let page = format!("### Page\n- Page URL: {A}\n- Page Title: New");
+    let snapshot =
+        format!("### Snapshot\n```yaml\n### Result\n- 0: [literal]({B})\n### End of example\n```");
+    let image = ContentBlock::image("AA==", "image/png");
+    let mut content = [
+        ContentBlock::text(format!(
+            "### Result\n{before}\n\n{note}\n\n{code}\n\n### Open tabs\n{before}\n\n{page}\n\n{snapshot}"
+        )),
+        image.clone(),
+    ];
+    let closed = [ContentBlock::text(format!("### Result\n\n{after}\n\n"))];
+    assert!(rewrite_tab_sections(&mut content, &closed));
+    assert_eq!(
+        content,
+        [
+            ContentBlock::text(format!(
+                "### Result\n{after}\n\n{note}\n\n{code}\n\n{page}\n\n{snapshot}"
+            )),
+            image,
+        ]
+    );
+}
+
+#[test]
+fn rewriting_multiple_remaining_tabs_updates_both_sections() {
+    let before = format!("- 0: []({BLANK})\n- 1: (current) [new]({A})\n- 2: [other]({B})");
+    let after = format!("- 0: (current) [new]({A})\n- 1: [other]({B})");
+    let mut content = [
+        ContentBlock::text(format!("### Result\n{before}")),
+        ContentBlock::text(format!(
+            "### Open tabs\n{before}\n\n### Page\n- Page URL: {A}"
+        )),
+    ];
+    let closed = [ContentBlock::text(format!("### Result\n{after}"))];
+    assert!(rewrite_tab_sections(&mut content, &closed));
+    assert_eq!(
+        content,
+        [
+            ContentBlock::text(format!("### Result\n{after}")),
+            ContentBlock::text(format!(
+                "### Open tabs\n{after}\n\n### Page\n- Page URL: {A}"
+            )),
+        ]
+    );
+}
+
+#[test]
+fn rewriting_tabs_skips_unparseable_sections_and_close_errors() {
+    let tabs = format!("- 0: []({BLANK})\n- 1: (current) [new]({A})");
+    let original = [ContentBlock::text(format!(
+        "### Result\n{tabs}\n\n### Open tabs\n{tabs}"
+    ))];
+    for reply in [
+        "### Error\nTab not found",
+        "### Result\nPartial list\n- 1: [](about:blank)",
+    ] {
+        let mut content = original.clone();
+        assert!(!rewrite_tab_sections(
+            &mut content,
+            &[ContentBlock::text(reply)]
+        ));
+        assert_eq!(content, original);
+    }
+
+    let original = [ContentBlock::text(
+        "### Result\nUnrelated Markdown\n\n### Open tabs\n- 1: [](about:blank)",
+    )];
+    let mut content = original.clone();
+    let closed = [ContentBlock::text("### Result\nNo open tabs.")];
+    assert!(!rewrite_tab_sections(&mut content, &closed));
+    assert_eq!(content, original);
+
+    let mut content = [ContentBlock::text(format!(
+        "### Result\n{tabs}\n\n### Open tabs\n{tabs}\n\n"
+    ))];
+    assert!(rewrite_tab_sections(&mut content, &closed));
+    assert_eq!(content, closed);
+}
+
 fn observed(state: &mut TabState, tool: &str, args: Value, error: bool, reply: &str) {
     let call = Call::new(tool, args.as_object().unwrap());
     let content = vec![ContentBlock::text(reply)];
@@ -96,6 +183,67 @@ fn owners(state: &TabState) -> Vec<Option<&str>> {
         .iter()
         .map(|tab| tab.owner.as_deref())
         .collect()
+}
+
+#[test]
+fn only_an_unknown_group_or_an_available_lone_blank_can_precede_a_prune() {
+    for (tabs, expected) in [
+        (None, true),
+        (Some(vec![]), false),
+        (Some(vec![tracked(BLANK, None)]), true),
+        (Some(vec![tracked(BLANK, Some("tape"))]), true),
+        (Some(vec![tracked(BLANK, Some("other"))]), false),
+        (Some(vec![tracked(A, Some("tape"))]), false),
+        (Some(vec![tracked(BLANK, None), tracked(A, None)]), false),
+    ] {
+        let state = TabState {
+            tabs,
+            current_index: Some(0),
+        };
+        assert_eq!(state.can_prune_startup_blank(Some("tape")), expected);
+        assert!(!state.can_prune_startup_blank(None));
+    }
+}
+
+#[test]
+fn pruning_requires_exactly_one_blank_before_the_new_owned_active_tab() {
+    let blank = tracked(BLANK, None);
+    let new = tracked(A, Some("tape"));
+    for (tabs, current_index, expected) in [
+        (None, Some(1), None),
+        (Some(vec![new.clone()]), Some(0), None),
+        (Some(vec![blank.clone(), new.clone()]), Some(1), Some(0)),
+        (
+            Some(vec![
+                tracked(BLANK, Some("tape")),
+                tracked(BLANK, Some("tape")),
+            ]),
+            Some(1),
+            Some(0),
+        ),
+        (Some(vec![blank.clone(), new.clone()]), None, None),
+        (Some(vec![blank.clone(), new.clone()]), Some(0), None),
+        (Some(vec![tracked(B, None), new.clone()]), Some(1), None),
+        (
+            Some(vec![tracked(BLANK, Some("other")), new.clone()]),
+            Some(1),
+            None,
+        ),
+        (Some(vec![blank.clone(), tracked(A, None)]), Some(1), None),
+        (
+            Some(vec![blank.clone(), tracked(A, Some("other"))]),
+            Some(1),
+            None,
+        ),
+        (Some(vec![blank, new, tracked(B, None)]), Some(1), None),
+    ] {
+        let state = TabState {
+            tabs,
+            current_index,
+        };
+        assert_eq!(state.startup_blank_to_close(Some("tape")), expected);
+        assert_eq!(state.startup_blank_to_close(None), None);
+    }
 }
 
 #[test]
@@ -188,6 +336,22 @@ fn list_claims_only_the_tab_created_by_ensure_tab() {
         (None, BLANK, Some("tape")),
         (Some(vec![]), A, Some("tape")),
         (Some(vec![tracked(BLANK, None)]), BLANK, None),
+        (Some(vec![tracked(A, Some("tape"))]), B, None),
+        (
+            Some(vec![tracked(A, Some("tape")), tracked(B, Some("tape"))]),
+            BLANK,
+            Some("tape"),
+        ),
+        (
+            Some(vec![tracked(A, Some("tape")), tracked(B, None)]),
+            BLANK,
+            None,
+        ),
+        (
+            Some(vec![tracked(A, Some("tape")), tracked(B, Some("other"))]),
+            BLANK,
+            None,
+        ),
     ] {
         let mut state = TabState {
             tabs: previous,
@@ -217,6 +381,7 @@ fn list_claims_only_the_tab_created_by_ensure_tab() {
 fn a_single_page_preserves_ownership_and_does_not_claim_an_inspected_tab() {
     let cases = [
         (None, None, "browser_snapshot", A, None),
+        (None, None, "browser_snapshot", BLANK, Some("tape")),
         (None, None, "browser_navigate", A, Some("tape")),
         (Some(vec![]), None, "browser_click", A, Some("tape")),
         (
@@ -248,6 +413,37 @@ fn a_single_page_preserves_ownership_and_does_not_claim_an_inspected_tab() {
     }
 }
 
+#[test]
+fn navigation_claims_a_lone_unowned_blank_in_either_response_format() {
+    for reply in [
+        format!("### Open tabs\n- 0: (current) [navigated]({A})"),
+        format!("### Page\n- Page URL: {A}"),
+    ] {
+        let mut state = TabState {
+            tabs: Some(vec![tracked(BLANK, None)]),
+            current_index: None,
+        };
+        observed(
+            &mut state,
+            "browser_navigate",
+            json!({"url":A}),
+            false,
+            &reply,
+        );
+        assert_eq!(state.tabs, Some(vec![tracked(A, Some("tape"))]));
+        assert_eq!(state.current_index, Some(0));
+    }
+    let mut state = TabState::default();
+    observed(
+        &mut state,
+        "browser_snapshot",
+        json!({}),
+        true,
+        "### Page\n- Page URL: about:blank",
+    );
+    assert_eq!(owners(&state), [None]);
+}
+
 fn live(urls: &[&'static str]) -> Vec<TabInfo<'static>> {
     urls.iter()
         .map(|url| TabInfo {
@@ -265,7 +461,7 @@ fn exact_matches_maximize_cardinality_then_protect_owner_tabs_and_minimize_movem
         tracked(B, Some("last")),
     ];
     assert_eq!(
-        reconcile(&prev, &live(&[A, B])),
+        reconcile(&prev, &live(&[A, B]), None),
         [tracked(A, None), tracked(B, Some("last"))]
     );
     let prev = [
@@ -274,7 +470,7 @@ fn exact_matches_maximize_cardinality_then_protect_owner_tabs_and_minimize_movem
         tracked(B, Some("last")),
     ];
     assert_eq!(
-        reconcile(&prev, &live(&[A, B])),
+        reconcile(&prev, &live(&[A, B]), None),
         [tracked(A, Some("first")), tracked(B, Some("last"))]
     );
     let prev = [
@@ -283,7 +479,7 @@ fn exact_matches_maximize_cardinality_then_protect_owner_tabs_and_minimize_movem
         tracked(C, Some("last")),
     ];
     assert_eq!(
-        reconcile(&prev, &live(&[B, C, A])),
+        reconcile(&prev, &live(&[B, C, A]), None),
         [tracked(B, None), tracked(C, Some("last")), tracked(A, None)]
     );
 }
@@ -297,7 +493,7 @@ fn second_pass_uses_site_and_blank_matches_only_between_exact_neighbors() {
         tracked(C, Some("other")),
     ];
     assert_eq!(
-        reconcile(&prev, &live(&[A, url, C])),
+        reconcile(&prev, &live(&[A, url, C]), None),
         [
             tracked(A, None),
             tracked(url, Some("tape")),
@@ -305,7 +501,7 @@ fn second_pass_uses_site_and_blank_matches_only_between_exact_neighbors() {
         ]
     );
     assert_eq!(
-        reconcile(&prev, &live(&[A, C, url])),
+        reconcile(&prev, &live(&[A, C, url]), None),
         [
             tracked(A, None),
             tracked(C, Some("other")),
@@ -314,10 +510,123 @@ fn second_pass_uses_site_and_blank_matches_only_between_exact_neighbors() {
     );
     let prev = [tracked(A, None), tracked(BLANK, Some("tape"))];
     assert_eq!(
-        reconcile(&prev, &live(&[A, B])),
+        reconcile(&prev, &live(&[A, B]), None),
         [tracked(A, None), tracked(B, Some("tape"))]
     );
-    assert_eq!(reconcile(&prev, &live(&[B])), [tracked(B, None)]);
+    assert_eq!(reconcile(&prev, &live(&[B]), None), [tracked(B, None)]);
+}
+
+#[test]
+fn active_tab_keeps_ownership_across_navigation_click_and_back_in_a_shared_group() {
+    let mut state = TabState {
+        tabs: Some(vec![tracked(A, None), tracked(B, Some("tape"))]),
+        current_index: Some(1),
+    };
+    for (tool, args, url) in [
+        ("browser_navigate", json!({"url":C}), C),
+        ("browser_click", json!({}), A),
+        ("browser_navigate_back", json!({}), B),
+    ] {
+        observed(
+            &mut state,
+            tool,
+            args,
+            false,
+            &format!("### Open tabs\n- 0: [owner]({A})\n- 1: (current) [mine]({url})"),
+        );
+        assert_eq!(
+            state.tabs,
+            Some(vec![tracked(A, None), tracked(url, Some("tape"))]),
+            "{tool}"
+        );
+        assert_eq!(state.current_index, Some(1));
+    }
+}
+
+#[test]
+fn active_tab_between_exact_matches_keeps_ownership_after_a_tab_is_dragged_in() {
+    let mut state = TabState {
+        tabs: Some(vec![
+            tracked(A, None),
+            tracked(B, Some("tape")),
+            tracked(C, Some("other")),
+        ]),
+        current_index: Some(1),
+    };
+    observed(
+        &mut state,
+        "browser_click",
+        json!({}),
+        false,
+        &format!(
+            "### Open tabs\n- 0: [dragged]({D})\n- 1: [owner]({A})\n- 2: (current) [mine]({E})\n- 3: [other]({C})"
+        ),
+    );
+    assert_eq!(owners(&state), [None, None, Some("tape"), Some("other")]);
+    assert_eq!(state.current_index, Some(2));
+}
+
+#[test]
+fn active_matching_respects_exact_matches_ambiguity_and_removed_tabs() {
+    let prev = [
+        tracked(A, None),
+        tracked(B, Some("tape")),
+        tracked(C, Some("other")),
+    ];
+    assert_eq!(
+        reconcile(&prev, &live(&[A, D, E, C]), Some((1, 2))),
+        [
+            tracked(A, None),
+            tracked(D, None),
+            tracked(E, None),
+            tracked(C, Some("other"))
+        ]
+    );
+    let prev = [
+        tracked(D, None),
+        tracked(A, None),
+        tracked(B, Some("tape")),
+        tracked(C, Some("other")),
+    ];
+    assert_eq!(
+        reconcile(&prev, &live(&[A, E, C]), Some((2, 1))),
+        [
+            tracked(A, None),
+            tracked(E, None),
+            tracked(C, Some("other"))
+        ]
+    );
+    assert_eq!(
+        reconcile(&prev, &live(&[D, E, B, C]), Some((1, 1))),
+        [
+            tracked(D, None),
+            tracked(E, None),
+            tracked(B, Some("tape")),
+            tracked(C, Some("other"))
+        ]
+    );
+}
+
+#[test]
+fn list_and_select_do_not_inherit_ownership_of_a_cross_site_replacement() {
+    for args in [
+        json!({"action":"list"}),
+        json!({"action":"select","index":0}),
+    ] {
+        let mut state = TabState {
+            tabs: Some(vec![tracked(A, Some("tape")), tracked(B, None)]),
+            current_index: Some(0),
+        };
+        observed(
+            &mut state,
+            BROWSER_TABS,
+            args,
+            false,
+            &format!("### Result\n- 0: (current) [replacement]({C})\n- 1: [owner]({B})"),
+        );
+        assert_eq!(owners(&state), [None, None]);
+        assert!(!state.owns(CloseTarget::Current, "tape"));
+    }
 }
 
 #[test]
@@ -361,6 +670,13 @@ fn cleanup_spawned_blank_requires_an_entirely_owned_previous_group() {
         Some("tape")
     ));
     assert!(spawned_blank(&[tracked(A, Some("other"))], &blank, None));
+    let concurrent = [tracked(A, Some("tape")), tracked(B, Some("other"))];
+    for target in [Some("tape"), Some("other"), None] {
+        assert!(spawned_blank(&concurrent, &blank, target));
+    }
+    assert!(!spawned_blank(&concurrent, &blank, Some("absent")));
+    assert!(!spawned_blank(&[], &blank, None));
+    assert!(!spawned_blank(&concurrent, &[tracked(A, None)], None));
 }
 
 #[test]

@@ -22,7 +22,7 @@ use crate::{
     catalog::{self, CatalogStore, ServerEntry},
     config::{HttpAuth, ServerConfig, Transport},
     connect::{self, Changes, ConnectError, Connection, Connector, Fetched, PeerInfo},
-    tabs::{self, Call, TabState},
+    tabs::{self, Call, CloseTarget, TabState},
 };
 
 /// Longest wait between connection attempts.
@@ -497,16 +497,25 @@ impl Server {
             self.ensure_ready().await?
         };
         // A cancelled call may have run. Keep the old page only once the server answers.
-        let browser = self
-            .config
-            .sites
-            .then(|| (Call::new(name, &arguments), conn.take_page()));
+        let browser = self.config.sites.then(|| {
+            let call = Call::new(name, &arguments);
+            let prune_blank =
+                matches!(call, Call::New) && conn.tabs().can_prune_startup_blank(owner_tape);
+            (call, prune_blank, conn.take_page())
+        });
         let request = conn.call_tool(name, arguments);
-        let response = self.bounded(&conn, Request::Call(name), request).await;
-        if let Some((call, previous)) = browser {
-            match &response {
+        let mut response = self.bounded(&conn, Request::Call(name), request).await;
+        if let Some((call, prune_blank, previous)) = browser {
+            match &mut response {
                 Ok(CallToolResponse::Complete(result)) => {
-                    conn.observe_tabs(name, call, result, owner_tape, previous);
+                    let reported_tabs = conn.observe_tabs(name, call, result, owner_tape, previous);
+                    if prune_blank
+                        && reported_tabs
+                        && result.is_error != Some(true)
+                        && let Some(index) = conn.tabs().startup_blank_to_close(owner_tape)
+                    {
+                        self.prune_startup_blank(&conn, index, result).await;
+                    }
                 }
                 Ok(_) => conn.usage.lock().unwrap().page = previous,
                 Err(error) if connect::error_code(error).is_some() => {
@@ -516,6 +525,35 @@ impl Server {
             }
         }
         response
+    }
+
+    async fn prune_startup_blank(&self, conn: &Guard, index: usize, result: &mut CallToolResult) {
+        let arguments = Map::from_iter([
+            ("action".into(), Value::from("close")),
+            ("index".into(), Value::from(index)),
+        ]);
+        let previous = conn.take_page();
+        // Housekeeping failure must leave the successful new call and its connection usable.
+        let response = time::timeout(
+            tabs::CLEANUP_TIMEOUT.min(self.config.call_timeout),
+            conn.call_tool(tabs::BROWSER_TABS, arguments),
+        )
+        .await;
+        if let Ok(Ok(CallToolResponse::Complete(closed))) = response {
+            let reported_tabs = conn.observe_tabs(
+                tabs::BROWSER_TABS,
+                Call::Close(CloseTarget::Index(index)),
+                &closed,
+                None,
+                previous,
+            );
+            if closed.is_error != Some(true) && reported_tabs {
+                tabs::rewrite_tab_sections(&mut result.content, &closed.content);
+            }
+        } else {
+            conn.usage.lock().unwrap().page = previous;
+            tracing::debug!(server = %self.config.name, index, "startup browser tab close did not complete");
+        }
     }
 
     /// Reads one resource, connecting first if needed. Bounded like [`Server::call_tool`].
