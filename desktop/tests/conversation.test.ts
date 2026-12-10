@@ -71,12 +71,48 @@ describe('conversation reducer', () => {
     expect(late).toBe(finished);
   });
 
-  it('restores an implicit first step and streams old-style text after tools into the reply', () => {
+  it.each([1, undefined])('replaces a partial first-step stream after reset with step %s', (step) => {
+    const partial = reduce(started('m1'),
+      event({ event: 'reasoning', turn: 'm1', step, delta: '部分推理' }),
+      event({ event: 'text', turn: 'm1', step, delta: '部分回复' }));
+    const reset = conversationReducer(partial, event({ event: 'step_reset', turn: 'm1', step }));
+    expect(reset.items[0]).toMatchObject({ text: '', textStep: undefined,
+      steps: [{ step: 1, reasoning: undefined, status: 'running' }] });
+    const recovered = [
+      event({ event: 'reasoning', turn: 'm1', step, delta: '重新推理' }),
+      event({ event: 'text', turn: 'm1', step, delta: '完整回复' }),
+    ].reduce(conversationReducer, reset);
+    expect(recovered.items[0]).toMatchObject({ text: '完整回复', textStep: 1,
+      steps: [{ step: 1, reasoning: '重新推理' }] });
+  });
+
+  it('resets the second step while preserving the first step and its tool trace', () => {
+    const state = reduce(started('m1'),
+      event({ event: 'step_started', turn: 'm1', step: 1, at }),
+      event({ event: 'reasoning', turn: 'm1', step: 1, delta: '先查记录' }),
+      event({ event: 'text', turn: 'm1', step: 1, delta: '正在查询。' }),
+      event({ event: 'tool_started', turn: 'm1', step: 1, call_id: 't1', name: 'lookup', arguments: '{}' }),
+      event({ event: 'tool_finished', turn: 'm1', step: 1, call_id: 't1', name: 'lookup', is_error: false, output: '记录' }),
+      event({ event: 'step_finished', turn: 'm1', step: 1, at: at + 20, duration_ms: 20, status: 'done' }),
+      event({ event: 'step_started', turn: 'm1', step: 2, at: at + 20 }),
+      event({ event: 'reasoning', turn: 'm1', step: 2, delta: '部分推理' }),
+      event({ event: 'text', turn: 'm1', step: 2, delta: '部分回复' }),
+      event({ event: 'step_reset', turn: 'm1', step: 2 }));
+    expect(state.items[0]).toMatchObject({ text: '', textStep: undefined, steps: [
+      { step: 1, status: 'done', reasoning: '先查记录', note: '正在查询。',
+        tools: [{ call_id: 't1', status: 'done', output: '记录' }] },
+      { step: 2, status: 'running', reasoning: undefined },
+    ] });
+  });
+
+  it('resets an old-style streamed reply after tools while preserving the tool step', () => {
     const state = reduce(started('legacy'),
       event({ event: 'text', turn: 'legacy', delta: '先翻阅。' }),
       event({ event: 'reasoning', turn: 'legacy', delta: '找记录' }),
       event({ event: 'tool_started', turn: 'legacy', call_id: 't1', name: 'lookup', arguments: '{}' }),
       event({ event: 'tool_finished', turn: 'legacy', call_id: 't1', name: 'lookup', is_error: false, output: '记录' }, 1, at + 30),
+      event({ event: 'text', turn: 'legacy', delta: '部分回复' }),
+      event({ event: 'step_reset', turn: 'legacy' }),
       event({ event: 'text', turn: 'legacy', delta: '找到' }), event({ event: 'text', turn: 'legacy', delta: '了。' }),
       event({ event: 'tool_finished', turn: 'reload', call_id: 't2', name: 'other', is_error: true, output: '失败' }));
     expect(state.items[0]).toMatchObject({ text: '找到了。', steps: [{ step: 1, note: '先翻阅。', reasoning: '找记录',

@@ -30,7 +30,7 @@ pub struct OpenAiConfig {
     pub extra: Map<String, Value>,
     /// Replay saved assistant reasoning as `reasoning_content`.
     pub echo_reasoning: bool,
-    /// Additional attempts allowed before the model produces output.
+    /// Additional attempts allowed after transient request or stream failures.
     pub max_retries: usize,
     /// Backoff before the first retry.
     pub retry_base_delay: Duration,
@@ -232,10 +232,10 @@ impl OpenAiModel {
                 .await
                 .map_err(|error| http::transport_error("OpenAI stream interrupted", error, true))?
             else {
-                self.consume(b"\n", &mut pending, completion, on_delta)?;
+                self.consume(b"\n", true, &mut pending, completion, on_delta)?;
                 break;
             };
-            if self.consume(&bytes, &mut pending, completion, on_delta)? {
+            if self.consume(&bytes, false, &mut pending, completion, on_delta)? {
                 break;
             }
         }
@@ -248,6 +248,7 @@ impl OpenAiModel {
     fn consume(
         &self,
         bytes: &[u8],
+        eof: bool,
         pending: &mut Vec<u8>,
         completion: &mut Completion,
         on_delta: &mut (dyn FnMut(Delta) + Send),
@@ -257,16 +258,28 @@ impl OpenAiModel {
             if !slice.ends_with(b"\n") {
                 continue;
             }
-            if let Some(data) = pending.strip_prefix(b"data:") {
+            // Exclude the line terminator so an incomplete UTF-8 sequence at EOF can be detected.
+            let line = &pending[..pending.len() - 1];
+            if let Some(data) = line.strip_prefix(b"data:") {
                 let data = std::str::from_utf8(data)
-                    .map_err(|_| ModelError::new("OpenAI stream contained invalid UTF-8", false))?
+                    .map_err(|error| {
+                        if eof && error.error_len().is_none() {
+                            ModelError::new("OpenAI stream ended with truncated UTF-8", true)
+                        } else {
+                            ModelError::new("OpenAI stream contained invalid UTF-8", false)
+                        }
+                    })?
                     .trim();
                 match data {
                     "[DONE]" => return Ok(true),
                     "" | "ping" | "[PING]" | "keepalive" => (),
                     _ => {
-                        let chunk: Value = serde_json::from_str(data).map_err(|_| {
-                            ModelError::new("OpenAI stream contained invalid JSON", false)
+                        let chunk: Value = serde_json::from_str(data).map_err(|error| {
+                            if eof && error.is_eof() {
+                                ModelError::new("OpenAI stream ended with truncated JSON", true)
+                            } else {
+                                ModelError::new("OpenAI stream contained invalid JSON", false)
+                            }
                         })?;
                         if let Some(error) = chunk.get("error").filter(|error| !error.is_null()) {
                             return Err(stream_error(
@@ -284,8 +297,119 @@ impl OpenAiModel {
     }
 }
 
+const PERMANENT_STREAM_CATEGORIES: &[&str] = &[
+    "invalid_request_error",
+    "authentication_error",
+    "permission_error",
+    "not_found_error",
+    "invalid_api_key",
+    "insufficient_quota",
+    "billing_hard_limit_reached",
+    "context_length_exceeded",
+    "content_policy_violation",
+    "model_not_found",
+    "unsupported_value",
+];
+
+const PERMANENT_STREAM_MESSAGES: &[&str] = &[
+    "invalid_request_error",
+    "authentication_error",
+    "permission_error",
+    "invalid api key",
+    "invalid_api_key",
+    "insufficient_quota",
+    "insufficient quota",
+    "billing_hard_limit_reached",
+    "context_length_exceeded",
+    "maximum context length",
+    "content_policy_violation",
+    "model_not_found",
+];
+
+const TRANSIENT_STREAM_CATEGORIES: &[&str] = &[
+    "server_error",
+    "api_error",
+    "overloaded_error",
+    "rate_limit_error",
+    "rate_limit_exceeded",
+    "too_many_requests",
+    "timeout",
+    "request_timeout",
+    "service_unavailable",
+    "temporarily_unavailable",
+    "unavailable",
+    "internal_error",
+    "bad_gateway",
+    "gateway_timeout",
+    "upstream_error",
+    "upstream_timeout",
+    "upstream_unavailable",
+    "upstream_connection_error",
+    "upstream_closed",
+    "upstream_reset",
+    "stream_error",
+    "connection_error",
+    "connection_lost",
+    "connection_reset",
+    "connection_closed",
+    "network_error",
+    "transport_error",
+    "proxy_error",
+    "unexpected_eof",
+    "eof",
+    "broken_pipe",
+];
+
+const TRANSIENT_STREAM_MESSAGES: &[&str] = &[
+    "unexpected eof",
+    "unexpected end of",
+    "connection lost",
+    "connection reset",
+    "connection closed",
+    "connection aborted",
+    "connection refused",
+    "connection dropped",
+    "connection error",
+    "broken pipe",
+    "socket hang up",
+    "econnreset",
+    "econnrefused",
+    "econnaborted",
+    "epipe",
+    "etimedout",
+    "stream closed",
+    "stream interrupted",
+    "stream ended unexpectedly",
+    "stream reset",
+    "stream error",
+    "rst_stream",
+    "goaway",
+    "timed out",
+    "timeout",
+    "rate limit",
+    "too many requests",
+    "overloaded",
+    "server is busy",
+    "temporarily unavailable",
+    "service unavailable",
+    "bad gateway",
+    "gateway timeout",
+    "internal server error",
+    "upstream error",
+    "upstream closed",
+    "upstream disconnected",
+    "upstream timeout",
+    "upstream reset",
+    "upstream unavailable",
+];
+
 fn stream_error(error: &Value, secret: Option<&str>) -> ModelError {
-    let fields = [&error["status"], &error["code"], &error["type"]];
+    let fields = [
+        &error["status"],
+        &error["status_code"],
+        &error["code"],
+        &error["type"],
+    ];
     let status = fields.iter().find_map(|value| {
         value
             .as_u64()
@@ -313,33 +437,21 @@ fn stream_error(error: &Value, secret: Option<&str>) -> ModelError {
             .trim()
             .to_ascii_lowercase()
     });
-    let permanent = categories.iter().any(|kind| {
-        matches!(
-            kind.as_str(),
-            "invalid_request_error" | "authentication_error" | "permission_error"
-        )
-    });
-    let transient = categories.iter().any(|kind| {
-        matches!(
-            kind.as_str(),
-            "server_error"
-                | "overloaded_error"
-                | "rate_limit_error"
-                | "rate_limit_exceeded"
-                | "timeout"
-                | "request_timeout"
-                | "service_unavailable"
-                | "unavailable"
-                | "internal_error"
-                | "bad_gateway"
-                | "gateway_timeout"
-                | "upstream_error"
-        )
-    });
-    ModelError::new(
-        format!("OpenAI stream error: {detail}"),
-        transient && !permanent,
-    )
+    let lower_detail = detail.to_ascii_lowercase();
+    let permanent = categories
+        .iter()
+        .any(|kind| PERMANENT_STREAM_CATEGORIES.contains(&kind.as_str()))
+        || PERMANENT_STREAM_MESSAGES
+            .iter()
+            .any(|&marker| lower_detail.contains(marker));
+    let retryable = !permanent
+        && (categories
+            .iter()
+            .any(|kind| TRANSIENT_STREAM_CATEGORIES.contains(&kind.as_str()))
+            || TRANSIENT_STREAM_MESSAGES
+                .iter()
+                .any(|&marker| lower_detail.contains(marker)));
+    ModelError::new(format!("OpenAI stream error: {detail}"), retryable)
 }
 
 fn image_part(image: &Image) -> Value {
@@ -385,11 +497,10 @@ impl Model for OpenAiModel {
                         let mut completion = Completion::default();
                         match self.stream(response, &mut completion, on_delta).await {
                             Ok(()) => return Ok(completion.finish()),
-                            Err(error)
-                                if !completion.has_output
-                                    && error.is_retryable()
-                                    && attempt < self.max_retries =>
-                            {
+                            Err(error) if error.is_retryable() && attempt < self.max_retries => {
+                                if completion.emitted_delta {
+                                    on_delta(Delta::Reset);
+                                }
                                 (error.status(), retry_after)
                             }
                             Err(error) => return Err(error.into()),
@@ -440,6 +551,7 @@ struct Completion {
     usage: Usage,
     has_output: bool,
     has_finish_reason: bool,
+    emitted_delta: bool,
 }
 
 #[derive(Default)]
@@ -465,6 +577,7 @@ impl Completion {
         if let Some(text) = delta["content"].as_str().filter(|text| !text.is_empty()) {
             self.has_output = true;
             self.text.push_str(text);
+            self.emitted_delta = true;
             on_delta(Delta::Text(text.to_owned()));
         }
         let reasoning = ["reasoning_content", "reasoning"]
@@ -491,6 +604,7 @@ impl Completion {
             self.reasoning
                 .get_or_insert_with(String::new)
                 .push_str(&reasoning);
+            self.emitted_delta = true;
             on_delta(Delta::Reasoning(reasoning));
         }
         for data in delta["tool_calls"].as_array().into_iter().flatten() {
@@ -584,11 +698,13 @@ mod stream_tests {
             model
                 .consume(
                     format!("data: {chunk}\n").as_bytes(),
+                    false,
                     &mut pending,
                     &mut completion,
                     &mut |delta| match delta {
                         Delta::Reasoning(text) => deltas.push(text),
                         Delta::Text(_) => panic!("emitted a text delta"),
+                        Delta::Reset => panic!("emitted a reset"),
                     },
                 )
                 .unwrap();
@@ -605,7 +721,7 @@ mod stream_tests {
     }
 
     #[test]
-    fn metadata_keeps_the_stream_eligible_for_retry_and_model_deltas_end_it() {
+    fn tracks_model_output_separately_from_emitted_deltas() {
         let model = OpenAiModel::new(OpenAiConfig {
             model: "offline".into(),
             ..Default::default()
@@ -615,15 +731,17 @@ mod stream_tests {
         let mut pending = Vec::new();
         let metadata = b": keepalive\n\ndata: ping\ndata: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"index\":0}]}}]}\n";
         model
-            .consume(metadata, &mut pending, &mut completion, &mut |_| {
+            .consume(metadata, false, &mut pending, &mut completion, &mut |_| {
                 panic!("metadata emitted a delta")
             })
             .unwrap();
         assert!(!completion.has_output);
         assert!(!completion.has_finish_reason);
+        assert!(!completion.emitted_delta);
         let error = model
             .consume(
                 b"data: {\"error\":{\"type\":\"overloaded_error\"}}\n",
+                false,
                 &mut pending,
                 &mut completion,
                 &mut |_| panic!("error emitted a delta"),
@@ -632,22 +750,68 @@ mod stream_tests {
         assert!(error.is_retryable());
         assert!(!completion.has_output);
 
-        for delta in [
-            json!({"content":"text"}),
-            json!({"reasoning":"plan"}),
-            json!({"tool_calls":[{"index":0,"function":{"name":"lookup","arguments":""}}]}),
+        for (delta, expected) in [
+            (json!({"content":"text"}), vec![Delta::Text("text".into())]),
+            (
+                json!({"reasoning":"plan"}),
+                vec![Delta::Reasoning("plan".into())],
+            ),
+            (
+                json!({"tool_calls":[{"index":0,"function":{"name":"lookup","arguments":""}}]}),
+                vec![],
+            ),
         ] {
             let mut completion = Completion::default();
+            let mut emitted = Vec::new();
             let chunk = json!({"choices":[{"delta":delta}]});
             model
                 .consume(
                     format!("data: {chunk}\n").as_bytes(),
+                    false,
                     &mut Vec::new(),
                     &mut completion,
-                    &mut |_| {},
+                    &mut |delta| emitted.push(delta),
                 )
                 .unwrap();
             assert!(completion.has_output, "{delta}");
+            assert_eq!(completion.emitted_delta, !expected.is_empty(), "{delta}");
+            assert_eq!(emitted, expected);
+        }
+    }
+
+    #[test]
+    fn incomplete_frames_are_retryable_only_at_eof() {
+        let model = OpenAiModel::new(OpenAiConfig {
+            model: "offline".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        for (line, incomplete, format) in [
+            (&b"data: {\"text\":\"cut"[..], true, "JSON"),
+            (&b"data: {bad}"[..], false, "JSON"),
+            (&b"data: {\"text\":\"\xf0\x9f"[..], true, "UTF-8"),
+            (&b"data: {\"text\":\"\xff"[..], false, "UTF-8"),
+        ] {
+            for eof in [false, true] {
+                let retryable = eof && incomplete;
+                let mut pending = line.to_vec();
+                let error = model
+                    .consume(
+                        b"\n",
+                        eof,
+                        &mut pending,
+                        &mut Completion::default(),
+                        &mut |_| panic!("invalid frame emitted a delta"),
+                    )
+                    .unwrap_err();
+                assert_eq!(error.is_retryable(), retryable, "{line:?}, eof={eof}");
+                let expected = if retryable {
+                    format!("OpenAI stream ended with truncated {format}")
+                } else {
+                    format!("OpenAI stream contained invalid {format}")
+                };
+                assert_eq!(error.to_string(), expected);
+            }
         }
     }
 
@@ -656,20 +820,54 @@ mod stream_tests {
         for (payload, status, retryable) in [
             (json!({"code":"529"}), Some(529), true),
             (json!({"status":429}), Some(429), true),
+            (json!({"status_code":" 503 ","code":400}), Some(503), true),
+            (json!({"status":600,"type":502}), Some(502), true),
             (json!({"type":"overloaded_error"}), None, true),
             (json!({"code":"timeout"}), None, true),
+            (json!({"type":" API_ERROR "}), None, true),
+            (json!({"code":"upstream_reset"}), None, true),
+            (
+                json!({"message":"ChatGPT: connection lost mid-reply (unexpected EOF)"}),
+                None,
+                true,
+            ),
+            (json!("Disconnected (ECONNRESET)"), None, true),
             (json!({"type":"invalid_request_error"}), None, false),
             (
-                json!({"status":401,"type":"server_error"}),
+                json!({"status":401,"type":"server_error","message":"unexpected EOF"}),
                 Some(401),
                 false,
             ),
-            (json!({"message":"unknown"}), None, false),
+            (
+                json!({"code":"unsupported_value","type":"api_error","message":"connection lost"}),
+                None,
+                false,
+            ),
+            (
+                json!({"type":"rate_limit_error","message":"INSUFFICIENT QUOTA: rate limit"}),
+                None,
+                false,
+            ),
+            (json!({"message":"opaque"}), None, false),
+            (json!({"message":"temporarily broken"}), None, false),
         ] {
             let error = stream_error(&payload, None);
             assert_eq!(error.status(), status, "{payload}");
             assert_eq!(error.is_retryable(), retryable, "{payload}");
         }
+    }
+
+    #[test]
+    fn stream_error_message_is_classified_after_redaction() {
+        let error = stream_error(
+            &json!({"message":"opaque timeout at https://example.test/path/econnreset"}),
+            Some("timeout"),
+        );
+        assert!(!error.is_retryable());
+        assert_eq!(
+            error.to_string(),
+            "OpenAI stream error: opaque [redacted] at [redacted]"
+        );
     }
 }
 

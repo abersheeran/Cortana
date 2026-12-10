@@ -27,6 +27,8 @@ pub enum RunEvent {
     Text(String),
     /// A fragment of model reasoning.
     Reasoning(String),
+    /// Discard previously emitted streaming text and reasoning for the current step before retrying.
+    Reset,
     /// A tool call before execution or rejection.
     ToolStart(ToolCall),
     /// A tool result after it has been recorded and observed by after-hooks.
@@ -380,6 +382,7 @@ impl Agent {
                     options.emit(match delta {
                         Delta::Text(text) => RunEvent::Text(text),
                         Delta::Reasoning(text) => RunEvent::Reasoning(text),
+                        Delta::Reset => RunEvent::Reset,
                     });
                 })
                 .await

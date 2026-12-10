@@ -414,6 +414,59 @@ async fn tool_loop_records_exact_history_and_streams_events_in_order() {
 }
 
 #[tokio::test]
+async fn forwards_stream_reset_and_records_only_the_final_completion() {
+    let mut recovered = reply("Recovered reply", vec![]);
+    let assistant = &mut recovered.outcome.as_mut().unwrap().message;
+    assistant.provider_data = Some(json!({"reasoning_content":"Recovered reasoning"}));
+    let assistant = assistant.clone();
+    recovered.deltas = vec![
+        Delta::Reasoning("Partial reasoning".into()),
+        Delta::Text("Partial reply".into()),
+        Delta::Reset,
+        Delta::Reasoning("Recovered reasoning".into()),
+        Delta::Text("Recovered reply".into()),
+    ];
+    let agent = Agent::builder(ScriptedModel::new([recovered])).build();
+    let tape = agent.tape("retry");
+    let mut events = Vec::new();
+    let output = agent
+        .run(
+            &tape,
+            "Start",
+            RunOptions {
+                on_event: Some(&mut |event| events.push(event)),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(output.text, "Recovered reply");
+    assert_eq!(output.steps, 1);
+    assert_eq!(
+        events,
+        [
+            RunEvent::Reasoning("Partial reasoning".into()),
+            RunEvent::Text("Partial reply".into()),
+            RunEvent::Reset,
+            RunEvent::Reasoning("Recovered reasoning".into()),
+            RunEvent::Text("Recovered reply".into()),
+        ]
+    );
+    let entries = tape.entries().await.unwrap();
+    assert_eq!(entries.len(), 3);
+    assert_eq!(
+        entries[0].kind,
+        EntryKind::Message(Message::User("Start".into()))
+    );
+    assert_eq!(
+        entries[1].kind,
+        EntryKind::Message(Message::Assistant(assistant))
+    );
+    assert!(matches!(&entries[2].kind, EntryKind::Event { name, .. } if name == "run"));
+}
+
+#[tokio::test]
 async fn run_event_omits_last_input_tokens_when_the_final_step_has_no_usage() {
     let mut middle = reply("Still working", vec![call("2", "work", json!({}))]);
     middle.outcome.as_mut().unwrap().usage.input_tokens = 12;

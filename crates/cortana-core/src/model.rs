@@ -85,13 +85,15 @@ impl Sum for Usage {
     }
 }
 
-/// A streaming fragment emitted during a model call.
+/// A streaming update emitted during a model call.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Delta {
     /// User-visible text.
     Text(String),
     /// Reasoning text, when supplied by the model.
     Reasoning(String),
+    /// Discard previously emitted streaming fragments for the current model call before retrying.
+    Reset,
 }
 
 /// A caller-supplied model adapter.

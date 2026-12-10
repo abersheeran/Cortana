@@ -92,6 +92,7 @@ Version 4 removed the `topics` and `retopic` methods, the `routed` and `topic` e
 | `step_started` | `turn`, `step`, `at`, optional `compacted` | The next model step started. `step` counts from 1 within the turn. `compacted` is present with value `true` when this run just compacted context before this step. |
 | `text` | `turn`, `delta`, optional `step` | Text from the model. When the step calls tools, text streamed before the first call becomes a note for that step. |
 | `reasoning` | `turn`, `delta`, optional `step` | Model reasoning for the step. |
+| `step_reset` | `turn`, optional `step` | Discard previously streamed text and reasoning for the current step before retrying the model call. |
 | `tool_started` | `turn`, `call_id`, `name`, `arguments`, optional `step`, `at`, `arguments_truncated` | A tool call. `arguments` is compact JSON text limited to 4,000 Unicode characters. |
 | `tool_finished` | `turn`, `call_id`, `name`, `is_error`, `output`, optional `step`, `at`, `duration_ms`, `output_truncated` | Its result. `output` is limited to 8,000 Unicode characters. |
 | `step_finished` | `turn`, `step`, `at`, `duration_ms`, `status`, optional `llm_duration_ms`, `usage`, `error` | The step ended with `done`, `error`, or `interrupted`. A failed tool is recorded on its own result. `usage` contains `input_tokens` and `output_tokens` when reported. |

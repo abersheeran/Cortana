@@ -720,86 +720,188 @@ async fn retries_transient_sse_errors_after_metadata_but_before_output() {
 }
 
 #[tokio::test]
-async fn returns_permanent_and_exhausted_sse_errors_with_classification() {
-    for (payload, status, retryable, max_retries, requests) in [
+async fn permanent_and_opaque_sse_errors_keep_partial_output_and_do_not_retry() {
+    for (payload, status) in [
+        (json!({"status":400,"message":"unexpected EOF"}), Some(400)),
         (
-            json!({"status":400,"type":"server_error"}),
-            Some(400),
-            false,
-            5,
-            1,
+            json!({"type":"invalid_request_error","message":"connection lost"}),
+            None,
         ),
-        (json!({"type":"invalid_request_error"}), None, false, 5, 1),
-        (json!({"message":"opaque"}), None, false, 5, 1),
-        (json!({"status":529}), Some(529), true, 1, 2),
+        (json!({"message":"insufficient_quota: rate limit"}), None),
+        (json!({"message":"opaque"}), None),
+        (json!({"message":"temporarily broken"}), None),
     ] {
-        let body = sse(&[json!({"error":payload})]);
-        let mock = Mock::start(vec![plain("200 OK", "", &body); requests]).await;
-        let model = OpenAiModel::new(OpenAiConfig {
-            max_retries,
-            ..mock.config()
-        })
-        .unwrap();
+        let body = sse(&[
+            json!({"choices":[{"delta":{"content":"partial"}}]}),
+            json!({"error":payload}),
+        ]);
+        let mock = Mock::start(vec![plain("200 OK", "", &body)]).await;
+        let model = OpenAiModel::new(mock.config()).unwrap();
+        let mut deltas = Vec::new();
         let error = model
-            .complete(&request(), &mut |_| panic!("unexpected delta"))
+            .complete(&request(), &mut |delta| deltas.push(delta))
             .await
             .unwrap_err();
         let error = error.downcast_ref::<ModelError>().unwrap();
-        assert_eq!(error.status(), status);
-        assert_eq!(error.is_retryable(), retryable);
-        assert_eq!(mock.requests.lock().unwrap().len(), requests);
-    }
-}
-
-#[tokio::test]
-async fn returns_stream_error_without_retrying() {
-    let body = sse(&[
-        json!({"choices":[{"delta":{"content":"partial"}}]}),
-        json!({"error":{"message":"temporarily broken"}}),
-    ]);
-    let mock = Mock::start(vec![plain("200 OK", "", &body)]).await;
-    let model = OpenAiModel::new(mock.config()).unwrap();
-    let mut deltas = Vec::new();
-    let error = model
-        .complete(&request(), &mut |delta| deltas.push(delta))
-        .await
-        .unwrap_err();
-    assert!(error.to_string().contains("temporarily broken"));
-    assert!(!error.downcast_ref::<ModelError>().unwrap().is_retryable());
-    assert_eq!(deltas, [Delta::Text("partial".into())]);
-    assert_eq!(mock.requests.lock().unwrap().len(), 1);
-}
-
-#[tokio::test]
-async fn transient_stream_errors_after_text_reasoning_or_tool_output_never_retry_in_place() {
-    for delta in [
-        json!({"content":"text"}),
-        json!({"reasoning_content":"thinking"}),
-        json!({"tool_calls":[{"index":0,"id":"call","function":{"name":"lookup"}}]}),
-    ] {
-        let body = sse(&[
-            json!({"choices":[{"delta":delta}]}),
-            json!({"error":{"code":503,"message":"upstream failure at https://example.test/private"}}),
-        ]);
-        let mock = Mock::start(vec![plain("200 OK", "", &body), recovered()]).await;
-        let model = OpenAiModel::new(mock.config()).unwrap();
-        let error = model.complete(&request(), &mut |_| {}).await.unwrap_err();
-        let error = error.downcast_ref::<ModelError>().unwrap();
-        assert!(error.is_retryable());
-        assert_eq!(error.status(), Some(503));
-        assert!(!error.to_string().contains("https://"));
+        assert_eq!(error.status(), status, "{payload}");
+        assert!(!error.is_retryable(), "{payload}");
+        assert_eq!(deltas, [Delta::Text("partial".into())]);
         assert_eq!(mock.requests.lock().unwrap().len(), 1);
     }
 }
 
 #[tokio::test]
-async fn interrupted_body_is_never_retried() {
-    let mock = Mock::start(vec![chunked(
-        &[b"data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n"],
-        false,
-    )])
+async fn exhausted_sse_errors_keep_classification_and_redact_secrets() {
+    let body = sse(&[json!({"error":{"status_code":529,
+        "message":"overload test-key at https://example.test/private?key=echoed-token"}})]);
+    let mock = Mock::start(vec![plain("200 OK", "", &body); 2]).await;
+    let model = OpenAiModel::new(OpenAiConfig {
+        max_retries: 1,
+        api_key: Some("test-key".into()),
+        ..mock.config()
+    })
+    .unwrap();
+    let error = model
+        .complete(&request(), &mut |_| panic!("unexpected delta"))
+        .await
+        .unwrap_err();
+    let error = error.downcast_ref::<ModelError>().unwrap();
+    assert_eq!(error.status(), Some(529));
+    assert!(error.is_retryable());
+    assert_eq!(
+        error.to_string(),
+        "OpenAI stream error (HTTP 529): overload [redacted] at [redacted]"
+    );
+    assert_eq!(mock.requests.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn retries_mid_reply_sse_disconnect_with_backoff_and_one_reset() {
+    let error = json!({"error":{"message":"ChatGPT: connection lost mid-reply (unexpected EOF)"}});
+    let partial = sse(&[
+        json!({"choices":[{"delta":{"content":"partial", "reasoning_content":"partial reasoning"}}]}),
+        error.clone(),
+    ]);
+    let reply = sse(&[json!({"choices":[{"delta":{
+        "content":"recovered", "reasoning_content":"recovered reasoning"}}]})]);
+    let mock = Mock::start(vec![
+        plain("200 OK", "", &partial),
+        plain("200 OK", "", &sse(&[error])),
+        plain("200 OK", "", &reply),
+    ])
+    .await;
+    let model = OpenAiModel::new(OpenAiConfig {
+        max_retries: 2,
+        ..mock.config()
+    })
+    .unwrap();
+    let mut deltas = Vec::new();
+    let response = model
+        .complete(&request(), &mut |delta| deltas.push(delta))
+        .await
+        .unwrap();
+    assert_eq!(response.message.content, "recovered");
+    assert_eq!(
+        response.message.provider_data,
+        Some(json!({"reasoning_content":"recovered reasoning"}))
+    );
+    assert_eq!(
+        deltas,
+        [
+            Delta::Text("partial".into()),
+            Delta::Reasoning("partial reasoning".into()),
+            Delta::Reset,
+            Delta::Text("recovered".into()),
+            Delta::Reasoning("recovered reasoning".into()),
+        ]
+    );
+    let log = mock.requests.lock().unwrap();
+    assert_eq!(log.len(), 3);
+    for (pair, delay_ms) in log.windows(2).zip([5, 10]) {
+        assert_eq!(pair[0].body, pair[1].body);
+        assert!(pair[1].at.duration_since(pair[0].at) >= Duration::from_millis(delay_ms));
+    }
+}
+
+#[tokio::test]
+async fn retries_transient_sse_errors_after_partial_tool_calls_without_reset() {
+    let reply = sse(&[
+        json!({"choices":[{"delta":{"content":"recovered","tool_calls":[
+            {"index":0, "id":"recovered-call", "function":{"name":"lookup", "arguments":"{\"new\":42}"}}
+        ]}}]}),
+    ]);
+    for error in [json!({"code":503}), json!({"type":"api_error"})] {
+        let partial = sse(&[
+            json!({"choices":[{"delta":{"tool_calls":[
+                {"index":0, "id":"partial-call", "function":{"name":"other", "arguments":"{\"old\":"}}
+            ]}}]}),
+            json!({"error":error}),
+        ]);
+        let mock = Mock::start(vec![
+            plain("200 OK", "", &partial),
+            plain("200 OK", "", &reply),
+        ])
+        .await;
+        let model = OpenAiModel::new(mock.config()).unwrap();
+        let mut deltas = Vec::new();
+        let response = model
+            .complete(&request(), &mut |delta| deltas.push(delta))
+            .await
+            .unwrap();
+        assert_eq!(response.message.content, "recovered");
+        assert_eq!(
+            response.message.tool_calls,
+            [ToolCall {
+                id: "recovered-call".into(),
+                name: "lookup".into(),
+                arguments: json!({"new":42}),
+            }]
+        );
+        assert_eq!(deltas, [Delta::Text("recovered".into())]);
+        assert_eq!(mock.requests.lock().unwrap().len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn retries_interrupted_chunked_body_after_partial_text() {
+    let mock = Mock::start(vec![
+        chunked(
+            &[b"data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n"],
+            false,
+        ),
+        recovered(),
+    ])
     .await;
     let model = OpenAiModel::new(mock.config()).unwrap();
+    let mut deltas = Vec::new();
+    let response = model
+        .complete(&request(), &mut |delta| deltas.push(delta))
+        .await
+        .unwrap();
+    assert_eq!(response.message.content, "recovered");
+    assert_eq!(
+        deltas,
+        [
+            Delta::Text("partial".into()),
+            Delta::Reset,
+            Delta::Text("recovered".into())
+        ]
+    );
+    assert_eq!(mock.requests.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn exhausted_chunked_body_interruptions_keep_a_url_free_transport_error() {
+    let interrupted = chunked(
+        &[b"data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n"],
+        false,
+    );
+    let mock = Mock::start(vec![interrupted; 2]).await;
+    let model = OpenAiModel::new(OpenAiConfig {
+        max_retries: 1,
+        ..mock.config()
+    })
+    .unwrap();
     let mut deltas = Vec::new();
     let error = model
         .complete(&request(), &mut |delta| deltas.push(delta))
@@ -814,6 +916,49 @@ async fn interrupted_body_is_never_retried() {
         .downcast_ref::<reqwest::Error>()
         .unwrap();
     assert!(source.url().is_none());
-    assert_eq!(deltas, [Delta::Text("partial".into())]);
+    assert_eq!(
+        deltas,
+        [
+            Delta::Text("partial".into()),
+            Delta::Reset,
+            Delta::Text("partial".into())
+        ]
+    );
+    assert_eq!(mock.requests.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn retries_truncated_json_at_clean_eof() {
+    let mock = Mock::start(vec![
+        plain(
+            "200 OK",
+            "",
+            r#"data: {"choices":[{"delta":{"content":"cut"#,
+        ),
+        recovered(),
+    ])
+    .await;
+    let model = OpenAiModel::new(mock.config()).unwrap();
+    let mut deltas = Vec::new();
+    let response = model
+        .complete(&request(), &mut |delta| deltas.push(delta))
+        .await
+        .unwrap();
+    assert_eq!(response.message.content, "recovered");
+    assert_eq!(deltas, [Delta::Text("recovered".into())]);
+    assert_eq!(mock.requests.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn rejects_invalid_json_without_retrying() {
+    let mock = Mock::start(vec![plain("200 OK", "", "data: {bad}\n")]).await;
+    let model = OpenAiModel::new(mock.config()).unwrap();
+    let error = model
+        .complete(&request(), &mut |_| panic!("unexpected delta"))
+        .await
+        .unwrap_err();
+    let error = error.downcast_ref::<ModelError>().unwrap();
+    assert!(!error.is_retryable());
+    assert_eq!(error.to_string(), "OpenAI stream contained invalid JSON");
     assert_eq!(mock.requests.lock().unwrap().len(), 1);
 }

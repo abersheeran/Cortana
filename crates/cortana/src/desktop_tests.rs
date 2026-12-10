@@ -36,6 +36,7 @@ mod approvals;
 enum Step {
     Calls(Vec<ToolCall>),
     Reply(&'static str),
+    RetriedReply(&'static str),
     Wait(Arc<Notify>, Vec<ToolCall>),
     Stream(Arc<Notify>, &'static str),
     Fail,
@@ -78,6 +79,15 @@ impl Model for Script {
             Step::Reply(text) => {
                 on_delta(Delta::Text(text.into()));
                 message.content = text.into();
+            }
+            Step::RetriedReply(text) => {
+                on_delta(Delta::Reasoning("Partial reasoning".into()));
+                on_delta(Delta::Text("Partial reply".into()));
+                on_delta(Delta::Reset);
+                on_delta(Delta::Reasoning("Recovered reasoning".into()));
+                on_delta(Delta::Text(text.into()));
+                message.content = text.into();
+                message.provider_data = Some(json!({"reasoning_content":"Recovered reasoning"}));
             }
             Step::Stream(release, text) => {
                 on_delta(Delta::Text(text.into()));
@@ -956,6 +966,38 @@ async fn desktop_replays_telegram_reply_context_without_changing_history() {
     assert!(!history.to_string().contains("telegram_msg_id"));
     assert!(!history.to_string().contains("telegram_sent"));
     assert!(!history.to_string().contains("Telegram quote text"));
+    gui.close().await;
+}
+
+#[tokio::test]
+async fn streams_reset_for_the_active_desktop_step_before_the_recovered_reply() {
+    let temp = Temp::new();
+    let script = Script::new([Step::RetriedReply("Recovered reply")]);
+    let (mut gui, _) = Gui::start(&temp, script, false).await;
+    gui.send("retry", "Start").await;
+    assert_eq!(gui.event("turn_started").await["turn"], "retry");
+    let step = gui.event("step_started").await;
+    assert_eq!(step["turn"], "retry");
+    assert_eq!(step["step"], 1);
+
+    for expected in [
+        json!({"event":"reasoning", "turn":"retry", "step":1, "delta":"Partial reasoning"}),
+        json!({"event":"text", "turn":"retry", "step":1, "delta":"Partial reply"}),
+        json!({"event":"step_reset", "turn":"retry", "step":1}),
+        json!({"event":"reasoning", "turn":"retry", "step":1, "delta":"Recovered reasoning"}),
+        json!({"event":"text", "turn":"retry", "step":1, "delta":"Recovered reply"}),
+        json!({"event":"turn_finished", "turn":"retry", "text":"Recovered reply", "error":null, "cancelled":false}),
+    ] {
+        let frame = gui
+            .find(|frame| {
+                matches!(
+                    frame["event"].as_str(),
+                    Some("reasoning" | "text" | "step_reset" | "turn_finished")
+                )
+            })
+            .await;
+        assert_eq!(frame, expected);
+    }
     gui.close().await;
 }
 

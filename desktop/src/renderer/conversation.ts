@@ -209,6 +209,17 @@ function handleEvent(state: Conversation, event: ProtocolEvent, sequence: number
     case 'reasoning':
       return withActiveTurn(state, event.turn, at, (turn) => withStep(turn, event.step, at, (step) =>
         ({ ...step, reasoning: (step.reasoning ?? '') + event.delta })));
+    case 'step_reset':
+      return withActiveTurn(state, event.turn, at, (turn) => {
+        const latest = turn.steps.at(-1);
+        if (event.step === undefined && latest?.tools.length) {
+          return turn.textStep === undefined ? { ...turn, text: '' } : turn;
+        }
+        const stepNumber = event.step ?? latest?.step ?? 1;
+        const steps = turn.steps.map((step) => step.step === stepNumber ? { ...step, reasoning: undefined } : step);
+        const clearText = turn.textStep === stepNumber || (event.step === undefined && turn.textStep === undefined);
+        return clearText ? { ...turn, steps, text: '', textStep: undefined } : { ...turn, steps };
+      });
     case 'tool_started': {
       const startedAt = event.at ?? at;
       const tool: StepToolTrace = { call_id: event.call_id, name: event.name, arguments: event.arguments,

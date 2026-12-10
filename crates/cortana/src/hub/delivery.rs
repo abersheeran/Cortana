@@ -174,6 +174,14 @@ impl Stream {
         }
     }
 
+    fn reset(&self) {
+        let mut error = self.error.lock().unwrap();
+        if self.streamed.swap(false, SeqCst) && error.is_none() {
+            let mut stdout = io::stdout().lock();
+            *error = writeln!(stdout).and_then(|()| stdout.flush()).err();
+        }
+    }
+
     fn finish_terminal(&self, result: Option<&Result<String, BoxError>>) {
         let mut error = self.error.lock().unwrap();
         let mut stdout = io::stdout().lock();
@@ -546,6 +554,7 @@ impl TurnDelivery {
                     RunEvent::Reasoning(delta) => {
                         json!({"event": "reasoning", "turn": turn, "delta": delta})
                     }
+                    RunEvent::Reset => json!({"event": "step_reset", "turn": turn}),
                     RunEvent::ToolStart(call) => {
                         let at = now();
                         progress.tools.insert(call.id.clone(), time::Instant::now());
@@ -606,11 +615,11 @@ impl TurnDelivery {
                     typer.text(&telegram.chat);
                 }
             }
-            Surface::Terminal => {
-                if let RunEvent::Text(text) = event {
-                    stream.delta(&text);
-                }
-            }
+            Surface::Terminal => match event {
+                RunEvent::Text(text) => stream.delta(&text),
+                RunEvent::Reset => stream.reset(),
+                _ => (),
+            },
             _ => (),
         }
     }

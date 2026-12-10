@@ -518,7 +518,7 @@ impl TaskTracker {
                     state.emit(step_frame);
                 }
             }
-            RunEvent::Text(_) | RunEvent::Reasoning(_) => (),
+            RunEvent::Text(_) | RunEvent::Reasoning(_) | RunEvent::Reset => (),
         }
     }
 }
