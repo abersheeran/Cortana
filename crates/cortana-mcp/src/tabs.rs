@@ -38,6 +38,7 @@ pub(crate) struct TabState {
 struct TabInfo<'a> {
     url: &'a str,
     current: bool,
+    ambiguous_url: bool,
 }
 
 /// The tool actions whose effect on ownership or the active tab is known.
@@ -121,35 +122,6 @@ impl Call {
     }
 }
 
-// A fenced code sample or snapshot can contain literal report headings.
-fn report_lines<'a>(
-    lines: impl Iterator<Item = &'a str>,
-) -> impl Iterator<Item = (&'a str, Option<&'a str>)> {
-    let mut fence = None;
-    lines.map(move |line| {
-        let text = line.trim_end_matches(['\r', '\n']);
-        let code = text.trim_start_matches(' ');
-        if text.len() - code.len() <= 3
-            && let Some(marker @ (b'`' | b'~')) = code.bytes().next()
-        {
-            let length = code.bytes().take_while(|&byte| byte == marker).count();
-            if length >= 3 {
-                if fence.is_none() {
-                    if marker != b'`' || !code[length..].contains('`') {
-                        fence = Some((marker, length));
-                    }
-                } else if fence.is_some_and(|(open, width)| {
-                    marker == open && length >= width && code[length..].trim().is_empty()
-                }) {
-                    fence = None;
-                }
-            }
-        }
-        let heading = text.strip_prefix("### ").filter(|_| fence.is_none());
-        (line, heading)
-    })
-}
-
 fn section<'a>(blocks: &'a [ContentBlock], heading: &str) -> Option<Vec<&'a str>> {
     let lines = blocks
         .iter()
@@ -157,8 +129,8 @@ fn section<'a>(blocks: &'a [ContentBlock], heading: &str) -> Option<Vec<&'a str>
         .flat_map(|text| text.text.lines());
     let mut found = None;
     let mut inside = false;
-    for (line, name) in report_lines(lines) {
-        if let Some(name) = name {
+    for (line, text) in sites::report_lines(lines) {
+        if let Some(name) = text.and_then(|text| text.strip_prefix("### ")) {
             inside = name == heading;
             if inside {
                 found = Some(Vec::new());
@@ -204,13 +176,16 @@ fn parse<'a>(lines: &[&'a str]) -> Option<Vec<TabInfo<'a>>> {
                 .map_or(link, |(link, _)| link);
             let link = link.strip_suffix(" [crashed]").unwrap_or(link);
             let body = link.strip_prefix('[')?.strip_suffix(')')?;
-            let url = body
+            let mut candidates = body
                 .rmatch_indices("](")
                 .map(|(at, _)| &body[at + 2..])
-                .find(|url| url.is_empty() || has_scheme(url))?;
+                .filter(|url| url.is_empty() || has_scheme(url));
+            let url = candidates.next()?;
+            let ambiguous_url = candidates.next().is_some();
             Some(TabInfo {
                 url,
                 current: is_current,
+                ambiguous_url,
             })
         })
         .collect()
@@ -249,11 +224,12 @@ pub(crate) fn rewrite_tab_sections(content: &mut [ContentBlock], closed: &[Conte
 
 fn rewrite_tab_text(source: &str, replacement: &str, remove_open_tabs: bool) -> Option<String> {
     let mut offset = 0;
-    let mut headings = report_lines(source.split_inclusive('\n'))
-        .filter_map(|(line, heading)| {
+    let mut headings = sites::report_lines(source.split_inclusive('\n'))
+        .filter_map(|(line, text)| {
             let start = offset;
             offset += line.len();
-            heading.map(|title| (start, offset, title))
+            let heading = text?.strip_prefix("### ")?;
+            Some((start, offset, heading))
         })
         .peekable();
     let mut rewritten = String::new();
@@ -429,11 +405,17 @@ impl TabState {
                 _ => {}
             }
         }
-        (
-            page.map(str::to_owned)
-                .or(previous_page.filter(|_| !no_tabs && !switches)),
-            live.is_some(),
-        )
+        let page = if let Some(url) = page {
+            Some(url.to_owned())
+        } else if let Some(tabs) = live.as_deref()
+            && let Some(tab) = tabs.iter().find(|tab| tab.current)
+        {
+            (!tabs.iter().any(|t| t.ambiguous_url) && !tab.url.is_empty())
+                .then(|| tab.url.to_owned())
+        } else {
+            previous_page.filter(|_| !no_tabs && !switches)
+        };
+        (page, live.is_some())
     }
 
     fn observe_page(&mut self, call: Call, ok: bool, url: &str, owner: Option<&str>) {

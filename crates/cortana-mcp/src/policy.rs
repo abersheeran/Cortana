@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use cortana_core::{BoxError, RunContext};
+use cortana_core::{BoxError, RunContext, ToolContext};
 use rmcp::model::ResourceTemplate;
 use serde_json::{Map, Value, json};
 use tokio::sync::oneshot;
@@ -115,6 +115,18 @@ pub enum Basis {
     ReadOnly,
     /// The server's default approval is `allow`.
     ServerAllow,
+}
+
+/// Outcome of reviewing an interaction on an already-allowed site.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SiteActionReview {
+    /// Routine browsing or read-only interaction; proceed under the site grant.
+    Allow,
+    /// Potentially submits sensitive information or modifies data; ask the owner once.
+    Ask {
+        /// Short owner-facing explanation shown on the approval card.
+        reason: Option<String>,
+    },
 }
 
 /// A caution shown on an approval card. The application chooses the wording.
@@ -240,6 +252,8 @@ pub struct ApprovalRequest<'a> {
     pub sites: bool,
     /// Whether to offer lasting approval. Per-call approval rules permit only this call.
     pub can_remember: bool,
+    /// Owner-facing explanation for requesting approval, when available.
+    pub reason: Option<&'a str>,
     /// The call being decided.
     pub target: Target<'a>,
 }
@@ -250,6 +264,16 @@ pub trait Owner: Send + Sync {
     /// Whether the run's topic or task holds an in-memory grant covering `site` on `server`.
     fn is_site_allowed(&self, _run: &RunContext, _server: &str, _site: &str) -> bool {
         false
+    }
+
+    /// Reviews a potentially consequential action before it runs under a site grant.
+    async fn review_site_action(
+        &self,
+        _ctx: &ToolContext,
+        _server: &str,
+        _target: &Target<'_>,
+    ) -> SiteActionReview {
+        SiteActionReview::Allow
     }
 
     /// Asks the owner to decide on a request, synchronously or through a pending card.
@@ -290,6 +314,43 @@ fn is_browser_safe_tool(tool: &str) -> bool {
             | "browser_resize"
             | "browser_emulate_media"
     )
+}
+
+/// Whether an action relying on a site grant needs the owner's risk assessment.
+pub(crate) fn needs_site_action_review(target: &Target<'_>) -> bool {
+    if target.read_only {
+        return false;
+    }
+    match target.name {
+        "browser_navigate"
+        | "browser_navigate_back"
+        | "browser_tabs"
+        | "browser_hover"
+        | "browser_network_requests" => false,
+        "browser_press_key" => !target
+            .arguments
+            .get("key")
+            .and_then(Value::as_str)
+            .is_some_and(|key| {
+                [
+                    "Escape",
+                    "Esc",
+                    "PageUp",
+                    "PageDown",
+                    "Home",
+                    "End",
+                    "ArrowUp",
+                    "ArrowDown",
+                    "ArrowLeft",
+                    "ArrowRight",
+                    "Tab",
+                    "Shift+Tab",
+                ]
+                .iter()
+                .any(|safe| key.eq_ignore_ascii_case(safe))
+            }),
+        _ => true,
+    }
 }
 
 /// Decides whether a call runs, asks, or is refused. The first matching rule wins:

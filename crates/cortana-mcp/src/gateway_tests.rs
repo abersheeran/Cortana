@@ -8,8 +8,8 @@ use tokio::time;
 use super::*;
 use crate::{
     names::ServerName,
-    policy::Approval,
-    testing::{FakeConnector, FakeOwner, Harness, Routes, TempDir, server, settle},
+    policy::{Approval, SiteActionReview},
+    testing::{FakeConnector, FakeOwner, Harness, Reviewed, Routes, TempDir, server, settle},
 };
 
 const BASE: &str = "You are Cortana.";
@@ -1114,7 +1114,7 @@ async fn run_end_closes_only_its_tabs_in_descending_order_after_the_run_event() 
     assert!(run_browser(&agent, &tape).await.is_ok());
     assert_eq!(conn.link(0).calls().len(), 5);
     assert_eq!(tape_events(&tape).await, ["mcp_call", "mcp_call", "run"]);
-    assert_eq!(approval_page(&harness).await, None);
+    assert_eq!(approval_page(&harness).await.as_deref(), Some(OWNER_URL));
 }
 
 #[tokio::test]
@@ -1300,7 +1300,7 @@ async fn concurrent_runs_only_clean_up_their_own_tabs_and_preserve_the_current_p
     finish_b.notify_one();
     assert!(run_b.await.unwrap().is_ok());
     assert_eq!(conn.link(0).calls().len(), 7);
-    assert_eq!(approval_page(&harness).await, None);
+    assert_eq!(approval_page(&harness).await.as_deref(), Some(OWNER_URL));
 }
 
 #[tokio::test]
@@ -1468,37 +1468,42 @@ async fn cleanup_errors_leave_the_run_outcome_and_forget_failed_ownership() {
 
 #[tokio::test]
 async fn a_tab_list_cannot_grant_a_saved_site_approval() {
-    let conn = FakeConnector::new(&[TABS, CLICK]);
-    let mut config = browser_config();
-    config.policy.approval = crate::ApprovalDefault::Ask;
-    config.policy.allow = vec![TABS.into()];
-    let harness = Harness::new(vec![config], conn.clone());
-    harness
-        .mcp
-        .0
-        .approvals
-        .insert_site("edge", "approved.test")
-        .await
-        .unwrap();
-    script(
-        &conn,
-        TABS,
-        list_tabs(),
+    for report in [
         "### Result\n- 0: (current) [title](https://approved.test)](https://unapproved.test)",
-    );
-    harness
-        .call(json!({"name":"edge__browser_tabs","arguments":list_tabs()}))
-        .await
-        .unwrap();
-    harness.owner.answer(Approval::Deny(None));
-    assert!(
+        "### Result\n- 0: (current) [title](https://unapproved.test/#](https://approved.test)",
+    ] {
+        let conn = FakeConnector::new(&[TABS, CLICK]);
+        let mut config = browser_config();
+        config.policy.approval = crate::ApprovalDefault::Ask;
+        config.policy.allow = vec![TABS.into()];
+        let harness = Harness::new(vec![config], conn.clone());
         harness
-            .call(json!({"name":"edge__browser_click"}))
+            .mcp
+            .0
+            .approvals
+            .insert_site("edge", "approved.test")
             .await
-            .is_err()
-    );
-    assert_eq!(harness.owner.requests()[0].site, None);
-    assert_eq!(conn.link(0).calls().len(), 1);
+            .unwrap();
+        script(&conn, TABS, list_tabs(), report);
+        harness
+            .call(json!({"name":"edge__browser_tabs","arguments":list_tabs()}))
+            .await
+            .unwrap();
+        harness.owner.answer(Approval::Deny(None));
+        assert!(
+            harness
+                .call(json!({"name":"edge__browser_click"}))
+                .await
+                .is_err(),
+            "{report}"
+        );
+        let requests = harness.owner.requests();
+        assert_eq!(requests.len(), 1, "{report}");
+        assert_eq!(requests[0].site, None, "{report}");
+        assert_eq!(requests[0].page, None, "{report}");
+        assert_eq!(harness.mcp.status().sites, ["edge/approved.test"]);
+        assert_eq!(conn.link(0).calls().len(), 1);
+    }
 }
 
 #[tokio::test]
@@ -1981,6 +1986,283 @@ async fn topic_grants_allow_the_same_server_and_port_without_writing_approvals()
         harness.events("mcp_call").await.last().unwrap()["approval"],
         "site"
     );
+}
+
+#[tokio::test]
+async fn routine_navigation_and_explicit_tool_rules_skip_site_action_review() {
+    let navigation = [
+        NAVIGATE,
+        "browser_navigate_back",
+        "browser_hover",
+        "browser_network_requests",
+    ];
+    let conn = FakeConnector::with_tools(
+        navigation
+            .into_iter()
+            .chain([
+                TABS,
+                SNAPSHOT,
+                "browser_press_key",
+                "browser_type",
+                "browser_fill_form",
+                "browser_file_upload",
+                "browser_inspect",
+            ])
+            .map(|name| {
+                Tool::new(name, "Browser tool", Map::new()).with_annotations(
+                    ToolAnnotations::new()
+                        .open_world(true)
+                        .read_only(name == "browser_inspect"),
+                )
+            })
+            .collect(),
+    );
+    script(&conn, NAVIGATE, json!({"url": FIRST_URL}), page(FIRST_URL));
+    let harness = ask_browser(conn.clone(), |config| {
+        config.policy.allow = vec!["browser_type".into()];
+        config.policy.ask = vec!["browser_fill_form".into()];
+    });
+    harness
+        .owner
+        .grant_site(harness.ctx.run.tape.name(), "edge", "first.test");
+    for (tool, args) in [
+        (NAVIGATE, json!({"url": FIRST_URL})),
+        ("browser_navigate_back", json!({})),
+        ("browser_hover", json!({"element": "menu"})),
+        ("browser_network_requests", json!({})),
+        ("browser_press_key", json!({"key": "PageDown"})),
+        ("browser_inspect", json!({})),
+        (TABS, list_tabs()),
+        (SNAPSHOT, json!({})),
+        ("browser_type", json!({"submit": true})),
+    ] {
+        harness.call(browser_args(tool, args)).await.unwrap();
+    }
+    assert!(harness.owner.asked().is_empty());
+    assert_eq!(conn.link(0).calls().len(), 9);
+    for tool in ["browser_fill_form", "browser_file_upload"] {
+        assert!(harness.call(browser_args(tool, json!({}))).await.is_err());
+    }
+    assert_eq!(
+        harness.owner.asked(),
+        ["browser_fill_form", "browser_file_upload"]
+    );
+    assert!(
+        harness
+            .owner
+            .requests()
+            .iter()
+            .all(|request| !request.can_remember && request.reason.is_none())
+    );
+    assert!(harness.owner.reviewed().is_empty());
+}
+
+#[tokio::test]
+async fn reviewed_browser_actions_keep_site_basis_or_ask_for_this_call_only() {
+    let evaluate = "browser_evaluate";
+    let url = "https://sub.first.test:8443/path?view=notes";
+    let reason = "可能提交会保存更改的表单";
+    for persisted in [false, true] {
+        let conn = FakeConnector::new(&[NAVIGATE, TABS, CLICK, evaluate]);
+        script(&conn, NAVIGATE, json!({"url":url}), open_tabs(&[url], 0));
+        script(&conn, TABS, list_tabs(), tab_list(&[url], 0));
+        let harness = ask_browser(conn.clone(), |_| {});
+        let basis = if persisted {
+            harness
+                .mcp
+                .0
+                .approvals
+                .insert_site("edge", "first.test:8443")
+                .await
+                .unwrap();
+            "site"
+        } else {
+            harness
+                .owner
+                .grant_site(harness.ctx.run.tape.name(), "edge", "first.test:8443");
+            "site_topic"
+        };
+        let approvals = harness.dir.path("approvals.json");
+        let before = std::fs::read(&approvals).ok();
+        harness
+            .call(browser_args(NAVIGATE, json!({"url":url})))
+            .await
+            .unwrap();
+        harness.call(browser_args(TABS, list_tabs())).await.unwrap();
+        assert!(harness.owner.reviewed().is_empty());
+
+        let click_args = json!({"element":"Expand details"});
+        let read_args = json!({"function":"() => document.title"});
+        script(
+            &conn,
+            CLICK,
+            click_args.clone(),
+            "### Snapshot\n```yaml\n### Page\n```",
+        );
+        for (tool, args) in [(CLICK, &click_args), (evaluate, &read_args)] {
+            harness.owner.answer_review(SiteActionReview::Allow);
+            harness
+                .call(browser_args(tool, args.clone()))
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            harness.owner.reviewed(),
+            [
+                Reviewed {
+                    server: "edge".into(),
+                    tool: CLICK.into(),
+                    site: Some("sub.first.test:8443".into()),
+                    page: Some(url.into()),
+                    arguments: click_args
+                },
+                Reviewed {
+                    server: "edge".into(),
+                    tool: evaluate.into(),
+                    site: Some("sub.first.test:8443".into()),
+                    page: Some(url.into()),
+                    arguments: read_args
+                },
+            ]
+        );
+        assert!(harness.owner.asked().is_empty());
+        assert!(
+            harness.events("mcp_call").await[2..]
+                .iter()
+                .all(|event| event["approval"] == basis)
+        );
+
+        let (save_tool, save_args) = if persisted {
+            (
+                evaluate,
+                json!({"function": "() => document.querySelector('form').requestSubmit()"}),
+            )
+        } else {
+            (CLICK, json!({"element": "Save changes"}))
+        };
+        let save = browser_args(save_tool, save_args);
+        let ask = || SiteActionReview::Ask {
+            reason: Some(reason.into()),
+        };
+        harness.owner.answer_review(ask());
+        let (answer, receipt) = harness.owner.defer("browser-save");
+        let result = harness.call(save.clone()).await.unwrap();
+        assert!(
+            result.contains("Approval pending (browser-save)"),
+            "{result}"
+        );
+        let requests = harness.owner.requests();
+        assert_eq!(requests.len(), 1);
+        let request = &requests[0];
+        assert_eq!(request.reason.as_deref(), Some(reason));
+        assert_eq!(request.page.as_deref(), Some(url));
+        assert!(request.sites && !request.can_remember);
+        assert_eq!(conn.link(0).calls().len(), 4);
+        // Even an owner implementation returning a remembered choice can approve only this call.
+        answer.send(crate::DeferredDecision::AllowSite).unwrap();
+        let result = receipt.await.unwrap();
+        assert!(result.approved && !result.is_error);
+        assert_eq!(harness.events("mcp_call").await[4]["approval"], "owner");
+        assert_eq!(std::fs::read(&approvals).ok(), before);
+        harness.owner.answer_review(ask());
+        assert!(harness.call(save).await.is_err());
+        assert_eq!(harness.owner.asked(), [save_tool, save_tool]);
+        assert_eq!(conn.link(0).calls().len(), 5);
+    }
+}
+
+#[tokio::test]
+async fn other_browser_calls_can_move_the_page_during_action_review() {
+    let conn = FakeConnector::new(&[NAVIGATE, CLICK]);
+    let harness = ask_browser(conn.clone(), |_| {});
+    let first = browser_args(NAVIGATE, json!({"url": FIRST_URL}));
+    let other_page = "https://first.test/other";
+    let other = browser_args(NAVIGATE, json!({"url": other_page}));
+    script(&conn, NAVIGATE, first["arguments"].clone(), page(FIRST_URL));
+    script(
+        &conn,
+        NAVIGATE,
+        other["arguments"].clone(),
+        page(other_page),
+    );
+    harness
+        .owner
+        .grant_site(harness.ctx.run.tape.name(), "edge", "first.test");
+    harness.call(first).await.unwrap();
+
+    let hold = harness.owner.hold_review().await;
+    let (result, ()) = time::timeout(Duration::from_secs(2), async {
+        tokio::join!(harness.call(browser_args(CLICK, json!({}))), async {
+            while harness.owner.reviewed().is_empty() {
+                tokio::task::yield_now().await;
+            }
+            harness.call(other).await.unwrap();
+            drop(hold);
+        })
+    })
+    .await
+    .unwrap();
+    assert!(
+        result
+            .unwrap_err()
+            .contains("changed while waiting for the browser action review")
+    );
+    assert_eq!(conn.link(0).calls().len(), 2);
+    assert!(harness.owner.asked().is_empty());
+    let events = harness.events("mcp_call").await;
+    assert_eq!(events[2]["tool"], CLICK);
+    assert_eq!(events[2]["approval"], "site_topic");
+    assert_eq!(events[2]["is_error"], true);
+}
+
+#[tokio::test]
+async fn reviewed_browser_actions_check_that_the_site_grant_is_still_valid() {
+    for persisted in [false, true] {
+        let conn = FakeConnector::new(&[NAVIGATE, CLICK]);
+        script(&conn, NAVIGATE, json!({"url": FIRST_URL}), page(FIRST_URL));
+        let harness = ask_browser(conn.clone(), |_| {});
+        if persisted {
+            harness
+                .mcp
+                .0
+                .approvals
+                .insert_site("edge", "first.test")
+                .await
+                .unwrap();
+        } else {
+            harness
+                .owner
+                .grant_site(harness.ctx.run.tape.name(), "edge", "first.test");
+        }
+        harness
+            .call(browser_args(NAVIGATE, json!({"url": FIRST_URL})))
+            .await
+            .unwrap();
+
+        let hold = harness.owner.hold_review().await;
+        let (result, ()) = time::timeout(Duration::from_secs(2), async {
+            tokio::join!(harness.call(browser_args(CLICK, json!({}))), async {
+                while harness.owner.reviewed().is_empty() {
+                    tokio::task::yield_now().await;
+                }
+                if persisted {
+                    assert_eq!(
+                        harness.mcp.revoke(Some("edge/first.test")).await.unwrap(),
+                        ["edge/first.test"]
+                    );
+                } else {
+                    harness.owner.clear_topic_sites();
+                }
+                drop(hold);
+            })
+        })
+        .await
+        .unwrap();
+        assert!(result.unwrap_err().contains("expired or was revoked"));
+        assert_eq!(conn.link(0).calls().len(), 1);
+        assert!(harness.owner.asked().is_empty());
+        assert_eq!(harness.events("mcp_call").await[1]["is_error"], true);
+    }
 }
 
 #[tokio::test]

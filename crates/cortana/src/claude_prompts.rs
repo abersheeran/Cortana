@@ -21,6 +21,7 @@ use crate::{
     desktop::{DESKTOP_TAPE, Desktop},
     hub::{Hub, TURN_STATE_KEY},
     owner_scope::TapeTopic,
+    policy::AutoJudge,
     prompt_surface::{HtmlAsking, HtmlSurface, PromptContext, PromptSource},
     terminal::Terminal,
 };
@@ -42,6 +43,7 @@ pub(super) struct Owners {
     telegram: RwLock<Option<Arc<dyn Channel>>>,
     topics: OnceLock<(Topics, Hub)>,
     app: OnceLock<Weak<App>>,
+    browser_judge: OnceLock<AutoJudge>,
 }
 
 pub(super) enum Destination<'a> {
@@ -67,6 +69,16 @@ impl Owners {
     /// Read the currently available Telegram route.
     pub(super) fn telegram(&self) -> Option<Arc<dyn Channel>> {
         self.telegram.read().unwrap().clone()
+    }
+
+    /// Installs the judge used to review actions on sites the owner has allowed.
+    pub(super) fn set_browser_judge(&self, judge: AutoJudge) {
+        let _ = self.browser_judge.set(judge);
+    }
+
+    /// The configured browser action judge, if the application installed one.
+    pub(super) fn browser_judge(&self) -> Option<&AutoJudge> {
+        self.browser_judge.get()
     }
 
     pub(super) fn bind_app(&self, app: &Arc<App>) {
@@ -516,8 +528,8 @@ impl ApprovalOptions {
             Self::Topic => vec![vec![allow, button("暂时允许", "session"), deny]],
             Self::Always => vec![vec![allow, button("始终允许", "always"), deny]],
             Self::Site(_) => vec![
-                vec![allow, button("暂时允许此网站", "session")],
-                vec![button("始终允许此网站", "site"), deny],
+                vec![button("允许", "session"), button("始终允许此网站", "site")],
+                vec![deny],
             ],
         }
     }
@@ -525,8 +537,11 @@ impl ApprovalOptions {
     pub(super) fn reply(&self, reply: Reply) -> Option<ApprovalChoice> {
         match reply {
             Reply::Button(data) => match data.as_str() {
+                "allow" | "session" | "topic" if matches!(self, Self::Site(_)) => {
+                    Some(ApprovalChoice::AllowTopic)
+                }
                 "allow" => Some(ApprovalChoice::Allow),
-                "session" | "topic" if matches!(self, Self::Topic | Self::Site(_)) => {
+                "session" | "topic" if matches!(self, Self::Topic) => {
                     Some(ApprovalChoice::AllowTopic)
                 }
                 "always" if matches!(self, Self::Always) => Some(ApprovalChoice::AllowAlways),

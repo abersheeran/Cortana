@@ -1,7 +1,6 @@
 use std::sync::Arc;
 
 use cortana_core::{InMemoryTapeStore, Tape};
-use cortana_mcp::{ResourceTarget, Target};
 use serde_json::{Map, Value, json};
 
 use super::*;
@@ -33,6 +32,7 @@ fn request<'a>(description: Option<&'a str>, target: Target<'a>) -> ApprovalRequ
         server_description: description,
         sites: false,
         can_remember: true,
+        reason: None,
         target,
     }
 }
@@ -142,6 +142,7 @@ fn cards_escape_server_text_and_stay_within_one_message() {
         server_description: Some(&huge),
         sites: false,
         can_remember: true,
+        reason: None,
         target: target(&huge, &huge, &arguments),
     };
     let html = card(Format::Html, &request);
@@ -177,6 +178,7 @@ fn resource_cards_show_the_uri_template_and_size() {
         server_description: Some("主人的笔记"),
         sites: false,
         can_remember: true,
+        reason: None,
         target,
     };
     let weekly = resource(
@@ -256,10 +258,16 @@ fn site_choices_use_two_telegram_rows_and_number_the_terminal_choices_in_order()
     assert_eq!(
         rows,
         [
-            vec![("允许", "allow"), ("暂时允许此网站", "session")],
-            vec![("始终允许此网站", "site"), ("拒绝", "deny")],
+            vec![("允许", "session"), ("始终允许此网站", "site")],
+            vec![("拒绝", "deny")]
         ]
     );
+    for data in ["allow", "session", "topic"] {
+        assert_eq!(
+            site.reply(Reply::Button(data.into())),
+            Some(ApprovalChoice::AllowTopic)
+        );
+    }
     assert_eq!(
         site.reply(Reply::Button("site".into())),
         Some(ApprovalChoice::AllowSite("x.com".into()))
@@ -281,28 +289,19 @@ fn site_choices_use_two_telegram_rows_and_number_the_terminal_choices_in_order()
     let body = site.terminal_prompt("MCP 工具请求".into(), TERMINAL_HINT);
     assert_eq!(
         body,
-        format!(
-            "MCP 工具请求\n1. 允许\n2. 暂时允许此网站\n3. 始终允许此网站\n4. 拒绝\n{TERMINAL_HINT}"
-        )
+        format!("MCP 工具请求\n1. 允许\n2. 始终允许此网站\n3. 拒绝\n{TERMINAL_HINT}")
     );
-    assert!(matches!(
-        approval(site.terminal_reply("1".into())),
-        Approval::Allow
-    ));
+    assert_eq!(site.terminal_reply("1".into()), ApprovalChoice::AllowTopic);
     assert_eq!(
-        site.terminal_reply(" 3 ".into()).outcome(),
+        site.terminal_reply(" 2 ".into()).outcome(),
         "已始终允许此网站：x.com"
     );
     assert!(matches!(
         approval(site.terminal_reply("2".into())),
-        Approval::Allow
-    ));
-    assert!(matches!(
-        approval(site.terminal_reply("3".into())),
         Approval::AllowSite
     ));
     assert!(matches!(
-        approval(site.terminal_reply("4".into())),
+        approval(site.terminal_reply("3".into())),
         Approval::Deny(None)
     ));
     assert!(
@@ -408,7 +407,7 @@ fn site_and_explicit_ask_cards_offer_only_the_applicable_choices() {
     request.target.site = Some("example.test:8443");
 
     for (site, can_remember, site_known, choices) in [
-        (true, true, true, &["allow", "session", "site", "deny"][..]),
+        (true, true, true, &["session", "site", "deny"][..]),
         (true, true, false, &["allow", "deny"][..]),
         (true, false, true, &["allow", "deny"][..]),
         (false, true, false, &["allow", "always", "deny"][..]),
@@ -433,7 +432,7 @@ fn site_and_explicit_ask_cards_offer_only_the_applicable_choices() {
         assert_eq!(text.contains("原因：规则要求每次询问"), !can_remember);
         assert_eq!(
             text.contains(
-                "暂时允许此网站：仅在当前上下文或该后台任务内放行 example.test:8443 及其子域名上的常规操作（切换上下文后会重新询问）"
+                "允许：在当前上下文或该后台任务内放行 example.test:8443 及其子域名上的常规浏览与交互（提交敏感信息、修改数据或上传文件时仍会询问）"
             ),
             site && can_remember && site_known
         );
@@ -458,4 +457,29 @@ fn site_and_explicit_ask_cards_offer_only_the_applicable_choices() {
             .reply(Reply::Button("always".into()))
             .is_none()
     );
+}
+
+#[test]
+fn custom_approval_reason_replaces_the_default_and_is_escaped_and_clipped() {
+    let arguments = json!({});
+    let mut request = request(None, target("browser_click", "", &arguments));
+    request.can_remember = false;
+    request.reason = Some("  可能保存\n\t <修改>  ");
+    let html = card(Format::Html, &request);
+    assert!(html.contains("\n原因：可能保存 &lt;修改&gt;\n"), "{html}");
+    assert!(!html.contains("规则要求每次询问"), "{html}");
+
+    request.reason = Some(" \t\n ");
+    assert!(card(Format::Plain, &request).contains("原因：规则要求每次询问"));
+
+    let long = "修改网站数据".repeat(100);
+    request.reason = Some(&long);
+    request.can_remember = true;
+    let text = card(Format::Plain, &request);
+    let reason = text
+        .lines()
+        .find(|line| line.starts_with("原因："))
+        .unwrap();
+    assert_eq!(reason.chars().count(), 240);
+    assert!(reason.ends_with('…'));
 }

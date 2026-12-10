@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 
 use cortana_core::{BoxError, EntryKind, Message, TapeEntry, ToolCall, ToolContext};
+use cortana_mcp::Target;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
@@ -12,9 +13,12 @@ const INTERJECTION_FRAME: &str = "[Sent while you were working on this topic. An
 const LEGACY_INTERJECTION_FRAME: &str = "[Sent while you were working. Answer with reply now if it should reach the owner before your final reply. Start independent new work as a background task. Carry on unless this changes or stops your work.]\n";
 const ARG_CHARS: usize = 240;
 const GROUP_CHARS: usize = 2_400;
+const BROWSER_STRING_CHARS: usize = 4_000;
+const BROWSER_ARGUMENT_CHARS: usize = 8_000;
 
+/// Owner instructions and recent tool calls without assistant text or tool results.
 #[derive(Default, Serialize)]
-struct OwnerContext {
+pub(super) struct OwnerContext {
     #[serde(skip_serializing_if = "Option::is_none")]
     is_background_task: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -35,22 +39,95 @@ struct Payload<'a> {
     command: &'a str,
 }
 
-pub(super) async fn payload(
-    ctx: &ToolContext,
-    cwd: &str,
-    command: &str,
-) -> Result<String, BoxError> {
+#[derive(Serialize)]
+struct BrowserPayload<'a> {
+    #[serde(flatten)]
+    context: OwnerContext,
+    server: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    site: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    page: Option<&'a str>,
+    tool: &'a str,
+    arguments: Value,
+    arguments_truncated: bool,
+}
+
+/// Collects the shared context sent to approval judges.
+pub(super) async fn collect(ctx: &ToolContext) -> Result<OwnerContext, BoxError> {
     let entries = ctx.run.tape.entries().await?;
     let mut context = OwnerContext {
         is_background_task: cortana_live::is_task(&ctx.run).then_some(true),
         ..Default::default()
     };
     enrich(&mut context, &entries, &ctx.call.id);
+    Ok(context)
+}
+
+pub(super) async fn payload(
+    ctx: &ToolContext,
+    cwd: &str,
+    command: &str,
+) -> Result<String, BoxError> {
     Ok(serde_json::to_string(&Payload {
-        context,
+        context: collect(ctx).await?,
         cwd,
         command,
     })?)
+}
+
+/// Describes the pending browser action and its conversation for the risk judge.
+pub(super) async fn browser_payload(
+    ctx: &ToolContext,
+    server: &str,
+    target: &Target<'_>,
+) -> Result<String, BoxError> {
+    let context = collect(ctx).await?;
+    let mut arguments_truncated = false;
+    let mut arguments = clean_browser_arguments(target.arguments, &mut arguments_truncated);
+    let serialized = arguments.to_string();
+    if serialized.chars().nth(BROWSER_ARGUMENT_CHARS).is_some() {
+        // A string preview keeps the outer JSON valid when the arguments exceed the budget.
+        arguments = Value::String(visible_excerpt(&serialized, BROWSER_STRING_CHARS));
+        arguments_truncated = true;
+    }
+    Ok(serde_json::to_string(&BrowserPayload {
+        context,
+        server,
+        site: target.site,
+        page: target.page,
+        tool: target.name,
+        arguments,
+        arguments_truncated,
+    })?)
+}
+
+fn clean_browser_arguments(value: &Value, truncated: &mut bool) -> Value {
+    match value {
+        Value::String(text) => Value::String(browser_excerpt(text, truncated)),
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| clean_browser_arguments(item, truncated))
+                .collect(),
+        ),
+        Value::Object(fields) => {
+            let mut cleaned = Map::new();
+            for (key, value) in fields {
+                let key = browser_excerpt(key, truncated);
+                let value = clean_browser_arguments(value, truncated);
+                *truncated |= cleaned.insert(key, value).is_some();
+            }
+            Value::Object(cleaned)
+        }
+        value => value.clone(),
+    }
+}
+
+fn browser_excerpt(text: &str, truncated: &mut bool) -> String {
+    let (excerpt, shortened) = bounded_excerpt(text, BROWSER_STRING_CHARS);
+    *truncated |= shortened;
+    excerpt
 }
 
 fn enrich(context: &mut OwnerContext, entries: &[TapeEntry], current_call_id: &str) {
@@ -208,13 +285,16 @@ fn compact_value(value: &Value, remaining: &mut usize) -> Value {
 }
 
 pub(super) fn visible_excerpt(text: &str, max: usize) -> String {
-    text.chars()
+    bounded_excerpt(text, max).0
+}
+
+fn bounded_excerpt(text: &str, max: usize) -> (String, bool) {
+    let mut chars = text
+        .chars()
         .filter(|&ch| !invisible(ch) || matches!(ch, '\n' | '\t'))
-        .skip_while(|ch| ch.is_whitespace())
-        .take(max)
-        .collect::<String>()
-        .trim_end()
-        .to_owned()
+        .skip_while(|ch| ch.is_whitespace());
+    let excerpt = chars.by_ref().take(max).collect::<String>();
+    (excerpt.trim_end().to_owned(), chars.next().is_some())
 }
 
 #[cfg(test)]

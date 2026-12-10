@@ -152,6 +152,9 @@ async fn run_command(
     } else {
         JudgeKind::OpenAi
     };
+    let browser_fast = (command != Command::Dream)
+        .then(|| browser_judge_config(&config))
+        .flatten();
     let resources = async {
         let judge = (command != Command::Dream).then(|| build_judge(config.judge, &config.openai));
         let model: Arc<dyn Model> = Arc::new(OpenAiModel::new(config.openai.clone())?);
@@ -244,6 +247,12 @@ async fn run_command(
                 }),
             )
         });
+    if let Some(fast) = browser_fast {
+        owners.set_browser_judge(AutoJudge::TwoStage {
+            fast: Arc::new(OpenAiModel::new(fast)?),
+            review: model.clone(),
+        });
+    }
     let mcp = config
         .mcp
         .map(|settings| Mcp::open(settings, owners.clone()))
@@ -395,6 +404,25 @@ fn build_configured_judge(config: JudgeConfig) -> Result<Arc<dyn Model>, BoxErro
         JudgeConfig::OpenAi(config) => Arc::new(OpenAiModel::new(config)?),
         JudgeConfig::TypeSafe(config) => Arc::new(TypeSafeModel::new(config)?),
     })
+}
+
+fn browser_judge_config(config: &Config) -> Option<OpenAiConfig> {
+    let mcp = config.mcp.as_ref()?;
+    if !mcp.servers.iter().any(|server| server.sites) {
+        return None;
+    }
+    let shell = config
+        .shell
+        .as_ref()
+        .and_then(|shell| match &shell.approval {
+            ShellApproval::Auto(judge) => judge.as_ref(),
+            _ => None,
+        });
+    let fast = match (shell, config.judge.as_ref()) {
+        (Some(JudgeConfig::OpenAi(judge)), _) | (_, Some(JudgeConfig::OpenAi(judge))) => judge,
+        _ => &config.openai,
+    };
+    Some(reused_non_reasoning_openai(fast))
 }
 
 fn build_shell_config(

@@ -276,3 +276,99 @@ async fn ordinary_anchors_discard_earlier_context_and_their_state() {
         json!({"cwd":"/tmp", "command":"printf test", "owner_messages":["New owner request"]})
     );
 }
+
+#[tokio::test]
+async fn browser_payload_keeps_the_page_and_action_without_reasoning_or_invisible_text() {
+    let mut ctx = context();
+    user(&ctx, " Read the lis\u{200b}t. ", Value::Null).await;
+    assistant(&ctx, vec![call("nav", "mcp_call", json!({"name":"edge__browser_navigate", "arguments":{"url":"https://example.test/list"}}))]).await;
+    let script = format!(
+        "() => {{ /* {} */\nreturn document.title; }}",
+        "x".repeat(3_750)
+    );
+    let args = json!({
+        "function": format!("\t{script}\u{202e}"),
+        "extra": [{"fi\u{200b}eld": "\u{0000}label "}],
+    });
+    ctx.call = call(
+        "current",
+        "mcp_call",
+        json!({"name":"edge__browser_evaluate","arguments":args}),
+    );
+    assistant(&ctx, vec![ctx.call.clone()]).await;
+    let target = Target {
+        name: "browser_evaluate",
+        title: None,
+        description: "",
+        arguments: &args,
+        site: Some("example.test"),
+        page: Some("https://example.test/list?sort=recent#top"),
+        read_only: false,
+        destructive: true,
+        open_world: true,
+        resource: None,
+    };
+    let text = browser_payload(&ctx, "edge", &target).await.unwrap();
+    assert!(!text.contains("EXCLUDE_"));
+    assert!(!text.chars().any(invisible));
+    let data: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(data["server"], "edge");
+    assert_eq!(data["site"], "example.test");
+    assert_eq!(data["page"], "https://example.test/list?sort=recent#top");
+    assert_eq!(data["tool"], "browser_evaluate");
+    assert_eq!(
+        data["arguments"],
+        json!({"function":script, "extra":[{"field":"label"}]})
+    );
+    assert_eq!(data["arguments_truncated"], false);
+    assert_eq!(data["owner_messages"], json!(["Read the list."]));
+    assert_eq!(data["recent_actions"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        data["recent_actions"][0]["arguments"]["name"],
+        "edge__browser_navigate"
+    );
+}
+
+#[tokio::test]
+async fn browser_payload_marks_per_string_and_total_argument_truncation() {
+    let ctx = context();
+    for (args, preview) in [
+        (
+            json!({"function": "文".repeat(BROWSER_STRING_CHARS + 1)}),
+            false,
+        ),
+        (
+            json!({"fields": ["文".repeat(3_000), "文".repeat(3_000), "文".repeat(3_000)]}),
+            true,
+        ),
+    ] {
+        let target = Target {
+            name: "browser_evaluate",
+            title: None,
+            description: "",
+            arguments: &args,
+            site: Some("example.test"),
+            page: None,
+            read_only: false,
+            destructive: true,
+            open_world: true,
+            resource: None,
+        };
+        let data: Value =
+            serde_json::from_str(&browser_payload(&ctx, "edge", &target).await.unwrap()).unwrap();
+        assert!(data.get("page").is_none());
+        assert_eq!(data["arguments_truncated"], true);
+        assert_eq!(data["arguments"].is_string(), preview);
+        assert!(data["arguments"].to_string().chars().count() <= BROWSER_ARGUMENT_CHARS);
+        if !preview {
+            assert_eq!(
+                data["arguments"]["function"]
+                    .as_str()
+                    .unwrap()
+                    .chars()
+                    .count(),
+                BROWSER_STRING_CHARS
+            );
+        }
+    }
+}

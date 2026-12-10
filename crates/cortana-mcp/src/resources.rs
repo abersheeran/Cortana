@@ -620,7 +620,7 @@ pub(crate) async fn read(
             .map_err(Into::into),
         Decision::Deny => Err(format!("Resources are turned off for MCP server '{name}'.").into()),
         Decision::Ask { can_remember } => {
-            match tools::ask(inner, ctx, config, target, can_remember).await {
+            match tools::ask(inner, ctx, config, target, can_remember, None).await {
                 Approval::AlreadyPending { id } => Ok(tools::pending_message(&id, READ, true)),
                 Approval::Pending(deferred) => {
                     let message = tools::pending_message(&deferred.id, READ, false);

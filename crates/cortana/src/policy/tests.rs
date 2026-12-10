@@ -8,11 +8,12 @@ use std::{
 
 use async_trait::async_trait;
 use cortana_core::{
-    AssistantMessage, BoxError, Delta, InMemoryTapeStore, LlmRequest, LlmResponse, Message, Model,
-    RunContext, Tape, ToolCall, ToolContext,
+    AssistantMessage, BoxError, Delta, EntryKind, InMemoryTapeStore, LlmRequest, LlmResponse,
+    Message, Model, RunContext, Tape, TapeEntry, TapeStore, ToolCall, ToolContext,
 };
 use cortana_files::{Files, FilesConfig, check_path};
-use serde_json::json;
+use cortana_mcp::{SiteActionReview, Target};
+use serde_json::{Value, json};
 
 use super::*;
 use crate::{
@@ -662,7 +663,7 @@ async fn exhausted_glob_scan_requires_a_judge_before_routine_approval() {
 }
 
 struct Judge {
-    response: &'static str,
+    response: Result<&'static str, &'static str>,
     delay: Duration,
     requests: Mutex<Vec<LlmRequest>>,
 }
@@ -670,8 +671,16 @@ struct Judge {
 impl Judge {
     fn new(response: &'static str, delay: u64) -> Arc<Self> {
         Arc::new(Self {
-            response,
+            response: Ok(response),
             delay: Duration::from_secs(delay),
+            requests: Mutex::default(),
+        })
+    }
+
+    fn failing() -> Arc<Self> {
+        Arc::new(Self {
+            response: Err("fixture model error"),
+            delay: Duration::ZERO,
             requests: Mutex::default(),
         })
     }
@@ -690,12 +699,156 @@ impl Model for Judge {
         }
         Ok(LlmResponse {
             message: AssistantMessage {
-                content: self.response.into(),
+                content: self.response?.into(),
                 ..Default::default()
             },
             ..Default::default()
         })
     }
+}
+
+fn browser_target(arguments: &Value) -> Target<'_> {
+    Target {
+        name: "browser_click",
+        title: None,
+        description: "",
+        arguments,
+        site: Some("example.test"),
+        page: Some("https://example.test/settings"),
+        read_only: false,
+        destructive: true,
+        open_world: true,
+        resource: None,
+    }
+}
+
+#[tokio::test]
+async fn browser_judge_allows_routine_actions_at_either_stage() {
+    let arguments = json!({"element":"Expand details"});
+    let ctx = context("mcp_call", arguments.clone());
+    let target = browser_target(&arguments);
+    for (first, reviewed) in [("allow", false), ("ask", true)] {
+        let fast = Judge::new(first, 0);
+        let review = Judge::new(r#"{"decision":"allow","reason":"只展开页面内容"}"#, 0);
+        let judge = AutoJudge::TwoStage {
+            fast: fast.clone(),
+            review: review.clone(),
+        };
+        assert_eq!(
+            review_browser_action(&judge, &ctx, "edge", &target).await,
+            SiteActionReview::Allow
+        );
+        let fast = fast.requests.lock().unwrap();
+        let review = review.requests.lock().unwrap();
+        assert_eq!(fast.len(), 1);
+        assert_eq!(review.len(), usize::from(reviewed));
+        if reviewed {
+            assert_eq!(fast[0].system, review[0].system);
+            assert_eq!(fast[0].messages, review[0].messages[..1]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn browser_judge_cleans_review_reasons_and_supplies_a_fallback() {
+    let arguments = json!({"element":"Save changes"});
+    let ctx = context("mcp_call", arguments.clone());
+    let target = browser_target(&arguments);
+    for (reply, expected) in [
+        (
+            concat!(
+                "```json\n",
+                r#"{"decision":"ask","reason":"  可能保存\u200b\n 网站数据\u202e "}"#,
+                "\n```"
+            ),
+            "可能保存 网站数据",
+        ),
+        (
+            r#"{"decision":"ask"}"#,
+            "可能涉及提交敏感信息或修改网站数据",
+        ),
+        (
+            r#"{"decision":"ask","reason":" \t\u200b"}"#,
+            "可能涉及提交敏感信息或修改网站数据",
+        ),
+    ] {
+        let judge = AutoJudge::TwoStage {
+            fast: Judge::new("ask", 0),
+            review: Judge::new(reply, 0),
+        };
+        assert_eq!(
+            review_browser_action(&judge, &ctx, "edge", &target).await,
+            SiteActionReview::Ask {
+                reason: Some(expected.into())
+            }
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn browser_judge_asks_when_the_tape_or_either_stage_fails() {
+    let arguments = json!({"element":"Save changes"});
+    let mut ctx = context("mcp_call", arguments.clone());
+    let target = browser_target(&arguments);
+    let failed = SiteActionReview::Ask {
+        reason: Some(BROWSER_REVIEW_FAILED.into()),
+    };
+    for fast in [
+        Judge::new("ask", 75),
+        Judge::failing(),
+        Judge::new("maybe", 0),
+    ] {
+        let review = Judge::new("unused", 0);
+        let judge = AutoJudge::TwoStage {
+            fast,
+            review: review.clone(),
+        };
+        assert_eq!(
+            review_browser_action(&judge, &ctx, "edge", &target).await,
+            failed
+        );
+        assert!(review.requests.lock().unwrap().is_empty());
+    }
+    for review in [
+        Judge::new(r#"{"decision":"allow","reason":"只读"}"#, 20),
+        Judge::failing(),
+        Judge::new("not JSON", 0),
+        Judge::new(r#"{"decision":"allow"}"#, 0),
+    ] {
+        let delayed = !review.delay.is_zero();
+        let judge = AutoJudge::TwoStage {
+            fast: Judge::new("ask", 45),
+            review,
+        };
+        let start = tokio::time::Instant::now();
+        assert_eq!(
+            review_browser_action(&judge, &ctx, "edge", &target).await,
+            failed
+        );
+        if delayed {
+            assert_eq!(start.elapsed(), Duration::from_secs(60));
+        }
+    }
+
+    struct Unreadable;
+    #[async_trait]
+    impl TapeStore for Unreadable {
+        async fn append(&self, _: &str, _: EntryKind, _: Value) -> Result<TapeEntry, BoxError> {
+            unreachable!()
+        }
+
+        async fn read(&self, _: &str) -> Result<Vec<TapeEntry>, BoxError> {
+            Err("fixture tape error".into())
+        }
+    }
+    ctx.run.tape = Tape::new("unreadable", Arc::new(Unreadable));
+    let fast = Judge::new("allow", 0);
+    let judge = AutoJudge::Single(fast.clone());
+    assert_eq!(
+        review_browser_action(&judge, &ctx, "edge", &target).await,
+        failed
+    );
+    assert!(fast.requests.lock().unwrap().is_empty());
 }
 
 #[tokio::test(start_paused = true)]

@@ -997,6 +997,7 @@ async fn desktop_mcp_cards_return_pending_and_deduplicate_only_the_same_subject(
         server_description: None,
         sites: true,
         can_remember: true,
+        reason: None,
         target: Target {
             name: "inspect",
             title: None,
@@ -1019,10 +1020,32 @@ async fn desktop_mcp_cards_return_pending_and_deduplicate_only_the_same_subject(
         panic!("tool must return pending")
     };
     let card = gui.event("prompt").await;
-    assert_eq!(card["buttons"][0][1]["data"], "session");
-    assert_eq!(card["buttons"][1][0]["data"], "site");
+    assert_eq!(
+        card["buttons"],
+        json!([
+            [{"label":"允许","data":"session"}, {"label":"始终允许此网站","data":"site"}],
+            [{"label":"拒绝","data":"deny"}]
+        ])
+    );
     assert!(
         matches!(Owner::approve(&*owners, &run, &request).await, Approval::AlreadyPending { id } if id == site.id)
+    );
+    let reviewed = ApprovalRequest {
+        can_remember: false,
+        reason: Some("可能修改网站数据"),
+        ..request
+    };
+    let Approval::Pending(once) = Owner::approve(&*owners, &run, &reviewed).await else {
+        panic!("a single-use approval needs its own card")
+    };
+    let once_card = gui.event("prompt").await;
+    assert_ne!(once.id, site.id);
+    assert!(once_card.to_string().contains("原因：可能修改网站数据"));
+    assert_eq!(
+        once_card["buttons"],
+        json!([[
+            {"label":"允许","data":"allow"}, {"label":"拒绝","data":"deny"}
+        ]])
     );
     request.target.page = Some("https://example.test/b");
     let Approval::Pending(second) = Owner::approve(&*owners, &run, &request).await else {
@@ -1055,6 +1078,11 @@ async fn desktop_mcp_cards_return_pending_and_deduplicate_only_the_same_subject(
         site.decision.await.unwrap(),
         DeferredDecision::AllowSite
     ));
+    answer(&mut gui, &once_card, "deny").await;
+    assert!(matches!(
+        once.decision.await.unwrap(),
+        DeferredDecision::Deny(None)
+    ));
     answer(&mut gui, &second_card, "deny").await;
     assert!(matches!(
         second.decision.await.unwrap(),
@@ -1067,6 +1095,7 @@ async fn desktop_mcp_cards_return_pending_and_deduplicate_only_the_same_subject(
     ));
     for (result, approved) in [
         (site.result, true),
+        (once.result, false),
         (second.result, false),
         (read.result, true),
     ] {
@@ -1080,7 +1109,7 @@ async fn desktop_mcp_cards_return_pending_and_deduplicate_only_the_same_subject(
             .unwrap();
     }
     time::timeout(Duration::from_secs(3), async {
-        while app.approvals.queued_updates(DESKTOP_TAPE) < 3 {
+        while app.approvals.queued_updates(DESKTOP_TAPE) < 4 {
             time::sleep(Duration::from_millis(5)).await;
         }
     })
@@ -1096,6 +1125,7 @@ fn mcp_site_request(args: &Value) -> cortana_mcp::ApprovalRequest<'_> {
         server_description: None,
         sites: true,
         can_remember: true,
+        reason: None,
         target: cortana_mcp::Target {
             name: "browser_click",
             title: None,
@@ -1109,6 +1139,175 @@ fn mcp_site_request(args: &Value) -> cortana_mcp::ApprovalRequest<'_> {
             resource: None,
         },
     }
+}
+
+#[tokio::test]
+async fn desktop_browser_access_allows_routine_actions_and_prompts_once_for_changes() {
+    let temp = Temp::new();
+    let server = temp.0.join("browser-fixture.sh");
+    fs::write(&server, r#"
+reply() { printf '{"jsonrpc":"2.0","id":%s,%s}\n' "$id" "$1"; }
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"server/discover"'*)
+      reply '"error":{"code":-32601,"message":"Method not found"}' ;;
+    *'"method":"initialize"'*)
+      reply '"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"browser-fixture","version":"1"}}' ;;
+    *'"method":"tools/list"'*)
+      reply '"result":{"tools":[{"name":"browser_navigate","inputSchema":{"type":"object"}},{"name":"browser_click","inputSchema":{"type":"object"}},{"name":"browser_evaluate","inputSchema":{"type":"object"}}]}' ;;
+    *'"method":"tools/call"'*)
+      case "$line" in
+        *'"name":"browser_navigate"'*) output='### Open tabs\n- 0: (current) [Fixture](https://example.test/profile)' ;;
+        *'"element":"Save profile"'*) output='Saved profile' ;;
+        *'"name":"browser_click"'*) output='Expanded details' ;;
+        *'"name":"browser_evaluate"'*) output='Profile' ;;
+      esac
+      reply "\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"$output\"}]}" ;;
+  esac
+done
+"#).unwrap();
+    fs::write(
+        temp.0.join("config.toml"),
+        format!(
+            "[model]\nname = 'scripted'\n[sleep]\nidle_minutes = 0\n[mcp.servers.edge]\ncommand = '/bin/sh'\nargs = [{}]\nsites = true\n",
+            json!(server),
+        ),
+    ).unwrap();
+
+    let resume_after_access = Arc::new(Notify::new());
+    let resume_after_save = Arc::new(Notify::new());
+    let action = |id: &str, name: &str, args: Value| ToolCall {
+        id: id.into(),
+        ..call(
+            "mcp_call",
+            json!({"name":format!("edge__{name}"),"arguments":args}),
+        )
+    };
+    let conversation = Script::new([
+        Step::Calls(vec![action(
+            "navigate",
+            "browser_navigate",
+            json!({"url":"https://example.test/profile"}),
+        )]),
+        Step::Wait(
+            resume_after_access.clone(),
+            vec![action(
+                "expand",
+                "browser_click",
+                json!({"element":"Expand details"}),
+            )],
+        ),
+        Step::Calls(vec![action(
+            "read-title",
+            "browser_evaluate",
+            json!({"function":"() => document.title"}),
+        )]),
+        Step::Calls(vec![action(
+            "save",
+            "browser_click",
+            json!({"element":"Save profile"}),
+        )]),
+        Step::Wait(resume_after_save.clone(), vec![]),
+    ]);
+    let (mut gui, _) = Gui::start(&temp, conversation, false).await;
+    let fast = Script::new([
+        Step::Reply("allow"),
+        Step::Reply("allow"),
+        Step::Reply("ask"),
+    ]);
+    let review = Script::new([Step::Reply(
+        r#"{"decision":"ask","reason":"此操作会保存个人资料"}"#,
+    )]);
+    gui.server.outbox.0.set_browser_judge(AutoJudge::TwoStage {
+        fast: fast.clone(),
+        review: review.clone(),
+    });
+
+    gui.send(
+        "browser-turn",
+        "Open my profile, read it and save the changes.",
+    )
+    .await;
+    let site = gui.event("prompt").await;
+    assert_eq!(
+        site["buttons"][0][0],
+        json!({"label":"允许","data":"session"})
+    );
+    gui.find(|frame| frame["event"] == "reasoning" && frame["step"] == 2)
+        .await;
+    answer(&mut gui, &site, "session").await;
+    wait_for_update(&gui, DESKTOP_TAPE).await;
+    resume_after_access.notify_one();
+
+    for (id, expected) in [("expand", "Expanded details"), ("read-title", "Profile")] {
+        let finished = gui
+            .find(|frame| frame["event"] == "tool_finished" && frame["call_id"] == id)
+            .await;
+        assert_eq!(finished["is_error"], false);
+        assert_eq!(finished["output"], expected);
+    }
+    let save = gui.event("prompt").await;
+    let html = save["html"].as_str().unwrap();
+    assert!(html.contains("原因：此操作会保存个人资料"), "{html}");
+    assert!(
+        html.contains("当前页面：https://example.test/profile"),
+        "{html}"
+    );
+    assert_eq!(
+        save["buttons"],
+        json!([[
+            {"label":"允许","data":"allow"}, {"label":"拒绝","data":"deny"}
+        ]])
+    );
+    let pending = gui
+        .find(|frame| frame["event"] == "tool_finished" && frame["call_id"] == "save")
+        .await;
+    assert!(
+        pending["output"]
+            .as_str()
+            .unwrap()
+            .starts_with("Approval pending (")
+    );
+    gui.find(|frame| frame["event"] == "reasoning" && frame["step"] == 5)
+        .await;
+    answer(&mut gui, &save, "allow").await;
+    wait_for_update(&gui, DESKTOP_TAPE).await;
+    resume_after_save.notify_one();
+    assert_eq!(gui.event("turn_finished").await["turn"], "browser-turn");
+
+    let entries = gui
+        .server
+        .app
+        .agent
+        .tape(DESKTOP_TAPE)
+        .entries()
+        .await
+        .unwrap();
+    let calls = entries
+        .iter()
+        .filter_map(|entry| match &entry.kind {
+            EntryKind::Event { name, data } if name == "mcp_call" => Some((
+                data["tool"].as_str().unwrap(),
+                data["approval"].as_str().unwrap(),
+                data["is_error"].as_bool().unwrap(),
+            )),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        calls,
+        [
+            ("browser_navigate", "owner", false),
+            ("browser_click", "site_topic", false),
+            ("browser_evaluate", "site_topic", false),
+            ("browser_click", "owner", false),
+        ]
+    );
+    assert_eq!(fast.requests.lock().unwrap().len(), 3);
+    assert_eq!(review.requests.lock().unwrap().len(), 1);
+    assert!(!temp.0.join("mcp-approvals.json").exists());
+    gui.close().await;
 }
 
 #[tokio::test]
@@ -1185,7 +1384,7 @@ async fn desktop_mcp_topic_site_choices_are_scoped_to_the_originating_topic_or_t
         };
         let card = gui.event("prompt").await;
         assert!(card.to_string().contains(
-            "仅在当前上下文或该后台任务内放行 example.test:8443 及其子域名上的常规操作（切换上下文后会重新询问）"
+            "允许：在当前上下文或该后台任务内放行 example.test:8443 及其子域名上的常规浏览与交互（提交敏感信息、修改数据或上传文件时仍会询问）"
         ));
         assert!(!card.to_string().contains("话题"));
         assert!(!card.to_string().contains("本次会话"));
@@ -1252,7 +1451,7 @@ async fn terminal_mcp_topic_site_choice_records_an_in_memory_grant() {
     let args = json!({});
     let request = mcp_site_request(&args);
     let input = async {
-        while !terminal.answer_prompt("2") {
+        while !terminal.answer_prompt("1") {
             tokio::task::yield_now().await;
         }
     };

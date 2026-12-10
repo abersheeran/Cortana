@@ -101,6 +101,43 @@ fn reused_non_reasoning_openai_preserves_endpoint_and_non_reasoning_fields() {
 }
 
 #[test]
+fn browser_judge_prefers_openai_shell_then_topic_then_main_for_enabled_site_servers() {
+    let shell = "[shell]\nprovider = 'openai'\nmodel = 'shell-fast'\n";
+    let topic = "[topic]\nprovider = 'openai'\nmodel = 'topic-fast'\n";
+    let typesafe = "provider = 'typesafe'\nmodel = 'jev-fixture'\n";
+    let type_shell = format!("[shell]\n{typesafe}");
+    let type_topic = format!("[topic]\n{typesafe}");
+    let mcp = "[mcp.servers.edge]\ncommand = 'fixture-mcp'\nsites = true\n";
+    for (shell, topic, expected) in [
+        (shell, topic, "shell-fast"),
+        (&type_shell, topic, "topic-fast"),
+        ("", topic, "topic-fast"),
+        (&type_shell, &type_topic, "example-model"),
+        ("", "", "example-model"),
+    ] {
+        let text = format!(
+            "{MODEL_WITH_ENDPOINT}echo_reasoning = true\n[model.extra]\nreasoning_effort = 'max'\n{shell}{topic}{mcp}"
+        );
+        let config = Config::parse_with(&text, Path::new("/tmp/fixture.toml"), false, &|key| {
+            (key == "HOME").then(|| "/home/owner".into())
+        })
+        .unwrap();
+        let fast = crate::browser_judge_config(&config).unwrap();
+        assert_eq!(fast.model, expected);
+        assert!(!fast.echo_reasoning);
+        assert!(!fast.extra.contains_key("reasoning_effort"));
+    }
+    for mcp in [
+        "",
+        "[mcp.servers.edge]\ncommand = 'fixture-mcp'\n",
+        &format!("{mcp}enabled = false\n"),
+    ] {
+        let config = parse(&format!("{MINIMAL}{mcp}"), false).unwrap();
+        assert!(crate::browser_judge_config(&config).is_none());
+    }
+}
+
+#[test]
 fn compact_accepts_explicit_settings_and_uses_extra_verbatim() {
     let settings = "
 [model.extra]

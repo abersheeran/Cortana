@@ -3,8 +3,11 @@
 
 use async_trait::async_trait;
 use cortana_channel_telegram::{Prompt, Reply};
-use cortana_core::{BoxError, RunContext};
-use cortana_mcp::{Approval, ApprovalRequest, DeferredApproval, Owner, ResourceTarget, Warning};
+use cortana_core::{BoxError, RunContext, ToolContext};
+use cortana_mcp::{
+    Approval, ApprovalRequest, DeferredApproval, Owner, ResourceTarget, SiteActionReview, Target,
+    Warning,
+};
 use sha2::{Digest, Sha256};
 
 use crate::{
@@ -15,6 +18,7 @@ use crate::{
         format::{BODY_LIMIT, Body, Format},
         html_approval_with, terminal_approval, unavailable,
     },
+    policy::{BROWSER_REVIEW_FAILED, review_browser_action},
     prompt_surface::PromptContext,
     terminal,
 };
@@ -31,6 +35,20 @@ impl Owner for Owners {
             && self
                 .app()
                 .is_some_and(|app| app.approvals.mcp_site_allowed(run, server, site))
+    }
+
+    async fn review_site_action(
+        &self,
+        ctx: &ToolContext,
+        server: &str,
+        target: &Target<'_>,
+    ) -> SiteActionReview {
+        let Some(judge) = self.browser_judge() else {
+            return SiteActionReview::Ask {
+                reason: Some(BROWSER_REVIEW_FAILED.into()),
+            };
+        };
+        review_browser_action(judge, ctx, server, target).await
     }
 
     async fn approve(&self, run: &RunContext, request: &ApprovalRequest<'_>) -> Approval {
@@ -220,6 +238,7 @@ fn approval_key(request: &ApprovalRequest<'_>) -> (Key, String) {
             site: target.site.map(str::to_owned),
             page: target.page.map(str::to_owned),
             args_hash: Sha256::digest(target.arguments.to_string()).into(),
+            can_remember: request.can_remember,
         };
         (key, summary)
     }
@@ -292,7 +311,17 @@ fn resource_card(
 }
 
 fn approval_reason(body: &mut Body, request: &ApprovalRequest<'_>) {
-    if !request.can_remember {
+    if let Some(reason) = request
+        .reason
+        .map(one_line)
+        .filter(|reason| !reason.is_empty())
+    {
+        const REASON_CHARS: usize = 240;
+        body.line(
+            &clip(&format!("原因：{reason}"), REASON_CHARS),
+            REASON_CHARS * 4,
+        );
+    } else if !request.can_remember {
         body.line("原因：规则要求每次询问", 100);
     }
 }

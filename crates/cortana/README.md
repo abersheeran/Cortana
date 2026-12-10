@@ -368,11 +368,11 @@ sites = true
 mount = true
 ```
 
-With `sites = true`, 「暂时允许此网站」 grants access in memory for the current topic or task. 「始终允许此网站」 saves the grant across topics and restarts. Both cover the site and its subdomains at the same port. If the current page changes while its approval is pending, Cortana asks you to retry on the intended page.
+With `sites = true`, 「允许」 authorizes routine browsing and interaction for the current context or background task. 「始终允许此网站」 saves that access across contexts and restarts. Both cover the site and its subdomains at the same port. Ordinary link clicks, read-only page scripts, and searches proceed under either grant. Cortana asks for one-time confirmation when an action may enter or submit sensitive information, save or modify data, or confirm a destructive dialog. The card gives a short reason and offers 「允许」 and 「拒绝」. An incomplete risk review also requires confirmation. If the current page changes during review or while approval is pending, Cortana asks you to retry on the intended page.
 
 The built-in policy hides `browser_run_code_unsafe` and `browser_close`, asks on every `browser_file_upload` and `browser_drop`, and allows observation and viewport tools. Routine `browser_tabs` actions include listing tabs, opening a blank tab, selecting by index, and closing a tab opened for the current topic or task. Opening a tab at a URL uses that URL's site. Closing other tabs requires approval under the default policy. Saved approvals for individual tools only apply when `sites` is off.
 
-Use `exclude` to hide additional tools, `ask` to require confirmation every time, and `allow` to bypass the built-in upload or drop prompt. Filtering runs first, then `ask`, then `allow`. Per-call prompts show only 「允许」 and 「拒绝」. Add `browser_evaluate` to `ask` to confirm page scripts individually.
+Use `exclude` to hide additional tools, `ask` to require confirmation every time, and `allow` to explicitly permit a tool. Filtering runs first, then `ask`, then `allow`.
 
 Cortana uses `browser_tabs` to close individual tabs and automatically closes tabs a run opened when it finishes. Tabs you drag into the group and tabs tracked for other concurrent runs stay open. A pending approval keeps the run's tabs open until the follow-up can finish.
 

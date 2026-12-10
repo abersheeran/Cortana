@@ -23,7 +23,7 @@ use crate::{
     names::{hashed_id, split_id, tool_id},
     policy::{
         self, Approval, ApprovalRequest, Basis, BrowserGrants, Decision, DeferredDecision,
-        DeferredResult, Target,
+        DeferredResult, SiteActionReview, Target,
     },
     render::{self, clip, one_line},
     resources,
@@ -804,15 +804,99 @@ async fn run(
     let mut target = ToolDef(&tool.raw).target(&tool.name, &shown);
     target.site = place.site.as_deref();
     let (decision, hash) = decide(inner, ctx, config, &tool, &target, safe_tab_call);
-    match decision {
-        Decision::Allow(basis) => Invocation {
-            tool,
-            arguments,
-            via,
+    let (can_remember, reason, page) = match decision {
+        Decision::Allow(basis @ (Basis::Site | Basis::TopicSite))
+            if config.sites && policy::needs_site_action_review(&target) =>
+        {
+            let observed_page = place.page().map(str::to_owned);
+            let from_argument = place.from_argument;
+            let site_for_recheck = place.site.clone();
+            let review_target = Target {
+                page: observed_page
+                    .as_deref()
+                    .filter(|_| !from_argument && target.site.is_some()),
+                ..target
+            };
+            drop(place.current.take());
+            drop(serial);
+            let name = config.name.as_ref();
+            match inner
+                .owner
+                .review_site_action(ctx, name, &review_target)
+                .await
+            {
+                SiteActionReview::Allow => {
+                    let serial = server.serialize_call().await;
+                    let now = locate(server, &tool.name, &arguments).await;
+                    let (rechecked_basis, error) =
+                        if !from_argument && now.page() != observed_page.as_deref() {
+                            (basis, Some(page_changed(name, "the browser action review")))
+                        } else {
+                            inner.approvals.refresh();
+                            match site_for_recheck.as_deref().and_then(|site| {
+                                if inner.approvals.allows_site(name, site) {
+                                    Some(Basis::Site)
+                                } else if inner.owner.is_site_allowed(&ctx.run, name, site) {
+                                    Some(Basis::TopicSite)
+                                } else {
+                                    None
+                                }
+                            }) {
+                                Some(still_basis) => (still_basis, None),
+                                None => (
+                                    basis,
+                                    Some(format!(
+                                        "The site grant for MCP server '{name}' expired or was \
+                                         revoked during the browser action review, so the call \
+                                         did not run."
+                                    )),
+                                ),
+                            }
+                        };
+                    if let Some(error) = error {
+                        drop(now);
+                        drop(serial);
+                        audit(
+                            ctx,
+                            config,
+                            &tool.name,
+                            site_for_recheck.as_deref(),
+                            allowed(rechecked_basis),
+                            Duration::ZERO,
+                            true,
+                        )
+                        .await;
+                        return Err(error.into());
+                    }
+                    return Invocation {
+                        tool,
+                        arguments,
+                        via,
+                    }
+                    .execute(
+                        inner,
+                        ctx,
+                        server,
+                        now,
+                        (allowed(rechecked_basis), None),
+                        serial,
+                    )
+                    .await
+                    .map_err(Into::into);
+                }
+                SiteActionReview::Ask { reason } => (false, reason, observed_page),
+            }
         }
-        .execute(inner, ctx, server, place, (allowed(basis), None), serial)
-        .await
-        .map_err(Into::into),
+        Decision::Allow(basis) => {
+            return Invocation {
+                tool,
+                arguments,
+                via,
+            }
+            .execute(inner, ctx, server, place, (allowed(basis), None), serial)
+            .await
+            .map_err(Into::into);
+        }
         // The listing already hides filtered tools; this only guards a race with it.
         Decision::Deny => {
             audit(
@@ -825,81 +909,87 @@ async fn run(
                 true,
             )
             .await;
-            Err(missing(inner, server, &tool.id, via).into())
+            return Err(missing(inner, server, &tool.id, via).into());
         }
         Decision::Ask { can_remember } => {
             drop(serial);
             // Save the observed page without keeping the connection in use while the card waits.
             let page = place.page().map(str::to_owned);
-            target.page = page.as_deref().filter(|_| place.site.is_some());
             drop(place.current.take());
             drop(place.tab_conn.take());
-            let response = ask(inner, ctx, config, target, can_remember).await;
-            let snapshot = ApprovalSnapshot {
-                site: place.site,
-                page,
-                hash,
-                can_remember,
-            };
-            let operation = Invocation {
-                tool,
-                arguments,
-                via,
-            };
-            match response {
-                Approval::AlreadyPending { id } => {
-                    Ok(pending_message(&id, &operation.tool.id, true))
-                }
-                Approval::Pending(deferred) => {
-                    let message = pending_message(&deferred.id, &operation.tool.id, false);
-                    let (inner, ctx, server) = (inner.clone(), ctx.clone(), server.clone());
-                    let pending = tabs::PendingApproval::new(inner.clone(), ctx.run.tape.name());
-                    tokio::spawn(async move {
-                        let Ok(decision) = deferred.decision.await else {
-                            audit(
-                                &ctx,
-                                &server.config,
-                                &operation.tool.name,
-                                snapshot.site.as_deref(),
-                                "cancelled",
-                                Duration::ZERO,
-                                true,
-                            )
-                            .await;
-                            drop(pending);
-                            tabs::cleanup_tape(&inner, ctx.run.tape.name()).await;
-                            return;
-                        };
-                        let result = operation
-                            .after_approval(
-                                &inner,
-                                &ctx,
-                                &server,
-                                snapshot,
-                                decision,
-                                Some(&deferred.id),
-                            )
-                            .await;
-                        // Release before handing off so a fast follow-up can clean up on exit.
-                        drop(pending);
-                        let expects_follow_up = result.approved
-                            || result
-                                .owner_note
-                                .as_deref()
-                                .is_some_and(|note| !note.trim().is_empty());
-                        if deferred.result.send(result).is_err() || !expects_follow_up {
-                            tabs::cleanup_tape(&inner, ctx.run.tape.name()).await;
-                        }
-                    });
-                    Ok(message)
-                }
-                response => operation
-                    .after_approval(inner, ctx, server, snapshot, response.immediate(), None)
-                    .await
-                    .into_output(),
-            }
+            (can_remember, None, page)
         }
+    };
+    target.page = page.as_deref().filter(|_| target.site.is_some());
+    let response = ask(inner, ctx, config, target, can_remember, reason.as_deref()).await;
+    let snapshot = ApprovalSnapshot {
+        site: place.site,
+        page,
+        hash,
+        can_remember,
+    };
+    let operation = Invocation {
+        tool,
+        arguments,
+        via,
+    };
+    match response {
+        Approval::AlreadyPending { id } => Ok(pending_message(&id, &operation.tool.id, true)),
+        Approval::Pending(deferred) => {
+            let message = pending_message(&deferred.id, &operation.tool.id, false);
+            let (inner, ctx, server) = (inner.clone(), ctx.clone(), server.clone());
+            let pending = tabs::PendingApproval::new(inner.clone(), ctx.run.tape.name());
+            tokio::spawn(async move {
+                let Ok(decision) = deferred.decision.await else {
+                    audit(
+                        &ctx,
+                        &server.config,
+                        &operation.tool.name,
+                        snapshot.site.as_deref(),
+                        "cancelled",
+                        Duration::ZERO,
+                        true,
+                    )
+                    .await;
+                    drop(pending);
+                    tabs::cleanup_tape(&inner, ctx.run.tape.name()).await;
+                    return;
+                };
+                let result = operation
+                    .after_approval(
+                        &inner,
+                        &ctx,
+                        &server,
+                        snapshot,
+                        decision,
+                        Some(&deferred.id),
+                    )
+                    .await;
+                // Release before handing off so a fast follow-up can clean up on exit.
+                drop(pending);
+                let expects_follow_up = result.approved
+                    || result
+                        .owner_note
+                        .as_deref()
+                        .is_some_and(|note| !note.trim().is_empty());
+                if deferred.result.send(result).is_err() || !expects_follow_up {
+                    tabs::cleanup_tape(&inner, ctx.run.tape.name()).await;
+                }
+            });
+            Ok(message)
+        }
+        response => operation
+            .after_approval(inner, ctx, server, snapshot, response.immediate(), None)
+            .await
+            .into_output(),
     }
+}
+
+fn page_changed(server: &str, waiting_for: &str) -> String {
+    format!(
+        "The current page of MCP server '{server}' changed while waiting for {waiting_for}, \
+         so the call did not run. Check the page and call again."
+    )
 }
 
 struct Invocation {
@@ -968,10 +1058,9 @@ impl Invocation {
                     true,
                 )
                 .await;
-                return DeferredResult::from_output(Err(format!(
-                    "The current page of MCP server '{}' changed while waiting for the owner's \
-                     approval, so the call did not run. Check the page and call again.",
-                    config.name
+                return DeferredResult::from_output(Err(page_changed(
+                    config.name.as_ref(),
+                    "the owner's approval",
                 )));
             }
             now
@@ -1153,6 +1242,8 @@ struct Place {
     current: Option<(Guard, String)>,
     /// The site the call acts on, if it can be told.
     site: Option<String>,
+    /// Whether an explicit URL decided the site.
+    from_argument: bool,
     /// Connection whose tracked ownership authorized a tab close.
     tab_conn: Option<Guard>,
 }
@@ -1176,6 +1267,7 @@ async fn locate(server: &Server, tool: &str, arguments: &Map<String, Value>) -> 
     {
         return Place {
             site: url.as_str().and_then(sites::from_argument),
+            from_argument: true,
             ..Default::default()
         };
     }
@@ -1240,6 +1332,7 @@ pub(crate) async fn ask(
     config: &ServerConfig,
     target: Target<'_>,
     can_remember: bool,
+    reason: Option<&str>,
 ) -> Approval {
     inner
         .owner
@@ -1250,6 +1343,7 @@ pub(crate) async fn ask(
                 server_description: config.description.as_deref(),
                 sites: config.sites && target.resource.is_none(),
                 can_remember,
+                reason,
                 target,
             },
         )

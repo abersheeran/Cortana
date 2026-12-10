@@ -11,7 +11,9 @@ use cortana_core::{ToolContext, ToolError};
 use cortana_files::{ApprovalRequest, FileAction, FileSnapshot};
 use serde::Deserialize;
 
-pub(crate) use judge::{AutoJudge, JUDGE_CHOICES};
+pub(crate) use judge::{
+    AutoJudge, BROWSER_REVIEW_FAILED, JUDGE_CHOICES, decide_browser as review_browser_action,
+};
 pub(crate) use paths::{LocalPaths, hidden_path, hides_command_text, same, under};
 pub(crate) use rules::{FilePattern, FileRules, ShellRules};
 

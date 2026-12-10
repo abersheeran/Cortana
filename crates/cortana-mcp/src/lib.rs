@@ -34,7 +34,7 @@ pub use gateway::{Mcp, ServerStatus, Status};
 pub use names::{NameError, ServerName, resource_key, split_id, tool_id};
 pub use policy::{
     Approval, ApprovalRequest, Basis, Decision, DeferredApproval, DeferredDecision, DeferredResult,
-    Owner, ResourceTarget, Target, Warning,
+    Owner, ResourceTarget, SiteActionReview, Target, Warning,
 };
 pub use prompts::{PromptArg, PromptInfo};
 

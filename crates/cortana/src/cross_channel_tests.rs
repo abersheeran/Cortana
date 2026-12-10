@@ -10810,6 +10810,7 @@ async fn r5_blocker1_mid_close_and_edit_tightening_blocks_side_effects_and_grant
             server_description: None,
             sites: true,
             can_remember: true,
+            reason: None,
             target: McpTarget {
                 name: "browser_navigate",
                 title: None,
@@ -10873,6 +10874,7 @@ async fn r5_blocker1_mid_close_and_edit_tightening_blocks_side_effects_and_grant
                     server_description: None,
                     sites: true,
                     can_remember: true,
+                    reason: None,
                     target: McpTarget {
                         name: "browser_navigate",
                         title: None,

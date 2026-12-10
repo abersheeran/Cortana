@@ -80,6 +80,87 @@ fn parses_empty_groups_and_rejects_partial_or_malformed_lists() {
 }
 
 #[test]
+fn tab_actions_use_the_reported_current_url_without_a_page_section() {
+    let mut state = TabState::default();
+    let mut previous_page = None;
+    for (args, report, expected) in [
+        (
+            json!({"action":"list"}),
+            format!("### Result\n- 0: (current) [owner]({A})"),
+            A,
+        ),
+        (
+            json!({"action":"new","url":B}),
+            format!("### Open tabs\n- 0: [owner]({A})\n- 1: (current) [new]({B})"),
+            B,
+        ),
+        (
+            json!({"action":"select","index":0}),
+            format!("### Result\n- 0: (current) [owner]({A})\n- 1: [new]({B})"),
+            A,
+        ),
+        (
+            json!({"action":"close"}),
+            format!("### Result\n- 0: (current) [new]({B})"),
+            B,
+        ),
+    ] {
+        let result = CallToolResult::success(vec![ContentBlock::text(report)]);
+        let (page, reported) = state.observe(
+            BROWSER_TABS,
+            Call::new(BROWSER_TABS, args.as_object().unwrap()),
+            &result,
+            Some("tape"),
+            previous_page,
+        );
+        assert!(reported, "{args}");
+        assert_eq!(page.as_deref(), Some(expected), "{args}");
+        previous_page = page;
+    }
+}
+
+#[test]
+fn absent_current_url_preserves_the_page_only_when_no_switch_or_empty_report() {
+    for (call, report, expected) in [
+        (Call::List, "- 0: [tab](https://a.test/)", Some(A)),
+        (Call::List, "- 0: (current) [tab]()", None),
+        (
+            Call::List,
+            "- 0: (current) [tab](https://evil.test/#](https://a.test/)",
+            None,
+        ),
+        (
+            Call::List,
+            "- 0: (current) [Fix [a](b)](https://b.test/)",
+            Some(B),
+        ),
+        (Call::List, "No open tabs.", None),
+        (Call::New, "- 0: (current) [tab]()", None),
+        (
+            Call::Select(Some(1)),
+            "- 0: [tab](https://a.test/)\n- 1: [new](about:blank)",
+            None,
+        ),
+        (
+            Call::Close(CloseTarget::Current),
+            "- 0: [new](https://b.test/)",
+            None,
+        ),
+    ] {
+        let mut state = TabState {
+            current_index: Some(0),
+            ..Default::default()
+        };
+        let result =
+            CallToolResult::success(vec![ContentBlock::text(format!("### Result\n{report}"))]);
+        let (page, reported) =
+            state.observe(BROWSER_TABS, call, &result, Some("tape"), Some(A.into()));
+        assert!(reported, "{report}");
+        assert_eq!(page.as_deref(), expected, "{report}");
+    }
+}
+
+#[test]
 fn rewriting_a_single_remaining_tab_preserves_the_rest_of_the_new_result() {
     let before = format!("- 0: []({BLANK})\n- 1: (current) [new]({A})");
     let after = format!("- 0: (current) [new]({A})");
@@ -449,6 +530,7 @@ fn live(urls: &[&'static str]) -> Vec<TabInfo<'static>> {
         .map(|url| TabInfo {
             url,
             current: false,
+            ambiguous_url: false,
         })
         .collect()
 }

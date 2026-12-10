@@ -56,7 +56,7 @@ impl McpSiteTopicScope {
     /// The scope shown on an approval card.
     pub(crate) fn description(&self) -> String {
         format!(
-            "暂时允许此网站：仅在当前上下文或该后台任务内放行 {} 及其子域名上的常规操作（切换上下文后会重新询问）",
+            "允许：在当前上下文或该后台任务内放行 {} 及其子域名上的常规浏览与交互（提交敏感信息、修改数据或上传文件时仍会询问）",
             self.site
         )
     }

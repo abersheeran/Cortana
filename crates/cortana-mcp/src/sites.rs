@@ -63,15 +63,44 @@ pub(crate) fn matches(site: &str, approved: &str) -> bool {
         && approved_host.parse::<Ipv4Addr>().is_err()
 }
 
-/// The URL in the last `### Page` section of the server's raw text content.
+/// Pairs each raw line with its text outside Markdown code fences.
+pub(crate) fn report_lines<'a>(
+    lines: impl Iterator<Item = &'a str>,
+) -> impl Iterator<Item = (&'a str, Option<&'a str>)> {
+    let mut fence = None;
+    lines.map(move |line| {
+        let text = line.trim_end_matches(['\r', '\n']);
+        let code = text.trim_start_matches(' ');
+        let in_code = fence.is_some();
+        if text.len() - code.len() <= 3
+            && let Some(marker @ (b'`' | b'~')) = code.bytes().next()
+        {
+            let length = code.bytes().take_while(|&byte| byte == marker).count();
+            if length >= 3 {
+                if !in_code {
+                    if marker != b'`' || !code[length..].contains('`') {
+                        fence = Some((marker, length));
+                    }
+                } else if fence.is_some_and(|(open, width)| {
+                    marker == open && length >= width && code[length..].trim().is_empty()
+                }) {
+                    fence = None;
+                }
+            }
+        }
+        (line, (!in_code && fence.is_none()).then_some(text))
+    })
+}
+
+/// The URL in the last unfenced `### Page` section of the server's text content.
 pub(crate) fn page_url(blocks: &[ContentBlock]) -> Option<&str> {
-    let lines = blocks.iter().filter_map(|block| match block {
-        ContentBlock::Text(text) => Some(text.text.lines()),
-        _ => None,
-    });
+    let lines = blocks
+        .iter()
+        .filter_map(ContentBlock::as_text)
+        .flat_map(|text| text.text.lines());
     let mut in_page = false;
     let mut url = None;
-    for line in lines.flatten() {
+    for line in report_lines(lines).filter_map(|(_, text)| text) {
         if let Some(heading) = line.strip_prefix("### ") {
             in_page = heading == "Page";
             if in_page {

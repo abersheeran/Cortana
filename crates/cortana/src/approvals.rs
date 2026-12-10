@@ -136,6 +136,7 @@ pub(super) enum Key {
         site: Option<String>,
         page: Option<String>,
         args_hash: [u8; 32],
+        can_remember: bool,
     },
     McpResource {
         server: String,

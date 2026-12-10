@@ -57,6 +57,79 @@ fn read_only<'a>(name: &'a str, arguments: &'a Value) -> Target<'a> {
 }
 
 #[test]
+fn review_skips_read_only_tools_and_routine_navigation() {
+    let args = json!({});
+    for name in [
+        "browser_navigate",
+        "browser_navigate_back",
+        "browser_tabs",
+        "browser_hover",
+        "browser_network_requests",
+    ] {
+        assert!(!needs_site_action_review(&tool(name, &args)), "{name}");
+    }
+    for name in [
+        "browser_click",
+        "browser_evaluate",
+        "browser_fill_form",
+        "browser_type",
+        "browser_select_option",
+        "browser_drag",
+        "browser_handle_dialog",
+        "browser_network_request",
+        "unfamiliar_browser_tool",
+    ] {
+        assert!(needs_site_action_review(&tool(name, &args)), "{name}");
+        assert!(!needs_site_action_review(&read_only(name, &args)), "{name}");
+    }
+}
+
+#[test]
+fn review_only_skips_explicit_non_submitting_keys() {
+    for key in [
+        "Escape",
+        "esc",
+        "PAGEUP",
+        "PageDown",
+        "Home",
+        "End",
+        "ArrowUp",
+        "ArrowDown",
+        "ArrowLeft",
+        "ArrowRight",
+        "Tab",
+        "Shift+Tab",
+    ] {
+        assert!(
+            !needs_site_action_review(&tool("browser_press_key", &json!({"key":key}))),
+            "{key}"
+        );
+    }
+    for key in [
+        "Enter",
+        "Return",
+        "NumpadEnter",
+        "Space",
+        " ",
+        "Unknown",
+        "Ctrl+Home",
+        "Alt+Tab",
+        "Shift+Escape",
+    ] {
+        assert!(
+            needs_site_action_review(&tool("browser_press_key", &json!({"key":key}))),
+            "{key}"
+        );
+    }
+    for args in [json!({}), json!({"key":9})] {
+        assert!(
+            needs_site_action_review(&tool("browser_press_key", &args)),
+            "{args}"
+        );
+    }
+}
+
+#[test]
 fn filtered_tools_are_denied_before_any_other_rule() {
     let args = json!({});
     let excluded = server(|filter, policy| {

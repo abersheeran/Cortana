@@ -30,6 +30,7 @@ use crate::{
     gateway::Mcp,
     policy::{
         Approval, ApprovalRequest, DeferredApproval, DeferredDecision, DeferredResult, Owner,
+        SiteActionReview, Target,
     },
 };
 
@@ -430,6 +431,9 @@ pub(crate) struct FakeOwner {
     answers: Mutex<VecDeque<Approval>>,
     asked: Mutex<Vec<Asked>>,
     topic_sites: Mutex<Vec<(String, String, String)>>,
+    reviews: Mutex<VecDeque<SiteActionReview>>,
+    reviewed: Mutex<Vec<Reviewed>>,
+    review_gate: tokio::sync::RwLock<()>,
     /// Text of each notice.
     notes: Mutex<Vec<String>>,
     /// While [`FakeOwner::hold`] holds it, approvals are recorded but not answered.
@@ -444,6 +448,17 @@ pub(crate) struct Asked {
     pub(crate) page: Option<String>,
     pub(crate) sites: bool,
     pub(crate) can_remember: bool,
+    pub(crate) reason: Option<String>,
+}
+
+/// Site and page reported to the action reviewer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Reviewed {
+    pub(crate) server: String,
+    pub(crate) tool: String,
+    pub(crate) site: Option<String>,
+    pub(crate) page: Option<String>,
+    pub(crate) arguments: Value,
 }
 
 impl FakeOwner {
@@ -465,6 +480,23 @@ impl FakeOwner {
             .lock()
             .unwrap()
             .push((tape.into(), server.into(), site.into()));
+    }
+
+    pub(crate) fn clear_topic_sites(&self) {
+        self.topic_sites.lock().unwrap().clear();
+    }
+
+    /// Keeps site reviews waiting after recording their inputs.
+    pub(crate) async fn hold_review(&self) -> tokio::sync::RwLockWriteGuard<'_, ()> {
+        self.review_gate.write().await
+    }
+
+    pub(crate) fn answer_review(&self, review: SiteActionReview) {
+        self.reviews.lock().unwrap().push_back(review);
+    }
+
+    pub(crate) fn reviewed(&self) -> Vec<Reviewed> {
+        self.reviewed.lock().unwrap().clone()
     }
 
     pub(crate) fn defer(
@@ -514,6 +546,27 @@ impl Owner for FakeOwner {
             })
     }
 
+    async fn review_site_action(
+        &self,
+        _ctx: &ToolContext,
+        server: &str,
+        target: &Target<'_>,
+    ) -> SiteActionReview {
+        self.reviewed.lock().unwrap().push(Reviewed {
+            server: server.to_owned(),
+            tool: target.name.to_owned(),
+            site: target.site.map(str::to_owned),
+            page: target.page.map(str::to_owned),
+            arguments: target.arguments.clone(),
+        });
+        drop(self.review_gate.read().await);
+        self.reviews
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or(SiteActionReview::Allow)
+    }
+
     async fn approve(&self, _run: &RunContext, request: &ApprovalRequest<'_>) -> Approval {
         self.asked.lock().unwrap().push(Asked {
             name: request.target.name.to_owned(),
@@ -521,6 +574,7 @@ impl Owner for FakeOwner {
             page: request.target.page.map(str::to_owned),
             sites: request.sites,
             can_remember: request.can_remember,
+            reason: request.reason.map(str::to_owned),
         });
         drop(self.gate.read().await);
         self.answers

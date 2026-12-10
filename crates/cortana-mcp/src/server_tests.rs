@@ -690,6 +690,13 @@ async fn tab_changes_clear_only_stale_approval_pages() {
             json!({"action":"select","index":1}),
             "### Result\n- 0: [Owner](https://x.com/page)\n- 1: (current) [Other](https://other.test/)",
             false,
+            Some("https://other.test/"),
+        ),
+        (
+            "browser_tabs",
+            json!({"action":"select","index":1}),
+            "### Result\n- 0: [Owner](https://x.com/page)\n- 1: [Other](https://other.test/)",
+            false,
             None,
         ),
         (
@@ -718,12 +725,26 @@ async fn tab_changes_clear_only_stale_approval_pages() {
             json!({"action":"close"}),
             "### Result\n- 0: (current) [Other](https://other.test/)",
             false,
+            Some("https://other.test/"),
+        ),
+        (
+            "browser_tabs",
+            json!({"action":"close"}),
+            "### Result\n- 0: [Other](https://other.test/)",
+            false,
             None,
         ),
         (
             "browser_tabs",
             json!({"action":"new"}),
             "### Result\n- 0: [Owner](https://x.com/page)\n- 1: (current) [New](about:blank)",
+            false,
+            Some("about:blank"),
+        ),
+        (
+            "browser_tabs",
+            json!({"action":"list"}),
+            "### Result\n- 0: (current) [Blank]()",
             false,
             None,
         ),
@@ -811,7 +832,7 @@ async fn tab_changes_clear_only_stale_approval_pages() {
         offer.results.insert(
             "browser_tabs".into(),
             CallToolResult::success(vec![ContentBlock::text(
-                "### Result\n- 0: (current) [Other](https://other.test/)",
+                "### Result\n- 0: [Other](https://other.test/)",
             )]),
         );
     });
@@ -832,25 +853,32 @@ async fn tab_changes_clear_only_stale_approval_pages() {
 
 #[tokio::test]
 async fn a_hostile_tab_title_never_establishes_an_approval_page() {
-    let Fixture {
-        connector, server, ..
-    } = page_fixture();
-    connector.offer(|offer| {
-        offer.results.insert("browser_tabs".into(), CallToolResult::success(vec![ContentBlock::text(
-            "### Result\n- 0: (current) [hello](https://approved.test)](https://unapproved.test)",
-        )]));
-    });
-    server
-        .call_tool(
-            "browser_tabs",
-            json!({"action":"select","index":0})
-                .as_object()
-                .unwrap()
-                .clone(),
-            None,
-            None,
-        )
-        .await
-        .unwrap();
-    assert!(server.current_page().await.is_none());
+    for report in [
+        "### Result\n- 0: (current) [hello](https://approved.test)](https://unapproved.test)",
+        "### Result\n- 0: (current) [hello](https://unapproved.test/#](https://approved.test)",
+        "### Result\n- 0: (current) [a](https://approved.test)\n- 1: [b](https://evil.test)](https://evil.test)",
+    ] {
+        let Fixture {
+            connector, server, ..
+        } = page_fixture();
+        connector.offer(|offer| {
+            offer.results.insert(
+                "browser_tabs".into(),
+                CallToolResult::success(vec![ContentBlock::text(report)]),
+            );
+        });
+        server
+            .call_tool(
+                "browser_tabs",
+                json!({"action":"select","index":0})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(server.current_page().await.is_none(), "{report}");
+    }
 }

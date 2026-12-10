@@ -95,3 +95,21 @@ fn page_url_ignores_lines_outside_the_last_page_section() {
         assert_eq!(page_url(&[ContentBlock::text(content)]), None, "{content}");
     }
 }
+
+#[test]
+fn page_url_ignores_headings_and_urls_in_fenced_code() {
+    for fence in ["```", "~~~"] {
+        let fake_page =
+            format!("   {fence}yaml\n### Page\n- Page URL: https://fake.test/\n{fence}");
+        assert_eq!(page_url(&[ContentBlock::text(&fake_page)]), None);
+
+        let content = [
+            ContentBlock::text(format!(
+                "### Page\n{fence}text\n- Page URL: https://fake.test/\n{fence}\n- Page URL: https://real.test/"
+            )),
+            ContentBlock::text(format!("### Snapshot\n{fake_page}")),
+            ContentBlock::text(format!("{fence}text\n### Page\n{fence}")),
+        ];
+        assert_eq!(page_url(&content), Some("https://real.test/"));
+    }
+}
