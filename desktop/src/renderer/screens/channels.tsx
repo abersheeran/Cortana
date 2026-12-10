@@ -19,7 +19,8 @@ function statusLabel(channel: Channel, now: number) {
   switch (channel.state) {
     case 'running': {
       const username = channel.identity?.username;
-      return username ? `运行中 · @${username.replace(/^@/, '')}` : '运行中';
+      if (!username) return '运行中';
+      return `运行中 · ${channel.name === 'telegram' ? '@' + username.replace(/^@/, '') : username}`;
     }
     case 'starting': return '正在连接';
     case 'retrying': return channel.retry_at === null ? '网络重试中'
@@ -95,7 +96,7 @@ export function ChannelForm({ channel, operation, canSaveWithoutVerification, on
       </details>}
       <div className="actions">
         <button className="button primary" type="submit">
-          {operation === 'verify' ? '正在验证 token…' : operation === 'save' ? '正在保存…' : '保存并应用'}
+          {operation === 'verify' ? (channel.name === 'lark' ? '正在验证飞书登录…' : '正在验证 token…') : operation === 'save' ? '正在保存…' : '保存并应用'}
         </button>
         {canSaveWithoutVerification && <button className="button" type="button" onClick={() => submit(false)}>仍然保存</button>}
         <button className="button quiet" type="button" onClick={onCancel}>取消</button>
@@ -144,6 +145,11 @@ function FieldEditor({ field, draft, secretSet, change }: {
           {revealed ? '隐藏' : '显示'}
         </button>
       </div>;
+      break;
+    case 'integer':
+      input = <input id={id} aria-describedby={describedBy} type="number" step={1}
+        value={draft.entry ?? (typeof draft.value === 'number' ? draft.value : '')}
+        onChange={(event) => change({ value: draft.value, entry: event.target.value })} />;
       break;
     case 'integer_list':
     case 'string_list': {
@@ -196,6 +202,7 @@ function ChannelCard({ channel, revision, now, timezone, proxyConfigured, refres
   const [issue, setIssue] = useState<{ text: string; code?: string } | null>(null);
   const [saved, setSaved] = useState('');
   const telegram = channel.name === 'telegram';
+  const lark = channel.name === 'lark';
   const { state } = channel;
   const tone = state === 'running' ? 'accent' : state === 'conflict' || state === 'failed' ? 'danger'
     : state === 'retrying' || state === 'external' ? 'warning' : '';
@@ -229,7 +236,7 @@ function ChannelCard({ channel, revision, now, timezone, proxyConfigured, refres
         setIssue({ code, text: refreshedRevision ? '配置文件已在别处修改，已刷新，请重试' : '配置文件已在别处修改，刷新失败，请重试' });
       } else {
         setIssue({ code, text: code === 'token_rejected' ? 'Telegram 拒绝了这个 token'
-          : code === 'verify_unreachable' ? '无法连接 Telegram 验证' : errorText(error) });
+          : code === 'verify_unreachable' && telegram ? '无法连接 Telegram 验证' : errorText(error) });
       }
     } finally {
       setOperation(null);
@@ -255,6 +262,7 @@ function ChannelCard({ channel, revision, now, timezone, proxyConfigured, refres
     await refresh();
   });
   const users = channel.settings.allowed_users;
+  const interval = channel.settings.poll_interval_secs;
   const blocked = !!operation || !revision;
 
   return <article className="surface channel-card" aria-labelledby={heading}>
@@ -279,17 +287,22 @@ function ChannelCard({ channel, revision, now, timezone, proxyConfigured, refres
       ['运行于', runningWhere(channel, now)],
       ...(telegram ? [['允许的用户', `${Array.isArray(users) ? users.length : 0} 人`],
         ['代理', proxyConfigured ? '已使用' : '未设置']] as const : []),
+      ...(lark ? [['自动代答', channel.settings.auto_reply === true ? '开启' : '关闭'],
+        ['轮询间隔', typeof interval === 'number' ? `${interval} 秒` : '—']] as const : []),
     ]} />
     {telegram && state === 'external' && <p className="channel-note">
       桌面应用不会同时连接，以免消息被两边分走。停止那个进程后，这里会自动接管。可以在运行它的终端按 <kbd>Ctrl-C</kbd>。
     </p>}
-    {telegram && state === 'conflict' && <p className="channel-note">Telegram 报告另一个程序正在使用这个 bot token，已停止连接。</p>}
+    {lark && state === 'external' && <p className="channel-note">
+      飞书当前由另一个进程轮询。退出该进程后，桌面应用会自动接管。
+    </p>}
+    {telegram && state === 'conflict'  && <p className="channel-note">Telegram 报告另一个程序正在使用这个 bot token，已停止连接。</p>}
     {state === 'failed' && <p className="channel-note">
       {webhook ? '这个 bot 仍配置了 webhook。移除 webhook 后，Cortana 才能接收消息。'
         : rejected ? 'Telegram 拒绝了这个 token' : failure || '通道启动失败。'}
     </p>}
     {state === 'retrying' && lastError && <p className="channel-note">{lastError}</p>}
-    {!telegram && state !== 'failed' && state !== 'retrying' && channel.detail && <p className="channel-note">{channel.detail}</p>}
+    {!telegram && !lark && state !== 'failed' && state !== 'retrying' && channel.detail && <p className="channel-note">{channel.detail}</p>}
     <div className="actions channel-actions">
       {!editing && !!channel.fields.length && <button className={`button ${channel.configured && !rejected ? '' : 'primary'}`}
         disabled={blocked} onClick={openForm}>

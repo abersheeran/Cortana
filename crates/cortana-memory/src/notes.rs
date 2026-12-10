@@ -20,6 +20,7 @@ use crate::{Memory, ROOT, SHORT_TERM};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum WriteScope {
+    ReadOnly,
     ShortTerm,
     LongTerm,
 }
@@ -28,6 +29,11 @@ impl Memory {
     /// Expose `memory` for viewing notes and writing to `/memories/SHORT-TERM.md`.
     pub fn tool(&self) -> Arc<dyn Tool> {
         self.note_tool(WriteScope::ShortTerm)
+    }
+
+    /// Expose `memory` with only the `view` command.
+    pub fn read_only_tool(&self) -> Arc<dyn Tool> {
+        self.note_tool(WriteScope::ReadOnly)
     }
 
     pub(super) fn dream_tool(&self) -> Arc<dyn Tool> {
@@ -39,6 +45,9 @@ impl Memory {
         tool(
             "memory",
             match scope {
+                WriteScope::ReadOnly => {
+                    "View notes or directories under /memories. Use view to open linked pages."
+                }
                 WriteScope::ShortTerm => {
                     "View short-term and long-term notes under /memories (use `view` to open pages linked from MEMORY.md or inspect directories). Outside sleep, write only to /memories/SHORT-TERM.md. Keep entries brief, selective, and labeled by entity/topic (preferences, people, project decisions/why, reusable tool tips, open items). Prefer insert or str_replace when updating SHORT-TERM.md to preserve additions from other topics, and use create only when it does not exist."
                 }
@@ -46,23 +55,34 @@ impl Memory {
                     "View notes and edit long-term notes under /memories. During sleep, do not edit /memories/SHORT-TERM.md. Use str_replace or insert for targeted edits, rename to reorganize pages cleanly, or create to add a file or rewrite a cluttered page cleanly."
                 }
             },
-            json!({
-                "type": "object",
-                "required": ["command"],
-                "properties": {
-                    "command": {"enum": ["view", "create", "str_replace", "insert", "delete", "rename"]},
-                    "path": {"type": "string", "description": "Path for all commands except rename"},
-                    "view_range": {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 2,
-                        "description": "Inclusive first and last line (1-based), or -1 for the last line"},
-                    "file_text": {"type": "string", "description": "Text for create"},
-                    "old_str": {"type": "string", "description": "Text to replace, appearing exactly once"},
-                    "new_str": {"type": "string", "description": "Replacement text for str_replace"},
-                    "insert_line": {"type": "integer", "minimum": 0, "description": "Insert after this line (0 for top)"},
-                    "insert_text": {"type": "string", "description": "Text for insert"},
-                    "old_path": {"type": "string", "description": "Source for rename"},
-                    "new_path": {"type": "string", "description": "Destination for rename"}
-                }
-            }),
+            if scope == WriteScope::ReadOnly {
+                json!({
+                    "type": "object", "required": ["command", "path"], "properties": {
+                        "command": {"enum": ["view"]},
+                        "path": {"type": "string"},
+                        "view_range": {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 2,
+                            "description": "Inclusive first and last line (1-based), or -1 for the last line"}
+                    }
+                })
+            } else {
+                json!({
+                    "type": "object",
+                    "required": ["command"],
+                    "properties": {
+                        "command": {"enum": ["view", "create", "str_replace", "insert", "delete", "rename"]},
+                        "path": {"type": "string", "description": "Path for all commands except rename"},
+                        "view_range": {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 2,
+                            "description": "Inclusive first and last line (1-based), or -1 for the last line"},
+                        "file_text": {"type": "string", "description": "Text for create"},
+                        "old_str": {"type": "string", "description": "Text to replace, appearing exactly once"},
+                        "new_str": {"type": "string", "description": "Replacement text for str_replace"},
+                        "insert_line": {"type": "integer", "minimum": 0, "description": "Insert after this line (0 for top)"},
+                        "insert_text": {"type": "string", "description": "Text for insert"},
+                        "old_path": {"type": "string", "description": "Source for rename"},
+                        "new_path": {"type": "string", "description": "Destination for rename"}
+                    }
+                })
+            },
             move |_, args| {
                 let memory = memory.clone();
                 async move {
@@ -198,6 +218,13 @@ impl Command {
 
     fn execute(self, root: &Dir, scope: WriteScope) -> io::Result<String> {
         match scope {
+            WriteScope::ReadOnly if !matches!(self, Self::View { .. }) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "Memory access is read-only.",
+                ));
+            }
+            WriteScope::ReadOnly => (),
             WriteScope::ShortTerm => {
                 for path in self.write_paths() {
                     if safe_path(path)? != Path::new(SHORT_TERM) {

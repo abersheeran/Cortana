@@ -24,6 +24,7 @@ function currentValue(channel: Channel, field: ChannelField): SettingValue {
     case 'text': return typeof value === 'string' ? value : '';
     case 'url': return typeof value === 'string' ? value : null;
     case 'bool': return value === true;
+    case 'integer': return typeof value === 'number' && Number.isSafeInteger(value) ? value : null;
     case 'integer_list':
     case 'string_list': return Array.isArray(value) ? value : [];
     default: return null;
@@ -67,6 +68,17 @@ export function settingsPatch(channel: Channel, draft: ChannelDraft): Record<str
         }
         if (!after && required) throw new Error(`请输入${label}。`);
         break;
+      case 'integer': {
+        const text = input.entry?.trim() ?? (typeof after === 'number' ? String(after) : '');
+        if (!text) {
+          if (required) throw new Error(`请输入${label}。`);
+          continue;
+        }
+        const value = Number(text);
+        if (!/^-?\d+$/.test(text) || !Number.isSafeInteger(value)) throw new Error(`${label}必须是整数。`);
+        after = value;
+        break;
+      }
       case 'integer_list':
       case 'string_list':
         after = addListEntry(field, input).value;
@@ -78,7 +90,7 @@ export function settingsPatch(channel: Channel, draft: ChannelDraft): Record<str
       case 'bool': break;
       default: continue;
     }
-    if (JSON.stringify(before) !== JSON.stringify(after)) changes.push([key, after]);
+    if (!channel.configured || JSON.stringify(before) !== JSON.stringify(after)) changes.push([key, after]);
   }
   return Object.fromEntries(changes);
 }

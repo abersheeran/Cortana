@@ -251,3 +251,66 @@ pub(crate) fn local_policy(home: &std::path::Path) -> crate::policy::LocalPolicy
         files_enabled: true,
     }
 }
+
+pub(crate) struct LarkFixture {
+    root: PathBuf,
+}
+
+impl LarkFixture {
+    pub(crate) fn new(temp: &Temp) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp.0.join("fake-lark");
+        fs::create_dir(&root).unwrap();
+        let fixture = Self { root };
+        let command = fixture.command();
+        fs::write(
+            &command,
+            include_str!("../../cortana-channel-lark/tests/fixtures/lark-cli.sh"),
+        )
+        .unwrap();
+        fs::set_permissions(command, fs::Permissions::from_mode(0o700)).unwrap();
+        fixture
+    }
+
+    pub(crate) fn command(&self) -> PathBuf {
+        self.root.join("cli")
+    }
+
+    pub(crate) fn response(&self, command: &str, response: Value) {
+        fs::write(
+            self.root.join(format!("{command}.json")),
+            response.to_string(),
+        )
+        .unwrap();
+    }
+
+    pub(crate) fn messages(&self, chat_id: &str, messages: Vec<Value>) {
+        self.response(
+            &format!("messages-{chat_id}"),
+            json!({"ok":true,"data":{"messages":messages}}),
+        );
+    }
+
+    pub(crate) fn calls(&self, name: &str) -> usize {
+        fs::read_to_string(self.root.join("calls"))
+            .unwrap_or_default()
+            .lines()
+            .filter(|&call| call == name)
+            .count()
+    }
+
+    pub(crate) fn args(&self, name: &str) -> Vec<String> {
+        fs::read_to_string(self.root.join(format!("{name}.args")))
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
+pub(crate) fn lark_message(id: &str, sender: &str, content: &str) -> Value {
+    json!({
+        "message_id": id, "sender":{"id":sender,"name":sender,"sender_type":"user"},
+        "create_time":"2026-12-10 17:10", "msg_type":"text", "content":content,
+    })
+}

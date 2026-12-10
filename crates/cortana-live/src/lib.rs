@@ -116,6 +116,11 @@ impl Live {
         tasks::tools(self)
     }
 
+    /// Return the current date and time in the owner's configured time zone.
+    pub fn current_time(&self) -> String {
+        self.0.clock.current_time()
+    }
+
     /// Supply a hook that adds the owner's current local time before each model call.
     pub fn hook(&self) -> Arc<dyn Hook> {
         Arc::new(self.0.clock)
@@ -133,6 +138,11 @@ impl Live {
     /// Wait for active turns, then run a sleep pass while new turns wait.
     pub async fn sleep(&self) -> Result<String, BoxError> {
         self.0.activity.sleep(&*self.0.sleeper).await
+    }
+
+    /// Start an idle sleep timer if none is armed, without interrupting sleep.
+    pub fn arm_sleep_if_idle(&self) {
+        self.0.activity.arm_sleep_if_idle();
     }
 
     /// Whether this process is sleeping and how many task occurrences it is running.

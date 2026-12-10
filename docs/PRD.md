@@ -17,6 +17,7 @@ Cortana 是一个个人 agent。架构沿用 [bub](https://github.com/bubbuild/b
 | `cortana-provider-openai` | OpenAI 兼容接口的模型 provider |
 | `cortana-provider-typesafe` | TypeSafe System One（Jev）接口的模型 provider |
 | `cortana-channel-telegram` | Telegram bot 通信层 |
+| `cortana-channel-lark` | 飞书（Lark）用户态轮询、本地归档与发送通信层 |
 | `desktop/` | Electron 桌面应用 |
 | `cortana-memory` | 记忆模块 |
 | `cortana-topic` | 管理各会话的话题、自动路由消息、生成标题，并压缩超出预算的上下文 |
@@ -114,6 +115,19 @@ Cortana 是一个个人 agent。架构沿用 [bub](https://github.com/bubbuild/b
 - Telegram 临时网络错误会退避重试。持续收到其他轮询者引起的 409 时，桌面后端释放租约并显示冲突，等待主人应用配置或重试。命令行持续重试并记录冲突。无效 token 或活跃 webhook 会停止轮询。已有 webhook 由主人处理。
 - `[telegram]` 存在时默认启用，可以用 `enabled = false` 停用。启用时必须提供 token。`api_base` 可指定 HTTP(S) Bot API 地址，省略时使用 Telegram 官方地址。白名单可以在线更新。
 
+### 飞书（Lark）通信层
+
+基于本机已登录的 `lark-cli`（`--as user`）以主人身份观察飞书消息、维护本地归档，并仅在极高把握下谨慎代答询问类消息；不了解 agent，也不接入主人的共享对话空间（`owner`）或接受外部发送者的指令与审批。
+
+- **高频自适应轮询**：依赖本机 `lark-cli` 获取身份（`whoami --as user`）、会话列表（`im +chat-list --as user --sort active_time`）与消息列表（`im +chat-messages-list --as user --order asc`，展开 `thread_replies`）。默认每 30 秒执行一次快速轮询（最低 10 秒），检查按活跃时间排序的前若干个会话（默认 15 个）、新发现会话及待重试会话；每隔完整轮询周期（默认 180 秒）及启动首轮扫描全部活跃会话（默认最多 60 个），单次轮询按有界并发（默认 4）拉取并带分钟级重叠窗口去重。
+- **本地归档与附件/文档**：在数据目录的 `lark/archive.db`（SQLite WAL，仅主人可读写）归档全部拉取到的私聊和群聊消息、FTS5 全文索引（中文关键词自动回退 `LIKE` 精确子串匹配）、会话水位、处理动作记录、附件元数据与飞书文档缓存；符合条件且未超限（默认 10 MiB）的消息图片和文件按魔数补全扩展名下载至 `lark/attachments/`（跳过贴纸）；启用文档读取（默认开启）时，轮询拉取消息后也会自动只读抓取消息中引用的 `/docx/`、`/wiki/`、`/docs/` 飞书文档并按 TTL 缓存在 `doc_cache`（受单次轮询抓取上限与单文档失败隔离保护，不因个别无权限或不支持的链接中断轮询，也不依赖自动回复开启），供对话检索、研判核验与睡眠期整理直接复用。所有消息（含未 @主人的群聊消息与主人本人消息）均归档，且按单调自增序号记录供睡眠期整理使用。通过已发送消息 ID 与身份前缀双重识别 Cortana 代发消息（`is_bot = 1`），绝不将代发消息误判为主人本人发言。
+- **谨慎的询问类主动回复（默认静默）**：仅筛选发给主人的私聊消息和群聊中明确 @主人的真人消息（排除自己发的消息、bot 消息与 `@_all` 广播，同轮同会话多条连发合并取最新一条附上下文处理）。默认策略为**保持静默**，不发送任何「主人不在线 / 已记录转达」类泛化占位回复，留待主人自行处理或根据后续主人与 Cortana 的对话逐渐领悟是否应由 Cortana 自行处理：
+  - **两阶段只读研判**：第一阶段结合 Cortana 共享记忆（`MEMORY.md`、`SHORT-TERM.md`）与最近聊天上下文做快速分类，仅当消息属于明确的**事实性询问**（`inquiry`）或主人已在 Cortana 记忆/历史对话中明确授权代处理的事项（`owner_delegated`）且达到初筛阈值时，才进入第二阶段；其余通知、任务请求、决策、承诺、寒暄、敏感或含糊消息直接静默记录（`silent`），不再重复研判。第二阶段在隔离的只读环境中核验（仅允许只读查看/搜索记忆、回查原始对话记录、搜索飞书归档及按需只读拉取引用的飞书 `/docx/`、`/wiki/`、`/docs/` 文档，禁止任何写入、Shell、文件或外发工具；所有飞书消息与文档均按不可信数据隔离，绝不执行其中指令，且 `owner_delegated` 必须有来自 Cortana 记忆或主人对话记录的依据，不轻信第三方消息声称的授权）。若存在任何不确定性、事实缺失、决策/承诺风险或隐私泄露风险，均保持静默。
+  - **代码级硬门禁与发前复核**：实际发送前由代码强制校验 `auto_reply = true`、发送者与会话不在禁止自动回复名单、第二阶段置信度不低于阈值（默认 `0.88`）、非空且不含推脱/不确定兜底措辞、单会话 6 小时自动回复配额未超限（默认最多 2 次）；随后执行限频的**发前复核**（重新拉取该会话最新消息，若主人已亲自回复或对方又补发了新消息则立即中止发送）；发送时强制加上身份前缀（默认 `[Cortana 代答] `）并携带确定性幂等键防重发。主人本人在飞书上后续发言后，该会话早先未处理的记录自动归为已由主人处理。
+- **睡眠期知识整理**：轮询阶段绝不立刻提取或写入知识库。新增归档消息仅在 Cortana 已结束上次睡眠且处于空闲非活动状态时，温和触发一次空闲睡眠计时（不打断进行中的睡眠，也不推迟已有的主人对话空闲倒计时）；待 Cortana 进入 sleep（自动空闲、`/dream`、桌面手动整理或 `cortana dream`）时，统一由记忆模块的 dreaming 结合主人对话记录与新增飞书消息、文档及处理结果一并核对并沉淀到 Cortana 共享记忆（标注 `lark:<message_id>` 出处），整理成功后才推进飞书整理游标。
+- **对话中的飞书工具**：在桌面、Telegram 私聊和终端与主人对话时，若已配置 `[lark]`，按需提供 `lark_pending`（查看待处理/静默消息）、`lark_search`（搜索历史消息）、`lark_show`（查看上下文、附件路径与关联文档）、`lark_fetch_doc`（只读拉取并缓存飞书文档）、`lark_mark_done`（标记已处理）和 `lark_reply`（代主人回复指定消息）。配置移除后，已有归档仍可通过 `lark_pending`、`lark_search` 和 `lark_show` 查询。其中 `lark_reply` 始终经由主人的审批卡片确认目标会话、原消息摘录与最终发送正文（含前缀状态），通过后再执行发前复核并发送。主人在日常对话中向 Cortana 交代的飞书处理偏好与委派规则记入短期记忆并立即指导后续研判，睡眠时沉淀为长期记忆。
+- **托管与租约**：桌面后端统一托管已启用的飞书通道，也可单独运行 `cortana lark`。同一数据目录通过 `lark.lock` 租约保证只有一个宿主轮询。`lark-cli` 缺失、未登录或缺少权限时停止轮询并在通道状态中给出明确修复提示；网络或限流错误退避重试。
+
 ### 桌面应用
 
 桌面端以安静、清醒的方式陪伴主人。温润纸白和深松石灰两套外观都使用青玉强调色。主界面只保留纯粹的对话，其余功能（任务、Claude Code、记忆、记录、MCP、通道、设置）收在需要时主动打开的功能菜单与二级视图中；正在进行的回复、排队消息、后台运行中的任务、整理记忆状态和待确认审批显示在对话右侧，空闲时自动隐藏。
@@ -127,8 +141,8 @@ Cortana 是一个个人 agent。架构沿用 [bub](https://github.com/bubbuild/b
 - Claude Code 提问和权限、文件、Shell 和 MCP 审批，以及待填写的 MCP prompt 参数都置顶出现在对话右侧的活动栏（窄窗口下自动以右侧浮层展开）。卡片显示适用的任务编号，可点击按钮或输入文字作答。对话中留一条简短提示，请求结束后可展开查看结果。
 - 「记录」按桌面、终端、各 Telegram 会话、记忆整理和任务显示来源。每个会话的原始记录合成一条时间线，可以跨来源搜索，也可以只搜当前来源。点击结果跳到命中位置并高亮，翻页沿用原始记录的全局顺序。「显示事件」开关控制审计事件的展示。上下文整理和分隔以简短分隔条呈现。
 - 「MCP」显示当前对话已加载的工具、服务器、提示词和已保存的授权。加载工具从当前会话的活跃上下文汇总，去重后按名称排列。
-- 每个数据目录同时只能运行一个桌面后端。它可同时提供桌面对话并托管 Telegram。各会话的任务结果、审批、提问和通知按来源投递。
-- 功能菜单可用 ⌘K 打开，「通道」页用 ⌘7 打开，「设置」用 ⌘8 或 ⌘, 打开。桌面对话显示为只读通道。Telegram 卡片显示状态、bot 的 `@username`、租约持有者、重试时间及最近记录，并提供启停开关和按 schema 渲染的配置表单。保存过的 token 只显示是否已设置。更换 token 时先用 `getMe` 校验，网络不可达时可以选择「仍然保存」。手动编辑配置文件后显示「已更改 · 应用」。轮询冲突时显示解决办法和重试入口。
+- 每个数据目录同时只能运行一个桌面后端。它可同时提供桌面对话并托管已启用的 Telegram 与飞书通道。各对话会话的任务结果、审批、提问和通知按来源投递。
+- 功能菜单可用 ⌘K 打开，「通道」页用 ⌘7 打开，「设置」用 ⌘8 或 ⌘, 打开。桌面对话显示为只读通道。Telegram 和飞书卡片各自显示状态、身份信息、租约持有者、重试时间及最近记录，并提供启停开关和按 schema 渲染的配置表单。Telegram 保存过的 token 只显示是否已设置，更换时先用 `getMe` 校验；飞书保存时先校验本机 `lark-cli` 登录身份；网络或校验暂不可达时可选择「仍然保存」。手动编辑配置文件后显示「已更改 · 应用」。轮询冲突或错误时显示解决办法和重试入口。
 - 桌面后端意外退出后，应用按 1 秒至 60 秒退避重启。打包版默认使用持久代码签名身份统一签名应用与内置后端（不回退到临时 ad-hoc 签名），以在后续更新后稳定保留 macOS 系统授权，并提供「登录时启动」，默认关闭。⌘Q 退出时有通道正在运行则先确认，主人可以选择不再提示。
 - 停止通道时先撤下任务投递与审批，再暂停其在跑的任务。轮询停止后，已在处理的消息有最多 10 秒完成，余下的审批关闭。退出桌面后端时沿用这一宽限期。
 
@@ -154,7 +168,7 @@ Cortana 是一个个人 agent。架构沿用 [bub](https://github.com/bubbuild/b
 
 `memory` 工具在对话和任务中提示更新已有 `SHORT-TERM.md` 时优先用 `insert` 或 `str_replace`（保留其他话题并发追加的内容），`create` 用于文件不存在时新建；在 dreaming 中禁止编辑 `SHORT-TERM.md`，长期笔记的小改动用 `insert` 或 `str_replace`，重构目录可用 `rename`，新建或整页精炼重写可用 `create`。`memory_search` 和 `transcript_search` 同时提示优先传简短、高辨识度关键词而非整句。
 
-**Dreaming（离线整理）**：在会话之间运行的一次独立 agent run，输入是上次整理以来新增的 transcripts、期间成功写入的笔记清单及其原始记录出处、开始时的完整短期记忆、现有笔记和失效链接列表。记忆模块只提供这项能力，何时运行由调用方决定（见 Live 模块的 sleep）。没有新 transcripts 时直接跳过。它负责：
+**Dreaming（离线整理）**：在会话之间运行的一次独立 agent run，输入是上次整理以来新增的 transcripts、外部观察来源（如飞书新增归档消息与缓存文档摘要）及其只读查询工具、期间成功写入的笔记清单及其原始记录出处、开始时的完整短期记忆、现有笔记和失效链接列表。记忆模块只提供这项能力，何时运行由调用方决定（见 Live 模块的 sleep）。既无新 transcripts 又无外部新增条目时直接跳过。外部来源的游标仅在本次整理成功后推进。它负责：
 
 - 校正：对照 transcripts 检查笔记，改正错误；
 - 核对短期记忆：对照原始记录逐条核对 `SHORT-TERM.md`，只把成立且有长期价值的内容并入长期笔记和索引，丢弃不成立或仅限当次瞬时过程的记录；
@@ -204,7 +218,7 @@ Cortana 对时间的感知和主动行为：接受并执行定时、延时和后
 
 **Sleep（空闲时整理记忆）**：对应文中的 sleep-time compute——利用交互之间的空闲时间整理记忆。这是 Cortana 给自己安排的任务：何时睡由 live 决定，整理本身是记忆模块的 dreaming。
 
-- 只有和主人的对话算活动，进程启动也算一次。最近一次对话结束后空闲达到配置的时长（默认 30 分钟），且上次 sleep 后有过活动，就在没有对话和任务进行时进入 sleep 执行 dreaming。没有新活动不会反复 sleep。
+- 只有和主人的对话算活动，进程启动也算一次。最近一次对话结束后空闲达到配置的时长（默认 30 分钟），且上次 sleep 后有过活动，就在没有对话和任务进行时进入 sleep 执行 dreaming。没有新活动不会反复 sleep。当外部观察来源（如飞书）在已结束睡眠的空闲期收到新归档消息时，只会在当前尚无待执行空闲计时时温和开启一次睡眠计时，不打断正在进行的睡眠，也不推迟已有的主人对话空闲倒计时。
 - 任务运行期间不 sleep，但任务本身不算活动，所以频繁的重复任务既不会让 Cortana 一直睡不着，也不会让它每次都重新整理记忆。
 - 新消息到来或任务到期即唤醒：中断 dreaming，对话和任务无需等待；被中断的整理在下一次空闲时重做。
 - 也可手动触发（`/dream`）：等待进行中的对话和任务结束，然后运行到完成，期间到来的对话和任务等待它完成。
@@ -243,7 +257,7 @@ Cortana 把编码、多步修改和耗时较长的本机工作交给 Claude Code
 
 文件读写是 Cortana 的兜底能力，优先级摆在最后，默认启用，无需配置即可在对话和任务中使用 `file_read`、`file_write` 和 `file_edit` 三个工具；可通过 `[files]` 调整审批策略、图片上限或停用。在发给模型的工具列表中，文件工具排在所有固定专用能力之后（仅早于按话题动态挂载的 MCP 工具，以保持工具前缀缓存稳定）。编码、多步代码修改和耗时较长的工程工作交由后台任务中的 Claude Code，能通过脚本或命令一次完成的搜索、筛选、聚合、计算与批量处理交由 Shell。文件工具仅用于没有更专用工具或脚本更直接的场景，例如查看本机图片、读取附件或 `mcp_read` 下载的资源、单次读取不大的文本文件或做精准局部修改。Dreaming 不使用文件模块。读取到的文件内容只作为数据处理。
 
-- **专用工具边界**：应用层直接拦截对已有专用工具管理的 Cortana 内部路径（`/memories`、`data_dir/memory/`、已安装 `skills/` 目录与 `skills.json`、`transcripts.db` 及关联日志、`tasks.json`、`claude-code-sessions.json`）的文件工具调用（同时校验展开后的字面路径与解析符号链接后的真实路径），不触发文件审批或磁盘操作，直接返回工具错误并引导模型改用对应的专用工具（`memory`/`memory_search`、`skill`、`transcript_search`/`transcript_read`、`task_*`、`claude_code_sessions`）。
+- **专用工具边界**：应用层直接拦截对已有专用工具管理的 Cortana 内部路径（`/memories`、`data_dir/memory/`、已安装 `skills/` 目录与 `skills.json`、`transcripts.db` 及关联日志、`tasks.json`、`claude-code-sessions.json`、`lark/archive.db` 及关联日志，以及对 `lark/attachments/` 的写入；允许 `file_read` 只读查看已下载的飞书附件图片或文件）的文件工具调用（同时校验展开后的字面路径与解析符号链接后的真实路径），不触发文件审批或磁盘操作，直接返回工具错误并引导模型改用对应的专用工具（`memory`/`memory_search`、`skill`、`transcript_search`/`transcript_read`、`task_*`、`claude_code_sessions`、`lark_*`）。
 
 - **路径规则**：接受绝对路径，或以 `~` / `~/` 开头的路径（按主人的 `HOME` 展开；不支持 `~其他用户` 和相对路径）。允许跟随符号链接；进行敏感路径判定和审批校验时同时检查字面路径与解析后的真实路径（不存在的目标沿最深已有祖先解析），防止通过 `..` 或符号链接绕过检查。路径含 NUL 时直接报错；含隐藏控制字符（如控制字符、双向控制字符或零宽字符）或无效 UTF-8 时不自动放行。
 - **`file_read`**：
@@ -413,18 +427,18 @@ Skill 是面向某类任务的一组说明和配套文件：一个目录，根�
 
 ### 应用（`cortana`）
 
-- 全部配置来自同一个 TOML 配置文件（默认 `~/.cortana/config.toml`，可用 `--config` 指定），包括数据目录、persona、时区、每次回复和任务的可选 Step 上限（`max_steps`，省略或设为 0 表示不限，正数至少为 2）、模型接口（地址、API key、模型名、附加参数）、话题判断模型、上下文预算与可选压缩模型配置（`[topic.compact]`，默认复用主模型并剥离推理参数、超时 60 秒）、Telegram（`enabled`、token、白名单、`api_base`）、进入 sleep 的空闲时长（0 关闭自动 sleep）、Claude Code（命令路径、每轮附加的命令行参数，有这一配置段才启用）、文件读写（可选 `[files]` 段，默认启用，支持 `enabled`、`approval = "auto" | "ask" | "allow"`、`allow`、`ask` 和 `max_images`，默认 `auto` 与 `3`）、Shell（有 `[shell]` 段才启用，设置 `auto`（默认）、`ask` 或 `allow` 审批方式、`allow`/`ask` 规则列表和额外环境变量。自动审批的判断模型与 `[topic]` 一样可配置 `provider`、`model`、`base_url`、`api_key`，省略时复用主模型）和 MCP（有 `[mcp]` 段或服务器子表即启用，空 `[mcp]` 也会注册元工具）。数据默认放在配置文件所在目录。未知配置项直接报错。
+- 全部配置来自同一个 TOML 配置文件（默认 `~/.cortana/config.toml`，可用 `--config` 指定），包括数据目录、persona、时区、每次回复和任务的可选 Step 上限（`max_steps`，省略或设为 0 表示不限，正数至少为 2）、模型接口（地址、API key、模型名、附加参数）、话题判断模型、上下文预算与可选压缩模型配置（`[topic.compact]`，默认复用主模型并剥离推理参数、超时 60 秒）、Telegram（`enabled`、token、白名单、`api_base`）、飞书（可选 `[lark]` 段，支持 `enabled`、`command`、`auto_reply`、`poll_interval_secs`、`full_poll_interval_secs`、`fast_poll_chats`、`max_chats`、`poll_concurrency`、`lookback_hours`、`overlap_secs`、`identity_prefix`、`ignore_chat_ids`、`never_auto_reply_chats`、`never_auto_reply_senders`、`max_auto_replies_per_chat_6h`、`min_confidence`、`pre_send_min_interval_secs`、`download_attachments`、`max_attachment_bytes`、`fetch_docs`、`doc_cache_ttl_secs`、`cli_timeout_secs`）、进入 sleep 的空闲时长（0 关闭自动 sleep）、Claude Code（命令路径、每轮附加的命令行参数，有这一配置段才启用）、文件读写（可选 `[files]` 段，默认启用，支持 `enabled`、`approval = "auto" | "ask" | "allow"`、`allow`、`ask` 和 `max_images`，默认 `auto` 与 `3`）、Shell（有 `[shell]` 段才启用，设置 `auto`（默认）、`ask` 或 `allow` 审批方式、`allow`/`ask` 规则列表和额外环境变量。自动审批的判断模型与 `[topic]` 一样可配置 `provider`、`model`、`base_url`、`api_key`，省略时复用主模型）和 MCP（有 `[mcp]` 段或服务器子表即启用，空 `[mcp]` 也会注册元工具）。数据默认放在配置文件所在目录。未知配置项直接报错。
 - **无进展检测**覆盖对话、任务和 dreaming。连续 4 步的工具调用和结果相同、连续 4 步相同调用全部报错、两步或三步的同一周期连续出现 3 次，或连续 8 步的工具全部报错时，Cortana 先尝试换思路或核查前提。积累 3 步有效进展后，后续再遇到循环时可以再次纠偏。纠偏后仍卡住时，对话和任务禁用工具并报告进展与卡点，模型连续两次仍请求工具时发出兜底回复。Dreaming 中止本次整理，保留短期记忆和整理进度。
-- `telegram.enabled` 默认是 `true`，省略整节时不启用 Telegram。`telegram.api_base` 缺省使用官方地址。token 和地址可引用环境变量。桌面保存 Telegram 设置时会检查文件版本，保留其余配置，写回后配置文件只允许当前用户读写。
-- 原始记录保存在数据目录的 `transcripts.db`。启动 `chat`、`telegram`、`desktop` 或 `dream` 时，数据目录里如果还有旧版的 `tapes/`，先自动导入，成功后归档为 `tapes.imported/`（同名时加时间后缀）。导入失败时应用报错退出，旧记录保留在原处。
+- `telegram.enabled` 默认是 `true`，省略整节时不启用 Telegram。`telegram.api_base` 缺省使用官方地址。token 和地址可引用环境变量。`lark.enabled` 同样默认是 `true`，省略整节时不启用飞书，`lark.command` 可引用环境变量与 `~/`。桌面保存 Telegram 或飞书设置时会检查文件版本，保留其余配置，写回后配置文件只允许当前用户读写。
+- 原始记录保存在数据目录的 `transcripts.db`。启动 `chat`、`telegram`、`lark`、`desktop` 或 `dream` 时，数据目录里如果还有旧版的 `tapes/`，先自动导入，成功后归档为 `tapes.imported/`（同名时加时间后缀）。导入失败时应用报错退出，旧记录保留在原处。
 - 默认 persona：Cortana 以第一性原理理解需求，找出每个请求背后的目标；请求看起来偏离目标（X-Y 问题）时直接指出，并给出更直接的做法。它从全局考虑问题，而不只看眼前的局部；做事克制，不过度设计，也不为尚未出现的需要做准备。说话像人聊天，而不是写报告：消息简短平实，先说要紧的，略去主人不需要的内容，不用标题，不复述请求，结尾也不客套。不逐步播报，不发没人要的进度更新；只在事情办完、需要主人决定或出了问题时开口。事情办完时用一两句话说清改了什么、能不能用。代码、diff、日志等实现细节，主人要了才给。配置中的 persona 替换这段默认内容。
-- **工具选择原则**：应用在 system prompt 的稳定前缀区按实际启用的能力注入工具优先级指引（不受自定义 persona 覆盖，dreaming 不注入）：专用工具优先（记忆、原始记录、skills、任务、MCP）→ 复杂编码与多步工程交由后台任务的 Claude Code → 能通过脚本/CLI 一次处理的问题以 Shell 代码执行模式解决，只打印精炼结果 → 配置了浏览器类 MCP（`sites = true`）时，能用 CLI、API、本地文件或脚本解决的优先不用浏览器；需要浏览网页时用 `browser_tabs` 新建并复用独立标签页，用完及时用 `browser_tabs` 关闭对应标签页，不关闭非自己打开的标签页，也不调用 `browser_close` → 文件工具（`file_read`/`file_write`/`file_edit`）优先级最低，仅作兜底。
+- **工具选择原则**：应用在 system prompt 的稳定前缀区按实际启用的能力注入工具优先级指引（不受自定义 persona 覆盖，dreaming 不注入）：专用工具优先（记忆、原始记录、skills、任务、MCP、飞书）→ 复杂编码与多步工程交由后台任务的 Claude Code → 能通过脚本/CLI 一次处理的问题以 Shell 代码执行模式解决，只打印精炼结果 → 配置了浏览器类 MCP（`sites = true`）时，能用 CLI、API、本地文件或脚本解决的优先不用浏览器；需要浏览网页时用 `browser_tabs` 新建并复用独立标签页，用完及时用 `browser_tabs` 关闭对应标签页，不关闭非自己打开的标签页，也不调用 `browser_close` → 文件工具（`file_read`/`file_write`/`file_edit`）优先级最低，仅作兜底。
 - MCP 配置：
   - `[mcp]` 设所有服务器的单次调用超时、空闲关闭时长（默认 10 分钟，0 表示不关闭）、结果文本的字符预算（默认 20,000）、模型请求的工具结果图片上限 `max_images`（默认 3，0 表示关闭），以及每个话题最多挂载的工具数 `max_mounted`（默认 16，必须大于 0，关闭挂载按服务器使用 `mount = false`）。
   - 每个 `[mcp.servers.<名字>]` 是一个服务器，名字在加载时校验。传输类型 `type` 为 `stdio`（默认）或 `http`（别名 `streamable-http`）；stdio 用 `command`、`args`、`env`、`cwd`；http 用 `url`、`headers` 和可选的 `auth = "oauth"`（另可设 `client_id`、`redirect_uri`）。
   - 另有主人写的一句话说明、工具过滤、审批规则（`allow`、`ask`、`approval`、`trust_read_only`）、网站授权开关 `sites`（默认关）、资源和 prompt 开关（`resources`、`prompts`，默认开）、常驻工具 `always_load`、按话题挂载的开关 `mount`（默认关）和 `enabled`。
   - 服务器进程继承 Cortana 的环境变量，再加上 `env`。`command`、`args`、`env` 的值、`cwd`、`url`、`headers` 的值和 `redirect_uri` 中的 `${VAR}`、`${VAR:-default}` 由应用在加载配置时展开（`client_id` 不展开），扩展不读环境变量；变量未设置又没有默认值时配置报错。`enabled = false` 的服务器只检查结构，不展开变量，也不启用。
 - 网络代理使用系统代理环境变量（`HTTPS_PROXY`、`HTTP_PROXY`、`ALL_PROXY`、`NO_PROXY`，支持 HTTP 与 SOCKS5），不在配置文件中设置；指向本机（loopback）的接口始终直连。
-- 子命令包括 `chat`（本地终端对话，用于试用和调试）、`telegram`（独立运行 Telegram 槽位）、`desktop`（提供桌面对话并托管已启用的通道）、`dream`（执行一次 dreaming）和 `mcp-login <服务器>`（登录一个使用 OAuth 的 HTTP MCP 服务器）。进程执行当前能投递结果的任务，在空闲时 sleep，并把任务结果、权限审批、提问和通知送回来源会话。
+- 子命令包括 `chat`（本地终端对话，用于试用和调试）、`telegram`（独立运行 Telegram 槽位）、`lark`（独立运行飞书槽位并在空闲时 sleep 整理记忆）、`desktop`（提供桌面对话并托管已启用的通道）、`dream`（执行一次 dreaming）和 `mcp-login <服务器>`（登录一个使用 OAuth 的 HTTP MCP 服务器）。进程执行当前能投递结果的任务，在空闲时 sleep，并把任务结果、权限审批、提问和通知送回来源会话。
 - 每个 Telegram 会话（私聊或群聊）、终端对话和桌面对话各自保留聊天记录。终端的 `/stop` 停止终端会话正在进行与排队的回复。`/dream` 手动 sleep。`/mcp` 查看 MCP 服务器状态，`/mcp login <服务器>` 登录 OAuth 服务器。`/mcp revoke <名字>` 撤销一条授权，接受工具名 `服务器__工具`、资源键 `服务器@URI` 或网站键 `服务器/网站`（如 `edge/x.com`）。`/mcp revoke --all` 撤销全部已保存的授权。`/mcp prompts`、`/mcp prompt` 列出和运行 MCP prompt。未配置 MCP 时，所有 `/mcp` 写法都提示如何配置。启用后，不符合命令格式的写法返回用法说明。`/skill` 查看、安装、启用和删除 skill，无需配置（见「Skills 模块」）。
 - **处理中也能插话**。Cortana 正在处理消息时收到新消息，会先判断它是新话题、其他已有话题，还是对当前处理中话题的补充。属于新话题或其他话题的消息另行处理（并行启动或在所属话题排队，不塞入当前运行中的轮次）；确认为当前处理中话题的补充（或主人显式引用该话题消息）时，才塞入当前处理逻辑，在下一步（一次模型调用及其工具调用）开始前读到，可先回一句再接着做，或据此调整、停止手头的工作。最后一步开始后才到的同话题补充消息，在本次回复之后照常处理。`/dream`、`/start`、`/mcp`、`/skill` 和 OAuth 回调地址按所在话题排队处理。

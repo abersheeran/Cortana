@@ -1665,3 +1665,86 @@ fn configured_typesafe_shell_builds_a_single_stage_judge() {
         Some(crate::policy::AutoJudge::Single(_))
     ));
 }
+
+#[test]
+fn lark_command_defaults_timezones_and_expansion_match_the_host() {
+    assert_eq!(Command::parse(&["lark".into()]).unwrap().0, Command::Lark);
+    assert!(matches!(
+        Command::parse(&["lark".into(), "--help".into()]).unwrap().0,
+        Command::Help(_)
+    ));
+    assert!(parse(MINIMAL, false).unwrap().lark.is_none());
+    let setup = parse(&format!("{MINIMAL}[lark]\n"), false)
+        .unwrap()
+        .lark
+        .unwrap();
+    assert!(setup.enabled);
+    let defaults = LarkConfig::default();
+    assert_eq!(
+        setup.config,
+        LarkConfig {
+            data_dir: Path::new(CONFIG_DIR).join("lark"),
+            ..defaults
+        }
+    );
+    let lookup = |key: &str| match key {
+        "HOME" => Some("/fixture/home".into()),
+        "LARK_BIN" => Some("lark-tools".into()),
+        _ => None,
+    };
+    let text = format!(
+        "timezone = '-03:30'\ndata_dir = 'data'\n{MINIMAL}[lark]\nenabled=false\ncommand='~/${{LARK_BIN}}/lark-cli'\nmin_confidence=0.95\nmax_auto_replies_per_chat_6h=0\n"
+    );
+    let config = Config::parse_with(
+        &text,
+        &Path::new(CONFIG_DIR).join("config.toml"),
+        false,
+        &lookup,
+    )
+    .unwrap();
+    let lark = config.lark.unwrap();
+    assert!(!lark.enabled);
+    assert_eq!(lark.command, "~/${LARK_BIN}/lark-cli");
+    assert_eq!(
+        lark.config.command,
+        Path::new("/fixture/home/lark-tools/lark-cli")
+    );
+    assert_eq!(
+        lark.config.data_dir,
+        Path::new(CONFIG_DIR).join("data/lark")
+    );
+    assert_eq!(lark.config.timezone_offset_secs, -12600);
+    assert_eq!(lark.config.min_confidence, 0.95);
+    assert_eq!(lark.config.max_auto_replies_per_chat_6h, 0);
+}
+
+#[test]
+fn lark_settings_fail_closed_on_invalid_intervals_sizes_prefix_and_fields() {
+    for invalid in [
+        "poll_interval_secs=9",
+        "full_poll_interval_secs=29",
+        "fast_poll_chats=0",
+        "max_chats=0",
+        "poll_concurrency=0",
+        "poll_concurrency=17",
+        "lookback_hours=0",
+        "overlap_secs=-1",
+        "max_auto_replies_per_chat_6h=-1",
+        "min_confidence=-0.1",
+        "min_confidence=1.1",
+        "min_confidence=nan",
+        "pre_send_min_interval_secs=-1",
+        "max_attachment_bytes=0",
+        "cli_timeout_secs=0",
+        "doc_cache_ttl_secs=-1",
+        "identity_prefix='  '",
+        "identity_prefix=\"line\\nbreak\"",
+        "identity_prefix=\"\\u202e text\"",
+        "command='  '",
+        "command='${CORTANA_TEST_LARK_DOES_NOT_EXIST}'",
+        "not_a_setting=true",
+    ] {
+        let text = format!("{MINIMAL}[lark]\n{invalid}\n");
+        assert!(parse(&text, false).is_err(), "{invalid}");
+    }
+}

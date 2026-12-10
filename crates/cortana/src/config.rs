@@ -9,11 +9,12 @@ use crate::policy::{
     ApprovalMode, FilePattern, FileRules, JUDGE_CHOICES, LocalPaths, LocalPolicy, ShellRules,
     hides_command_text,
 };
+use cortana_channel_lark::LarkConfig;
 use cortana_channel_telegram::{DEFAULT_API_BASE, TelegramConfig};
 use cortana_claude_code::ClaudeCodeConfig;
 use cortana_core::BoxError;
 use cortana_files::FilesConfig;
-use cortana_live::LiveConfig;
+use cortana_live::{LiveConfig, UtcOffset};
 use cortana_mcp::{
     ApprovalDefault, HttpAuth, McpConfig, ServerConfig, ServerName, ServerPolicy, ToolFilter,
     Transport,
@@ -26,12 +27,14 @@ use serde_json::{Map, Value};
 const USAGE: &str = "Usage
   cortana [--config PATH] chat
   cortana [--config PATH] telegram
+  cortana [--config PATH] lark
   cortana [--config PATH] desktop
   cortana [--config PATH] dream
   cortana [--config PATH] mcp-login SERVER
   cortana [--config PATH] --help
 
 The default config file is $HOME/.cortana/config.toml.
+Add [lark] to observe Lark using the local lark-cli user login.
 Add [claude_code] to enable local Claude Code sessions and owner prompts.
 File tools are enabled by default. Use [files] to change approval, images, or enablement.
 Add [shell] to let Cortana run shell commands. Low-risk ones run without asking.
@@ -52,6 +55,7 @@ pub(super) enum Command {
     Help(&'static str),
     Chat,
     Telegram,
+    Lark,
     Desktop,
     Dream,
     /// Log in to the named OAuth MCP server.
@@ -72,12 +76,13 @@ impl Command {
             [] if config_path.is_none() => Self::Help(USAGE),
             ["--help" | "-h"]
             | [
-                "chat" | "telegram" | "desktop" | "dream" | "mcp-login",
+                "chat" | "telegram" | "lark" | "desktop" | "dream" | "mcp-login",
                 "--help" | "-h",
             ]
             | ["mcp-login", _, "--help" | "-h"] => Self::Help(USAGE),
             ["chat"] => Self::Chat,
             ["telegram"] => Self::Telegram,
+            ["lark"] => Self::Lark,
             ["desktop"] => Self::Desktop,
             ["dream"] => Self::Dream,
             ["mcp-login", server] if !server.trim().is_empty() && !server.starts_with('-') => {
@@ -100,6 +105,8 @@ pub(super) struct Config {
     pub max_steps: Option<usize>,
     /// Telegram settings, including a configured but disabled section.
     pub telegram: Option<TelegramSetup>,
+    /// Resolved Lark settings, including a configured but disabled section.
+    pub lark: Option<LarkSetup>,
     pub claude_code: Option<ClaudeCodeConfig>,
     pub files: Option<FilesConfig>,
     pub local_policy: LocalPolicy,
@@ -190,7 +197,10 @@ impl Config {
             error.set_input(None);
             let rendered = error.to_string();
             if let Some(at) = rendered.strip_prefix(error.message()).map(str::trim)
-                && (at == "in `telegram`" || at.starts_with("in `telegram."))
+                && (at == "in `telegram`"
+                    || at.starts_with("in `telegram.")
+                    || at == "in `lark`"
+                    || at.starts_with("in `lark."))
                 && (error.message().starts_with("invalid type")
                     || error.message().starts_with("invalid value"))
             {
@@ -250,12 +260,16 @@ impl Config {
             Some(dir) => config_dir.join(dir),
             None => config_dir.to_path_buf(),
         };
-        let offset = file
+        let offset: UtcOffset = file
             .timezone
             .as_deref()
             .unwrap_or("+00:00")
             .parse()
             .map_err(|error| format!("Invalid timezone ({error})"))?;
+        let lark = file
+            .lark
+            .map(|settings| settings.resolve(&data_dir, offset, lookup))
+            .transpose()?;
         let max_steps = match file.max_steps {
             None | Some(0) => None,
             Some(1) => return Err("max_steps must be 0 (unlimited) or at least 2".into()),
@@ -315,6 +329,7 @@ impl Config {
             context_tokens,
             max_steps,
             telegram: settings,
+            lark,
             claude_code,
             files,
             local_policy,
@@ -337,6 +352,7 @@ struct ConfigFile {
     model: Option<ModelSettings>,
     topic: Option<TopicSettings>,
     telegram: Option<TelegramSettings>,
+    lark: Option<LarkSettings>,
     claude_code: Option<ClaudeCodeSettings>,
     files: Option<FilesSettings>,
     shell: Option<ShellSettings>,
@@ -626,6 +642,127 @@ impl TelegramSettings {
             token,
             allowed_users: self.allowed_users,
             api_base,
+        })
+    }
+}
+
+/// Lark settings with the CLI executable resolved against the current environment.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct LarkSetup {
+    /// Whether this section is enabled.
+    pub enabled: bool,
+    /// Command as entered in TOML, for preserving variable references in the editor.
+    pub command: String,
+    /// Validated Lark transport settings.
+    pub config: LarkConfig,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LarkSettings {
+    enabled: Option<bool>,
+    command: Option<String>,
+    poll_interval_secs: Option<u64>,
+    full_poll_interval_secs: Option<u64>,
+    fast_poll_chats: Option<usize>,
+    max_chats: Option<usize>,
+    poll_concurrency: Option<usize>,
+    lookback_hours: Option<u64>,
+    overlap_secs: Option<u64>,
+    auto_reply: Option<bool>,
+    identity_prefix: Option<String>,
+    ignore_chat_ids: Option<HashSet<String>>,
+    never_auto_reply_chats: Option<HashSet<String>>,
+    never_auto_reply_senders: Option<HashSet<String>>,
+    max_auto_replies_per_chat_6h: Option<usize>,
+    min_confidence: Option<f64>,
+    pre_send_min_interval_secs: Option<u64>,
+    download_attachments: Option<bool>,
+    max_attachment_bytes: Option<u64>,
+    fetch_docs: Option<bool>,
+    doc_cache_ttl_secs: Option<u64>,
+    cli_timeout_secs: Option<u64>,
+}
+
+impl LarkSettings {
+    fn resolve(
+        self,
+        data_dir: &Path,
+        offset: UtcOffset,
+        lookup: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<LarkSetup, BoxError> {
+        let defaults = LarkConfig::default();
+        let command = self
+            .command
+            .unwrap_or_else(|| defaults.command.to_string_lossy().into_owned());
+        let expanded = crate::expand::expand(&command, lookup)
+            .map_err(|_| "lark.command could not be expanded")?;
+        if expanded.trim().is_empty()
+            || hides_command_text(&expanded)
+            || expanded.chars().any(char::is_control)
+        {
+            return Err("lark.command must be a nonempty executable path".into());
+        }
+        let program = if let Some(tail) = expanded.strip_prefix("~/") {
+            let home = lookup("HOME")
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+                .ok_or("lark.command requires an absolute HOME to expand ~/")?;
+            home.join(tail)
+        } else {
+            PathBuf::from(expanded)
+        };
+        let config = LarkConfig {
+            command: program,
+            data_dir: std::path::absolute(data_dir.join("lark"))?,
+            timezone_offset_secs: offset.as_seconds(),
+            poll_interval_secs: self
+                .poll_interval_secs
+                .unwrap_or(defaults.poll_interval_secs),
+            full_poll_interval_secs: self
+                .full_poll_interval_secs
+                .unwrap_or(defaults.full_poll_interval_secs),
+            fast_poll_chats: self.fast_poll_chats.unwrap_or(defaults.fast_poll_chats),
+            max_chats: self.max_chats.unwrap_or(defaults.max_chats),
+            poll_concurrency: self.poll_concurrency.unwrap_or(defaults.poll_concurrency),
+            lookback_hours: self.lookback_hours.unwrap_or(defaults.lookback_hours),
+            overlap_secs: self.overlap_secs.unwrap_or(defaults.overlap_secs),
+            auto_reply: self.auto_reply.unwrap_or(defaults.auto_reply),
+            identity_prefix: self.identity_prefix.unwrap_or(defaults.identity_prefix),
+            ignore_chat_ids: self.ignore_chat_ids.unwrap_or(defaults.ignore_chat_ids),
+            never_auto_reply_chats: self
+                .never_auto_reply_chats
+                .unwrap_or(defaults.never_auto_reply_chats),
+            never_auto_reply_senders: self
+                .never_auto_reply_senders
+                .unwrap_or(defaults.never_auto_reply_senders),
+            max_auto_replies_per_chat_6h: self
+                .max_auto_replies_per_chat_6h
+                .unwrap_or(defaults.max_auto_replies_per_chat_6h),
+            min_confidence: self.min_confidence.unwrap_or(defaults.min_confidence),
+            pre_send_min_interval_secs: self
+                .pre_send_min_interval_secs
+                .unwrap_or(defaults.pre_send_min_interval_secs),
+            download_attachments: self
+                .download_attachments
+                .unwrap_or(defaults.download_attachments),
+            max_attachment_bytes: self
+                .max_attachment_bytes
+                .unwrap_or(defaults.max_attachment_bytes),
+            fetch_docs: self.fetch_docs.unwrap_or(defaults.fetch_docs),
+            doc_cache_ttl_secs: self
+                .doc_cache_ttl_secs
+                .unwrap_or(defaults.doc_cache_ttl_secs),
+            cli_timeout_secs: self.cli_timeout_secs.unwrap_or(defaults.cli_timeout_secs),
+        };
+        if hides_command_text(&config.identity_prefix) {
+            return Err("lark.identity_prefix contains invisible characters".into());
+        }
+        config.validate()?;
+        Ok(LarkSetup {
+            enabled: self.enabled.unwrap_or(true),
+            command,
+            config,
         })
     }
 }

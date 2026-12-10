@@ -12,6 +12,7 @@ mod desktop;
 mod expand;
 mod file_prompts;
 mod hub;
+mod lark;
 mod loop_guard;
 mod mcp_prompts;
 mod owner_scope;
@@ -111,6 +112,11 @@ async fn run_command(
         )?,
     };
     let config = Config::load(&config_path, matches!(command, Command::Telegram))?;
+    if command == Command::Lark && !config.lark.as_ref().is_some_and(|setup| setup.enabled) {
+        return Err(
+            "飞书通道尚未配置或已停用。请在桌面应用启用飞书，或检查配置中的 [lark]。".into(),
+        );
+    }
     let filter = match env::var("RUST_LOG") {
         Ok(value) => EnvFilter::try_new(value).map_err(|_| "RUST_LOG is not a valid log filter")?,
         Err(env::VarError::NotPresent) => EnvFilter::new("info"),
@@ -171,7 +177,7 @@ async fn run_command(
     };
     let Some(judge) = judge else {
         return tokio::select! {
-            result = consolidate(&memory, model, store, config.context_tokens, compact_model, config.compact.timeout) => result.map(|report| println!("{report}")),
+            result = consolidate(&memory, model, store, config.context_tokens, compact_model, config.compact.timeout, &config.data_dir) => result.map(|report| println!("{report}")),
             _ = shutdown => Ok(()),
         };
     };
@@ -256,6 +262,7 @@ async fn run_command(
                     ask: Some(owners.clone()),
                 },
             )?);
+            app.lark.configure(config.lark.clone());
             Ok(app)
         };
         if let Some(mut input) = desktop_input {
@@ -323,14 +330,17 @@ async fn run_command(
                     config.telegram,
                 );
                 let mut terminate = signal::unix::signal(signal::unix::SignalKind::terminate())?;
-                channels
-                    .run_cli(async {
-                        tokio::select! {
-                            () = shutdown => (),
-                            _ = terminate.recv() => (),
-                        }
-                    })
-                    .await
+                let channel_shutdown = async {
+                    tokio::select! {
+                        () = shutdown => (),
+                        _ = terminate.recv() => (),
+                    }
+                };
+                if command == Command::Lark {
+                    channels.run_lark_cli(channel_shutdown).await
+                } else {
+                    channels.run_cli(channel_shutdown).await
+                }
             };
             let _ = stop.send(());
             scheduler.await?;

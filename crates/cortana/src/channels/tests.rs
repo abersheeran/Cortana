@@ -518,3 +518,80 @@ async fn shutdown_closes_pending_telegram_approval_before_draining_turns() {
     );
     assert_eq!(model.steps.load(SeqCst), 2);
 }
+
+#[tokio::test]
+async fn lark_lease_is_independent_and_desktop_takes_over_after_standalone_releases_it() {
+    let temp = Temp::new();
+    let fake = crate::test_support::LarkFixture::new(&temp);
+    let path = temp.0.join("config.toml");
+    fs::write(
+        &path,
+        format!(
+            "[model]\nname = 'fixture'\n[lark]\ncommand = {}\nauto_reply = false\n",
+            json!(fake.command())
+        ),
+    )
+    .unwrap();
+    let app = cli_app(&temp.0);
+    app.lark.configure(Config::load(&path, false).unwrap().lark);
+    let build = |host| {
+        Channels::new(
+            app.clone(),
+            Arc::new(Owners::default()),
+            host,
+            temp.0.clone(),
+            path.clone(),
+            None,
+        )
+        .with_processes(crate::test_support::no_processes)
+    };
+    let Lease::Acquired { file: lark, .. } = Lease::acquire(&temp.0, "lark", Host::Cli).unwrap()
+    else {
+        panic!("failed to acquire Lark lease");
+    };
+    let Lease::Acquired { file: telegram, .. } =
+        Lease::acquire(&temp.0, TELEGRAM, Host::Cli).unwrap()
+    else {
+        panic!("Lark lease must not block Telegram");
+    };
+    let blocked = build(Host::Cli).run_lark_cli(pending()).await.unwrap_err();
+    assert!(
+        blocked
+            .to_string()
+            .contains(&format!("PID {}", std::process::id()))
+    );
+    assert_eq!(fake.calls("whoami"), 0);
+
+    let desktop = build(Host::Desktop);
+    desktop.start().await;
+    let hosted = &desktop;
+    let wait_for = |state: &'static str| async move {
+        time::timeout(Duration::from_secs(5), async {
+            loop {
+                let state_view = hosted.summary();
+                if let Some(channel) = state_view
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|item| item["name"] == "lark" && item["state"] == state)
+                {
+                    break channel.clone();
+                }
+                time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap()
+    };
+    wait_for("external").await;
+    assert_eq!(fake.calls("whoami"), 0);
+    drop(lark);
+    wait_for("running").await;
+    assert_eq!(fake.calls("whoami"), 1);
+    desktop.shutdown().await;
+    assert!(matches!(
+        Lease::acquire(&temp.0, "lark", Host::Cli).unwrap(),
+        Lease::Acquired { .. }
+    ));
+    drop(telegram);
+}

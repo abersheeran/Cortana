@@ -221,3 +221,46 @@ async fn manual_sleep_between_task_run_and_delivery_does_not_deadlock() {
     assert_eq!(reply(&mut replies).await, "[Task #1] Delivered");
     wait_for_count(&queue, 0).await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn external_observations_arm_one_idle_timer_without_postponing_or_waking_sleep() {
+    let queue = Queue::new();
+    let sleeper = Arc::new(SleepProbe::default());
+    let live = queue.open(IDLE, sleeper.clone());
+    let agent = unused_agent(&live);
+    let (_runner, _replies) = Runner::start(&live, &agent);
+    let second = Duration::from_secs(1);
+
+    time::sleep(IDLE - second).await;
+    live.arm_sleep_if_idle();
+    time::sleep(second).await;
+    wait(sleeper.started.notified()).await;
+    live.arm_sleep_if_idle();
+    assert!(sleeper.active.load(SeqCst));
+    sleeper.release.notify_one();
+    wait(sleeper.stopped.notified()).await;
+    time::sleep(IDLE * 2).await;
+    assert_eq!(sleeper.attempts.load(SeqCst), 1);
+
+    live.arm_sleep_if_idle();
+    time::sleep(IDLE - second).await;
+    assert_eq!(sleeper.attempts.load(SeqCst), 1);
+    live.arm_sleep_if_idle();
+    time::sleep(second).await;
+    wait(sleeper.started.notified()).await;
+    assert_eq!(sleeper.attempts.load(SeqCst), 2);
+    sleeper.release.notify_one();
+    wait(sleeper.stopped.notified()).await;
+
+    let manual = tokio::spawn({
+        let live = live.clone();
+        async move { live.sleep().await }
+    });
+    wait(sleeper.started.notified()).await;
+    live.arm_sleep_if_idle();
+    assert!(sleeper.active.load(SeqCst));
+    sleeper.release.notify_one();
+    manual.await.unwrap().unwrap();
+    time::sleep(IDLE * 2).await;
+    assert_eq!(sleeper.attempts.load(SeqCst), 3);
+}

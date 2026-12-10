@@ -42,6 +42,11 @@ impl fmt::Display for UtcOffset {
 }
 
 impl UtcOffset {
+    /// The configured UTC offset in seconds.
+    pub fn as_seconds(self) -> i32 {
+        i32::from(self.0) * 60
+    }
+
     pub(super) fn parse_local(self, text: &str) -> Option<i64> {
         let bytes = text.as_bytes();
         if !matches!(
@@ -122,6 +127,12 @@ pub(super) fn now() -> i64 {
 #[derive(Clone, Copy)]
 pub(super) struct Clock(pub(super) UtcOffset);
 
+impl Clock {
+    pub(super) fn current_time(&self) -> String {
+        self.0.local(now())
+    }
+}
+
 #[async_trait]
 impl Hook for Clock {
     async fn before_llm_call(
@@ -131,7 +142,7 @@ impl Hook for Clock {
     ) -> Result<Option<String>, BoxError> {
         request
             .system
-            .push_str(&format!("\n\nCurrent time is {}.", self.0.local(now())));
+            .push_str(&format!("\n\nCurrent time is {}.", self.current_time()));
         Ok(None)
     }
 }

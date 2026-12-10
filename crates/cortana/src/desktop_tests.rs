@@ -27,7 +27,7 @@ use crate::{
     app::{AppSettings, Ask, INTERJECTION_FRAME, LEGACY_INTERJECTION_FRAME},
     channels::Host,
     claude_prompts::Owners,
-    test_support::{BotApi, BotReply, TOKEN, Temp, USER, no_processes},
+    test_support::{BotApi, BotReply, LarkFixture, TOKEN, Temp, USER, lark_message, no_processes},
 };
 
 #[path = "desktop_approval_tests.rs"]
@@ -278,7 +278,10 @@ impl Gui {
                     persona: "Test persona".into(),
                     live: config.live,
                     claude_code: claude_code.clone(),
-                    file_delivery: None,
+                    file_delivery: config
+                        .lark
+                        .as_ref()
+                        .map(|_| (owner.clone(), config.local_policy.clone())),
                     files,
                     shell,
                     mcp: mcp.clone(),
@@ -289,6 +292,7 @@ impl Gui {
             )
             .unwrap(),
         );
+        app.lark.configure(config.lark.clone());
         owner.bind_app(&app);
         let channels = Channels::new(
             app.clone(),
@@ -3418,5 +3422,245 @@ async fn task_trace_rpc_returns_ambiguous_for_multi_occurrence_only_if_single() 
         .await;
     assert_eq!(exact["trace"]["reply_id"], reply_id);
     assert_eq!(exact["trace"]["steps"].as_array().unwrap().len(), 1);
+    gui.close().await;
+}
+
+fn lark_slot(channels: &Value) -> &Value {
+    channels["channels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|channel| channel["name"] == "lark")
+        .unwrap()
+}
+
+#[tokio::test]
+async fn lark_channel_creates_verifies_reloads_and_stops_without_touching_telegram() {
+    let temp = Temp::new();
+    let fake = LarkFixture::new(&temp);
+    let path = temp.0.join("config.toml");
+    let original = format!(
+        "# Owner configuration\n{BASE_CONFIG}\n[telegram]\nenabled = false # retain comment\n"
+    );
+    fs::write(&path, &original).unwrap();
+    let (mut gui, ready) = Gui::start(&temp, Script::new([]), false).await;
+    assert_eq!(
+        lark_slot(&json!({"channels":ready["channels"]}))["configured"],
+        false
+    );
+    let before = gui.result("channels", None).await;
+    let update = |revision: &Value, command: &std::path::Path, verify: bool| {
+        json!({
+            "name":"lark","revision":revision,"settings":{"command":command,"auto_reply":false,"poll_interval_secs":30},
+            "verify":verify,
+        })
+    };
+    let missing = gui
+        .request(
+            "channel_update",
+            Some(update(
+                &before["revision"],
+                &temp.0.join("missing-lark"),
+                true,
+            )),
+        )
+        .await;
+    assert_eq!(missing["code"], "lark_cli_missing");
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+
+    fake.response(
+        "whoami",
+        json!({"ok":false,"error":{"type":"network","message":"临时不可达","retry_after":30}}),
+    );
+    let unreachable = gui
+        .request(
+            "channel_update",
+            Some(update(&before["revision"], &fake.command(), true)),
+        )
+        .await;
+    assert_eq!(unreachable["code"], "verify_unreachable");
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    let saved = gui
+        .result(
+            "channel_update",
+            Some(update(&before["revision"], &fake.command(), false)),
+        )
+        .await;
+    assert_eq!(saved["channel"]["configured"], true);
+    assert_eq!(saved["channel"]["settings"]["poll_interval_secs"], 30);
+    let retry = gui
+        .find(|frame| {
+            frame["event"] == "channel" && frame["name"] == "lark" && frame["state"] == "retrying"
+        })
+        .await;
+    assert!(retry["retry_at"].is_u64());
+
+    fake.response(
+        "whoami",
+        json!({"data":{"onBehalfOf":{"openId":"ou_owner","userName":"小明"}}}),
+    );
+    gui.result("channel_restart", Some(json!({"name":"lark"})))
+        .await;
+    let running = gui
+        .find(|frame| {
+            frame["event"] == "channel" && frame["name"] == "lark" && frame["state"] == "running"
+        })
+        .await;
+    assert_eq!(running["identity"]["username"], "小明");
+    assert_eq!(running["holder"]["host"], "desktop");
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(text.starts_with(&original));
+    fs::write(
+        &path,
+        text.replace("poll_interval_secs = 30", "poll_interval_secs = 42"),
+    )
+    .unwrap();
+    let edited = gui.result("channels", None).await;
+    assert_eq!(lark_slot(&edited)["pending_reload"], true);
+    assert_eq!(lark_slot(&edited)["settings"]["poll_interval_secs"], 30);
+    assert_eq!(telegram(&edited)["state"], "disabled");
+    let applied = gui
+        .result("channel_restart", Some(json!({"name":"lark"})))
+        .await;
+    assert_eq!(applied["channel"]["settings"]["poll_interval_secs"], 42);
+    let disabled = gui
+        .result(
+            "channel_update",
+            Some(json!({"name":"lark","revision":applied["revision"],"enabled":false})),
+        )
+        .await;
+    assert_eq!(disabled["channel"]["enabled"], false);
+    assert_eq!(disabled["channel"]["state"], "disabled");
+    assert!(fs::read_to_string(&path).unwrap().starts_with(&original));
+    gui.close().await;
+}
+
+#[tokio::test]
+async fn lark_reply_displays_exact_text_requires_approval_and_rechecks_the_chat_and_reload() {
+    let temp = Temp::new();
+    let fake = LarkFixture::new(&temp);
+    let file = temp.0.join("config.toml");
+    fs::write(
+        &file,
+        format!(
+            "{BASE_CONFIG}[lark]\ncommand = {}\nauto_reply = false\ndownload_attachments = false\n",
+            json!(fake.command())
+        ),
+    )
+    .unwrap();
+    fake.response(
+        "chats",
+        json!({"ok":true,"data":{"chats":[
+            {"chat_id":"oc_deny","name":"拒绝会话","chat_mode":"p2p"},
+            {"chat_id":"oc_verify","name":"复核会话","chat_mode":"p2p"},
+            {"chat_id":"oc_reload","name":"重载会话","chat_mode":"p2p"},
+            {"chat_id":"oc_send","name":"发出会话","chat_mode":"p2p"},
+        ]}}),
+    );
+    let items = [
+        ("deny", "oc_deny", true),
+        ("verify", "oc_verify", true),
+        ("reload", "oc_reload", true),
+        ("send", "oc_send", false),
+    ];
+    for (id, chat, _) in items {
+        fake.messages(chat, vec![lark_message(id, "ou_peer", "最初问题 <数据>")]);
+    }
+    let mut steps = Vec::new();
+    for (id, _, prefix) in items {
+        steps.push(Step::Calls(vec![call("lark_reply",json!({
+            "message_id":format!("lark:{id}"),"text":"回复 <准确原文> & 内容","prepend_identity":prefix,
+        }))]));
+        steps.push(Step::Reply("已检查操作结果"));
+    }
+    let script = Script::new(steps);
+    let (mut gui, _) = Gui::start(&temp, script.clone(), false).await;
+    let archive = cortana_channel_lark::LarkArchive::open(temp.0.join("lark"))
+        .await
+        .unwrap();
+    time::timeout(Duration::from_secs(5), async {
+        for (id, _, _) in items {
+            while archive.show_context(id, 0, 0).await.unwrap().is_none() {
+                time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let reply_hold = fake.command().with_file_name("reply.hold");
+    let reply_waiting = fake.command().with_file_name("reply.waiting");
+    for (id, chat, prefix) in items {
+        gui.send(id, "请确认这条飞书回复").await;
+        let prompt = gui.event("prompt").await;
+        assert_eq!(prompt["source"], json!({"turn":id}));
+        let html = prompt["html"].as_str().unwrap();
+        assert!(
+            html.contains(chat)
+                && html.contains("ou_peer")
+                && html.contains("最初问题 &lt;数据&gt;")
+        );
+        assert!(html.contains(if prefix {
+            "<pre>[Cortana 代答] 回复 &lt;准确原文&gt; &amp; 内容</pre>"
+        } else {
+            "<pre>回复 &lt;准确原文&gt; &amp; 内容</pre>"
+        }));
+        assert_eq!(
+            prompt["buttons"],
+            json!([[{"label":"允许","data":"allow"},{"label":"拒绝","data":"deny"}]])
+        );
+        assert_eq!(fake.calls("reply"), 0);
+        if id == "verify" {
+            fake.messages(
+                chat,
+                vec![
+                    lark_message(id, "ou_peer", "最初问题 <数据>"),
+                    lark_message("peer_updated", "ou_peer", "请看更新"),
+                ],
+            );
+        }
+        if id == "reload" {
+            let state = gui.result("channels", None).await;
+            gui.result("channel_update",Some(json!({
+                "name":"lark","revision":state["revision"],"settings":{"poll_interval_secs":31},"verify":false,
+            }))).await;
+        }
+        if id == "send" {
+            fs::write(&reply_hold, "").unwrap();
+        }
+        gui.result("answer",Some(json!({"prompt_id":prompt["prompt_id"],"button":if id=="deny" {"deny"} else {"allow"}}))).await;
+        if id == "send" {
+            // Reload while the approved CLI send is waiting to return its receipt.
+            time::timeout(Duration::from_secs(5), async {
+                while !reply_waiting.exists() {
+                    time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let state = gui.result("channels", None).await;
+            gui.result("channel_update",Some(json!({
+                "name":"lark","revision":state["revision"],"settings":{"poll_interval_secs":32},"verify":false,
+            }))).await;
+            fs::remove_file(&reply_hold).unwrap();
+        }
+        let finished = gui.event("tool_finished").await;
+        assert_eq!(finished["is_error"], id != "send");
+        gui.event("turn_finished").await;
+    }
+    assert_eq!(fake.calls("reply"), 1);
+    let args = fake.args("reply");
+    assert_eq!(args[5], "send");
+    assert_eq!(
+        serde_json::from_str::<Value>(&args[9]).unwrap(),
+        json!({"text": "回复 <准确原文> & 内容"})
+    );
+    let action = archive.action("send").await.unwrap().unwrap();
+    assert_eq!(action.sent_message_id.as_deref(), Some("om_sent"));
+    assert_eq!(action.assessment.reason, "owner_approved");
+    assert!(
+        script.requests.lock().unwrap()[0]
+            .system
+            .contains("standing Lark preferences")
+    );
     gui.close().await;
 }

@@ -5,7 +5,7 @@
 - Every line on stdin and stdout is one JSON object in UTF-8. Lines never contain raw newlines. Nothing else is written to stdout.
 - Logs go to stderr. They never contain API keys, tokens, or other credentials.
 - The process exits when stdin closes, on SIGTERM, or on Ctrl-C. It removes channel routes, pauses their tasks, stops polling, closes pending approvals, and releases channel leases. Active Telegram message handlers have up to 10 seconds to finish. The backend also shuts down the scheduler and MCP connections within an approximately 12-second exit budget.
-- The desktop conversation automatically routes each submission to a topic and runs independent topics in parallel. It shares the config file and data directory with `chat` and `telegram`. The backend holds the channel's lease while it polls Telegram.
+- The desktop conversation automatically routes each submission to a topic and runs independent topics in parallel. It shares the config file and data directory with `chat`, `telegram`, and `lark`. The backend holds each enabled channel's lease while it polls.
 - Only one `desktop` process can use a data directory at a time. A second one emits `fatal` and exits with a nonzero code.
 
 Times are milliseconds since the Unix epoch. The app shows them in the owner's fixed offset from `ready.timezone`.
@@ -159,7 +159,7 @@ An ordinary reply may include an optional `trace` object. It appears for multipl
 
 ## Owner prompts
 
-Claude Code permissions and questions, file, shell, and MCP approvals, and the arguments that `/mcp prompt` asks for appear as prompts when the run started in the desktop conversation, including from its background tasks. They use Telegram HTML, rows of buttons, and a free text reply. The owner can answer while a turn is running.
+Claude Code permissions and questions, file, shell, MCP, and Lark reply approvals, and the arguments that `/mcp prompt` asks for appear as prompts when the run started in the desktop conversation, including from its background tasks. They use Telegram HTML, rows of buttons, and a free text reply. The owner can answer while a turn is running.
 
 ```json
 {"event": "prompt", "prompt_id": "p-3", "html": "<b>Shell 命令请求</b>\n来源：后台任务\n…",
@@ -248,21 +248,25 @@ The desktop slot is always read-only and has an empty `fields` array. The termin
 | `failed` | The slot encountered a terminal error, such as a rejected token or an active webhook. It awaits a retry. |
 | `stopping` | Routes are closed while the host drains active work and releases the lease. |
 
-`since` is the time the state began. `holder` is `null` or has a `pid`, `host` of `desktop`, `cli`, or `legacy`, and `started_at` when known. `identity` is the `@username` from `getMe`, or `null`. The applied settings stay visible when `pending_reload` is true. Use `channel_restart` to apply a changed disk section. An `api_base` of `null` means the official endpoint.
+`since` is the time the state began. `holder` is `null` or has a `pid`, `host` of `desktop`, `cli`, or `legacy`, and `started_at` when known. `identity` is the Telegram `@username` from `getMe`, a Lark display name in `{ "username": ... }`, or `null`. The applied settings stay visible when `pending_reload` is true. Use `channel_restart` to apply a changed disk section. An `api_base` of `null` means the official endpoint.
 
-Each schema item has `key`, `kind` and `label`, and may have `required`, `advanced`, and `help`. Kinds are `secret`, `text`, `url`, `integer_list`, `string_list`, and `bool`. A token field only reports `token_set`. The full allowlist is available on this local protocol. Logs omit the allowlist and channel request parameters. The `recent` list contains up to 50 redacted records in chronological order, each with `at`, `level`, and `text`.
+Each schema item has `key`, `kind` and `label`, and may have `required`, `advanced`, and `help`. Kinds are `secret`, `text`, `url`, `integer`, `integer_list`, `string_list`, and `bool`. A token field only reports `token_set`. The full allowlist is available on this local protocol. Logs omit the allowlist and channel request parameters. The `recent` list contains up to 50 redacted records in chronological order, each with `at`, `level`, and `text`.
 
 ### `channel_update`
 
-Params are `name`, `revision`, and optional `enabled`, `settings`, and `verify`. The result is `{"revision":"sha256:<hex>","channel":{...}}`, with the updated slot in the same shape as `channels`. Updates apply to Telegram. Each setting is replaced when supplied. Omitted keys retain their value. Set `settings.api_base` to `null` to remove the override. An enabled slot requires a nonempty token. Supplying a token can create the section. Disabling saves `enabled = false`. Enabling removes the key.
+Params are `name`, `revision`, and optional `enabled`, `settings`, and `verify`. The result is `{"revision":"sha256:<hex>","channel":{...}}`, with the updated slot in the same shape as `channels`. Updates apply to Telegram and Lark. Each setting is replaced when supplied. Omitted keys retain their value. Set `settings.api_base` to `null` to remove the override. An enabled Telegram slot requires a nonempty token. Supplying a token can create its section. Lark can be created with the default settings. Disabling saves `enabled = false`. Enabling removes the key.
 
 A changed token is verified with `getMe` at the effective API address before saving, unless `verify` is `false`. The allowlist takes effect immediately on the running client. Changing the token, API base, or enabled state starts or stops the slot as needed. Conflicts and terminal failures can be retried after a configuration change.
+
+Saving Lark settings or enabling Lark checks the resolved executable with `whoami --as user` unless `verify` is `false`. The Lark status includes the applied automatic reply setting and polling intervals.
 
 | Error code | Meaning |
 | --- | --- |
 | `revision_conflict` | The file changed. Fetch `channels` again before saving. |
 | `token_rejected` | `getMe` returned 401 or 404. The edit was not saved. |
-| `verify_unreachable` | The API could not verify the token. The app can offer to save again with `verify: false`. |
+| `verify_unreachable` | Token or local Lark user verification was temporarily unavailable. The app can offer to save again with `verify: false`. |
+| `lark_cli_missing` | The Lark executable could not be found. |
+| `lark_unauthorized` | The CLI user needs to log in or restore access. |
 | `invalid` | Invalid parameters, a read-only or unknown channel, or a config validation error. |
 | `io` | The backend could not read or write the config. |
 

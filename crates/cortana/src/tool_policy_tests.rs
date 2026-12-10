@@ -247,6 +247,36 @@ async fn managed_paths_redirect_before_file_access_or_approval() {
                 TRANSCRIPT_ADVICE,
             ));
         }
+        let lark = data.join("lark");
+        fs::create_dir_all(lark.join("attachments")).unwrap();
+        let lark_advice = "lark_search";
+        for name in [
+            "archive.db",
+            "archive.db-wal",
+            "archive.db-shm",
+            "archive.db-journal",
+        ] {
+            let path = lark.join(name);
+            fs::write(&path, "archive").unwrap();
+            cases.push((path, lark_advice, lark_advice));
+        }
+        let archive_alias = dir.0.join("archive-alias");
+        symlink(lark.join("archive.db"), &archive_alias).unwrap();
+        cases.push((archive_alias, lark_advice, lark_advice));
+        let attachment = data_alias.join("lark/attachments/image.png");
+        fs::write(&attachment, "fixture").unwrap();
+        let mut read = call("file_read", file_arguments("file_read", json!(attachment)));
+        assert!(matches!(
+            policy.before_tool_call(&run, &mut read).await.unwrap(),
+            ToolDecision::Proceed
+        ));
+        for name in ["file_write", "file_edit"] {
+            let mut write = call(name, file_arguments(name, json!(attachment)));
+            assert!(
+                matches!(policy.before_tool_call(&run, &mut write).await.unwrap(),
+                ToolDecision::Deny(message) if message.contains("lark_show"))
+            );
+        }
         cases.push((tasks_path.clone(), TASK_ADVICE, TASK_ADVICE));
         cases.push((sessions_path.clone(), CLAUDE_ADVICE, CLAUDE_ADVICE));
 

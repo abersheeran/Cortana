@@ -3,7 +3,7 @@ name = "cortana"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "Run Cortana in the terminal, on Telegram, or in the desktop app"
+description = "Run Cortana in the terminal, on Telegram and Lark, or in the desktop app"
 readme = "README.md"
 
 [dependencies]
@@ -17,6 +17,7 @@ cortana-mcp.workspace = true
 cortana-memory.workspace = true
 cortana-provider-openai.workspace = true
 cortana-provider-typesafe.workspace = true
+cortana-channel-lark.workspace = true
 cortana-channel-telegram.workspace = true
 cortana-shell.workspace = true
 cortana-skills.workspace = true

@@ -108,6 +108,14 @@ impl Activity {
         !matches!(self.state.lock().unwrap().sleep, Sleep::Awake)
     }
 
+    pub(super) fn arm_sleep_if_idle(&self) {
+        let mut state = self.state.lock().unwrap();
+        if state.last_activity.is_none() && matches!(state.sleep, Sleep::Awake) {
+            state.last_activity = Some(Instant::now());
+            self.changed.notify_waiters();
+        }
+    }
+
     fn request_sleep(&self) -> ManualRequest<'_> {
         let mut state = self.state.lock().unwrap();
         state.manual_requests += 1;

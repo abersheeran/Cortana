@@ -1,0 +1,20 @@
+[package]
+name = "cortana-channel-lark"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Agent-agnostic Lark user transport and local message archive"
+
+[dependencies]
+async-trait.workspace = true
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio = { workspace = true, features = ["macros", "process", "rt", "sync", "time"] }
+tracing.workspace = true
+url = "2"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

@@ -24,7 +24,7 @@ use cap_std::{
 use cortana_core::{BoxError, Hook, LlmRequest, RunContext};
 use serde::{Deserialize, Serialize};
 
-pub use dream::DreamReport;
+pub use dream::{DreamBatch, DreamReport, DreamSource};
 
 const ROOT: &str = "/memories";
 const INDEX: &str = "MEMORY.md";
@@ -73,6 +73,11 @@ impl Memory {
     /// Register conversation tapes and inject the memory index and short-term preview each step.
     pub fn hook(&self) -> Arc<dyn Hook> {
         Arc::new(MemoryHook(self.clone()))
+    }
+
+    /// Read the formatted memory index and short-term preview without registering a tape.
+    pub async fn index_preview(&self) -> io::Result<String> {
+        self.access(memory_preview).await
     }
 
     /// Read entry-granular previews of `MEMORY.md` and `SHORT-TERM.md` for routing evidence.
@@ -161,9 +166,9 @@ impl Hook for MemoryHook {
         _: &RunContext,
         request: &mut LlmRequest,
     ) -> Result<Option<String>, BoxError> {
-        request
-            .system
-            .push_str(&self.0.access(memory_context).await?);
+        request.system.push_str("\n\n## Memory\n");
+        request.system.push_str(GUIDANCE);
+        request.system.push_str(&self.0.index_preview().await?);
         Ok(None)
     }
 }
@@ -190,10 +195,10 @@ impl State {
     }
 }
 
-fn memory_context(dir: &Dir) -> io::Result<String> {
+fn memory_preview(dir: &Dir) -> io::Result<String> {
     let index = note_preview(dir, INDEX, INDEX_LINES, INDEX_BYTES)?
         .unwrap_or_else(|| "MEMORY.md does not exist yet.".into());
-    let mut context = format!("\n\n## Memory\n{GUIDANCE}\n\n### {INDEX}\n{index}");
+    let mut context = format!("\n\n### {INDEX}\n{index}");
     if let Some(short_term) = note_preview(dir, SHORT_TERM, SHORT_TERM_LINES, SHORT_TERM_BYTES)?
         && !short_term.trim().is_empty()
     {

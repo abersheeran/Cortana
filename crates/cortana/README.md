@@ -1,6 +1,6 @@
 # cortana
 
-Run `cargo run -p cortana -- --help` for command usage. `chat` reads messages from stdin and streams replies to stdout. `telegram` runs the Telegram bot standalone. `desktop` serves the Electron app over stdio and hosts enabled channels. `dream` runs one memory consolidation pass and prints its coverage and summary. `mcp-login <server>` logs in to an HTTP MCP server that sets `auth = "oauth"`.
+Run `cargo run -p cortana -- --help` for command usage. `chat` reads messages from stdin and streams replies to stdout. `telegram` runs the Telegram bot standalone. `lark` observes Lark and consolidates memory during idle periods. `desktop` serves the Electron app over stdio and hosts enabled channels. `dream` runs one memory consolidation pass and prints its coverage and summary. `mcp-login <server>` logs in to an HTTP MCP server that sets `auth = "oauth"`.
 
 Cortana automatically routes related messages, runs independent work in parallel, and summarizes long contexts. It can search notes and transcripts across conversations and tasks. The model's `transcript_search` tool accepts a `conversation` filter.
 
@@ -142,6 +142,20 @@ Permissions and questions arrive in the originating conversation, including when
 
 Live consolidates memory once you have been idle for the configured time and no task is running. Only conversations restart the idle timer. New messages and due tasks interrupt automatic sleep. `/dream` waits for active work in the current process and consolidates memory on demand while new work in that process waits. Note access is serialized across processes, and each data directory supports one consolidation pass at a time. Ctrl-C stops the running command.
 
+## Lark
+
+`cortana desktop` hosts the enabled Lark channel. `cortana lark` runs it independently. Both use the `lark.lock` lease in the data directory.
+
+Set up the local `lark-cli` user login, then add `[lark]` or open the Lark card in Desktop Channels. For archive-only operation, set `auto_reply = false`.
+
+```toml
+[lark]
+command = "lark-cli"
+auto_reply = false
+```
+
+Omitting the section or setting `enabled = false` disables polling. `command` accepts environment expansion and paths beginning with `~/`. Fast polls default to 30 seconds and full sweeps to 180 seconds. The data directory's `lark/archive.db` holds archived messages and cached documents. Downloaded resources are under `lark/attachments/`. Owner conversations can search the archive with `lark_search` and request a one-time approved response with `lark_reply`.
+
 ## Local files
 
 `file_read`, `file_write`, and `file_edit` are the last resort when no dedicated tool or script fits. `file_read` reads UTF-8 text, lists directories, and views PNG, JPEG, WebP, and GIF images. `file_write` creates or overwrites one text file, and `file_edit` makes exact replacements. Use absolute paths or `~/` paths when `HOME` is set.
@@ -211,7 +225,7 @@ Context compaction shortens older tool results and, when needed, writes a checkp
 
 The desktop Records view combines the storage for each conversation and uses global sequence numbers for search and paging. Tasks and memory consolidation each retain their own source. The first internal context uses the existing conversation key. Further topics use `{conv}~t{n}`, and `{conv}~topics` holds the topic ledger. Cortana discovers legacy Topic 1 when first reading the conversation. The ledger periodically checkpoints its state and retains message and task associations for 30 days.
 
-When `chat`, `telegram`, `desktop`, or `dream` starts and finds a legacy `tapes/` directory, Cortana imports it before running. After a successful import, Cortana renames the directory to `tapes.imported/`, adding a timestamp suffix when that name is taken. If import fails, Cortana reports the reason and exits with the old files in place. Stop older Cortana processes before upgrading. The JSONL and SQLite versions cannot share a data directory while running.
+When `chat`, `telegram`, `lark`, `desktop`, or `dream` starts and finds a legacy `tapes/` directory, Cortana imports it before running. After a successful import, Cortana renames the directory to `tapes.imported/`, adding a timestamp suffix when that name is taken. If import fails, Cortana reports the reason and exits with the old files in place. Stop older Cortana processes before upgrading. The JSONL and SQLite versions cannot share a data directory while running.
 
 Open the database with `sqlite3 -readonly /path/to/data/transcripts.db` and query the `transcript` view. After Cortana exits, SQLite removes those two files, and `sqlite3 -readonly` may then fail to open the database. In that case, open it with `sqlite3 /path/to/data/transcripts.db` and run `PRAGMA query_only = ON;` before querying.
 

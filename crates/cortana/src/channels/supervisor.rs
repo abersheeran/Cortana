@@ -17,6 +17,7 @@ use tokio::{
 
 use super::{
     Channel, Host, Observer, TELEGRAM, Telegram,
+    lark_slot::{LarkSlot, verify_lark},
     lease::{Holder, Lease},
     now,
     processes::{self, Processes},
@@ -26,6 +27,7 @@ use crate::{
     claude_prompts::Owners,
     config::TelegramSetup,
     config_write::{self, ChannelError, Update},
+    lark::LARK,
     owner_scope::TelegramPolicy,
 };
 
@@ -34,10 +36,11 @@ const HEALTHY: Duration = Duration::from_secs(300);
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
 const VERIFY_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// The static Telegram slot and its lifecycle, shared by the desktop and CLI hosts.
+/// Channel slots and their lifecycle, shared by desktop and standalone hosts.
 pub(crate) struct Channels {
     app: Arc<App>,
     shared: Arc<Slot>,
+    lark: LarkSlot,
     data_dir: PathBuf,
     config_path: PathBuf,
     host: Host,
@@ -46,7 +49,7 @@ pub(crate) struct Channels {
     edits: AsyncMutex<()>,
 }
 
-struct Session {
+pub(super) struct Session {
     stop: Option<oneshot::Sender<()>>,
     task: JoinHandle<Result<(), BoxError>>,
 }
@@ -56,6 +59,43 @@ impl Session {
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }
+    }
+
+    pub(super) fn spawn<F>(run: impl FnOnce(oneshot::Receiver<()>) -> F) -> Self
+    where
+        F: Future<Output = Result<(), BoxError>> + Send + 'static,
+    {
+        let (stop, stopped) = oneshot::channel();
+        Self {
+            stop: Some(stop),
+            task: tokio::spawn(run(stopped)),
+        }
+    }
+
+    pub(super) async fn stop(worker: &mut Option<Self>) {
+        if let Some(session) = worker.as_mut() {
+            session.request_stop();
+            let _ = (&mut session.task).await;
+            *worker = None;
+        }
+    }
+
+    pub(super) async fn until(
+        worker: &mut Option<Self>,
+        shutdown: impl Future<Output = ()>,
+        disabled: &str,
+    ) -> Result<(), BoxError> {
+        let session = worker.as_mut().ok_or(disabled)?;
+        let result = tokio::select! {
+            biased;
+            result = &mut session.task => result,
+            () = shutdown => {
+                session.request_stop();
+                (&mut session.task).await
+            }
+        };
+        *worker = None;
+        result?
     }
 }
 
@@ -73,6 +113,7 @@ impl Channels {
         // Telegram lease (Host::Desktop). Standalone CLI and external/unhosted states stay isolated.
         app.owner_scope.set_policy(TelegramPolicy::default());
         Self {
+            lark: LarkSlot::new(app.clone(), owners.clone(), host, data_dir.clone()),
             app,
             shared: Arc::new(Slot {
                 owners,
@@ -98,15 +139,24 @@ impl Channels {
     /// Start the slot if the matching configuration is enabled.
     pub(crate) async fn start(&self) {
         self.app.owner_scope.warm(&self.app.topics).await;
-        let mut worker = self.worker.lock().await;
-        if worker.is_none() {
-            *worker = self.spawn();
+        {
+            let mut worker = self.worker.lock().await;
+            if worker.is_none() {
+                *worker = self.spawn();
+            }
+        }
+        if self.host == Host::Desktop {
+            self.lark.start().await;
         }
     }
 
     /// Shut down the slot before the task scheduler is stopped.
     pub(crate) async fn shutdown(&self) {
-        self.join_stopped(&mut *self.worker.lock().await).await;
+        tokio::join!(self.stop_telegram(), self.lark.shutdown());
+    }
+
+    async fn stop_telegram(&self) {
+        Session::stop(&mut *self.worker.lock().await).await;
         if self.host == Host::Desktop {
             let _policy_guard = self.shared.policy_lock.lock().await;
             self.shared.inner.lock().unwrap().lease_held = false;
@@ -130,37 +180,30 @@ impl Channels {
         }
     }
 
-    async fn join_stopped(&self, worker: &mut Option<Session>) {
-        if let Some(session) = worker.as_mut() {
-            session.request_stop();
-            let _ = (&mut session.task).await;
-            *worker = None;
-        }
-    }
-
-    /// Run the CLI slot until it exits or the host receives a shutdown signal.
+    /// Run only the Telegram slot until it exits or the host receives a shutdown signal.
     pub(crate) async fn run_cli(&self, shutdown: impl Future<Output = ()>) -> Result<(), BoxError> {
         self.start().await;
-        let mut worker = self.worker.lock().await;
-        let session = worker.as_mut().ok_or("Telegram is disabled")?;
-        let result = tokio::select! {
-            biased;
-            result = &mut session.task => result?,
-            () = shutdown => {
-                session.request_stop();
-                (&mut session.task).await?
-            }
-        };
-        *worker = None;
-        result
+        Session::until(
+            &mut *self.worker.lock().await,
+            shutdown,
+            "Telegram is disabled",
+        )
+        .await
+    }
+
+    /// Run only the Lark slot until it exits or the host receives a shutdown signal.
+    pub(crate) async fn run_lark_cli(
+        &self,
+        shutdown: impl Future<Output = ()>,
+    ) -> Result<(), BoxError> {
+        self.lark.run_cli(shutdown).await
     }
 
     fn spawn(&self) -> Option<Session> {
         if !self.shared.inner.lock().unwrap().enabled() {
             return None;
         }
-        let (stop, stopped) = oneshot::channel();
-        let task = tokio::spawn(
+        Some(Session::spawn(|stopped| {
             Supervisor {
                 app: self.app.clone(),
                 slot: self.shared.clone(),
@@ -169,12 +212,8 @@ impl Channels {
                 host: self.host,
                 processes: self.processes,
             }
-            .run(stopped),
-        );
-        Some(Session {
-            stop: Some(stop),
-            task,
-        })
+            .run(stopped)
+        }))
     }
 
     /// Brief channel state for ready and status.
@@ -197,41 +236,63 @@ impl Channels {
             }
             Err(error) => response["config_error"] = json!(error.message),
         }
+        match disk.lark {
+            Ok(settings) => self.lark.observe_disk(settings),
+            Err(error) => response["config_error"] = json!(error.message),
+        }
         response["channels"] = json!(self.channel_list());
         Ok(response)
     }
 
-    /// Validate, optionally verify and save a Telegram edit before applying it.
+    /// Validate, optionally verify and save an edit before applying it.
     pub(crate) async fn update(&self, update: Update) -> Result<Value, ChannelError> {
         validate_name(&update.name)?;
+        let lark = update.name == LARK;
         let _edit = self.edits.lock().await;
         let path = self.config_path.clone();
         let prepared = tokio::task::spawn_blocking(move || config_write::prepare(&path, update))
             .await
-            .map_err(|_| ChannelError::invalid("无法准备 Telegram 配置。"))??;
+            .map_err(|_| ChannelError::invalid("无法准备通道配置。"))??;
         if prepared.verify_token
             && let Some(settings) = &prepared.telegram
         {
             verify(settings).await?;
         }
+        if prepared.verify_lark
+            && let Some(settings) = &prepared.lark
+        {
+            verify_lark(settings).await?;
+        }
         let path = self.config_path.clone();
-        let (revision, settings) = tokio::task::spawn_blocking(move || {
+        let (revision, prepared) = tokio::task::spawn_blocking(move || {
             let revision = prepared.commit(&path)?;
-            Ok::<_, ChannelError>((revision, prepared.telegram))
+            Ok::<_, ChannelError>((revision, prepared))
         })
         .await
-        .map_err(|_| ChannelError::invalid("无法保存 Telegram 配置。"))??;
-        self.apply(settings, false).await;
-        Ok(json!({"revision": revision, "channel": self.shared.snapshot()}))
+        .map_err(|_| ChannelError::invalid("无法保存通道配置。"))??;
+        let channel = if lark {
+            self.lark.apply(prepared.lark, false).await;
+            self.lark.snapshot()
+        } else {
+            self.apply(prepared.telegram, false).await;
+            self.shared.snapshot()
+        };
+        Ok(json!({"revision": revision, "channel": channel}))
     }
 
-    /// Reload the Telegram section from disk and retry it, including a terminal failure.
+    /// Reload a channel section from disk and retry it, including a terminal failure.
     pub(crate) async fn restart(&self, name: &str) -> Result<Value, ChannelError> {
         validate_name(name)?;
         let _edit = self.edits.lock().await;
         let disk = self.read_disk().await?;
-        self.apply(disk.telegram?, true).await;
-        Ok(json!({"revision": disk.revision, "channel": self.shared.snapshot()}))
+        let channel = if name == LARK {
+            self.lark.apply(disk.lark?, true).await;
+            self.lark.snapshot()
+        } else {
+            self.apply(disk.telegram?, true).await;
+            self.shared.snapshot()
+        };
+        Ok(json!({"revision": disk.revision, "channel": channel}))
     }
 
     async fn read_disk(&self) -> Result<config_write::Disk, ChannelError> {
@@ -367,7 +428,7 @@ impl Channels {
             if !next_has_allowed || !removed_users.is_empty() || demoted_owner.is_some() {
                 self.app.live.reconcile().await;
             }
-            self.join_stopped(&mut worker).await;
+            Session::stop(&mut worker).await;
             {
                 let mut info = self.shared.inner.lock().unwrap();
                 info.config = settings;
@@ -476,13 +537,14 @@ impl Channels {
             }));
         }
         channels.push(self.shared.snapshot());
+        channels.push(self.lark.snapshot());
         channels
     }
 }
 
 fn validate_name(name: &str) -> Result<(), ChannelError> {
     match name {
-        TELEGRAM => Ok(()),
+        TELEGRAM | LARK => Ok(()),
         "desktop" => Err(ChannelError::invalid("桌面通道为只读。")),
         _ => Err(ChannelError::invalid("未知通道。")),
     }
@@ -509,7 +571,7 @@ async fn verify(settings: &TelegramSetup) -> Result<(), ChannelError> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum Phase {
+pub(super) enum Phase {
     Disabled,
     Starting,
     Running,
@@ -521,10 +583,10 @@ enum Phase {
 }
 
 #[derive(Serialize)]
-struct Recent {
-    at: u64,
-    level: &'static str,
-    text: String,
+pub(super) struct Recent {
+    pub(super) at: u64,
+    pub(super) level: &'static str,
+    pub(super) text: String,
 }
 
 struct Info {

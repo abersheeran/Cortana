@@ -12,10 +12,11 @@ use serde::{Deserialize, Deserializer};
 use sha2::{Digest, Sha256};
 use toml_edit::{Array, Document, DocumentMut, Item, Table, Value};
 
-use crate::config::{Config, TelegramSetup};
+use crate::config::{Config, LarkSetup, TelegramSetup};
+use crate::lark::LARK;
 
 /// A protocol error with a redacted message and a stable code.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct ChannelError {
     /// Machine-readable reason.
     pub code: &'static str,
@@ -54,7 +55,7 @@ impl fmt::Display for ChannelError {
 
 impl std::error::Error for ChannelError {}
 
-/// A targeted Telegram edit. Missing fields retain their existing values.
+/// A targeted channel edit. Missing fields retain their existing values.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Update {
@@ -65,21 +66,66 @@ pub(super) struct Update {
     #[serde(default, deserialize_with = "supplied")]
     enabled: Option<bool>,
     #[serde(default)]
-    settings: Settings,
-    /// Whether to verify a changed token before saving.
+    settings: serde_json::Map<String, serde_json::Value>,
+    /// Whether to verify a changed token or the Lark CLI before saving.
     #[serde(default, deserialize_with = "supplied")]
     pub verify: Option<bool>,
 }
 
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Settings {
+struct TelegramPatch {
     #[serde(default, deserialize_with = "supplied")]
     token: Option<String>,
     #[serde(default, deserialize_with = "supplied")]
     allowed_users: Option<Vec<i64>>,
     #[serde(default, deserialize_with = "supplied")]
     api_base: Option<Option<String>>,
+}
+
+type FieldEdit<'a> = (&'a str, Option<Option<Value>>);
+
+fn lark_fields(
+    settings: &serde_json::Map<String, serde_json::Value>,
+) -> Result<Vec<FieldEdit<'_>>, ChannelError> {
+    use serde_json::Value as Json;
+    let invalid = || ChannelError::invalid("飞书设置字段无效。");
+    settings
+        .iter()
+        .map(|(key, value)| {
+            // Only bare keys can be copied into the source document. The startup parser
+            // validates the exact Lark fields and their types after applying the edit.
+            if key.is_empty()
+                || key == "enabled"
+                || !key
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+            {
+                return Err(invalid());
+            }
+            let value = match value {
+                Json::String(text) => Value::from(text),
+                Json::Bool(enabled) => Value::from(*enabled),
+                Json::Number(number) => {
+                    if let Some(integer) = number.as_i64() {
+                        Value::from(integer)
+                    } else if number.is_f64() {
+                        Value::from(number.as_f64().ok_or_else(invalid)?)
+                    } else {
+                        return Err(invalid());
+                    }
+                }
+                Json::Array(values) => Value::Array(
+                    values
+                        .iter()
+                        .map(|value| value.as_str().ok_or_else(invalid))
+                        .collect::<Result<Array, _>>()?,
+                ),
+                _ => return Err(invalid()),
+            };
+            Ok((key.as_str(), Some(Some(value))))
+        })
+        .collect()
 }
 
 fn supplied<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
@@ -94,29 +140,38 @@ pub(super) struct Disk {
     pub revision: Option<String>,
     /// Validated Telegram section or a redacted config error.
     pub telegram: Result<Option<TelegramSetup>, ChannelError>,
+    /// Validated Lark section or a redacted config error.
+    pub lark: Result<Option<LarkSetup>, ChannelError>,
 }
 
 /// Read the current config and parse it using startup rules.
 pub(super) fn read(path: &Path) -> Disk {
-    match fs::read(path) {
-        Ok(bytes) => Disk {
-            revision: Some(revision(&bytes)),
-            telegram: parse(path, &bytes),
-        },
-        Err(_) => Disk {
-            revision: None,
-            telegram: Err(ChannelError::io()),
-        },
+    let (revision, parsed) = match fs::read(path) {
+        Ok(bytes) => (Some(revision(&bytes)), parse(path, &bytes)),
+        Err(_) => (None, Err(ChannelError::io())),
+    };
+    let (telegram, lark) = match parsed {
+        Ok(config) => (Ok(config.telegram), Ok(config.lark)),
+        Err(error) => (Err(error.clone()), Err(error)),
+    };
+    Disk {
+        revision,
+        telegram,
+        lark,
     }
 }
 
-/// A validated edit which can be verified over the network before being committed.
+/// A validated channel edit that can be verified before it is committed.
 pub(super) struct Prepared {
     target: PathBuf,
     previous: String,
     bytes: Vec<u8>,
     /// Telegram section that will take effect if the edit is committed.
     pub telegram: Option<TelegramSetup>,
+    /// Lark section that will take effect if the edit is committed.
+    pub lark: Option<LarkSetup>,
+    /// Whether to verify the local Lark user before saving.
+    pub verify_lark: bool,
     /// Whether the resolved credential needs to be checked before committing.
     pub verify_token: bool,
 }
@@ -131,43 +186,64 @@ pub(super) fn prepare(path: &Path, change: Update) -> Result<Prepared, ChannelEr
         return Err(ChannelError::conflict());
     }
     let text = source(&original)?;
-    let token_supplied = change.settings.token.is_some();
-    let fields = [
-        (
-            "enabled",
-            change
-                .enabled
-                .map(|enabled| (!enabled).then(|| false.into())),
-        ),
-        (
-            "token",
-            change.settings.token.map(|token| Some(token.into())),
-        ),
-        (
-            "allowed_users",
-            change
-                .settings
-                .allowed_users
-                .map(|users| Some(Value::Array(users.into_iter().collect::<Array>()))),
-        ),
-        (
-            "api_base",
-            change.settings.api_base.map(|base| base.map(Value::from)),
-        ),
-    ];
-    let bytes = edit_telegram(text, token_supplied, fields)?.into_bytes();
-    let telegram = parse(path, &bytes)?;
-    let before = parse(path, &original).ok().flatten();
-    let old_token = before.as_ref().and_then(|config| config.token.as_deref());
-    let token = telegram.as_ref().and_then(|config| config.token.as_deref());
-    let verify_token =
-        token_supplied && change.verify != Some(false) && token.is_some() && token != old_token;
+    let enabled = (
+        "enabled",
+        change
+            .enabled
+            .map(|enabled| (!enabled).then(|| false.into())),
+    );
+    let verify = change.verify != Some(false);
+    let (bytes, verify_token, verify_lark) = match change.name.as_str() {
+        "telegram" => {
+            let settings: TelegramPatch =
+                serde_json::from_value(serde_json::Value::Object(change.settings))
+                    .map_err(|_| ChannelError::invalid("Telegram 设置字段无效。"))?;
+            let token_supplied = settings.token.is_some();
+            let fields = [
+                enabled,
+                ("token", settings.token.map(|token| Some(token.into()))),
+                (
+                    "allowed_users",
+                    settings
+                        .allowed_users
+                        .map(|users| Some(Value::Array(users.into_iter().collect::<Array>()))),
+                ),
+                (
+                    "api_base",
+                    settings.api_base.map(|base| base.map(Value::from)),
+                ),
+            ];
+            let bytes = edit_section(text, "telegram", token_supplied, fields)?.into_bytes();
+            (bytes, token_supplied && verify, false)
+        }
+        LARK => {
+            let mut fields = lark_fields(&change.settings)?;
+            fields.push(enabled);
+            let bytes = edit_section(text, LARK, true, fields)?.into_bytes();
+            (bytes, false, verify && change.enabled != Some(false))
+        }
+        _ => return Err(ChannelError::invalid("未知通道。")),
+    };
+    let config = parse(path, &bytes)?;
+    let verify_token = verify_token && {
+        let before = parse(path, &original)
+            .ok()
+            .and_then(|config| config.telegram);
+        let old = before.as_ref().and_then(|config| config.token.as_deref());
+        let new = config
+            .telegram
+            .as_ref()
+            .and_then(|config| config.token.as_deref());
+        new.is_some() && new != old
+    };
     Ok(Prepared {
         target,
         previous,
         bytes,
-        telegram,
+        telegram: config.telegram,
+        lark: config.lark,
         verify_token,
+        verify_lark,
     })
 }
 
@@ -188,11 +264,11 @@ impl Prepared {
     }
 }
 
-fn parse(path: &Path, bytes: &[u8]) -> Result<Option<TelegramSetup>, ChannelError> {
+fn parse(path: &Path, bytes: &[u8]) -> Result<Config, ChannelError> {
     let text = source(bytes)?;
     let directory = path.parent().unwrap_or_else(|| Path::new("."));
     match Config::parse(text, directory, false) {
-        Ok(config) => Ok(config.telegram),
+        Ok(config) => Ok(config),
         Err(error) => {
             document(text)?;
             // The startup parser may include fields or descriptions authored by the owner.
@@ -208,6 +284,18 @@ fn parse(path: &Path, bytes: &[u8]) -> Result<Option<TelegramSetup>, ChannelErro
                 | "telegram.api_base must not include the bot token" => {
                     "Telegram API 地址必须是 HTTP(S) URL，且不得包含凭据、查询参数或片段。"
                 }
+                "lark.command could not be expanded"
+                | "lark.command requires an absolute HOME to expand ~/" => {
+                    "无法展开 lark.command 中的环境变量或主目录。"
+                }
+                "lark.poll_interval_secs must be at least 10" => "飞书快速轮询间隔至少为 10 秒。",
+                "lark.full_poll_interval_secs must be at least poll_interval_secs" => {
+                    "飞书完整轮询间隔至少等于快速轮询间隔。"
+                }
+                "lark.poll_concurrency must be between 1 and 16" => {
+                    "飞书轮询并发数必须在 1 到 16 之间。"
+                }
+                "lark.command must be a nonempty executable path" => "请提供有效的 lark-cli 命令。",
                 _ => "配置校验失败，请检查配置字段和环境变量。",
             };
             Err(ChannelError::invalid(message))
@@ -239,23 +327,25 @@ fn document(text: &str) -> Result<Document<&str>, ChannelError> {
     })
 }
 
-fn edit_telegram(
+fn edit_section<'a>(
     original: &str,
-    token_supplied: bool,
-    fields: [(&str, Option<Option<Value>>); 4],
+    section: &str,
+    allow_create: bool,
+    fields: impl IntoIterator<Item = FieldEdit<'a>>,
 ) -> Result<String, ChannelError> {
     let source = document(original)?;
     let mut edited: DocumentMut = source.clone().into_mut();
-    if !edited.contains_key("telegram") {
-        if !token_supplied {
+    let creating = !edited.contains_key(section);
+    if creating {
+        if !allow_create {
             return Err(ChannelError::invalid("请提供 token 以创建 Telegram 配置。"));
         }
-        edited.insert("telegram", Item::Table(Table::new()));
+        edited.insert(section, Item::Table(Table::new()));
     }
-    let config = edited.get_mut("telegram").expect("Telegram item exists");
+    let config = edited.get_mut(section).expect("channel section exists");
     let table = config
         .as_table_like_mut()
-        .ok_or_else(|| ChannelError::invalid("Telegram 配置必须是一个 TOML 表。"))?;
+        .ok_or_else(|| ChannelError::invalid("通道配置必须是一个 TOML 表。"))?;
     let mut changed = Vec::new();
     for (key, update) in fields {
         match update {
@@ -274,13 +364,14 @@ fn edit_telegram(
             _ => (),
         }
     }
-    if changed.is_empty() {
+    if changed.is_empty() && !creating {
         return Ok(original.to_owned());
     }
 
     // Render only the edited values and use the parser spans to retain surrounding
     // bytes, including mixed line endings, trailing comments and interleaved dotted keys.
-    let (source, insert_at, prefix) = match source.get("telegram") {
+    let dotted = format!("{section}.");
+    let (source, insert_at, prefix) = match source.get(section) {
         Some(Item::Table(table)) => {
             let end = table
                 .iter()
@@ -292,16 +383,16 @@ fn edit_telegram(
             (
                 Some(table),
                 line_end(original, end),
-                if table.is_dotted() { "telegram." } else { "" },
+                if table.is_dotted() { &dotted } else { "" },
             )
         }
         Some(old) => {
             let span = old
                 .span()
-                .ok_or_else(|| ChannelError::invalid("无法定位 Telegram 配置。"))?;
+                .ok_or_else(|| ChannelError::invalid("无法定位通道配置。"))?;
             let value = config
                 .as_value()
-                .ok_or_else(|| ChannelError::invalid("Telegram 配置必须是一个 TOML 表。"))?;
+                .ok_or_else(|| ChannelError::invalid("通道配置必须是一个 TOML 表。"))?;
             let mut output = original.to_owned();
             output.replace_range(span, &render(value));
             return Ok(output);
@@ -310,7 +401,7 @@ fn edit_telegram(
     };
     let mut patches = Vec::<(Range<usize>, String)>::new();
     let mut additions = Vec::new();
-    let table = config.as_table_like().expect("Telegram item is a table");
+    let table = config.as_table_like().expect("channel section is a table");
     for key in changed {
         let new = table.get(key).and_then(Item::as_value);
         let previous = source.and_then(|table| table.get(key));
@@ -319,14 +410,14 @@ fn edit_telegram(
                 let span = item
                     .as_value()
                     .and_then(Value::span)
-                    .ok_or_else(|| ChannelError::invalid("Telegram 设置必须使用键值对。"))?;
+                    .ok_or_else(|| ChannelError::invalid("通道设置必须使用键值对。"))?;
                 patches.push((span, render(value)));
             }
             (Some(item), None) => {
                 let span = item
                     .as_value()
                     .and_then(Value::span)
-                    .ok_or_else(|| ChannelError::invalid("Telegram 设置必须使用键值对。"))?;
+                    .ok_or_else(|| ChannelError::invalid("通道设置必须使用键值对。"))?;
                 let start = original[..span.start].rfind('\n').map_or(0, |at| at + 1);
                 let end = line_end(original, span.end);
                 let kept_comment = original[span.end..end]
@@ -342,7 +433,7 @@ fn edit_telegram(
             (None, None) => (),
         }
     }
-    if !additions.is_empty() {
+    if !additions.is_empty() || creating {
         let newline = match original[..insert_at].rfind('\n') {
             Some(index) if original[..index].ends_with('\r') => "\r\n",
             _ => "\n",
@@ -355,8 +446,12 @@ fn edit_telegram(
             if !original.is_empty() {
                 insert.push_str(newline);
             }
-            insert.push_str("[telegram]");
-            insert.push_str(newline);
+            insert.push('[');
+            insert.push_str(section);
+            insert.push(']');
+            if !additions.is_empty() {
+                insert.push_str(newline);
+            }
         }
         insert.push_str(&additions.join(newline));
         if insert_at < original.len() || original.ends_with('\n') {

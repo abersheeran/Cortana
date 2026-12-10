@@ -5,7 +5,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { expect, it, vi } from 'vitest';
 import { redactDiagnostic } from '../src/main/system';
 import { addListEntry, channelDraft, channelNeedsAttention, channelReducer, settingsPatch } from '../src/renderer/channels';
-import { ChannelForm } from '../src/renderer/screens/channels';
+import { ChannelForm, ChannelsScreen } from '../src/renderer/screens/channels';
 import { shouldConfirmQuit } from '../src/shared/desktop';
 import { readChannels, readEvent, readStatus, type Channel } from '../src/shared/protocol';
 
@@ -117,4 +117,57 @@ it.each<StateCase>([
   expect(shouldConfirmQuit([entry], false, false)).toBe(false);
   expect(shouldConfirmQuit([entry], true, true)).toBe(false);
   expect(shouldConfirmQuit([], true, false)).toBe(false);
+});
+
+const rawLark = {
+  name: 'lark', label: '飞书', configured: false, enabled: false, state: 'disabled',
+  identity: { username: '主机用户' },
+  fields: [
+    { key: 'command', kind: 'text', label: 'lark-cli 命令', required: true },
+    { key: 'auto_reply', kind: 'bool', label: '自动代答' },
+    { key: 'poll_interval_secs', kind: 'integer', label: '快速轮询间隔（秒）', required: true },
+  ],
+  settings: { command: 'lark-cli', auto_reply: true, poll_interval_secs: 30 },
+};
+
+it('parses safe integer settings and saves valid initial defaults', () => {
+  const lark = readChannels({ channels: [rawLark] }, redactDiagnostic).channels[0];
+  const draft = channelDraft(lark);
+  expect(draft.poll_interval_secs.value).toBe(30);
+  expect(settingsPatch(lark, draft)).toEqual(rawLark.settings);
+  const configured = { ...lark, configured: true };
+  expect(settingsPatch(configured, draft)).toEqual({});
+  expect(settingsPatch(configured, { ...draft, poll_interval_secs: { value: 30, entry: '45' } }))
+    .toEqual({ poll_interval_secs: 45 });
+  for (const entry of ['1.5', '1e3', '9007199254740993', '']) {
+    expect(() => settingsPatch(lark, { ...draft, poll_interval_secs: { value: 30, entry } })).toThrow('快速轮询间隔');
+  }
+  const invalid = readChannels({ channels: [{ ...rawLark, settings: { poll_interval_secs: 30.5 } }] }, redactDiagnostic).channels[0];
+  expect(invalid.settings).not.toHaveProperty('poll_interval_secs');
+});
+
+it('renders a Lark number field and login verification label', () => {
+  const lark = readChannels({ channels: [rawLark] }, redactDiagnostic).channels[0];
+  const html = renderToStaticMarkup(createElement(ChannelForm, {
+    channel: lark, operation: 'verify', canSaveWithoutVerification: true,
+    onCancel: vi.fn(), onEdit: vi.fn(), onSave: vi.fn(),
+  }));
+  const document = new DOMParser().parseFromString(html, 'text/html');
+  expect(document.querySelector<HTMLInputElement>('input[type="number"]')?.value).toBe('30');
+  expect(document.body.textContent).toContain('正在验证飞书登录');
+  expect(document.body.textContent).toContain('仍然保存');
+});
+
+it('shows Lark display names, polling settings, and the external host note', () => {
+  const render = (state: 'running' | 'external') => renderToStaticMarkup(createElement(ChannelsScreen, {
+    channels: readChannels({ revision: 'fixture', channels: [{ ...rawLark, state, enabled: true, configured: true }] }, redactDiagnostic),
+    error: '', proxyConfigured: false, timezone: '+08:00', refresh: vi.fn(), actions: null,
+  }));
+  const running = render('running');
+  expect(running).toContain('运行中 · 主机用户');
+  expect(running).not.toContain('@主机用户');
+  expect(running).toContain('自动代答');
+  expect(running).toContain('轮询间隔');
+  expect(running).toContain('30 秒');
+  expect(render('external')).toContain('飞书当前由另一个进程轮询');
 });

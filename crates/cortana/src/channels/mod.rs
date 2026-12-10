@@ -1,5 +1,6 @@
 //! Channel hosting and origin-based delivery for the application.
 
+mod lark_slot;
 mod lease;
 mod processes;
 mod supervisor;
@@ -43,7 +44,7 @@ use telegram_handler::TelegramHandler;
 pub(super) enum Host {
     /// Desktop backend.
     Desktop,
-    /// Standalone Telegram command.
+    /// Standalone channel command.
     Cli,
     /// An older Telegram command detected without a lease.
     Legacy,

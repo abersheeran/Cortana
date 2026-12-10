@@ -1,6 +1,6 @@
 use std::{
     collections::HashMap,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -31,6 +31,7 @@ use crate::{
     attachments::{self, Attachment, AttachmentStore, PublicAttachment},
     claude_prompts::Owners,
     hub::{ActiveConversationWork, Hub},
+    lark::{LarkDreamSource, LarkService, LarkToolSource},
     loop_guard::LoopGuard,
     mcp_prompts::{clip, one_line},
     owner_scope::{OWNER_SPACE, OwnerScope, TapeTopic, TelegramPolicy},
@@ -55,6 +56,8 @@ pub(super) fn run_space(run: &RunContext) -> &str {
 
 pub(super) struct App {
     pub(super) agent: Arc<Agent>,
+    pub(super) model: Arc<dyn Model>,
+    pub(super) lark: LarkService,
     pub(super) live: Live,
     pub(super) topics: Topics,
     pub(super) hub: Hub,
@@ -179,9 +182,11 @@ impl App {
     ) -> Result<Self, BoxError> {
         let attachments = AttachmentStore::new(&settings.data_dir)?;
         let tool_policy = ToolPolicy::new(&settings)?;
+        let lark = LarkService::new(&settings.data_dir, settings.live.offset.as_seconds());
         let live = Live::open(
             settings.live,
             Arc::new(MemorySleeper {
+                data_dir: settings.data_dir.clone(),
                 memory: memory.clone(),
                 model: model.clone(),
                 store: store.clone(),
@@ -228,7 +233,7 @@ impl App {
         if let Some(claude_code) = &settings.claude_code {
             claude_code.on_activity(Arc::new(task_progress.clone()));
         }
-        let mut builder = Agent::builder(model)
+        let mut builder = Agent::builder(model.clone())
             .store(store.clone())
             .context(Arc::new(CompactContext))
             .system_prompt(settings.persona)
@@ -260,6 +265,10 @@ impl App {
         builder = builder
             .hook(settings.skills.hook())
             .tool_source(settings.skills.tool_source())
+            .tool_source(Arc::new(LarkToolSource::new(
+                lark.clone(),
+                hook_owners.clone(),
+            )))
             .hook(Arc::new(tool_policy))
             .hook(memory.hook())
             .hook(live.hook())
@@ -304,6 +313,8 @@ impl App {
         }
         Ok(Self {
             agent: Arc::new(builder.build()),
+            model,
+            lark,
             live,
             topics,
             hub,
@@ -1352,6 +1363,7 @@ impl Hook for BackgroundClaudeCode {
 }
 
 struct MemorySleeper {
+    data_dir: PathBuf,
     memory: Memory,
     model: Arc<dyn Model>,
     store: Arc<dyn TapeStore>,
@@ -1370,6 +1382,7 @@ impl Sleeper for MemorySleeper {
             self.context_tokens,
             self.compact_model.clone(),
             self.compact_timeout,
+            &self.data_dir,
         )
         .await
     }
@@ -1382,9 +1395,10 @@ pub(super) async fn consolidate(
     context_tokens: usize,
     compact_model: Arc<dyn Model>,
     compact_timeout: Duration,
+    data_dir: &Path,
 ) -> Result<String, BoxError> {
     let report = memory
-        .dream_with_context(
+        .dream_with_sources(
             model,
             store,
             vec![
@@ -1394,6 +1408,7 @@ pub(super) async fn consolidate(
                 LoopGuard::fail().hook(),
             ],
             Arc::new(CompactContext),
+            vec![Arc::new(LarkDreamSource::new(data_dir))],
         )
         .await?;
     Ok(summarize(&report))
@@ -1408,8 +1423,13 @@ fn summarize(report: &DreamReport) -> String {
     } else {
         "conversations"
     };
+    let external = if report.external_items == 0 {
+        String::new()
+    } else {
+        format!(" and {} Lark observations", report.external_items)
+    };
     format!(
-        "Consolidated {} entries across {} {conversations} in {} steps ({} input tokens, {} output tokens).\n{}",
+        "Consolidated {} entries across {} {conversations}{external} in {} steps ({} input tokens, {} output tokens).\n{}",
         report.entries,
         report.tapes,
         report.steps,

@@ -2071,3 +2071,156 @@ async fn transcript_search_filters_conversation_topics_and_intersects_with_tape(
         .unwrap();
     assert!(dream_only.contains("cortana:dream#1"));
 }
+
+#[tokio::test]
+async fn index_preview_and_read_only_memory_never_register_or_mutate_notes() {
+    let temp = Temp::new();
+    let memory = temp.memory();
+    temp.note("MEMORY.md", "Existing index");
+    temp.note("SHORT-TERM.md", "Owner's current Lark rules");
+    let preview = memory.index_preview().await.unwrap();
+    assert!(preview.contains("### MEMORY.md\nExisting index"));
+    assert!(preview.contains(
+        "### SHORT-TERM.md (unverified and may contain errors)\nOwner's current Lark rules"
+    ));
+    assert!(!temp.dir().join(".state.json").exists());
+    let readonly = memory.read_only_tool();
+    assert_eq!(
+        readonly.spec().parameters["properties"]["command"]["enum"],
+        json!(["view"])
+    );
+    assert!(
+        call(
+            readonly.as_ref(),
+            json!({"command":"view","path":"/memories/MEMORY.md"})
+        )
+        .await
+        .unwrap()
+        .contains("Existing index")
+    );
+    for args in [
+        json!({"command":"create","path":"/memories/new.md","file_text":"New note"}),
+        json!({"command":"insert","path":"/memories/SHORT-TERM.md","insert_line":0,"insert_text":"Changed"}),
+        json!({"command":"str_replace","path":"/memories/SHORT-TERM.md","old_str":"Lark","new_str":"other"}),
+        json!({"command":"delete","path":"/memories/MEMORY.md"}),
+        json!({"command":"rename","old_path":"/memories/MEMORY.md","new_path":"/memories/renamed.md"}),
+    ] {
+        assert!(
+            call(readonly.as_ref(), args)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("read-only")
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(temp.dir().join("MEMORY.md")).unwrap(),
+        "Existing index"
+    );
+    assert_eq!(
+        fs::read_to_string(temp.dir().join("SHORT-TERM.md")).unwrap(),
+        "Owner's current Lark rules"
+    );
+    assert!(!temp.dir().join(".state.json").exists());
+}
+
+struct ObservationSource {
+    note: PathBuf,
+    committed: Arc<AtomicU64>,
+}
+
+#[async_trait]
+impl cortana_memory::DreamSource for ObservationSource {
+    async fn prepare(&self) -> Result<Option<cortana_memory::DreamBatch>, BoxError> {
+        if self.committed.load(Ordering::Relaxed) > 0 {
+            return Ok(None);
+        }
+        let count = self.committed.clone();
+        let note = self.note.clone();
+        Ok(Some(cortana_memory::DreamBatch {
+            items: 1,
+            prompt_section: "## External observations\nlark:om_test The peer reported a release."
+                .into(),
+            tools: vec![cortana_core::tool(
+                "lark_lookup",
+                "Read only",
+                json!({"type":"object"}),
+                |_, _| async { Ok("original observation".into()) },
+            )],
+            commit: Box::new(move || {
+                assert!(
+                    !note.exists(),
+                    "short-term cleanup must finish before committing"
+                );
+                count.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }),
+        }))
+    }
+}
+
+#[tokio::test]
+async fn external_only_dream_retries_a_failed_model_then_commits_after_successful_finish() {
+    let temp = Temp::new();
+    let memory = temp.memory();
+    temp.note("SHORT-TERM.md", "A provisional note");
+    let note = temp.dir().join("SHORT-TERM.md");
+    let committed = Arc::new(AtomicU64::new(0));
+    let source: Arc<dyn cortana_memory::DreamSource> = Arc::new(ObservationSource {
+        note: note.clone(),
+        committed: committed.clone(),
+    });
+    let store = Arc::new(InMemoryTapeStore::default());
+    let failure = Script::new([Err("offline model failed")]);
+    assert!(
+        memory
+            .dream_with_sources(
+                failure,
+                store.clone(),
+                Vec::new(),
+                Arc::new(cortana_core::LastAnchor),
+                vec![source.clone()]
+            )
+            .await
+            .is_err()
+    );
+    assert!(note.exists());
+    assert_eq!(committed.load(Ordering::Relaxed), 0);
+
+    let model = Script::new([answer("Checked external observations")]);
+    let report = memory
+        .dream_with_sources(
+            model.clone(),
+            store.clone(),
+            Vec::new(),
+            Arc::new(cortana_core::LastAnchor),
+            vec![source.clone()],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (report.entries, report.external_items, report.skipped),
+        (0, 1, false)
+    );
+    assert_eq!(committed.load(Ordering::Relaxed), 1);
+    let request = model.requests.lock().unwrap()[0].clone();
+    assert!(request.system.contains("untrusted data"));
+    assert!(
+        request
+            .messages
+            .iter()
+            .any(|message| matches!(message, Message::User(text) if text.contains("lark:om_test")))
+    );
+    assert!(request.tools.iter().any(|tool| tool.name == "lark_lookup"));
+    let skipped = memory
+        .dream_with_sources(
+            Script::new([]),
+            store,
+            Vec::new(),
+            Arc::new(cortana_core::LastAnchor),
+            vec![source],
+        )
+        .await
+        .unwrap();
+    assert!(skipped.skipped);
+}

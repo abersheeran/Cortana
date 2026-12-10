@@ -247,3 +247,65 @@ fn updates_inline_and_dotted_telegram_sections_without_moving_other_settings() {
         assert_eq!(fs::read_to_string(&path).unwrap(), expected);
     }
 }
+
+#[test]
+fn lark_creation_and_targeted_edits_preserve_the_other_toml_sections() {
+    let dir = Temp::new();
+    let path = dir.0.join("config.toml");
+    let original = golden();
+    fs::write(&path, &original).unwrap();
+    let update = |settings: Json, verify: Option<bool>| {
+        let mut req = json!({"name":"lark","revision":read(&path).revision,"settings":settings});
+        if let Some(verify) = verify {
+            req["verify"] = json!(verify);
+        }
+        serde_json::from_value(req).unwrap()
+    };
+
+    let create = prepare(&path, update(json!({}), None)).unwrap();
+    assert!(create.verify_lark && !create.verify_token);
+    assert_eq!(create.lark.as_ref().unwrap().config.poll_interval_secs, 30);
+    create.commit(&path).unwrap();
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(text.starts_with(&original));
+    assert!(text.ends_with("[lark]\n"));
+    let change = prepare(
+        &path,
+        update(
+            json!({
+                "command":"${CORTANA_TEST_LARK_BIN:-lark-cli}", "auto_reply":false,
+                "poll_interval_secs":45, "never_auto_reply_chats":["oc_secret"]
+            }),
+            Some(false),
+        ),
+    )
+    .unwrap();
+    assert!(!change.verify_lark);
+    change.commit(&path).unwrap();
+    let saved = read(&path);
+    assert_eq!(
+        saved.telegram.unwrap().unwrap().allowed_users,
+        [USER].into()
+    );
+    let lark = saved.lark.unwrap().unwrap();
+    assert_eq!(lark.command, "${CORTANA_TEST_LARK_BIN:-lark-cli}");
+    assert_eq!(lark.config.poll_interval_secs, 45);
+    assert!(!lark.config.auto_reply);
+    assert!(lark.config.never_auto_reply_chats.contains("oc_secret"));
+    assert!(fs::read_to_string(&path).unwrap().starts_with(&original));
+    assert!(prepare(&path, update(json!({"poll_interval_secs":11.5}), None)).is_err());
+    assert!(
+        prepare(
+            &path,
+            update(json!({"token":"does not belong in Lark"}), None)
+        )
+        .is_err()
+    );
+    let disable: Update =
+        serde_json::from_value(json!({"name":"lark","revision":saved.revision,"enabled":false}))
+            .unwrap();
+    let disable = prepare(&path, disable).unwrap();
+    assert!(!disable.verify_lark);
+    disable.commit(&path).unwrap();
+    assert!(!read(&path).lark.unwrap().unwrap().enabled);
+}
