@@ -13,9 +13,9 @@ use std::{
 use async_trait::async_trait;
 use cortana_core::{
     Agent, AssistantMessage, BoxError, Delta, EntryKind, Error, Hook, InMemoryTapeStore,
-    LlmRequest, LlmResponse, Message, Model, RunContext, RunEvent, RunOptions, RunOutput,
-    TapeEntry, TapeStore, Tool, ToolCall, ToolDecision, ToolError, ToolResult, ToolSource, Usage,
-    tool,
+    LlmRequest, LlmResponse, Message, Model, ModelError, RunContext, RunEvent, RunOptions,
+    RunOutput, TapeEntry, TapeStore, Tool, ToolCall, ToolDecision, ToolError, ToolResult,
+    ToolSource, Usage, tool,
 };
 use futures::channel::oneshot;
 use serde_json::{Map, Value, json};
@@ -130,6 +130,144 @@ fn audit_data(entries: &[TapeEntry]) -> &Value {
     };
     assert_eq!(name, "run");
     data
+}
+
+#[test]
+fn model_error_preserves_classification_and_source() {
+    let error = ModelError::http(503, "temporarily unavailable", true)
+        .with_source(Box::new(io::Error::from(io::ErrorKind::TimedOut)));
+    assert_eq!(error.to_string(), "temporarily unavailable");
+    assert_eq!(error.status(), Some(503));
+    assert!(error.is_retryable());
+    assert_eq!(
+        error
+            .source()
+            .unwrap()
+            .downcast_ref::<io::Error>()
+            .unwrap()
+            .kind(),
+        io::ErrorKind::TimedOut
+    );
+    let error = Error::Model(error.into());
+    assert_eq!(error.model_error().unwrap().status(), Some(503));
+    assert!(error.is_retryable_model_error());
+    assert!(!Error::Model("legacy error".into()).is_retryable_model_error());
+    assert!(
+        Error::Store(ModelError::new("store error", true).into())
+            .model_error()
+            .is_none()
+    );
+
+    let error = ModelError::new("invalid response", false);
+    assert_eq!(error.status(), None);
+    assert!(!error.is_retryable());
+    assert!(error.source().is_none());
+}
+
+#[tokio::test]
+async fn continue_run_uses_the_saved_prompt_and_tool_result_after_a_model_failure() {
+    #[derive(Default)]
+    struct Starts(Mutex<Vec<String>>);
+
+    #[async_trait]
+    impl Hook for Starts {
+        async fn on_run_start(&self, _: &RunContext, input: &str) -> Result<(), BoxError> {
+            self.0.lock().unwrap().push(input.to_owned());
+            Ok(())
+        }
+    }
+
+    let call = call("saved", "lookup", json!({}));
+    let model = ScriptedModel::new([
+        reply("", vec![call.clone()]),
+        Reply {
+            outcome: Err(ModelError::http(529, "overloaded", true).into()),
+            deltas: vec![],
+        },
+        reply("Recovered", vec![]),
+    ]);
+    let starts = Arc::new(Starts::default());
+    let agent = Agent::builder(model.clone())
+        .tool(tool("lookup", "Look up a value", json!({}), |_, _| async {
+            Ok("saved value".into())
+        }))
+        .hook(starts.clone())
+        .build();
+    let tape = agent.tape("retry");
+    let error = agent
+        .run(&tape, "Check the value", RunOptions::default())
+        .await
+        .unwrap_err();
+    assert!(error.is_retryable_model_error());
+    let entries = tape.entries().await.unwrap();
+    let failure = audit_data(&entries);
+    assert_eq!(failure["status"], "error");
+    assert_eq!(failure["error"], "model call failed (overloaded)");
+    assert_eq!(failure["steps"], 2);
+    assert_eq!(failure["retryable"], true);
+    assert_eq!(failure["status_code"], 529);
+    assert_eq!(failure["last_input_tokens"], 3);
+    assert_eq!(failure["usage"]["output_tokens"], 2);
+
+    let output = agent
+        .continue_run(&tape, RunOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(output.text, "Recovered");
+    assert_ne!(failure["run_id"], output.run_id);
+    assert_eq!(*starts.0.lock().unwrap(), ["Check the value", ""]);
+    {
+        let requests = model.requests.lock().unwrap();
+        assert_eq!(requests[1].messages, requests[2].messages);
+        assert_eq!(
+            requests[2].messages.last(),
+            Some(&Message::Tool(result(&call, "saved value", false)))
+        );
+    }
+    let entries = tape.entries().await.unwrap();
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|entry| matches!(entry.kind, EntryKind::Message(Message::User(_))))
+            .count(),
+        1
+    );
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|entry| matches!(entry.kind, EntryKind::Message(Message::Tool(_))))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn run_event_records_retryability_when_the_model_classifies_the_error() {
+    let model = ScriptedModel::new([
+        Reply {
+            outcome: Err(ModelError::new("invalid response", false).into()),
+            deltas: vec![],
+        },
+        Reply {
+            outcome: Err("legacy model error".into()),
+            deltas: vec![],
+        },
+    ]);
+    let agent = Agent::builder(model).build();
+    let tape = agent.tape("error metadata");
+    for retryable in [Some(false), None] {
+        assert!(
+            !agent
+                .run(&tape, "Try", RunOptions::default())
+                .await
+                .unwrap_err()
+                .is_retryable_model_error()
+        );
+        let entries = tape.entries().await.unwrap();
+        let failure = audit_data(&entries);
+        assert_eq!(failure["retryable"].as_bool(), retryable);
+        assert!(failure.get("status_code").is_none());
+    }
 }
 
 #[tokio::test]

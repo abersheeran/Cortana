@@ -46,11 +46,21 @@ impl Queue {
     }
 
     fn open(&self, idle: Duration, sleeper: Arc<dyn Sleeper>) -> Live {
+        self.open_with_retry(idle, sleeper, TaskRetryPolicy::default())
+    }
+
+    fn open_with_retry(
+        &self,
+        idle: Duration,
+        sleeper: Arc<dyn Sleeper>,
+        retry: TaskRetryPolicy,
+    ) -> Live {
         Live::open(
             LiveConfig {
                 tasks_path: self.path(),
                 offset: offset(),
                 idle,
+                retry,
             },
             sleeper,
         )

@@ -17,7 +17,7 @@ use crate::{
 use cortana_core::{
     AssistantMessage, Delta, InMemoryTapeStore, LlmRequest, LlmResponse, Model, ToolCall,
 };
-use cortana_live::LiveConfig;
+use cortana_live::{LiveConfig, TaskRetryPolicy};
 use cortana_memory::Memory;
 use cortana_shell::{Shell, ShellConfig};
 use cortana_skills::{Skills, SkillsConfig};
@@ -254,6 +254,7 @@ fn cli_app(dir: &Path) -> Arc<App> {
                     tasks_path: dir.join("tasks.json"),
                     offset: Default::default(),
                     idle: Duration::ZERO,
+                    retry: TaskRetryPolicy::default(),
                 },
                 claude_code: None,
                 file_delivery: None,
@@ -441,6 +442,7 @@ async fn shutdown_closes_pending_telegram_approval_before_draining_turns() {
                     tasks_path: temp.0.join("tasks.json"),
                     offset: Default::default(),
                     idle: Duration::ZERO,
+                    retry: TaskRetryPolicy::default(),
                 },
                 claude_code: None,
                 file_delivery: None,

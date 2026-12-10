@@ -41,6 +41,7 @@ use crate::{
     hub::{StopTarget, Submission, Surface},
     mcp_prompts::clip,
     owner_scope::OWNER_SPACE,
+    task_progress::sanitize_task_retry,
 };
 
 pub(super) use history::REPLY_EVENT;
@@ -203,6 +204,9 @@ impl Server {
         let mut ready = self.status();
         ready["event"] = json!("ready");
         self.desktop.emit(ready)?;
+        if let Err(error) = self.app.hub.resume_desktop(&self.app).await {
+            tracing::error!(%error, "Could not resume Desktop conversation work");
+        }
         let (stop_scheduler, stopped) = oneshot::channel();
         let scheduler = tokio::spawn(self.app.live.clone().run_until(
             self.app.agent.clone(),
@@ -241,17 +245,28 @@ impl Server {
         let drain = Duration::from_millis(250);
         let mut close = pin!(async {
             requests.shutdown().await;
-            self.app
-                .hub
-                .cancel_conversation(&self.app, DESKTOP_TAPE)
-                .await;
-            self.channels.shutdown().await;
+            self.app.hub.prepare_telegram_shutdown(&self.app);
             let _ = stop_scheduler.send(());
-            let stopped = scheduler.await;
+            let (saved, (), stopped) = tokio::join!(
+                self.app.hub.shutdown_conversation(&self.app, DESKTOP_TAPE),
+                self.channels.shutdown(),
+                scheduler,
+            );
+            self.app.hub.stop_titles().await;
+            let (transcripts, archive) =
+                tokio::join!(self.store.checkpoint(), self.app.lark.checkpoint());
+            if let Err(error) = transcripts {
+                tracing::warn!(%error, "Could not checkpoint transcript database on shutdown");
+            }
+            if let Err(error) = archive {
+                tracing::warn!(%error, "Could not checkpoint Lark archive on shutdown");
+            }
             if let Some(mcp) = &self.mcp {
                 let _ = time::timeout_at(deadline - drain, mcp.shutdown()).await;
             }
-            stopped
+            saved?;
+            stopped?;
+            Ok::<_, BoxError>(())
         });
         let stopped = if output_finished {
             close.await
@@ -587,6 +602,7 @@ impl Server {
                             && !running
                             && task.every_minutes.is_none()
                             && !task.pending_delivery
+                            && task.retry.is_none()
                         {
                             // One-shot task finished and was deleted while reading disk state.
                             continue;
@@ -600,6 +616,9 @@ impl Server {
                         });
                         if let Some(snapshot) = live {
                             item["active_run"] = json!(snapshot.active_run);
+                        }
+                        if let Some(retry) = task.retry.filter(|_| !running && !task.pending_delivery) {
+                            item["retry"] = json!(sanitize_task_retry(retry));
                         }
                         items.push(item);
                     }

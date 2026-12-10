@@ -1,13 +1,15 @@
 //! Choice classification with the TypeSafe System One API.
 #![warn(missing_docs)]
 
+mod http;
+
 use std::{collections::BTreeMap, time::Duration};
 
 use async_trait::async_trait;
 use cortana_core::{
-    AssistantMessage, BoxError, Delta, LlmRequest, LlmResponse, Message, Model, Usage,
+    AssistantMessage, BoxError, Delta, LlmRequest, LlmResponse, Message, Model, ModelError, Usage,
 };
-use reqwest::{Client, Response, StatusCode, Url, header};
+use reqwest::{Client, Response, Url, header};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -26,6 +28,10 @@ pub struct TypeSafeConfig {
     pub criteria: BTreeMap<String, String>,
     /// Additional attempts allowed after a transient error.
     pub max_retries: usize,
+    /// Backoff before the first retry.
+    pub retry_base_delay: Duration,
+    /// Maximum backoff, including any Retry-After hint.
+    pub retry_max_delay: Duration,
     /// Connection establishment timeout.
     pub connect_timeout: Duration,
     /// Timeout between successive reads from the endpoint.
@@ -48,7 +54,9 @@ impl Default for TypeSafeConfig {
                     "The new message starts a new, unrelated topic.".into(),
                 ),
             ]),
-            max_retries: 2,
+            max_retries: 5,
+            retry_base_delay: Duration::from_secs(1),
+            retry_max_delay: Duration::from_secs(60),
             connect_timeout: Duration::from_secs(30),
             read_timeout: Duration::from_secs(60),
         }
@@ -62,6 +70,8 @@ pub struct TypeSafeModel {
     model: String,
     criteria: BTreeMap<String, String>,
     max_retries: usize,
+    retry_base_delay: Duration,
+    retry_max_delay: Duration,
     client: Client,
 }
 
@@ -118,20 +128,25 @@ impl TypeSafeModel {
         if is_loopback(&endpoint) {
             builder = builder.no_proxy();
         }
-        let client = builder.build()?;
+        let client = builder.build().map_err(reqwest::Error::without_url)?;
         Ok(Self {
             endpoint,
             authorization,
             model: config.model,
             criteria: config.criteria,
             max_retries: config.max_retries,
+            retry_base_delay: config.retry_base_delay,
+            retry_max_delay: config.retry_max_delay,
             client,
         })
     }
 
-    fn body(&self, request: &LlmRequest) -> Result<Value, BoxError> {
+    fn body(&self, request: &LlmRequest) -> Result<Value, ModelError> {
         if !request.tools.is_empty() {
-            return Err("TypeSafe System One does not support tool calls".into());
+            return Err(ModelError::new(
+                "TypeSafe System One does not support tool calls",
+                false,
+            ));
         }
         let state = match request.messages.as_slice() {
             [Message::User(text)] => text.clone(),
@@ -147,7 +162,7 @@ impl TypeSafeModel {
                 .join("\n"),
         };
         if state.trim().is_empty() {
-            return Err("TypeSafe state must be nonempty".into());
+            return Err(ModelError::new("TypeSafe state must be nonempty", false));
         }
         let mut decision = json!({"type": "choice", "criteria": self.criteria});
         if !request.system.trim().is_empty() {
@@ -160,70 +175,39 @@ impl TypeSafeModel {
         }))
     }
 
-    fn secret(&self) -> Option<&str> {
-        let value = self.authorization.as_ref()?;
-        std::str::from_utf8(value.as_bytes())
-            .ok()?
-            .strip_prefix("Bearer ")
-            .filter(|key| !key.is_empty())
-    }
-
-    async fn status_error(&self, mut response: Response) -> BoxError {
-        const LIMIT: usize = 2048;
-        let status = response.status();
-        let secret = self.secret();
-        let budget = LIMIT + secret.map_or(0, str::len) + 1;
-        let mut bytes = Vec::new();
-        while bytes.len() < budget {
-            match response.chunk().await {
-                Ok(Some(chunk)) => {
-                    bytes.extend_from_slice(&chunk[..chunk.len().min(budget - bytes.len())])
-                }
-                Ok(None) => break,
-                Err(error) if bytes.is_empty() => {
-                    return format!(
-                        "TypeSafe HTTP {status} (reading error body: {})",
-                        error.without_url()
-                    )
-                    .into();
-                }
-                Err(_) => break,
-            }
-        }
-        let text = String::from_utf8_lossy(&bytes);
-        let mut body = match secret {
-            Some(key) => text.replace(key, "[redacted]"),
-            None => text.into_owned(),
-        };
-        if body.len() > LIMIT || bytes.len() == budget {
-            let end = (0..=body.len().min(LIMIT - '…'.len_utf8()))
-                .rev()
-                .find(|&n| body.is_char_boundary(n))
-                .unwrap_or(0);
-            body.truncate(end);
-            body.push('…');
-        }
-        format!("TypeSafe HTTP {status}: {body}").into()
-    }
-
-    fn finish(
+    async fn finish(
         &self,
-        response: SystemOneResponse,
+        response: Response,
         on_delta: &mut (dyn FnMut(Delta) + Send),
-    ) -> Result<LlmResponse, BoxError> {
+    ) -> Result<LlmResponse, ModelError> {
+        // Reqwest labels body collection failures as decode errors. Read the wire
+        // body first so only transport failures get retried, never JSON decoding.
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|error| http::transport_error("TypeSafe response interrupted", error, true))?;
+        let response: SystemOneResponse = serde_json::from_slice(&bytes).map_err(|_| {
+            ModelError::new(
+                "TypeSafe response contained invalid classification JSON",
+                false,
+            )
+        })?;
         let Decision::Choice {
             choice,
             confidence,
             probabilities,
         } = response.answers.decision
         else {
-            return Err("TypeSafe response answers.decision.type must be \"choice\"".into());
+            return Err(ModelError::new(
+                "TypeSafe response answers.decision.type must be \"choice\"",
+                false,
+            ));
         };
         if !self.criteria.contains_key(&choice) {
-            return Err(
-                "TypeSafe response answers.decision.choice is outside the configured criteria"
-                    .into(),
-            );
+            return Err(ModelError::new(
+                "TypeSafe response answers.decision.choice is outside the configured criteria",
+                false,
+            ));
         }
         if !choice.is_empty() {
             on_delta(Delta::Text(choice.clone()));
@@ -260,44 +244,44 @@ impl Model for TypeSafeModel {
             if let Some(auth) = &self.authorization {
                 request = request.header(header::AUTHORIZATION, auth.clone());
             }
-            let can_retry = attempt < self.max_retries;
-            let fallback = (1 << attempt.min(5)).min(30);
-            let error = match request.send().await {
-                Ok(response) if response.status().is_success() => match response.json().await {
-                    Ok(completion) => return self.finish(completion, on_delta),
-                    Err(error) => error,
-                },
+            let (status, retry_after) = match request.send().await {
                 Ok(response) => {
-                    let status = response.status();
-                    if !can_retry
-                        || !(matches!(
-                            status,
-                            StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS
-                        ) || status.is_server_error())
-                    {
-                        return Err(self.status_error(response).await);
+                    let retry_after = http::retry_after(&response);
+                    let status = response.status().as_u16();
+                    if response.status().is_success() {
+                        match self.finish(response, on_delta).await {
+                            Ok(completion) => return Ok(completion),
+                            Err(error) if error.is_retryable() && attempt < self.max_retries => {
+                                (error.status(), retry_after)
+                            }
+                            Err(error) => return Err(error.into()),
+                        }
+                    } else if http::retryable_status(status) && attempt < self.max_retries {
+                        (Some(status), retry_after)
+                    } else {
+                        let secret = http::secret(self.authorization.as_ref());
+                        return Err(http::status_error("TypeSafe", response, secret)
+                            .await
+                            .into());
                     }
-                    let seconds = response
-                        .headers()
-                        .get(header::RETRY_AFTER)
-                        .and_then(|value| value.to_str().ok())
-                        .and_then(|value| value.parse::<u64>().ok())
-                        .map_or(fallback, |seconds| seconds.min(30));
-                    drop(response);
-                    tracing::warn!(%status, seconds, "Retrying TypeSafe request");
-                    tokio::time::sleep(Duration::from_secs(seconds)).await;
-                    continue;
                 }
-                Err(error) => error,
+                Err(error) => {
+                    let error = http::request_error("TypeSafe request failed", error);
+                    if !error.is_retryable() || attempt == self.max_retries {
+                        return Err(error.into());
+                    }
+                    (error.status(), None)
+                }
             };
-            if !can_retry || !(error.is_connect() || error.is_timeout()) {
-                return Err(error.without_url().into());
-            }
-            tracing::warn!(
-                seconds = fallback,
-                "Retrying TypeSafe connection or timeout failure"
-            );
-            tokio::time::sleep(Duration::from_secs(fallback)).await;
+            http::wait_to_retry(
+                attempt,
+                self.max_retries,
+                self.retry_base_delay,
+                self.retry_max_delay,
+                status,
+                retry_after,
+            )
+            .await;
         }
         unreachable!("the final attempt returns a response or error")
     }

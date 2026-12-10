@@ -1,6 +1,7 @@
 //! Per-conversation and shared-owner routing, turn scheduling, and cancellation.
 
 mod delivery;
+mod persistence;
 #[cfg(test)]
 #[path = "hub_tests.rs"]
 mod tests;
@@ -23,7 +24,7 @@ use cortana_topic::{
 use serde_json::{Map, Value, json};
 use tokio::{
     sync::{Mutex as AsyncMutex, Notify, Semaphore, oneshot, watch},
-    task::{AbortHandle, JoinSet},
+    task::{AbortHandle, JoinHandle, JoinSet},
     time,
 };
 
@@ -39,6 +40,7 @@ use crate::{
 };
 
 pub(super) use delivery::{Surface, task_reply_id};
+use persistence::ShutdownWork;
 
 pub(super) const TURN_STATE_KEY: &str = "cortana.turn";
 pub(super) use cortana_store_sqlite::MOVE_IGNORE_FRAME;
@@ -80,6 +82,7 @@ pub(super) struct ConvState {
     state: Mutex<ChannelState>,
     accepting_flag: AtomicBool,
     revoked_flag: AtomicBool,
+    preserving: AtomicBool,
     disconnect_tx: watch::Sender<u64>,
     owner_seq: AtomicU64,
     reply_seq: AtomicU64,
@@ -114,11 +117,13 @@ struct TopicSlot {
     running: Option<RunningTurn>,
     inbox: VecDeque<Arc<QueuedTurn>>,
     worker_running: bool,
-    generating_title: bool,
+    finishing: Option<(String, watch::Receiver<()>)>,
+    generating_title: Option<JoinHandle<()>>,
 }
 
 struct RunningTurn {
     trigger: Arc<QueuedTurn>,
+    start_entry_id: u64,
     active_channel: String,
     active_turn_id: String,
     active_surface: Surface,
@@ -210,7 +215,14 @@ struct QueuedTurn {
     surface: Surface,
     command: bool,
     internal_approval: Option<Map<String, Value>>,
+    resume_mode: Option<ResumeMode>,
     interjected_emitted: AtomicBool,
+}
+
+#[derive(Clone, Copy)]
+enum ResumeMode {
+    Continue { interrupted_tool: bool },
+    Queued,
 }
 
 impl QueuedTurn {
@@ -220,6 +232,10 @@ impl QueuedTurn {
 
     fn is_owner_message(&self) -> bool {
         !self.command && self.internal_approval.is_none()
+    }
+
+    fn can_interject(&self) -> bool {
+        self.is_owner_message() && self.resume_mode.is_none() && !self.conv.preserving.load(SeqCst)
     }
 
     fn owner_request(&self) -> Option<&str> {
@@ -276,11 +292,11 @@ pub(super) fn is_turn_authorized_sync(
     surface: &Surface,
     conv: &ConvState,
 ) -> bool {
-    if !channel.starts_with("telegram:") {
-        return true;
-    }
     if conv.is_revoked() || !conv.is_accepting() {
         return false;
+    }
+    if !channel.starts_with("telegram:") {
+        return true;
     }
     if let Surface::Telegram(telegram) = surface
         && !telegram.chat.is_authorized()
@@ -457,6 +473,9 @@ impl Hub {
         };
         let conv = self.conversation(name);
         let mut state = conv.state.lock().unwrap();
+        if conv.preserving.load(SeqCst) {
+            return;
+        }
         state.surface = Some(surface);
         state.accepting = true;
         conv.accepting_flag.store(true, SeqCst);
@@ -507,6 +526,7 @@ impl Hub {
         for (name, conv) in self.0.channels.lock().unwrap().iter() {
             if name.starts_with(prefix) {
                 conv.state.lock().unwrap().accepting = true;
+                conv.preserving.store(false, SeqCst);
                 conv.accepting_flag.store(true, SeqCst);
                 conv.revoked_flag.store(false, SeqCst);
             }
@@ -516,6 +536,7 @@ impl Hub {
     pub(super) fn resume_conversation(&self, channel: &str) {
         if let Some(conv) = self.0.channels.lock().unwrap().get(channel).cloned() {
             conv.state.lock().unwrap().accepting = true;
+            conv.preserving.store(false, SeqCst);
             conv.accepting_flag.store(true, SeqCst);
             conv.revoked_flag.store(false, SeqCst);
         }
@@ -1098,6 +1119,7 @@ impl Hub {
                     surface: surface.clone(),
                     command,
                     internal_approval: None,
+                    resume_mode: None,
                     interjected_emitted: AtomicBool::new(false),
                 }),
             );
@@ -1683,6 +1705,7 @@ impl Hub {
                 surface,
                 command: false,
                 internal_approval: Some(update.meta),
+                resume_mode: None,
                 interjected_emitted: AtomicBool::new(false),
             });
             self.enqueue_job(app, &space, &space_state, slot, job);
@@ -1708,7 +1731,7 @@ impl Hub {
                 return false;
             }
             let slot = topics.entry(topic_id).or_default();
-            if job.is_owner_message()
+            if job.can_interject()
                 && slot.inbox.is_empty()
                 && let Some(running) = slot.running.as_mut().filter(|running| running.accepting)
             {
@@ -1764,7 +1787,7 @@ impl Hub {
                 None
             };
             let tape = app.agent.tape(job.topic.tape.as_str());
-            let turn = if job.command {
+            let mut turn = if job.command {
                 None
             } else {
                 Some(tokio::select! {
@@ -1782,12 +1805,20 @@ impl Hub {
                 .ok()
                 .flatten()
                 .unwrap_or_else(|| job.topic.clone());
+            let baseline = if job.command {
+                Ok(0)
+            } else {
+                tape.entries()
+                    .await
+                    .map(|entries| entries.last().map_or(0, |entry| entry.id))
+            };
+            let start_entry_id = baseline.as_ref().copied().unwrap_or(u64::MAX);
             let stream = Arc::new(delivery::Stream::default());
             let notify_desktop = space == OWNER_SPACE || job.channel == DESKTOP_TAPE;
             let started_turn = {
                 let mut topics = space_state.topics.lock().unwrap();
                 let slot = topics.get_mut(&topic_id).expect("worker owns topic slot");
-                if !is_front(slot, &job) {
+                if !is_front(slot, &job) || job.conv.preserving.load(SeqCst) {
                     Err(None)
                 } else if !is_turn_authorized_sync(
                     &app,
@@ -1816,13 +1847,16 @@ impl Hub {
                         let app = app.clone();
                         let stream = stream.clone();
                         let active = active.clone();
+                        let turn = turn.take();
                         async move {
                             started.await?;
+                            baseline?;
                             active.execute(&app, turn, &stream).await
                         }
                     });
                     let mut running = RunningTurn {
                         trigger: job.clone(),
+                        start_entry_id,
                         active_channel: job.channel.clone(),
                         active_turn_id: job.id.clone(),
                         active_surface: job.surface.clone(),
@@ -1842,7 +1876,7 @@ impl Hub {
                         && slot
                             .inbox
                             .front()
-                            .is_some_and(|message| message.is_owner_message())
+                            .is_some_and(|message| message.can_interject())
                     {
                         let next = slot.inbox.pop_front().expect("queued message");
                         if is_turn_authorized_sync(
@@ -1874,7 +1908,14 @@ impl Hub {
                     clear_reactions(&[dropped]).await;
                     continue;
                 }
-                Err(None) => continue,
+                Err(None) => {
+                    // A shutdown drain owns the queued job. Release the tape while it claims it.
+                    drop(turn);
+                    if job.conv.preserving.load(SeqCst) {
+                        space_state.front_changed(topic_id, &job).await;
+                    }
+                    continue;
+                }
             };
             if !dropped_unauthorized.is_empty() {
                 clear_reactions(&dropped_unauthorized).await;
@@ -1892,6 +1933,7 @@ impl Hub {
                 let mut topics = space_state.topics.lock().unwrap();
                 let slot = topics.get_mut(&topic_id).expect("worker owns topic slot");
                 let running = slot.running.take().expect("worker has an active turn");
+                slot.finishing = Some((running.active_channel.clone(), running.cancel_notify));
                 let mut cleanup = running.absorbed;
                 let mut unabsorbed_cancelled = Vec::new();
                 if running.cancelled {
@@ -1948,7 +1990,15 @@ impl Hub {
             }
             cleanup.push(job);
             clear_reactions(&cleanup).await;
+            space_state
+                .topics
+                .lock()
+                .unwrap()
+                .get_mut(&topic_id)
+                .expect("worker owns topic slot")
+                .finishing = None;
             drop(complete);
+            space_state.changed.notify_waiters();
         }
     }
 
@@ -1960,19 +2010,19 @@ impl Hub {
         reply: String,
     ) {
         let topic_id = job.topic_id();
+        let mut slots = space_state.topics.lock().unwrap();
+        let slot = slots.get_mut(&topic_id).expect("worker owns topic slot");
+        if slot.generating_title.is_some()
+            || job.conv.is_revoked()
+            || job.conv.preserving.load(SeqCst)
         {
-            let mut topics = space_state.topics.lock().unwrap();
-            let slot = topics.get_mut(&topic_id).expect("worker owns topic slot");
-            if slot.generating_title {
-                return;
-            }
-            slot.generating_title = true;
+            return;
         }
         let topics = app.topics.clone();
         let space = space.to_owned();
         let space_state = space_state.clone();
         let job = job.clone();
-        tokio::spawn(async move {
+        slot.generating_title = Some(tokio::spawn(async move {
             let result = topics
                 .generate_title(&space, topic_id, &job.text, &reply)
                 .await;
@@ -1980,9 +2030,9 @@ impl Hub {
                 tracing::debug!(%error, "Topic title generation failed");
             }
             if let Some(slot) = space_state.topics.lock().unwrap().get_mut(&topic_id) {
-                slot.generating_title = false;
+                slot.generating_title = None;
             }
-        });
+        }));
     }
 
     /// Snapshot active conversation work by physical channel and topic ID from memory.
@@ -2311,6 +2361,11 @@ impl Hub {
             }
             self.finish_cancelled(app, cancelled).await;
         }
+        if channel.starts_with("telegram:") {
+            let channel = channel.to_owned();
+            app.discard_pending(move |turn| turn.channel == channel)
+                .await;
+        }
         self.notify_desktop_activity(app);
     }
 
@@ -2341,7 +2396,8 @@ impl Hub {
         let mut space_names = HashSet::new();
         for (space_name, space_state) in spaces {
             space_names.insert(space_name.clone());
-            let cancelled = space_state.cancel_prefix(app, prefix);
+            let cancelled =
+                space_state.cancel_channels(app, |channel| channel.starts_with(prefix), false);
             {
                 let _clar = space_state.clarification_lock.lock().await;
                 if let Ok(Some(pending)) = app.topics.pending_clarification(&space_name).await
@@ -2392,6 +2448,9 @@ impl Hub {
                     .await;
             }
         }
+        let discarded_prefix = prefix.to_owned();
+        app.discard_pending(move |turn| turn.channel.starts_with(&discarded_prefix))
+            .await;
         self.notify_desktop_activity(app);
     }
 
@@ -2417,12 +2476,15 @@ impl Hub {
                 .await;
         }
         self.finish_cancelled(app, cancelled).await;
+        let revoked = channel.to_owned();
+        app.discard_pending(move |turn| turn.channel == revoked && turn.space == OWNER_SPACE)
+            .await;
         self.notify_desktop_activity(app);
     }
 
     /// Abort any in-flight or queued Telegram turns whose sender is no longer permitted by the
     /// live allowlist (covering group chats where one member is revoked while other members stay).
-    pub(super) async fn cancel_unauthorized_telegram(&self, app: &App) {
+    pub(super) async fn cancel_unauthorized_telegram(&self, app: &App, allowed: &HashSet<i64>) {
         let spaces: Vec<_> = self.0.spaces.lock().unwrap().values().cloned().collect();
         for space_state in spaces {
             let cancelled = space_state.cancel_unauthorized_telegram(app);
@@ -2433,6 +2495,14 @@ impl Hub {
                 self.finish_cancelled(app, cancelled).await;
             }
         }
+        let allowed = allowed.clone();
+        app.discard_pending(move |turn| {
+            turn.channel.starts_with("telegram:")
+                && turn
+                    .telegram_route()
+                    .is_none_or(|(_, sender)| !allowed.contains(&sender))
+        })
+        .await;
         self.notify_desktop_activity(app);
     }
 
@@ -2452,48 +2522,6 @@ impl Hub {
             if name.starts_with(prefix) {
                 conv.disconnect(app, name);
             }
-        }
-    }
-
-    pub(super) async fn drain_prefix(&self, app: &Arc<App>, prefix: &str, timeout: Duration) {
-        let conversations: Vec<_> = self
-            .0
-            .channels
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|(name, _)| name.starts_with(prefix))
-            .map(|(name, conv)| (name.clone(), conv.clone()))
-            .collect();
-        for (name, conv) in &conversations {
-            conv.disconnect(app, name);
-        }
-        let spaces: Vec<_> = self
-            .0
-            .spaces
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|(name, space)| (name.clone(), space.clone()))
-            .collect();
-        if time::timeout(timeout, async {
-            for (_, space) in &spaces {
-                space.wait_idle_for_prefix(prefix).await;
-            }
-        })
-        .await
-        .is_err()
-        {
-            let mut cleanups = JoinSet::new();
-            for (_, space) in spaces {
-                let cancelled = space.cancel_prefix(app, prefix);
-                let hub = self.clone();
-                let app = app.clone();
-                cleanups.spawn(async move {
-                    hub.finish_cancelled(&app, cancelled).await;
-                });
-            }
-            while cleanups.join_next().await.is_some() {}
         }
     }
 
@@ -2668,6 +2696,7 @@ impl ConvState {
             }),
             accepting_flag: AtomicBool::new(true),
             revoked_flag: AtomicBool::new(false),
+            preserving: AtomicBool::new(false),
             disconnect_tx,
             owner_seq: AtomicU64::new(0),
             reply_seq: AtomicU64::new(0),
@@ -2823,21 +2852,23 @@ impl SpaceState {
         }
     }
 
-    async fn wait_idle_for_prefix(&self, prefix: &str) {
+    async fn wait_idle_for_prefix(&self, prefix: &str, save_pending: bool) {
         loop {
             let changed = self.changed.notified();
             if self.topics.lock().unwrap().values().all(|slot| {
                 !slot.worker_running
                     || (slot.running.as_ref().is_none_or(|run| {
                         !run.active_channel.starts_with(prefix)
-                            && !run
-                                .pending
-                                .iter()
-                                .any(|job| job.channel.starts_with(prefix))
-                    }) && slot
-                        .inbox
-                        .iter()
-                        .all(|job| !job.channel.starts_with(prefix)))
+                            && (save_pending
+                                || !run
+                                    .pending
+                                    .iter()
+                                    .any(|job| job.channel.starts_with(prefix)))
+                    }) && (save_pending
+                        || slot
+                            .inbox
+                            .iter()
+                            .all(|job| !job.channel.starts_with(prefix))))
             }) {
                 return;
             }
@@ -2972,18 +3003,32 @@ impl SpaceState {
         cancelled
     }
 
-    fn cancel_prefix(&self, app: &App, prefix: &str) -> Cancelled {
+    fn cancel_channels(
+        &self,
+        app: &App,
+        matches: impl Fn(&str) -> bool,
+        save_pending: bool,
+    ) -> Cancelled {
         let mut topics = self.topics.lock().unwrap();
         let mut cancelled = Cancelled::default();
         for slot in topics.values_mut() {
+            if save_pending
+                && let Some((channel, done)) = &slot.finishing
+                && matches(channel)
+            {
+                cancelled.running.push(done.clone());
+            }
+            if save_pending && let Some(checkpoint) = ShutdownWork::capture(slot, &matches) {
+                cancelled.checkpoints.push(checkpoint);
+            }
             if let Some(running) = slot.running.as_mut() {
-                if running.active_channel.starts_with(prefix) {
+                if matches(&running.active_channel) {
                     running.accepting = false;
                     running.cancelled = true;
                     let mut rescued = Vec::new();
                     let mut remaining = VecDeque::new();
                     for job in running.pending.drain(..) {
-                        if !job.channel.starts_with(prefix) {
+                        if !matches(&job.channel) {
                             job.interjected_emitted.store(false, SeqCst);
                             rescued.push(job);
                         } else {
@@ -3008,7 +3053,7 @@ impl SpaceState {
                     cancelled.running.push(running.cancel_notify.clone());
                 } else {
                     running.pending.retain(|job| {
-                        if !job.channel.starts_with(prefix) {
+                        if !matches(&job.channel) {
                             return true;
                         }
                         cancelled.ids.push(job.id.clone());
@@ -3018,7 +3063,7 @@ impl SpaceState {
                 }
             }
             slot.inbox.retain(|job| {
-                if !job.channel.starts_with(prefix) {
+                if !matches(&job.channel) {
                     return true;
                 }
                 cancelled.ids.push(job.id.clone());
@@ -3100,6 +3145,7 @@ struct Cancelled {
     ids: Vec<String>,
     queued: Vec<Arc<QueuedTurn>>,
     running: Vec<watch::Receiver<()>>,
+    checkpoints: Vec<ShutdownWork>,
 }
 
 async fn clear_reactions(jobs: &[Arc<QueuedTurn>]) {

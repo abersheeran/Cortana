@@ -50,18 +50,25 @@ pub(crate) struct Channels {
 }
 
 pub(super) struct Session {
-    stop: Option<oneshot::Sender<()>>,
+    stop: Option<oneshot::Sender<StopReason>>,
     task: JoinHandle<Result<(), BoxError>>,
 }
 
+/// Whether a slot stops for process exit or a configuration change.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum StopReason {
+    Shutdown,
+    Reload,
+}
+
 impl Session {
-    fn request_stop(&mut self) {
+    fn request_stop(&mut self, reason: StopReason) {
         if let Some(stop) = self.stop.take() {
-            let _ = stop.send(());
+            let _ = stop.send(reason);
         }
     }
 
-    pub(super) fn spawn<F>(run: impl FnOnce(oneshot::Receiver<()>) -> F) -> Self
+    pub(super) fn spawn<F>(run: impl FnOnce(oneshot::Receiver<StopReason>) -> F) -> Self
     where
         F: Future<Output = Result<(), BoxError>> + Send + 'static,
     {
@@ -72,9 +79,9 @@ impl Session {
         }
     }
 
-    pub(super) async fn stop(worker: &mut Option<Self>) {
+    pub(super) async fn stop(worker: &mut Option<Self>, reason: StopReason) {
         if let Some(session) = worker.as_mut() {
-            session.request_stop();
+            session.request_stop(reason);
             let _ = (&mut session.task).await;
             *worker = None;
         }
@@ -90,7 +97,7 @@ impl Session {
             biased;
             result = &mut session.task => result,
             () = shutdown => {
-                session.request_stop();
+                session.request_stop(StopReason::Shutdown);
                 (&mut session.task).await
             }
         };
@@ -150,13 +157,13 @@ impl Channels {
         }
     }
 
-    /// Shut down the slot before the task scheduler is stopped.
+    /// Shut down the hosted channel slots.
     pub(crate) async fn shutdown(&self) {
         tokio::join!(self.stop_telegram(), self.lark.shutdown());
     }
 
     async fn stop_telegram(&self) {
-        Session::stop(&mut *self.worker.lock().await).await;
+        Session::stop(&mut *self.worker.lock().await, StopReason::Shutdown).await;
         if self.host == Host::Desktop {
             let _policy_guard = self.shared.policy_lock.lock().await;
             self.shared.inner.lock().unwrap().lease_held = false;
@@ -309,6 +316,10 @@ impl Channels {
         let next_has_allowed = settings
             .as_ref()
             .is_some_and(|new| new.enabled && !new.allowed_users.is_empty());
+        let allowed = settings
+            .as_ref()
+            .map(|settings| settings.allowed_users.clone())
+            .unwrap_or_default();
         let (
             restart,
             lease_held,
@@ -406,7 +417,10 @@ impl Channels {
                     self.app.hub.cancel_conversation(&self.app, &channel).await;
                 }
                 if !removed_users.is_empty() {
-                    self.app.hub.cancel_unauthorized_telegram(&self.app).await;
+                    self.app
+                        .hub
+                        .cancel_unauthorized_telegram(&self.app, &allowed)
+                        .await;
                 }
                 if let Some(old_owner) = demoted_owner {
                     self.app
@@ -428,7 +442,7 @@ impl Channels {
             if !next_has_allowed || !removed_users.is_empty() || demoted_owner.is_some() {
                 self.app.live.reconcile().await;
             }
-            Session::stop(&mut worker).await;
+            Session::stop(&mut worker, StopReason::Reload).await;
             {
                 let mut info = self.shared.inner.lock().unwrap();
                 info.config = settings;
@@ -456,7 +470,10 @@ impl Channels {
                     self.app.hub.cancel_conversation(&self.app, &channel).await;
                 }
                 if !removed_users.is_empty() {
-                    self.app.hub.cancel_unauthorized_telegram(&self.app).await;
+                    self.app
+                        .hub
+                        .cancel_unauthorized_telegram(&self.app, &allowed)
+                        .await;
                 }
                 if let Some(old_owner) = demoted_owner {
                     self.app
@@ -503,7 +520,10 @@ impl Channels {
                     self.app.hub.cancel_conversation(&self.app, &channel).await;
                 }
                 if !removed_users.is_empty() {
-                    self.app.hub.cancel_unauthorized_telegram(&self.app).await;
+                    self.app
+                        .hub
+                        .cancel_unauthorized_telegram(&self.app, &allowed)
+                        .await;
                 }
                 if let Some(old_owner) = demoted_owner {
                     self.app
@@ -838,7 +858,7 @@ enum Attempt {
 }
 
 impl Supervisor {
-    async fn run(self, mut stop: oneshot::Receiver<()>) -> Result<(), BoxError> {
+    async fn run(self, mut stop: oneshot::Receiver<StopReason>) -> Result<(), BoxError> {
         let mut backoff = Duration::from_secs(1);
         loop {
             let (phase, detail, holder, wait) = match self.attempt(&mut stop).await {
@@ -884,7 +904,7 @@ impl Supervisor {
         Ok(())
     }
 
-    async fn attempt(&self, stop: &mut oneshot::Receiver<()>) -> Attempt {
+    async fn attempt(&self, stop: &mut oneshot::Receiver<StopReason>) -> Attempt {
         let (_lease, holder) = match Lease::acquire(&self.data_dir, TELEGRAM, self.host) {
             Ok(Lease::Acquired { file, holder }) => (file, holder),
             Ok(Lease::Busy(holder)) => return Attempt::External(holder),
@@ -951,6 +971,14 @@ impl Supervisor {
         self.slot.connected(&channel, holder);
         if channel.client.has_allowed_users() {
             self.app.hub.resume_prefix("telegram:");
+            if let Err(error) = self
+                .app
+                .hub
+                .resume_telegram(&self.app, &channel.client)
+                .await
+            {
+                tracing::error!(%error, "Could not resume Telegram conversation work");
+            }
         } else {
             self.app.hub.cancel_prefix(&self.app, "telegram:").await;
         }
@@ -976,23 +1004,35 @@ impl Supervisor {
             });
             tokio::spawn(async move { channel.run(app, holder.host, observe, stopped).await })
         };
-        let (shutdown, outcome) = tokio::select! {
+        let (stop_reason, outcome) = tokio::select! {
             biased;
-            _ = &mut *stop => (true, None),
-            result = &mut poll => (false, Some(result)),
+            reason = &mut *stop => (Some(reason.unwrap_or(StopReason::Shutdown)), None),
+            result = &mut poll => (None, Some(result)),
         };
-        let healthy = self.slot.unmount(&channel, holder);
-        self.app.hub.disconnect_prefix(&self.app, "telegram:");
-        self.app.live.reconcile().await;
-        if shutdown {
-            let _ = poll_stop.send(());
-            let _ = poll.await;
+        let save_pending = stop_reason == Some(StopReason::Shutdown);
+        if save_pending {
+            self.app.hub.prepare_telegram_shutdown(&self.app);
+        } else {
+            self.app.hub.disconnect_prefix(&self.app, "telegram:");
         }
-        channel.client.close_prompts().await;
-        self.app
-            .hub
-            .drain_prefix(&self.app, "telegram:", Duration::from_secs(10))
-            .await;
+        let healthy = self.slot.unmount(&channel, holder);
+        let stop_poll = async {
+            if stop_reason.is_some() {
+                let _ = poll_stop.send(());
+                let _ = poll.await;
+            }
+        };
+        let ((), ()) = tokio::join!(stop_poll, channel.client.close_prompts());
+        let drain = self.app.hub.drain_prefix(
+            &self.app,
+            "telegram:",
+            Duration::from_secs(10),
+            save_pending,
+        );
+        let ((), persisted) = tokio::join!(self.app.live.reconcile(), drain);
+        if let Err(error) = persisted {
+            tracing::error!(%error, "Could not save pending Telegram conversation work");
+        }
         if self.host == Host::Desktop {
             let _policy_guard = self.slot.policy_lock.lock().await;
             self.slot.inner.lock().unwrap().lease_held = false;

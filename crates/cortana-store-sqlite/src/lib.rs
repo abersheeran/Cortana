@@ -7,8 +7,8 @@ mod schema;
 use std::{
     io,
     path::Path,
-    sync::{Arc, Mutex},
-    time::{SystemTime, UNIX_EPOCH},
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use async_trait::async_trait;
@@ -16,7 +16,7 @@ use cortana_core::{BoxError, EntryKind, TapeEntry, TapeStore};
 use rusqlite::{Connection, Row, Transaction, TransactionBehavior, params};
 use serde::Deserialize;
 use serde_json::{Value, value::RawValue};
-use tokio::runtime::Handle;
+use tokio::{runtime::Handle, sync::Mutex};
 
 pub use import::ImportReport;
 pub use queries::{
@@ -41,18 +41,33 @@ impl SqliteTapeStore {
         })
     }
 
+    /// Flush committed WAL frames to the database and truncate the WAL.
+    ///
+    /// Returns an error if another connection prevents the checkpoint.
+    pub async fn checkpoint(&self) -> Result<(), BoxError> {
+        self.with_connection(|connection| {
+            connection.busy_timeout(Duration::from_millis(250))?;
+            let busy = connection.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                row.get::<_, i64>(0)
+            });
+            connection.busy_timeout(schema::BUSY_TIMEOUT)?;
+            if busy? != 0 {
+                return Err(io::Error::other("SQLite tape WAL checkpoint is busy").into());
+            }
+            Ok(())
+        })
+        .await
+    }
+
     async fn with_connection<T: Send + 'static>(
         &self,
         operation: impl FnOnce(&mut Connection) -> Result<T, BoxError> + Send + 'static,
     ) -> Result<T, BoxError> {
-        let connection = Arc::clone(&self.connection);
+        // In-flight writes keep their place even if the caller is aborted.
+        // A subsequent read or checkpoint must wait for them to commit.
+        let mut connection = Arc::clone(&self.connection).lock_owned().await;
         Handle::try_current()?
-            .spawn_blocking(move || {
-                let mut connection = connection
-                    .lock()
-                    .map_err(|_| io::Error::other("SQLite tape connection lock poisoned"))?;
-                operation(&mut connection)
-            })
+            .spawn_blocking(move || operation(&mut connection))
             .await?
     }
 }

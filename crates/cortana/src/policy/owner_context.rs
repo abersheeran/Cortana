@@ -67,7 +67,7 @@ fn enrich(context: &mut OwnerContext, entries: &[TapeEntry], current_call_id: &s
             EntryKind::Message(Message::User(text)) => {
                 let text = match entry.meta["source"].as_str() {
                     _ if text == MOVE_IGNORE_FRAME => continue,
-                    Some("retopic") => continue,
+                    Some("retopic" | crate::pending_work::RESUME_SOURCE) => continue,
                     Some("approval") => entry.meta["owner_note"].as_str().unwrap_or_default(),
                     _ => text
                         .strip_prefix(INTERJECTION_FRAME)

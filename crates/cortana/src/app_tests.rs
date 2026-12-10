@@ -11,6 +11,7 @@ use std::{
 
 use cortana_core::{AssistantMessage, Delta, InMemoryTapeStore, LlmRequest, LlmResponse};
 use cortana_files::FilesConfig;
+use cortana_live::TaskRetryPolicy;
 use cortana_topic::RouteHint;
 use serde_json::json;
 use tokio::sync::{Notify, mpsc, oneshot};
@@ -50,6 +51,7 @@ impl Temp {
             tasks_path: self.0.join("tasks.json"),
             offset: "+08:00".parse().unwrap(),
             idle: Duration::ZERO,
+            retry: TaskRetryPolicy::default(),
         }
     }
 

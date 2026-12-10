@@ -25,6 +25,7 @@ fn turn(hub: &Hub, name: &str, id: u64, caption: &str, text: &str) -> QueuedTurn
         surface: Surface::Terminal,
         command: false,
         internal_approval: None,
+        resume_mode: None,
         interjected_emitted: AtomicBool::new(false),
     }
 }
@@ -49,6 +50,7 @@ fn running(trigger: Arc<QueuedTurn>) -> RunningTurn {
     let active_surface = trigger.surface.clone();
     RunningTurn {
         trigger,
+        start_entry_id: 0,
         active_channel,
         active_turn_id,
         active_surface,

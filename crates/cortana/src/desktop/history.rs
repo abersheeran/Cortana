@@ -17,6 +17,7 @@ use crate::{
         task_reply_id,
     },
     mcp_prompts::clip,
+    pending_work::RESUME_SOURCE,
     task_progress::{sanitize_error_summary, summarize_task_tool},
 };
 
@@ -466,6 +467,7 @@ fn tape_history(
         let same_run = entry_run.is_some() && entry_run == progress.run;
         if let Some(id) = entry_run
             && !same_run
+            && !matches!(entry.kind, EntryKind::Message(Message::Assistant(_)))
         {
             progress = Progress {
                 run: Some(id),
@@ -486,9 +488,7 @@ fn tape_history(
         };
         let visible = match &entry.kind {
             EntryKind::Message(Message::User(text)) if text == MOVE_IGNORE_FRAME => None,
-            EntryKind::Message(Message::User(_))
-                if entry.meta["source"] == crate::approvals::SOURCE =>
-            {
+            EntryKind::Message(Message::User(_)) if internal_user(entry) => {
                 if let Some(channel) = entry.meta["channel"].as_str() {
                     active_channel = channel;
                 } else if !same_run || progress.started_at == 0 {
@@ -588,6 +588,13 @@ fn tape_history(
                 })
             }
             EntryKind::Message(Message::Assistant(message)) => {
+                if entry_run != progress.run {
+                    progress.run = entry_run;
+                    progress.compacted = false;
+                    if let Some(channel) = entry.meta["channel"].as_str() {
+                        active_channel = channel;
+                    }
+                }
                 if !matches_target(active_channel, target_channel) {
                     None
                 } else {
@@ -671,22 +678,31 @@ fn is_task(entry: &TapeEntry, message: &AssistantMessage) -> bool {
         || (entry.meta.is_null() && task_reply_id(&message.content).is_some())
 }
 
+fn internal_user(entry: &TapeEntry) -> bool {
+    matches!(
+        entry.meta["source"].as_str(),
+        Some(crate::approvals::SOURCE | RESUME_SOURCE)
+    )
+}
+
 fn after_step<'a>(entries: &[&'a SequencedEntry], run: Option<&str>) -> Following<'a> {
     for row in entries {
         let entry = &row.entry;
         if entry.meta["source"] == "retopic" {
             continue;
         }
+        // A continuation may start recording with an assistant under a new run ID.
+        if matches!(&entry.kind, EntryKind::Message(Message::Assistant(message)) if !is_task(entry, message))
+        {
+            return Following::Step;
+        }
         let entry_run = entry.meta["run_id"].as_str();
         if entry_run.is_some() && entry_run != run {
             break;
         }
         match &entry.kind {
-            EntryKind::Message(Message::Assistant(message)) if !is_task(entry, message) => {
-                return Following::Step;
-            }
             EntryKind::Message(Message::User(text))
-                if entry.meta["source"] != crate::approvals::SOURCE
+                if !internal_user(entry)
                     && text != MOVE_IGNORE_FRAME
                     && strip_interjection_frame(text).is_none() =>
             {
@@ -1167,6 +1183,66 @@ mod tests {
             is_error,
             images: Vec::new(),
         }))
+    }
+
+    #[test]
+    fn history_follows_continued_run_ids_and_hides_restart_notes() {
+        for note in [false, true] {
+            let original = json!({"run_id":"original", "channel":"desktop"});
+            let resumed = json!({"run_id":"resumed"});
+            let mut entries = vec![(
+                100,
+                EntryKind::Message(Message::User("Check the backup".into())),
+                original,
+            )];
+            if note {
+                entries.push((
+                    120,
+                    EntryKind::Message(Message::User("Verify interrupted side effects".into())),
+                    json!({"run_id":"resumed", "source":"resume", "channel":"desktop"}),
+                ));
+            } else {
+                entries.extend([
+                    (
+                        110,
+                        assistant("Checking", None, vec![call("first", json!({}))]),
+                        json!({"run_id":"original"}),
+                    ),
+                    (
+                        115,
+                        result("first", "Old result".into(), false),
+                        json!({"run_id":"original"}),
+                    ),
+                ]);
+            }
+            entries.extend([
+                (130, assistant("", None, vec![call("verify", json!({}))]), resumed.clone()),
+                (140, result("verify", "Confirmed".into(), false), resumed.clone()),
+                (150, assistant("Backup exists", None, Vec::new()), resumed.clone()),
+                (155, EntryKind::Event {
+                    name: "run".into(),
+                    data: json!({"run_id":"resumed", "status":"ok", "usage":{"input_tokens":50,"output_tokens":5}}),
+                }, resumed),
+            ]);
+            let page = history_for_channel(
+                &rows(entries),
+                Some(DESKTOP_TAPE),
+                &TaskDeliveries::default(),
+                None,
+                10,
+            );
+            let items = page["items"].as_array().unwrap();
+            assert_eq!(items.len(), 2);
+            assert_eq!(items[0]["text"], "Check the backup");
+            assert_eq!(items[1]["text"], "Backup exists");
+            assert_eq!(items[1]["trace"]["status"], "ok");
+            assert_eq!(items[1]["trace"]["usage"]["input_tokens"], 50);
+            let steps = items[1]["trace"]["steps"].as_array().unwrap();
+            assert_eq!(steps.len(), if note { 2 } else { 3 });
+            let verify = &steps[steps.len() - 2]["tools"][0];
+            assert_eq!(verify["status"], "done");
+            assert_eq!(verify["output"], "Confirmed");
+        }
     }
 
     #[test]

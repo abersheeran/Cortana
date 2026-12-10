@@ -16,7 +16,7 @@ mod tool;
 
 pub use agent::{Agent, AgentBuilder, RunEvent, RunOptions, RunOutput};
 pub use context::{Context, LastAnchor};
-pub use error::{BoxError, Error};
+pub use error::{BoxError, Error, ModelError};
 pub use hook::{Hook, RunContext, ToolDecision};
 pub use message::{AssistantMessage, Image, Message, ToolCall, ToolResult};
 pub use model::{Delta, LlmRequest, LlmResponse, Model, ToolSpec, Usage};

@@ -116,12 +116,26 @@ impl Client {
             client: self.clone(),
         }
     }
+
+    /// Address a known chat while retaining the original sender's allowlist check.
+    pub fn chat_for_sender(&self, id: i64, sender: i64) -> Chat {
+        Chat {
+            id,
+            sender: Some(sender),
+            client: self.clone(),
+        }
+    }
 }
 
 impl Chat {
     /// Return the Telegram chat ID.
     pub fn id(&self) -> i64 {
         self.id
+    }
+
+    /// The message sender bound to this handle, when known.
+    pub fn sender_id(&self) -> Option<i64> {
+        self.sender
     }
 
     /// Return a chat-level handle without binding to a specific message sender.
@@ -807,11 +821,7 @@ async fn process(chat: Chat, handler: Arc<dyn Handler>, job: Work) -> i64 {
             .map(|_| ())
             .map_err(Error::from),
         Action::Handle(message) => {
-            let chat = Chat {
-                id: chat.id,
-                sender: Some(message.user_id),
-                client: chat.client,
-            };
+            let chat = chat.client.chat_for_sender(chat.id, message.user_id);
             if !chat.is_authorized() {
                 return chat_id;
             }

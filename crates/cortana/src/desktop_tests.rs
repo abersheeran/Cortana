@@ -10,8 +10,8 @@ use crate::policy::{ApprovalMode, AutoJudge, ShellPolicy};
 use async_trait::async_trait;
 use cortana_claude_code::{Approver as ClaudeApprover, Choice, Question, SessionInfo};
 use cortana_core::{
-    AssistantMessage, Delta, EntryKind, LlmRequest, LlmResponse, Message, Model, RunContext, Tape,
-    ToolCall, ToolContext, Usage,
+    AssistantMessage, Delta, EntryKind, LlmRequest, LlmResponse, Message, Model, ModelError,
+    RunContext, Tape, ToolCall, ToolContext, Usage,
 };
 use cortana_memory::Memory;
 use cortana_shell::{Shell, ShellConfig};
@@ -39,6 +39,7 @@ enum Step {
     Wait(Arc<Notify>, Vec<ToolCall>),
     Stream(Arc<Notify>, &'static str),
     Fail,
+    ModelFailure(ModelError),
 }
 
 #[derive(Default)]
@@ -98,6 +99,7 @@ impl Model for Script {
                 };
             }
             Step::Fail => return Err("offline model failure".into()),
+            Step::ModelFailure(error) => return Err(error.into()),
         }
         Ok(LlmResponse { message, usage })
     }
@@ -195,7 +197,7 @@ impl Gui {
         let (desktop, frames) = Desktop::channel();
         let owner = Arc::new(Owners::new(Some(desktop.clone()), None));
         let home = temp.0.join("home");
-        fs::create_dir(&home).unwrap();
+        fs::create_dir_all(&home).unwrap();
         let shell_status = shell
             .as_ref()
             .map(|judge| if judge.is_some() { "auto" } else { "ask" });
@@ -420,6 +422,299 @@ fn call(name: &str, arguments: Value) -> ToolCall {
 
 fn shell_call(command: &str) -> Step {
     Step::Calls(vec![call("shell", json!({"command": command}))])
+}
+
+fn pending_document(temp: &Temp) -> Value {
+    let path = temp.0.join(crate::pending_work::FILE_NAME);
+    serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn desktop_eof_checkpoints_databases_and_preserves_a_continuation_across_two_restarts() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let temp = Temp::new();
+    let archive_dir = temp.0.join("lark");
+    let archive = cortana_channel_lark::LarkArchive::open(&archive_dir)
+        .await
+        .unwrap();
+    archive.commit_dreamed_through(1).await.unwrap();
+    let archive_wal = archive_dir.join("archive.db-wal");
+    let transcripts_wal = temp.0.join("transcripts.db-wal");
+    let pending_path = temp.0.join(crate::pending_work::FILE_NAME);
+    assert!(fs::metadata(&archive_wal).unwrap().len() > 0);
+
+    for restarting in [false, true] {
+        let model = Script::new([Step::Wait(Arc::default(), vec![])]);
+        let (mut gui, _) = Gui::start(&temp, model.clone(), false).await;
+        if !restarting {
+            gui.send("original", "Check the saved question").await;
+        }
+        let started = gui.event("turn_started").await;
+        assert_eq!(gui.event("reasoning").await["turn"], started["turn"]);
+        assert_eq!(
+            model.requests.lock().unwrap()[0].messages,
+            [Message::User("Check the saved question".into())]
+        );
+        let store = gui.server.store.clone();
+        assert!(fs::metadata(&transcripts_wal).unwrap().len() > 0 || restarting);
+        gui.close().await;
+        assert_eq!(fs::metadata(&transcripts_wal).unwrap().len(), 0);
+        assert_eq!(fs::metadata(&archive_wal).unwrap().len(), 0);
+        let pending = pending_document(&temp);
+        assert_eq!(pending["version"], 1);
+        assert_eq!(pending["items"].as_array().unwrap().len(), 1);
+        let saved = &pending["items"][0];
+        assert_eq!(saved["channel"], DESKTOP_TAPE);
+        assert_eq!(
+            saved["kind"],
+            json!({"type":"continue", "interrupted_tool":false})
+        );
+        assert_eq!(
+            fs::metadata(&pending_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let entries = store.read(DESKTOP_TAPE).await.unwrap();
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|entry| matches!(entry.kind, EntryKind::Message(Message::User(_))))
+                .count(),
+            1
+        );
+    }
+
+    let model = Script::new([Step::Reply("Recovered answer")]);
+    let (mut gui, _) = Gui::start(&temp, model.clone(), false).await;
+    let started = gui.event("turn_started").await;
+    let finished = gui.event("turn_finished").await;
+    assert_eq!(finished["turn"], started["turn"]);
+    assert_eq!(finished["text"], "Recovered answer");
+    assert_eq!(
+        model.requests.lock().unwrap()[0].messages,
+        [Message::User("Check the saved question".into())]
+    );
+    let history = gui.result("history", None).await;
+    let items = history["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["text"], "Check the saved question");
+    assert_eq!(items[1]["text"], "Recovered answer");
+    assert!(!pending_path.exists());
+    gui.close().await;
+    drop(archive);
+}
+
+#[tokio::test]
+async fn desktop_resumes_an_interrupted_tool_with_a_hidden_restart_note() {
+    let temp = Temp::new();
+    let model = Script::new([shell_call("printf recover")]);
+    let (mut gui, _) = Gui::start(&temp, model, true).await;
+    gui.send("tool", "Check the local result").await;
+    gui.event("prompt").await;
+    gui.close().await;
+    assert_eq!(
+        pending_document(&temp)["items"][0]["kind"],
+        json!({"type":"continue", "interrupted_tool":true})
+    );
+
+    let model = Script::new([Step::Reply("Checked and continued")]);
+    let (mut gui, _) = Gui::start(&temp, model.clone(), true).await;
+    let started = gui.event("turn_started").await;
+    let finished = gui.event("turn_finished").await;
+    assert_eq!(finished["turn"], started["turn"]);
+    assert_eq!(finished["text"], "Checked and continued");
+    {
+        let requests = model.requests.lock().unwrap();
+        assert!(matches!(
+            requests[0].messages.as_slice(),
+            [Message::User(_), Message::Assistant(_), Message::Tool(tool), Message::User(note)]
+                if tool.is_error && note.contains("Verify any side effects before repeating it")
+        ));
+    }
+    let entries = gui.server.store.read(DESKTOP_TAPE).await.unwrap();
+    assert!(entries.iter().any(
+        |entry| matches!(entry.kind, EntryKind::Message(Message::User(_)))
+            && entry.meta["source"] == "resume"
+            && entry.meta["channel"] == DESKTOP_TAPE
+    ));
+    let history = gui.result("history", None).await;
+    let items = history["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["text"], "Check the local result");
+    assert_eq!(items[1]["text"], "Checked and continued");
+    gui.close().await;
+}
+
+#[tokio::test]
+async fn desktop_restart_replays_pending_interjections_and_inbox_in_order() {
+    let temp = Temp::new();
+    let model = Script::new([Step::Wait(Arc::default(), vec![])]);
+    let (mut gui, _) = Gui::start(&temp, model, false).await;
+    gui.send("original", "Start the check").await;
+    gui.event("reasoning").await;
+    gui.send("first", "Check the first report").await;
+    gui.send("command", "/mcp").await;
+    let attachment = temp.0.join("second-report.txt");
+    fs::write(&attachment, "Example report").unwrap();
+    gui.result(
+        "send",
+        Some(json!({
+            "message_id": "second",
+            "text": "Check the second report",
+            "attachments": [{"path": attachment}],
+        })),
+    )
+    .await;
+    gui.close().await;
+
+    let pending = pending_document(&temp);
+    let items = pending["items"].as_array().unwrap();
+    assert_eq!(items.len(), 3);
+    assert_eq!(items[0]["kind"]["type"], "continue");
+    assert_eq!(items[1]["kind"]["type"], "queued");
+    assert_eq!(items[1]["kind"]["text"], "Check the first report");
+    assert_eq!(items[2]["kind"]["type"], "queued");
+    assert_eq!(items[2]["kind"]["caption"], "Check the second report");
+    assert_eq!(
+        items[2]["kind"]["attachments"][0]["name"],
+        "second-report.txt"
+    );
+
+    let model = Script::new(
+        [
+            "Check complete",
+            "First report checked",
+            "Second report checked",
+        ]
+        .map(Step::Reply),
+    );
+    let (mut gui, _) = Gui::start(&temp, model.clone(), false).await;
+    for reply in [
+        "Check complete",
+        "First report checked",
+        "Second report checked",
+    ] {
+        assert_eq!(gui.event("turn_finished").await["text"], reply);
+    }
+    let history = gui.result("history", None).await;
+    let owners: Vec<_> = history["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["role"] == "owner")
+        .map(|item| item["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        owners,
+        [
+            "Start the check",
+            "Check the first report",
+            "Check the second report"
+        ]
+    );
+    assert_eq!(model.requests.lock().unwrap().len(), 3);
+    assert!(history["items"].as_array().unwrap().iter().any(|item| {
+        item["text"] == "Check the second report"
+            && item["attachments"][0]["name"] == "second-report.txt"
+    }));
+    gui.close().await;
+}
+
+#[tokio::test]
+async fn desktop_explicit_stop_is_not_saved_for_restart() {
+    let temp = Temp::new();
+    let model = Script::new([Step::Wait(Arc::default(), vec![])]);
+    let (mut gui, _) = Gui::start(&temp, model, false).await;
+    gui.send("stopped", "Stop this check").await;
+    gui.event("reasoning").await;
+    gui.send("queued", "Stop this follow-up too").await;
+    gui.result("stop", Some(json!({}))).await;
+    assert_eq!(gui.event("turn_finished").await["cancelled"], true);
+    gui.close().await;
+    assert!(!temp.0.join(crate::pending_work::FILE_NAME).exists());
+
+    let model = Script::new([]);
+    let (mut gui, _) = Gui::start(&temp, model.clone(), false).await;
+    let state = gui.result("state", None).await;
+    assert_eq!(state["turns"], json!([]));
+    assert_eq!(state["queued"], 0);
+    assert!(model.requests.lock().unwrap().is_empty());
+    gui.close().await;
+}
+
+#[tokio::test]
+async fn telegram_pending_work_is_claimed_only_for_currently_authorized_chats() {
+    use cortana_channel_telegram::{Client, TelegramConfig};
+
+    let temp = Temp::new();
+    let revoked = USER + 1;
+    let model = Script::new((0..2).map(|_| Step::Wait(Arc::default(), vec![])));
+    let (gui, _) = Gui::start(&temp, model.clone(), false).await;
+    let app = &gui.server.app;
+    let mut config = TelegramConfig::new(TOKEN, [USER, revoked].into());
+    config.api_base = "http://127.0.0.1:1".into();
+    let client = Client::new(&config).unwrap();
+    for (user, text) in [(USER, "Authorized question"), (revoked, "Revoked question")] {
+        let name = format!("telegram:{user}");
+        app.hub.attach(
+            &name,
+            crate::hub::Surface::telegram(client.chat(user), true),
+        );
+        app.hub
+            .submit(
+                app,
+                &name,
+                Submission::new("fixture".into(), text.into(), RouteHint::Auto),
+            )
+            .await
+            .unwrap();
+    }
+    time::timeout(Duration::from_secs(2), async {
+        while model.requests.lock().unwrap().len() != 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    time::pause();
+    let started = time::Instant::now();
+    {
+        let drain = app
+            .hub
+            .drain_prefix(app, "telegram:", Duration::from_secs(10), true);
+        tokio::pin!(drain);
+        tokio::select! {
+            _ = &mut drain => panic!("Telegram stopped before its grace period elapsed"),
+            () = time::sleep(Duration::from_secs(9)) => (),
+        }
+        assert!(!temp.0.join(crate::pending_work::FILE_NAME).exists());
+        drain.await.unwrap();
+    }
+    assert!(started.elapsed() >= Duration::from_secs(10));
+    time::resume();
+    let pending = pending_document(&temp);
+    assert_eq!(pending["items"].as_array().unwrap().len(), 2);
+    gui.close().await;
+
+    let model = Script::new([Step::Reply("")]);
+    let (gui, _) = Gui::start(&temp, model.clone(), false).await;
+    // A disabled host does not claim Telegram work.
+    assert_eq!(pending_document(&temp), pending);
+    let app = &gui.server.app;
+    config.allowed_users = [USER].into();
+    let client = Client::new(&config).unwrap();
+    app.hub.resume_telegram(app, &client).await.unwrap();
+    let authorized = format!("telegram:{USER}");
+    time::timeout(Duration::from_secs(2), app.hub.wait_idle(&authorized))
+        .await
+        .unwrap();
+    assert_eq!(model.requests.lock().unwrap().len(), 1);
+    assert_eq!(
+        model.requests.lock().unwrap()[0].messages,
+        [Message::User("Authorized question".into())]
+    );
+    assert!(!temp.0.join(crate::pending_work::FILE_NAME).exists());
+    gui.close().await;
 }
 
 #[test]
@@ -1034,6 +1329,73 @@ async fn tasks_list_all_origins_and_only_cancel_desktop_tasks() {
     let page = gui.result("history", None).await;
     assert_eq!(page["items"][0]["source"], "task");
     assert_eq!(page["items"][0]["text"], delivered["text"]);
+    gui.close().await;
+}
+
+#[tokio::test]
+async fn retrying_one_shot_reports_sanitized_progress_and_resumes_on_desktop_restart() {
+    let temp = Temp::new();
+    let created = now();
+    fs::write(temp.0.join("tasks.json"), json!({
+        "next_id":2,
+        "tasks":[{"id":1, "origin":"desktop", "prompt":"Check scheduled work", "created":created, "start":"now", "next":created, "every_minutes":null}]
+    }).to_string()).unwrap();
+    let script = Script::new([
+        Step::Calls(vec![call("task_list", json!({}))]),
+        Step::ModelFailure(ModelError::http(
+            529,
+            "overloaded at https://example.test/private?api_key=key-example with Bearer token-example",
+            true,
+        )),
+    ]);
+    let (mut gui, _) = Gui::start(&temp, script, false).await;
+    let finished = gui.event("task_finished").await;
+    let step = gui
+        .find(|frame| frame["event"] == "task_step_finished" && frame["status"] == "error")
+        .await;
+    let retry_at = finished["retry"]["next_retry"].as_i64().unwrap();
+    assert!(retry_at > now() as i64);
+    let retry = json!({
+        "attempts":1, "max_attempts":9, "next_retry":retry_at, "status":529,
+        "error":"上游服务错误（HTTP 529）",
+    });
+    assert_eq!(finished["task"], 1);
+    assert_eq!(finished["outcome"], "retrying");
+    assert_eq!(finished["retry"], retry);
+    assert_eq!(finished["error"], retry["error"]);
+    assert_eq!(step["error"], retry["error"]);
+
+    let snapshot = gui.result("tasks", None).await;
+    let tasks = snapshot["tasks"].as_array().unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0]["id"], 1);
+    assert_eq!(tasks[0]["running"], false);
+    assert_eq!(tasks[0]["pending_delivery"], false);
+    assert_eq!(tasks[0]["cancellable"], true);
+    assert_eq!(tasks[0]["retry"], retry);
+    assert!(snapshot["seq"].as_u64().unwrap() >= finished["seq"].as_u64().unwrap());
+    gui.close().await;
+
+    let script = Script::new([Step::Reply("Recovered")]);
+    let (mut gui, _) = Gui::start(&temp, script.clone(), false).await;
+    assert_eq!(gui.event("task_started").await["resumed"], true);
+    assert_eq!(gui.event("message").await["text"], "[Task #1] Recovered");
+    assert_eq!(gui.event("task_finished").await["outcome"], "completed");
+    assert_eq!(gui.result("tasks", None).await["tasks"], json!([]));
+    {
+        let requests = script.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        let [
+            Message::User(prompt),
+            Message::Assistant(_),
+            Message::Tool(result),
+        ] = requests[0].messages.as_slice()
+        else {
+            panic!("expected the original prompt and the saved tool result")
+        };
+        assert!(prompt.ends_with("Check scheduled work"));
+        assert_eq!(result.name, "task_list");
+    }
     gui.close().await;
 }
 

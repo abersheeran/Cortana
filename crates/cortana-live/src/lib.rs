@@ -18,11 +18,13 @@ use activity::Activity;
 use clock::Clock;
 use tasks::Tasks;
 
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+
 pub use activity::Turn;
 pub use clock::UtcOffset;
 pub use tasks::{
-    ORIGIN, RunningTaskSummary, TASK_ID, THREAD, TaskOutcome, TaskRunInfo, TaskSnapshot, is_task,
-    origin, task_id, task_tape, thread,
+    ORIGIN, RunningTaskSummary, TASK_ID, THREAD, TaskOutcome, TaskRetryInfo, TaskRetryPolicy,
+    TaskRunInfo, TaskSnapshot, is_task, origin, task_id, task_tape, thread,
 };
 
 /// Observes live task occurrence lifecycles and streaming kernel events.
@@ -54,6 +56,8 @@ pub struct LiveConfig {
     pub offset: UtcOffset,
     /// How long to remain idle before sleeping. Zero disables automatic sleep.
     pub idle: Duration,
+    /// Backoff for an occurrence stopped by a transient model failure.
+    pub retry: TaskRetryPolicy,
 }
 
 /// The application's destination for task replies.
@@ -92,6 +96,7 @@ struct Inner {
     tasks: Tasks,
     activity: Arc<Activity>,
     idle: Duration,
+    retry: TaskRetryPolicy,
     sleeper: Arc<dyn Sleeper>,
     task_cancelled: OnceLock<Box<dyn Fn(u64) + Send + Sync>>,
     task_observer: OnceLock<Arc<dyn TaskObserver>>,
@@ -105,6 +110,7 @@ impl Live {
             tasks: Tasks::open(config.tasks_path)?,
             activity: Arc::new(Activity::new()),
             idle: config.idle,
+            retry: config.retry,
             sleeper,
             task_cancelled: OnceLock::new(),
             task_observer: OnceLock::new(),
@@ -178,13 +184,13 @@ impl Live {
     /// Run the process's task scheduler and idle sleep loop until dropped.
     ///
     /// Run one scheduler per handle and its clones. Dropping it cancels its
-    /// workers. On startup, it resumes interrupted occurrences and delivers
-    /// replies still waiting to be sent.
+    /// workers. On startup, it resumes interrupted and retrying occurrences and
+    /// delivers replies still waiting to be sent.
     pub async fn run(self, agent: Arc<Agent>, outbox: Arc<dyn Outbox>) {
         self.run_until(agent, outbox, std::future::pending()).await;
     }
 
-    /// Run the scheduler until `shutdown` resolves, then cancel and join its task workers.
+    /// Run the scheduler until `shutdown` resolves, then give workers time to save their progress.
     pub async fn run_until(
         self,
         agent: Arc<Agent>,
@@ -203,7 +209,15 @@ impl Live {
                 );
             } => (),
         }
-        workers.shutdown().await;
+        self.0.tasks.request_shutdown();
+        if tokio::time::timeout(SHUTDOWN_GRACE, async {
+            while workers.join_next().await.is_some() {}
+        })
+        .await
+        .is_err()
+        {
+            workers.shutdown().await;
+        }
         drop(registration);
     }
 }

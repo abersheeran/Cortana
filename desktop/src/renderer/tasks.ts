@@ -292,7 +292,9 @@ function applyTaskEvent(state: TasksState, event: TaskProtocolEvent): TasksState
         return state;
       }
       const tasks = state.tasks.slice();
-      tasks[index] = { ...task, running: false, has_history: true, active_run: undefined };
+      tasks[index] = {
+        ...task, running: false, has_history: true, active_run: undefined, retry: event.retry ?? undefined,
+      };
       return { ...state, tasks };
     }
   }

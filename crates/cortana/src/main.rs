@@ -16,6 +16,7 @@ mod lark;
 mod loop_guard;
 mod mcp_prompts;
 mod owner_scope;
+mod pending_work;
 mod policy;
 mod prompt_args;
 mod prompt_surface;
@@ -170,16 +171,40 @@ async fn run_command(
     } else {
         resources.await?
     };
+    let mut terminate = desktop_input
+        .is_none()
+        .then(|| signal::unix::signal(signal::unix::SignalKind::terminate()))
+        .transpose()?;
     let shutdown = async {
-        if let Err(error) = signal::ctrl_c().await {
-            tracing::error!(%error, "Failed to listen for Ctrl-C");
+        tokio::select! {
+            result = signal::ctrl_c() => {
+                if let Err(error) = result {
+                    tracing::error!(%error, "Failed to listen for Ctrl-C");
+                }
+            }
+            _ = async {
+                if let Some(signal) = &mut terminate {
+                    signal.recv().await;
+                } else {
+                    std::future::pending().await
+                }
+            } => (),
         }
     };
     let Some(judge) = judge else {
-        return tokio::select! {
-            result = consolidate(&memory, model, store, config.context_tokens, compact_model, config.compact.timeout, &config.data_dir) => result.map(|report| println!("{report}")),
+        let result = tokio::select! {
+            result = consolidate(&memory, model, store.clone(), config.context_tokens, compact_model, config.compact.timeout, &config.data_dir) => result.map(|report| println!("{report}")),
             _ = shutdown => Ok(()),
         };
+        let lark = lark::LarkService::new(&config.data_dir, config.live.offset.as_seconds());
+        let (transcripts, archive) = tokio::join!(store.checkpoint(), lark.checkpoint());
+        if let Err(error) = transcripts {
+            tracing::warn!(%error, "Could not checkpoint transcript database on shutdown");
+        }
+        if let Err(error) = archive {
+            tracing::warn!(%error, "Could not checkpoint Lark archive on shutdown");
+        }
+        return result;
     };
 
     let (desktop, frames) = if command == Command::Desktop {
@@ -322,28 +347,29 @@ async fn run_command(
                 result
             } else {
                 let channels = Channels::new(
-                    app,
+                    app.clone(),
                     owners,
                     Host::Cli,
                     config.data_dir.clone(),
                     config_path,
                     config.telegram,
                 );
-                let mut terminate = signal::unix::signal(signal::unix::SignalKind::terminate())?;
-                let channel_shutdown = async {
-                    tokio::select! {
-                        () = shutdown => (),
-                        _ = terminate.recv() => (),
-                    }
-                };
                 if command == Command::Lark {
-                    channels.run_lark_cli(channel_shutdown).await
+                    channels.run_lark_cli(shutdown).await
                 } else {
-                    channels.run_cli(channel_shutdown).await
+                    channels.run_cli(shutdown).await
                 }
             };
             let _ = stop.send(());
             scheduler.await?;
+            app.hub.stop_titles().await;
+            let (transcripts, archive) = tokio::join!(store.checkpoint(), app.lark.checkpoint());
+            if let Err(error) = transcripts {
+                tracing::warn!(%error, "Could not checkpoint transcript database on shutdown");
+            }
+            if let Err(error) = archive {
+                tracing::warn!(%error, "Could not checkpoint Lark archive on shutdown");
+            }
             result
         }
     }

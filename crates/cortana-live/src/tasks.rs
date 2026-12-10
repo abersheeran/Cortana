@@ -35,6 +35,8 @@ pub const THREAD: &str = "cortana.live.thread";
 const TIME_RANGE: &str = "Task schedule is out of range";
 const TASK_ANCHOR: &str = "task";
 const TASK_REPLY: &str = "task_reply";
+const TASK_RETRY: &str = "task_retry";
+const TASK_PAUSED: &str = "task_paused";
 const TASK_DELIVERED: &str = "task_delivered";
 const TASK_DELIVERY_FAILED: &str = "task_delivery_failed";
 
@@ -106,9 +108,25 @@ struct RunningTask {
     thread: Option<String>,
     created: i64,
     prompt: String,
-    stop: watch::Sender<bool>,
+    stop: watch::Sender<Option<StopKind>>,
     done: watch::Receiver<()>,
     active: bool,
+}
+
+#[derive(Clone, Copy)]
+enum StopKind {
+    Cancel,
+    Shutdown,
+}
+
+fn signal_shutdown(stop: &watch::Sender<Option<StopKind>>) {
+    stop.send_if_modified(|kind| {
+        if kind.is_some() {
+            return false;
+        }
+        *kind = Some(StopKind::Shutdown);
+        true
+    });
 }
 
 impl Tasks {
@@ -156,6 +174,12 @@ impl Tasks {
         }
     }
 
+    pub(super) fn request_shutdown(&self) {
+        for run in self.running.lock().unwrap().values() {
+            signal_shutdown(&run.stop);
+        }
+    }
+
     async fn stop_unreachable(&self, outbox: &dyn Outbox) {
         let candidates = {
             let running = self.running.lock().unwrap();
@@ -177,7 +201,7 @@ impl Tasks {
             let target = thread.as_deref().unwrap_or(&origin);
             let destination = outbox.resolve_destination(&origin, target, created).await;
             if !outbox.accepts(&destination) {
-                stop.send_replace(true);
+                signal_shutdown(&stop);
                 stopped.push(done);
             }
         }
@@ -298,6 +322,83 @@ struct Task {
     start: Start,
     next: i64,
     every_minutes: Option<NonZeroU64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retry: Option<TaskRetry>,
+}
+
+/// Controls task-level retries after transient model failures.
+#[derive(Debug, Clone, Copy)]
+pub struct TaskRetryPolicy {
+    /// Additional attempts allowed before failing the occurrence.
+    pub max_retries: u32,
+    /// Delay after the first failure in a series.
+    pub base_delay: Duration,
+    /// Upper bound for escalating delays, at least the base delay.
+    pub max_delay: Duration,
+}
+
+impl Default for TaskRetryPolicy {
+    fn default() -> Self {
+        Self {
+            max_retries: 8,
+            base_delay: Duration::from_secs(30),
+            max_delay: Duration::from_secs(30 * 60),
+        }
+    }
+}
+
+impl TaskRetryPolicy {
+    /// Return the capped exponential delay for the consecutive failure count.
+    pub fn delay_for_failure(&self, consecutive_failures: u32) -> Duration {
+        if consecutive_failures == 0 || self.base_delay.is_zero() {
+            return Duration::ZERO;
+        }
+        let cap = self.max_delay.max(self.base_delay);
+        let mut delay = self.base_delay;
+        for _ in 1..consecutive_failures {
+            if delay == cap {
+                break;
+            }
+            delay = delay.saturating_mul(2).min(cap);
+        }
+        delay
+    }
+}
+
+/// Status of a task occurrence waiting for its next attempt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TaskRetryInfo {
+    /// Number of consecutive failures since the last saved progress.
+    pub attempts: u32,
+    /// Total attempts allowed without progress, including the initial attempt.
+    pub max_attempts: u32,
+    /// Time when the scheduler can retry, in Unix milliseconds.
+    pub next_retry: i64,
+    /// HTTP status of the last failure, when available.
+    pub status: Option<u16>,
+    /// Short summary of the last failure.
+    pub error: String,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct TaskRetry {
+    attempts: u32,
+    next_retry: i64,
+    last_error: String,
+    status: Option<u16>,
+    failed_at: i64,
+}
+
+impl TaskRetry {
+    fn info(&self, policy: TaskRetryPolicy) -> TaskRetryInfo {
+        TaskRetryInfo {
+            attempts: self.attempts,
+            max_attempts: policy.max_retries.saturating_add(1),
+            next_retry: self.next_retry,
+            status: self.status,
+            error: self.last_error.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
@@ -348,6 +449,9 @@ pub struct TaskSnapshot {
     pub cancellable: bool,
     /// Whether an occurrence produced a result that still needs delivery.
     pub pending_delivery: bool,
+    /// Failure and retry timing when the occurrence is waiting to retry.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry: Option<TaskRetryInfo>,
     /// Whether the task tape already contains at least one recorded occurrence.
     pub has_history: bool,
 }
@@ -369,19 +473,21 @@ pub struct TaskRunInfo {
     pub created: i64,
     /// Next scheduled time, in Unix milliseconds.
     pub next: i64,
-    /// Whether this occurrence resumed an interrupted earlier run.
+    /// Whether this occurrence resumed an earlier run.
     pub resumed: bool,
     /// Whether this process can cancel the task.
     pub cancellable: bool,
 }
 
-/// Terminal outcome reported for a started task occurrence.
+/// Outcome reported when an attempt to run a task occurrence ends.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TaskOutcome {
     /// The model run finished normally.
     Completed,
     /// The model run returned an error.
     Failed(String),
+    /// A transient model failure left the occurrence waiting to retry.
+    Retrying(TaskRetryInfo),
     /// The task was explicitly cancelled while running.
     Cancelled,
     /// The occurrence stopped before completion (for example route loss or shutdown).
@@ -399,6 +505,12 @@ impl Start {
 }
 
 impl Task {
+    fn effective_next(&self) -> i64 {
+        self.retry
+            .as_ref()
+            .map_or(self.next, |retry| retry.next_retry)
+    }
+
     fn schedule(&self, offset: UtcOffset) -> String {
         if let (Start::Now, Some(minutes)) = (self.start, self.every_minutes) {
             return format!("every {minutes} minutes");
@@ -503,6 +615,7 @@ impl Create {
             start,
             next,
             every_minutes: self.every_minutes,
+            retry: None,
         })
     }
 }
@@ -572,10 +685,16 @@ pub(super) fn tools(live: &Live) -> Vec<Arc<dyn Tool>> {
                     let file = live.0.tasks.read().await?;
                     let offset = live.0.clock.0;
                     let running = live.0.tasks.running.lock().unwrap();
-                    let tasks: Vec<_> = file.tasks.iter().map(|task| json!({
-                        "id":task.id, "origin":task.origin, "schedule":task.schedule(offset),
-                        "next_run":offset.local(task.next), "running":running.contains_key(&task.id), "prompt":task.prompt
-                    })).collect();
+                    let tasks: Vec<_> = file.tasks.iter().map(|task| {
+                        let mut item = json!({
+                            "id":task.id, "origin":task.origin, "schedule":task.schedule(offset),
+                            "next_run":offset.local(task.effective_next()), "running":running.contains_key(&task.id), "prompt":task.prompt
+                        });
+                        if let Some(retry) = &task.retry {
+                            item["retry"] = json!(retry.info(live.0.retry));
+                        }
+                        item
+                    }).collect();
                     Ok(serde_json::to_string(&tasks)?)
                 }
             },
@@ -612,7 +731,33 @@ enum Occurrence {
     Interrupted {
         scheduled: Option<i64>,
         has_prompt: bool,
+        assistant_count: usize,
     },
+    RetryPending {
+        scheduled: Option<i64>,
+        has_prompt: bool,
+        attempts: u32,
+        assistant_count: usize,
+    },
+    Paused {
+        scheduled: Option<i64>,
+        has_prompt: bool,
+        attempts: u32,
+        assistant_count: usize,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum Recovery {
+    Scheduled,
+    Startup,
+    Reconcile,
+}
+
+fn task_anchor(entries: &[TapeEntry]) -> Option<usize> {
+    entries.iter().rposition(
+        |entry| matches!(&entry.kind, EntryKind::Anchor { name, .. } if name == TASK_ANCHOR),
+    )
 }
 
 struct PendingReply {
@@ -634,17 +779,18 @@ impl PendingReply {
 struct TaskHistory {
     current: Occurrence,
     earlier_replies: Vec<PendingReply>,
+    last_entry_id: u64,
 }
 
 impl TaskHistory {
     async fn read(tape: &Tape, task_id: u64, recover: bool) -> Result<Self, BoxError> {
         let entries = tape.entries().await?;
-        let Some(anchor) = entries.iter().rposition(
-            |entry| matches!(&entry.kind, EntryKind::Anchor { name, .. } if name == TASK_ANCHOR),
-        ) else {
+        let last_entry_id = entries.last().map_or(0, |entry| entry.id);
+        let Some(anchor) = task_anchor(&entries) else {
             return Ok(Self {
                 current: Occurrence::Fresh,
                 earlier_replies: Vec::new(),
+                last_entry_id,
             });
         };
         let scheduled = entries[anchor]
@@ -660,6 +806,7 @@ impl TaskHistory {
         Ok(Self {
             current,
             earlier_replies,
+            last_entry_id,
         })
     }
 
@@ -702,20 +849,30 @@ impl TaskHistory {
 impl Occurrence {
     fn read(entries: &[TapeEntry], task_id: u64, scheduled: Option<i64>) -> Result<Self, BoxError> {
         let mut reply = None;
-        let mut finished = None;
+        let mut latest_run = None;
+        let mut latest_retry = None;
+        let mut latest_pause = None;
         let mut last_message = None;
         let mut has_prompt = false;
-        for entry in entries {
+        let mut assistant_count = 0;
+        let mut last_assistant = None;
+        for (index, entry) in entries.iter().enumerate() {
             match &entry.kind {
                 EntryKind::Event { name, data } => match name.as_str() {
                     TASK_DELIVERED if data.is_null() => return Ok(Self::Finished),
                     TASK_REPLY => reply = Some((entry, data)),
-                    "run" => finished = Some(data),
+                    "run" => latest_run = Some((index, data)),
+                    TASK_RETRY => latest_retry = Some((index, data)),
+                    TASK_PAUSED => latest_pause = Some((index, data)),
                     _ => (),
                 },
                 EntryKind::Message(message) => {
                     has_prompt |= matches!(message, Message::User(_));
-                    last_message = Some(message);
+                    if matches!(message, Message::Assistant(_)) {
+                        assistant_count += 1;
+                        last_assistant = Some(index);
+                    }
+                    last_message = Some((index, message));
                 }
                 _ => (),
             }
@@ -723,23 +880,89 @@ impl Occurrence {
         if let Some((entry, data)) = reply {
             return Ok(Self::Undelivered(PendingReply::read(entry, data)?));
         }
-        if scheduled.is_none() && finished.is_some() {
-            // Older anchors predate result recovery from the kernel's run event.
-            return Ok(Self::Finished);
+        let latest_terminal = latest_run
+            .map(|(index, _)| index)
+            .into_iter()
+            .chain(latest_retry.map(|(index, _)| index))
+            .chain(latest_pause.map(|(index, _)| index))
+            .max();
+        let message_after_terminal = last_message
+            .zip(latest_terminal)
+            .is_some_and(|((message, _), terminal)| message > terminal);
+        let prior_attempts = latest_retry
+            .and_then(|(_, retry)| u32::try_from(retry["attempts"].as_u64()?).ok())
+            .unwrap_or_default();
+        if !message_after_terminal
+            && let Some((index, pause)) = latest_pause
+            && Some(index) == latest_terminal
+        {
+            if pause["interrupted_tool"].as_bool() == Some(true) {
+                return Ok(Self::Interrupted {
+                    scheduled,
+                    has_prompt,
+                    assistant_count,
+                });
+            }
+            let attempts = pause["attempts"]
+                .as_u64()
+                .and_then(|attempts| u32::try_from(attempts).ok())
+                .unwrap_or(prior_attempts);
+            return Ok(Self::Paused {
+                scheduled,
+                has_prompt,
+                attempts,
+                assistant_count,
+            });
         }
-        if let Some(error) = finished.and_then(|run| run["error"].as_str()) {
-            return Ok(Self::Completed(Some(failed_reply(task_id, error))));
-        }
+        let run_error = latest_run.and_then(|(_, run)| run["error"].as_str());
         if scheduled.is_some()
-            && let Some(Message::Assistant(message)) = last_message
+            && let Some((index, Message::Assistant(message))) = last_message
             && message.tool_calls.is_empty()
+            && (run_error.is_none() || latest_run.is_some_and(|(run, _)| index > run))
         {
             // The final answer may be durable even if stop arrived before the run event.
             return Ok(Self::Completed(final_reply(task_id, &message.content)));
         }
+        if !message_after_terminal {
+            if latest_retry.is_some_and(|(retry, _)| latest_run.is_none_or(|(run, _)| retry > run))
+            {
+                return Ok(Self::RetryPending {
+                    scheduled,
+                    has_prompt,
+                    attempts: prior_attempts,
+                    assistant_count,
+                });
+            }
+            if latest_run.is_some_and(|(_, run)| {
+                run["retryable"].as_bool() == Some(true) && run_error.is_some()
+            }) {
+                let progressed = latest_retry.is_some_and(|(retry, _)| {
+                    last_assistant.is_some_and(|assistant| assistant > retry)
+                });
+                let attempts = if progressed {
+                    1
+                } else {
+                    prior_attempts.saturating_add(1)
+                };
+                return Ok(Self::RetryPending {
+                    scheduled,
+                    has_prompt,
+                    attempts,
+                    assistant_count,
+                });
+            }
+            if let Some(error) = run_error {
+                return Ok(Self::Completed(Some(failed_reply(task_id, error))));
+            }
+            if scheduled.is_none() && latest_run.is_some() {
+                // Older anchors predate result recovery from the kernel's run event.
+                return Ok(Self::Finished);
+            }
+        }
         Ok(Self::Interrupted {
             scheduled,
             has_prompt,
+            assistant_count,
         })
     }
 }
@@ -773,7 +996,9 @@ impl Live {
         outbox: &dyn Outbox,
         agent: &Agent,
     ) -> Result<Vec<TaskSnapshot>, BoxError> {
-        let file = self.0.tasks.read().await?;
+        let mut file = self.0.tasks.read().await?;
+        file.tasks
+            .sort_by_key(|task| (task.effective_next(), task.id));
         let mut tasks = Vec::with_capacity(file.tasks.len());
         for task in file.tasks {
             let history = TaskHistory::read(&agent.tape(task_tape(task.id)), task.id, true).await?;
@@ -782,6 +1007,12 @@ impl Live {
             let dest = outbox
                 .resolve_destination(&task.origin, target, task.created)
                 .await;
+            let pending_delivery = history.pending_delivery();
+            let retry = task.retry.filter(|_| {
+                !running
+                    && !pending_delivery
+                    && matches!(history.current, Occurrence::RetryPending { .. })
+            });
             tasks.push(TaskSnapshot {
                 id: task.id,
                 cancellable: outbox.accepts(&dest) || outbox.accepts(&task.origin),
@@ -793,11 +1024,11 @@ impl Live {
                 created: task.created,
                 next: task.next,
                 running,
-                pending_delivery: history.pending_delivery(),
+                pending_delivery,
+                retry: retry.map(|retry| retry.info(self.0.retry)),
                 has_history: !matches!(history.current, Occurrence::Fresh),
             });
         }
-        tasks.sort_by_key(|task| (task.next, task.id));
         Ok(tasks)
     }
 
@@ -863,7 +1094,7 @@ impl Live {
             }
             if abort && let Some(run) = run {
                 run.active = false;
-                run.stop.send_replace(true);
+                run.stop.send_replace(Some(StopKind::Cancel));
                 cancelled = true;
             }
             drop(running);
@@ -881,7 +1112,8 @@ impl Live {
         workers: &mut JoinSet<()>,
         mut updates: mpsc::UnboundedReceiver<oneshot::Sender<()>>,
     ) {
-        let mut recover = true;
+        let mut startup_recover = true;
+        let mut reconcile_recover = false;
         let mut recover_when_idle = HashSet::new();
         self.0.tasks.failed_delivery.lock().unwrap().clear();
         loop {
@@ -905,23 +1137,30 @@ impl Live {
                             recover_when_idle.remove(&task.id);
                             continue;
                         }
-                        let recover_task = recover || recover_when_idle.contains(&task.id);
+                        let recovery = if startup_recover {
+                            Recovery::Startup
+                        } else if reconcile_recover || recover_when_idle.contains(&task.id) {
+                            Recovery::Reconcile
+                        } else {
+                            Recovery::Scheduled
+                        };
                         let Entry::Vacant(entry) = running.entry(task.id) else {
-                            if recover_task {
+                            if !matches!(recovery, Recovery::Scheduled) {
                                 recover_when_idle.insert(task.id);
                             }
                             continue;
                         };
                         recover_when_idle.remove(&task.id);
-                        let delay = task.next.saturating_sub(now);
+                        let delay = task.effective_next().saturating_sub(now);
                         if delay > 0 {
                             wait = wait.min(Duration::from_millis(delay as u64));
-                            if !recover_task {
+                            // A paused occurrence may have a future retry or repeat on disk.
+                            if matches!(recovery, Recovery::Scheduled) {
                                 continue;
                             }
                         }
                         let id = task.id;
-                        let (stop, mut stopping) = watch::channel(false);
+                        let (stop, mut stopping) = watch::channel(None);
                         let (finished, done) = watch::channel(());
                         let flight = Flight {
                             live: self.clone(),
@@ -947,11 +1186,11 @@ impl Live {
                                 .live
                                 .clone()
                                 .run_task(
-                                    task,
+                                    id,
                                     &agent,
                                     &*outbox,
                                     &mut stopping,
-                                    recover_task,
+                                    recovery,
                                     &mut flight,
                                 )
                                 .await;
@@ -964,14 +1203,15 @@ impl Live {
                                 flight.notify_end(TaskOutcome::Failed(error.to_string()));
                                 tracing::error!(id, channel, "Could not process scheduled task");
                                 tokio::select! {
-                                    _ = stopping.wait_for(|stop| *stop) => (),
+                                    _ = stopping.wait_for(Option::is_some) => (),
                                     _ = time::sleep(RECHECK) => (),
                                 }
                             }
                         });
                     }
                     recover_when_idle.retain(|id| running.contains_key(id));
-                    recover = false;
+                    startup_recover = false;
+                    reconcile_recover = false;
                 }
                 Err(_) => tracing::error!("Could not read scheduled tasks"),
             }
@@ -980,7 +1220,7 @@ impl Live {
                 Some(done) = updates.recv() => {
                     self.0.tasks.stop_unreachable(&*outbox).await;
                     self.0.tasks.failed_delivery.lock().unwrap().clear();
-                    recover = true;
+                    reconcile_recover = true;
                     let _ = done.send(());
                 }
                 _ = self.0.tasks.changed.notified() => (),
@@ -996,17 +1236,35 @@ impl Live {
 
     async fn run_task(
         &self,
-        task: Task,
+        id: u64,
         agent: &Agent,
         outbox: &dyn Outbox,
-        stopping: &mut watch::Receiver<bool>,
-        recover: bool,
+        stopping: &mut watch::Receiver<Option<StopKind>>,
+        recovery: Recovery,
         flight: &mut Flight,
     ) -> Result<(), BoxError> {
-        let id = task.id;
+        let recover = !matches!(recovery, Recovery::Scheduled);
         let tape = agent.tape(task_tape(id));
         let history = TaskHistory::read(&tape, id, recover).await?;
+        let Some(mut task) = self
+            .0
+            .tasks
+            .read()
+            .await?
+            .tasks
+            .into_iter()
+            .find(|task| task.id == id)
+        else {
+            return Ok(());
+        };
         let mut occurrence = history.current;
+        if matches!(occurrence, Occurrence::RetryPending { .. })
+            && task.retry.is_some()
+            && !matches!(recovery, Recovery::Startup)
+            && task.effective_next() > now()
+        {
+            return Ok(());
+        }
         if matches!(occurrence, Occurrence::Finished) && task.every_minutes.is_none() {
             self.remove_finished_task(id, stopping).await;
             return Ok(());
@@ -1019,21 +1277,15 @@ impl Live {
             occurrence = Occurrence::Finished;
         }
         let fresh = matches!(occurrence, Occurrence::Fresh | Occurrence::Finished);
+        if (fresh || matches!(occurrence, Occurrence::Interrupted { .. }))
+            && task.retry.take().is_some()
+        {
+            self.set_retry(id, None).await?;
+        }
         if fresh && task.next > now() && history.earlier_replies.is_empty() {
             return Ok(());
         }
 
-        let Some(task) = self
-            .0
-            .tasks
-            .read()
-            .await?
-            .tasks
-            .into_iter()
-            .find(|task| task.id == id)
-        else {
-            return Ok(());
-        };
         let target = task.thread.as_deref().unwrap_or(&task.origin);
         let run_origin = outbox
             .resolve_destination(&task.origin, target, task.created)
@@ -1044,7 +1296,7 @@ impl Live {
         {
             // Cancellation clears the active flag and signals stop under this lock.
             let mut running = self.0.tasks.running.lock().unwrap();
-            if *stopping.borrow() {
+            if stopping.borrow().is_some() {
                 return Ok(());
             }
             if let Some(run) = running.get_mut(&id) {
@@ -1072,28 +1324,56 @@ impl Live {
             occurrence => {
                 let _task_turn = tokio::select! {
                     biased;
-                    _ = stopping.wait_for(|stop| *stop) => return Ok(()),
+                    _ = stopping.wait_for(Option::is_some) => return Ok(()),
                     turn = self.0.activity.turn(tape.name(), false) => turn,
                 };
                 let offset = self.0.clock.0;
-                let resumed = matches!(occurrence, Occurrence::Interrupted { .. });
-                let (scheduled, prompt) = if let Occurrence::Interrupted {
-                    scheduled,
-                    has_prompt,
-                } = occurrence
-                {
-                    (scheduled, task.resume_note(offset, has_prompt))
-                } else {
-                    // Record the occurrence before advancing the recurring schedule.
-                    tape.append(
-                        EntryKind::Anchor {
-                            name: TASK_ANCHOR.into(),
-                            state: Value::Null,
-                        },
-                        json!({"scheduled_at": task.next}),
-                    )
-                    .await?;
-                    (Some(task.next), task.frame(offset))
+                let resumed = matches!(
+                    occurrence,
+                    Occurrence::Interrupted { .. }
+                        | Occurrence::RetryPending { .. }
+                        | Occurrence::Paused { .. }
+                );
+                let (scheduled, prompt, tape_attempts, assistant_count) = match occurrence {
+                    Occurrence::Interrupted {
+                        scheduled,
+                        has_prompt,
+                        assistant_count,
+                    } => (
+                        scheduled,
+                        Some(task.resume_note(offset, has_prompt)),
+                        0,
+                        assistant_count,
+                    ),
+                    Occurrence::RetryPending {
+                        scheduled,
+                        has_prompt,
+                        attempts,
+                        assistant_count,
+                    }
+                    | Occurrence::Paused {
+                        scheduled,
+                        has_prompt,
+                        attempts,
+                        assistant_count,
+                    } => (
+                        scheduled,
+                        (!has_prompt).then(|| task.frame(offset)),
+                        attempts,
+                        assistant_count,
+                    ),
+                    _ => {
+                        // Record the occurrence before advancing the recurring schedule.
+                        tape.append(
+                            EntryKind::Anchor {
+                                name: TASK_ANCHOR.into(),
+                                state: Value::Null,
+                            },
+                            json!({"scheduled_at": task.next}),
+                        )
+                        .await?;
+                        (Some(task.next), Some(task.frame(offset)), 0, 0)
+                    }
                 };
                 if let (Some(minutes), Some(scheduled)) = (task.every_minutes, scheduled) {
                     self.advance(id, minutes, scheduled).await?;
@@ -1126,21 +1406,83 @@ impl Live {
                 if let Some(sink) = event_sink.as_deref_mut() {
                     options.on_event = Some(sink);
                 }
-                let text = tokio::select! {
+                let result = tokio::select! {
                     biased;
-                    _ = stopping.wait_for(|stop| *stop) => return Ok(()),
-                    result = agent.run(&tape, &prompt, options) => {
-                        flight.outcome = Some(match &result {
-                            Ok(_) => TaskOutcome::Completed,
-                            Err(error) => TaskOutcome::Failed(error.to_string()),
-                        });
-                        task_reply(id, result)
+                    stop = stopping.wait_for(Option::is_some) => {
+                        Err(stop.ok().and_then(|kind| *kind).unwrap_or(StopKind::Cancel))
                     }
+                    result = async {
+                        match prompt {
+                            Some(prompt) => agent.run(&tape, &prompt, options).await,
+                            None => agent.continue_run(&tape, options).await,
+                        }
+                    } => Ok(result),
                 };
                 drop(event_sink);
-                Self::save_reply(&tape, text).await?
+                let result = match result {
+                    Ok(result) => result,
+                    Err(StopKind::Cancel) => return Ok(()),
+                    Err(StopKind::Shutdown) => {
+                        flight.outcome = Some(
+                            self.save_pause(
+                                &task,
+                                &tape,
+                                history.last_entry_id,
+                                tape_attempts,
+                                assistant_count,
+                            )
+                            .await?,
+                        );
+                        return Ok(());
+                    }
+                };
+                if let Err(error) = &result
+                    && error.is_retryable_model_error()
+                {
+                    let failed_at = now();
+                    let entries = tape.entries().await?;
+                    let assistants_after_run = task_anchor(&entries).map_or(0, |anchor| {
+                        entries[anchor + 1..]
+                            .iter()
+                            .filter(|entry| {
+                                matches!(entry.kind, EntryKind::Message(Message::Assistant(_)))
+                            })
+                            .count()
+                    });
+                    let attempts = if assistants_after_run > assistant_count {
+                        1
+                    } else {
+                        tape_attempts.saturating_add(1)
+                    };
+                    if attempts <= self.0.retry.max_retries {
+                        let delay = self.0.retry.delay_for_failure(attempts);
+                        let delay_ms = i64::try_from(delay.as_millis()).unwrap_or(i64::MAX);
+                        let retry = TaskRetry {
+                            attempts,
+                            next_retry: failed_at.saturating_add(delay_ms),
+                            last_error: error_summary(&error.to_string()),
+                            status: error.model_error().and_then(|error| error.status()),
+                            failed_at,
+                        };
+                        let info = retry.info(self.0.retry);
+                        // The tape survives a stop between recording the failure and updating the queue.
+                        tape.event(TASK_RETRY, json!(retry)).await?;
+                        if self.set_retry(id, Some(retry)).await? {
+                            flight.outcome = Some(TaskOutcome::Retrying(info));
+                        }
+                        return Ok(());
+                    }
+                }
+                flight.outcome = Some(match &result {
+                    Ok(_) => TaskOutcome::Completed,
+                    Err(error) => TaskOutcome::Failed(error.to_string()),
+                });
+                Self::save_reply(&tape, task_reply(id, result)).await?
             }
         };
+        if task.retry.is_some() {
+            self.set_retry(id, None).await?;
+        }
         if let Some(observer) = self.0.task_observer.get() {
             observer.on_reply(id, reply.id);
         }
@@ -1151,6 +1493,77 @@ impl Live {
             self.remove_finished_task(id, stopping).await;
         }
         Ok(())
+    }
+
+    async fn set_retry(&self, id: u64, retry: Option<TaskRetry>) -> Result<bool, BoxError> {
+        self.0
+            .tasks
+            .edit(move |path, file| {
+                let Some(task) = file.tasks.iter_mut().find(|task| task.id == id) else {
+                    return Ok(false);
+                };
+                if retry.is_some() || task.retry.is_some() {
+                    task.retry = retry;
+                    file.write(path)?;
+                }
+                Ok(true)
+            })
+            .await
+    }
+
+    async fn save_pause(
+        &self,
+        task: &Task,
+        tape: &Tape,
+        last_entry_id: u64,
+        tape_attempts: u32,
+        assistant_count: usize,
+    ) -> Result<TaskOutcome, BoxError> {
+        let entries = tape.entries().await?;
+        let entries = task_anchor(&entries).map_or(&[][..], |anchor| &entries[anchor + 1..]);
+        let mut assistants = entries
+            .iter()
+            .enumerate()
+            .rev()
+            .filter_map(|(index, entry)| match &entry.kind {
+                EntryKind::Message(Message::Assistant(message)) => Some((index, entry.id, message)),
+                _ => None,
+            });
+        let latest = assistants.next();
+        if let Some((_, entry_id, message)) = latest
+            && entry_id > last_entry_id
+            && message.tool_calls.is_empty()
+        {
+            let reply = Self::save_reply(tape, final_reply(task.id, &message.content)).await?;
+            if task.retry.is_some() {
+                self.set_retry(task.id, None).await?;
+            }
+            if let Some(observer) = self.0.task_observer.get() {
+                observer.on_reply(task.id, reply.id);
+            }
+            return Ok(TaskOutcome::Completed);
+        }
+        let interrupted_tool = latest.is_some_and(|(index, _, message)| {
+            !entries[index + 1..]
+                .iter()
+                .any(|entry| matches!(entry.kind, EntryKind::Message(Message::User(_))))
+                && message.tool_calls.iter().any(|call| {
+                    !entries[index + 1..].iter().any(|entry| {
+                        matches!(&entry.kind, EntryKind::Message(Message::Tool(result)) if result.call_id == call.id)
+                    })
+                })
+        });
+        let progressed = latest.is_some() && 1 + assistants.count() > assistant_count;
+        let attempts = if progressed { 0 } else { tape_attempts };
+        if progressed && task.retry.is_some() {
+            self.set_retry(task.id, None).await?;
+        }
+        tape.event(
+            TASK_PAUSED,
+            json!({"reason": "shutdown", "interrupted_tool": interrupted_tool, "attempts": attempts}),
+        )
+        .await?;
+        Ok(TaskOutcome::Interrupted)
     }
 
     async fn save_reply(tape: &Tape, text: Option<String>) -> Result<PendingReply, BoxError> {
@@ -1167,7 +1580,7 @@ impl Live {
         task: &Task,
         agent: &Agent,
         outbox: &dyn Outbox,
-        stopping: &mut watch::Receiver<bool>,
+        stopping: &mut watch::Receiver<Option<StopKind>>,
         reply: PendingReply,
         current: bool,
     ) -> Result<bool, BoxError> {
@@ -1178,7 +1591,7 @@ impl Live {
             let target = task.thread.as_deref().unwrap_or(&task.origin);
             let _turn = tokio::select! {
                 biased;
-                _ = stopping.wait_for(|stop| *stop) => return Ok(false),
+                _ = stopping.wait_for(Option::is_some) => return Ok(false),
                 turn = self.0.activity.turn(target, false) => turn,
             };
             let target_channel = outbox
@@ -1217,7 +1630,7 @@ impl Live {
             }
             let result = tokio::select! {
                 biased;
-                _ = stopping.wait_for(|stop| *stop) => return Ok(false),
+                _ = stopping.wait_for(Option::is_some) => return Ok(false),
                 result = outbox.send(&target_channel, target, &content) => result,
             };
             if result.is_err() {
@@ -1278,7 +1691,11 @@ impl Live {
             .await
     }
 
-    async fn remove_finished_task(&self, id: u64, stopping: &mut watch::Receiver<bool>) {
+    async fn remove_finished_task(
+        &self,
+        id: u64,
+        stopping: &mut watch::Receiver<Option<StopKind>>,
+    ) {
         // Retry failed cleanup without repeating work or delivery.
         while self
             .0
@@ -1294,7 +1711,7 @@ impl Live {
         {
             tracing::error!(id, "Could not remove completed scheduled task");
             tokio::select! {
-                _ = stopping.wait_for(|stop| *stop) => return,
+                _ = stopping.wait_for(Option::is_some) => return,
                 _ = time::sleep(RECHECK) => (),
             }
         }
@@ -1315,14 +1732,20 @@ fn final_reply(id: u64, text: &str) -> Option<String> {
     (!text.trim().is_empty()).then(|| format!("[Task #{id}] {text}"))
 }
 
-fn failed_reply(id: u64, message: &str) -> String {
-    let detail: String = message
-        .lines()
+fn error_summary(message: &str) -> String {
+    message
+        .split(['\n', '\r', '\u{2028}', '\u{2029}'])
         .next()
         .unwrap_or_default()
+        .trim()
         .chars()
+        .filter(|ch| !ch.is_control())
         .take(200)
-        .collect();
+        .collect()
+}
+
+fn failed_reply(id: u64, message: &str) -> String {
+    let detail = error_summary(message);
     format!("[Task #{id}] failed: {detail}")
 }
 

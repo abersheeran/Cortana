@@ -74,6 +74,25 @@ fn write_jsonl(path: &Path, entries: &[TapeEntry]) {
 }
 
 #[tokio::test]
+async fn checkpoint_flushes_and_truncates_the_wal_while_open() {
+    let scratch = ScratchDir::new();
+    let store = scratch.store();
+    let wal = scratch.database().with_file_name("test.db-wal");
+    let entry = store
+        .append("log", user("committed"), Value::Null)
+        .await
+        .unwrap();
+    assert!(fs::metadata(&wal).unwrap().len() > 0);
+
+    store.checkpoint().await.unwrap();
+    assert_eq!(fs::metadata(wal).unwrap().len(), 0);
+    let copy = scratch.0.join("copy.db");
+    fs::copy(scratch.database(), &copy).unwrap();
+    let copied = SqliteTapeStore::open(copy).unwrap();
+    assert_eq!(copied.read("log").await.unwrap(), [entry]);
+}
+
+#[tokio::test]
 async fn sqlite_round_trips_records_and_continues_ids_in_a_new_instance() {
     let scratch = ScratchDir::new();
     let tape = Tape::new("log", Arc::new(scratch.store()));

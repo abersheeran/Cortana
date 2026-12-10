@@ -187,7 +187,27 @@ impl Agent {
         &self,
         tape: &Tape,
         prompt: &str,
-        mut input_meta: Map<String, Value>,
+        input_meta: Map<String, Value>,
+        options: RunOptions<'_>,
+    ) -> Result<RunOutput, Error> {
+        self.run_inner(tape, Some((prompt, input_meta)), options)
+            .await
+    }
+
+    /// Continue from the tape's existing context without recording a new user message.
+    /// Start hooks receive an empty prompt. Callers serialize runs on the same tape.
+    pub async fn continue_run(
+        &self,
+        tape: &Tape,
+        options: RunOptions<'_>,
+    ) -> Result<RunOutput, Error> {
+        self.run_inner(tape, None, options).await
+    }
+
+    async fn run_inner(
+        &self,
+        tape: &Tape,
+        input: Option<(&str, Map<String, Value>)>,
         mut options: RunOptions<'_>,
     ) -> Result<RunOutput, Error> {
         let mut run = RunContext {
@@ -196,19 +216,22 @@ impl Agent {
             state: Arc::clone(&options.state),
             step: 0,
         };
+        let prompt = input.as_ref().map_or("", |(prompt, _)| *prompt);
         for hook in &self.hooks {
             hook.on_run_start(&run, prompt)
                 .await
                 .map_err(hook_error("on_run_start"))?;
         }
 
-        input_meta.insert("run_id".into(), json!(run.run_id));
-        tape.append(
-            EntryKind::Message(Message::User(prompt.to_owned())),
-            Value::Object(input_meta),
-        )
-        .await
-        .map_err(Error::Store)?;
+        if let Some((prompt, mut input_meta)) = input {
+            input_meta.insert("run_id".into(), json!(run.run_id));
+            tape.append(
+                EntryKind::Message(Message::User(prompt.to_owned())),
+                Value::Object(input_meta),
+            )
+            .await
+            .map_err(Error::Store)?;
+        }
         let mut usage = Usage::default();
         let mut last_input_tokens = None;
         let outcome = self
@@ -232,6 +255,12 @@ impl Agent {
         }
         if let Err(error) = &outcome {
             data["error"] = json!(error.to_string());
+            if let Some(error) = error.model_error() {
+                data["retryable"] = json!(error.is_retryable());
+                if let Some(status) = error.status() {
+                    data["status_code"] = json!(status);
+                }
+            }
         }
         let event = EntryKind::Event {
             name: "run".into(),

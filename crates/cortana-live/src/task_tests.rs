@@ -1,6 +1,9 @@
 use super::*;
 use cortana_core::{Hook, JsonlTapeStore, TapeEntry, tool};
 
+#[path = "task_retry_tests.rs"]
+mod retries;
+
 async fn wait_for_event(tape: &Tape, event: &str) -> Vec<TapeEntry> {
     time::timeout(TIMEOUT, async {
         loop {
@@ -861,24 +864,41 @@ async fn reconcile_preserves_and_resumes_released_once_and_recurring_tasks() {
         let started = Arc::new(Notify::new());
         let stopped = Arc::new(Notify::new());
         let calls = Arc::new(AtomicUsize::new(0));
-        let gates = (started.clone(), stopped.clone(), calls.clone());
-        let agent = agent(
-            &live,
-            Arc::default(),
-            Script(move |request: LlmRequest| {
-                let (started, stopped, calls) = gates.clone();
+        let tools = (started.clone(), stopped.clone());
+        let model_calls = calls.clone();
+        let agent = Arc::new(
+            Agent::builder(Arc::new(Script(move |request: LlmRequest| {
+                let calls = model_calls.clone();
                 async move {
                     if calls.fetch_add(1, SeqCst) == 0 {
                         assert_eq!(task_prompt(&request), "work");
-                        let _stop = NotifyDrop(stopped);
-                        started.notify_one();
-                        return pending().await;
+                        return Ok(LlmResponse {
+                            message: AssistantMessage {
+                                tool_calls: vec![tool_call("wait", json!({}))],
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        });
                     }
                     assert!(matches!(request.messages.last(), Some(Message::User(note))
                     if note.contains("from where you stopped")));
                     say("Finished")
                 }
-            }),
+            })))
+            .tool(tool(
+                "wait",
+                "Wait for a route change",
+                json!({}),
+                move |_, _| {
+                    let (started, stopped) = tools.clone();
+                    async move {
+                        let _stop = NotifyDrop(stopped);
+                        started.notify_one();
+                        pending().await
+                    }
+                },
+            ))
+            .build(),
         );
         let (outbox, mut sent) = outbox(false, false);
         let runner = Runner(tokio::spawn(

@@ -1,5 +1,6 @@
 use std::{
     collections::{HashMap, VecDeque},
+    error::Error as _,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -7,7 +8,7 @@ use std::{
 use async_trait::async_trait;
 use cortana_core::{
     Agent, AssistantMessage, BoxError, Delta, EntryKind, LlmRequest, LlmResponse, Message, Model,
-    RunOptions, ToolResult, ToolSpec, Usage,
+    ModelError, RunOptions, ToolResult, ToolSpec, Usage,
 };
 use cortana_provider_typesafe::{TypeSafeConfig, TypeSafeModel};
 use cortana_topic::Topic;
@@ -16,7 +17,7 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::TcpListener,
     task::JoinHandle,
-    time::Instant,
+    time::{Instant, timeout},
 };
 
 struct Request {
@@ -70,19 +71,20 @@ impl Mock {
                 let reply = replies
                     .pop_front()
                     .unwrap_or_else(|| plain("400 Bad Request", "", "unexpected request"));
-                let mut body = reply.as_slice();
                 if let Some(delay) = delay.take() {
-                    let end = body
+                    let end = reply
                         .windows(4)
                         .position(|part| part == b"\r\n\r\n")
                         .unwrap()
                         + 4;
-                    let (headers, rest) = body.split_at(end);
-                    stream.write_all(headers).await.unwrap();
-                    tokio::time::sleep(delay).await;
-                    body = rest;
+                    stream.write_all(&reply[..end]).await.unwrap();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(delay).await;
+                        let _ = stream.write_all(&reply[end..]).await;
+                    });
+                } else {
+                    let _ = stream.write_all(&reply).await;
                 }
-                let _ = stream.write_all(body).await;
             }
         });
         Self {
@@ -96,6 +98,7 @@ impl Mock {
         TypeSafeConfig {
             base_url: self.base_url.clone(),
             read_timeout: Duration::from_secs(5),
+            retry_base_delay: Duration::from_millis(5),
             ..Default::default()
         }
     }
@@ -267,21 +270,25 @@ async fn joins_messages_in_order_and_omits_blank_instructions() {
 }
 
 #[tokio::test]
-async fn retries_transient_statuses_and_honors_retry_after() {
-    let mock = Mock::start(vec![
+async fn retries_transient_statuses_with_escalating_backoff_even_with_zero_retry_after() {
+    let codes = [408, 409, 425, 429, 500, 503, 529];
+    let retries = codes.map(|code| {
         plain(
-            "429 Too Many Requests",
-            "Retry-After: 2\r\n",
-            "rate limited",
-        ),
-        plain("529 Overloaded", "Retry-After: 0\r\n", "overloaded"),
-        plain("503 Service Unavailable", "Retry-After: 0\r\n", "busy"),
-        plain("408 Request Timeout", "Retry-After: 0\r\n", "timeout"),
-        json_reply(choice_response("new")),
-    ])
+            &format!("{code} Temporary failure"),
+            "Retry-After: 0\r\n",
+            "try again",
+        )
+    });
+    let mock = Mock::start(
+        retries
+            .into_iter()
+            .chain([json_reply(choice_response("new"))])
+            .collect(),
+    )
     .await;
     let model = TypeSafeModel::new(TypeSafeConfig {
-        max_retries: 4,
+        max_retries: codes.len(),
+        retry_max_delay: Duration::from_millis(24),
         ..mock.config()
     })
     .unwrap();
@@ -293,19 +300,62 @@ async fn retries_transient_statuses_and_honors_retry_after() {
     assert_eq!(result.message.content, "new");
     assert_eq!(deltas, [Delta::Text("new".into())]);
     let requests = mock.requests.lock().unwrap();
-    assert_eq!(requests.len(), 5);
-    assert!(requests[1].at.duration_since(requests[0].at) >= Duration::from_secs(2));
-    for request in &requests[1..] {
-        assert_eq!(request.body, requests[0].body);
+    assert_eq!(requests.len(), codes.len() + 1);
+    for (pair, delay_ms) in requests.windows(2).zip([5, 10, 20, 24, 24, 24, 24]) {
+        assert_eq!(pair[0].body, pair[1].body);
+        assert!(pair[1].at.duration_since(pair[0].at) >= Duration::from_millis(delay_ms));
     }
+}
+
+#[tokio::test]
+async fn caps_large_retry_after_hints_from_seconds_and_http_dates() {
+    let mock = Mock::start(vec![
+        plain("429 Too Many Requests", "Retry-After: 120\r\n", "limited"),
+        plain(
+            "503 Service Unavailable",
+            "Retry-After: Thu, 31 Dec 2099 23:59:59 GMT\r\n",
+            "busy",
+        ),
+        json_reply(choice_response("new")),
+    ])
+    .await;
+    let cap = Duration::from_millis(35);
+    let model = TypeSafeModel::new(TypeSafeConfig {
+        retry_max_delay: cap,
+        ..mock.config()
+    })
+    .unwrap();
+    let request = request();
+    let result = timeout(
+        Duration::from_secs(2),
+        model.complete(&request, &mut |_| {}),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(result.message.content, "new");
+    let requests = mock.requests.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    assert!(
+        requests
+            .windows(2)
+            .all(|pair| pair[1].at.duration_since(pair[0].at) >= cap)
+    );
 }
 
 #[tokio::test]
 async fn stops_after_the_configured_retry_limit() {
     let reply = plain("503 Service Unavailable", "Retry-After: 0\r\n", "busy");
     let mock = Mock::start(vec![reply; 3]).await;
-    let model = TypeSafeModel::new(mock.config()).unwrap();
+    let model = TypeSafeModel::new(TypeSafeConfig {
+        max_retries: 2,
+        ..mock.config()
+    })
+    .unwrap();
     let error = model.complete(&request(), &mut |_| {}).await.unwrap_err();
+    let error = error.downcast_ref::<ModelError>().unwrap();
+    assert_eq!(error.status(), Some(503));
+    assert!(error.is_retryable());
     assert_eq!(
         error.to_string(),
         "TypeSafe HTTP 503 Service Unavailable: busy"
@@ -317,10 +367,9 @@ async fn stops_after_the_configured_retry_limit() {
 async fn retries_a_read_timeout_before_emitting_the_choice() {
     let reply = json_reply(choice_response("new"));
     let mock =
-        Mock::with_first_body_delay(vec![reply.clone(), reply], Some(Duration::from_millis(750)))
-            .await;
+        Mock::with_first_body_delay(vec![reply.clone(), reply], Some(Duration::from_secs(1))).await;
     let model = TypeSafeModel::new(TypeSafeConfig {
-        read_timeout: Duration::from_millis(250),
+        read_timeout: Duration::from_millis(100),
         ..mock.config()
     })
     .unwrap();
@@ -335,23 +384,47 @@ async fn retries_a_read_timeout_before_emitting_the_choice() {
 }
 
 #[tokio::test]
+async fn retries_a_disconnect_during_send_or_before_the_body_is_complete() {
+    let complete = json_reply(choice_response("new"));
+    let incomplete = complete[..complete.len() - 3].to_vec();
+    let mock = Mock::start(vec![vec![], incomplete, complete]).await;
+    let model = TypeSafeModel::new(mock.config()).unwrap();
+    let mut deltas = Vec::new();
+    let result = model
+        .complete(&request(), &mut |delta| deltas.push(delta))
+        .await
+        .unwrap();
+    assert_eq!(result.message.content, "new");
+    assert_eq!(deltas, [Delta::Text("new".into())]);
+    assert_eq!(mock.requests.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
 async fn transport_errors_do_not_include_the_endpoint_url() {
     let mock = Mock::with_first_body_delay(
         vec![json_reply(choice_response("new"))],
-        Some(Duration::from_millis(750)),
+        Some(Duration::from_secs(1)),
     )
     .await;
     let model = TypeSafeModel::new(TypeSafeConfig {
         base_url: format!("{}/private-path", mock.base_url),
-        read_timeout: Duration::from_millis(250),
+        read_timeout: Duration::from_millis(100),
         max_retries: 0,
         ..mock.config()
     })
     .unwrap();
     let error = model.complete(&request(), &mut |_| {}).await.unwrap_err();
-    let error = error.downcast_ref::<reqwest::Error>().unwrap();
-    assert!(error.is_timeout());
-    assert!(error.url().is_none());
+    let error = error.downcast_ref::<ModelError>().unwrap();
+    assert!(error.is_retryable());
+    assert_eq!(error.status(), None);
+    assert!(!error.to_string().contains("/private-path"));
+    let source = error
+        .source()
+        .unwrap()
+        .downcast_ref::<reqwest::Error>()
+        .unwrap();
+    assert!(source.is_timeout());
+    assert!(source.url().is_none());
     assert_eq!(mock.requests.lock().unwrap().len(), 1);
 }
 
@@ -362,6 +435,8 @@ async fn does_not_retry_client_errors_and_redacts_bounded_error_bodies() {
     for status in [
         "400 Bad Request",
         "401 Unauthorized",
+        "402 Payment Required",
+        "403 Forbidden",
         "404 Not Found",
         "413 Payload Too Large",
         "415 Unsupported Media Type",
@@ -373,12 +448,12 @@ async fn does_not_retry_client_errors_and_redacts_bounded_error_bodies() {
             ..mock.config()
         })
         .unwrap();
-        let error = model
-            .complete(&request(), &mut |_| {})
-            .await
-            .unwrap_err()
-            .to_string();
+        let error = model.complete(&request(), &mut |_| {}).await.unwrap_err();
+        let error = error.downcast_ref::<ModelError>().unwrap();
         let code = reqwest::StatusCode::from_bytes(&status.as_bytes()[..3]).unwrap();
+        assert_eq!(error.status(), Some(code.as_u16()));
+        assert!(!error.is_retryable());
+        let error = error.to_string();
         let message = error
             .strip_prefix(&format!("TypeSafe HTTP {code}: "))
             .unwrap();
@@ -395,7 +470,29 @@ async fn does_not_follow_redirects() {
     let mock = Mock::start(vec![plain("302 Found", "Location: /other\r\n", "moved")]).await;
     let model = TypeSafeModel::new(mock.config()).unwrap();
     let error = model.complete(&request(), &mut |_| {}).await.unwrap_err();
+    let error = error.downcast_ref::<ModelError>().unwrap();
+    assert_eq!(error.status(), Some(302));
+    assert!(!error.is_retryable());
     assert_eq!(error.to_string(), "TypeSafe HTTP 302 Found: moved");
+    assert_eq!(mock.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn does_not_retry_malformed_json_or_expose_response_values_in_decode_errors() {
+    let mock = Mock::start(vec![json_reply(json!({
+        "model": "jev-latest",
+        "answers": {"decision": "Bearer echoed-token https://example.test/classify"},
+    }))])
+    .await;
+    let model = TypeSafeModel::new(mock.config()).unwrap();
+    let error = model
+        .complete(&request(), &mut |_| panic!("invalid choice emitted"))
+        .await
+        .unwrap_err();
+    let error = error.downcast_ref::<ModelError>().unwrap();
+    assert!(!error.is_retryable());
+    assert_eq!(error.status(), None);
+    assert!(!format!("{error:?}").contains("echoed-token"));
     assert_eq!(mock.requests.lock().unwrap().len(), 1);
 }
 

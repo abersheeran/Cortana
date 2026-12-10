@@ -211,7 +211,15 @@ export type OwnerMessage = {
 
 type PromptEvent = { event: 'prompt' } & Prompt;
 
-export type TaskOutcome = 'completed' | 'failed' | 'cancelled' | 'interrupted' | (string & {});
+export type TaskOutcome = 'completed' | 'failed' | 'retrying' | 'cancelled' | 'interrupted' | (string & {});
+
+export interface TaskRetry {
+  attempts: number;
+  max_attempts: number;
+  next_retry: number;
+  status?: number | null;
+  error: string;
+}
 
 export type TaskProtocolEvent =
   | {
@@ -320,6 +328,7 @@ export type TaskProtocolEvent =
       at: number;
       outcome: TaskOutcome;
       error?: string;
+      retry?: TaskRetry | null;
     };
 
 export type ProtocolEvent =
@@ -372,6 +381,7 @@ export interface Task {
   running: boolean;
   cancellable: boolean;
   pending_delivery: boolean;
+  retry?: TaskRetry | null;
   has_history?: boolean;
   active_run?: TaskActiveRun;
 }

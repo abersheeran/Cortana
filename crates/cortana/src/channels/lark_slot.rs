@@ -25,7 +25,7 @@ use super::{
     Host,
     lease::{Holder, Lease},
     now,
-    supervisor::{Phase, Recent, Session},
+    supervisor::{Phase, Recent, Session, StopReason},
 };
 
 const EXTERNAL_RECHECK: Duration = Duration::from_secs(2);
@@ -113,7 +113,7 @@ impl LarkSlot {
     }
 
     pub(super) async fn shutdown(&self) {
-        Session::stop(&mut *self.worker.lock().await).await;
+        Session::stop(&mut *self.worker.lock().await, StopReason::Shutdown).await;
     }
 
     pub(super) async fn run_cli(&self, shutdown: impl Future<Output = ()>) -> Result<(), BoxError> {
@@ -130,7 +130,7 @@ impl LarkSlot {
             return;
         }
         self.shared.app.lark.configure(settings);
-        Session::stop(&mut worker).await;
+        Session::stop(&mut worker, StopReason::Reload).await;
         let current = self.shared.app.lark.current();
         let (phase, detail) = starting(current.as_deref());
         self.shared.publish(phase, detail, None, None, None);
@@ -239,7 +239,7 @@ impl Shared {
     async fn run(
         self: Arc<Self>,
         active: Arc<ActiveLark>,
-        mut stop: oneshot::Receiver<()>,
+        mut stop: oneshot::Receiver<StopReason>,
     ) -> Result<(), BoxError> {
         let result = self.run_active(&active, &mut stop).await;
         match &result {
@@ -255,7 +255,7 @@ impl Shared {
     async fn run_active(
         &self,
         active: &ActiveLark,
-        stop: &mut oneshot::Receiver<()>,
+        stop: &mut oneshot::Receiver<StopReason>,
     ) -> Result<(), BoxError> {
         loop {
             match Lease::acquire(&self.data_dir, LARK, self.host)? {

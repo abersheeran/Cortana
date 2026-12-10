@@ -19,7 +19,7 @@ use cortana_topic::{TOPIC_STATE_KEY, TopicInfo, TopicState, Topics};
 use serde_json::json;
 use tokio::{task::JoinHandle, time};
 
-use super::{ConvState, QueuedTurn, SpaceState, TURN_STATE_KEY};
+use super::{ConvState, QueuedTurn, ResumeMode, SpaceState, TURN_STATE_KEY};
 use crate::{
     app::{App, CommandReply, Conversation, Interjection, SPACE_STATE_KEY},
     approvals::PendingApprovals,
@@ -31,6 +31,7 @@ use crate::{
     },
     mcp_prompts::clip,
     owner_scope::{OWNER_SPACE, OwnerScope},
+    pending_work::RESUME_SOURCE,
     prompt_surface::{PromptContext, PromptSource},
     reply_context::{self, SentTarget, SentTool},
     terminal,
@@ -500,10 +501,28 @@ impl TurnDelivery {
         if let Some(files) = &self.job.display_attachments {
             input_meta.insert("display_attachments".into(), json!(files));
         }
-        let output = app
-            .agent
-            .run_with_meta(&self.tape, input, input_meta, options)
-            .await;
+        let output = match self.job.resume_mode {
+            Some(ResumeMode::Continue {
+                interrupted_tool: false,
+            }) => app.agent.continue_run(&self.tape, options).await,
+            Some(ResumeMode::Continue {
+                interrupted_tool: true,
+            }) => {
+                let note = "[Cortana restart] A tool call was interrupted. Verify any side effects before repeating it, then continue the owner's request.";
+                let meta = serde_json::Map::from_iter([
+                    ("source".into(), json!(RESUME_SOURCE)),
+                    ("channel".into(), json!(self.job.channel)),
+                ]);
+                app.agent
+                    .run_with_meta(&self.tape, note, meta, options)
+                    .await
+            }
+            _ => {
+                app.agent
+                    .run_with_meta(&self.tape, input, input_meta, options)
+                    .await
+            }
+        };
         typer.flush().await;
         let output = output?;
         Ok((output.text, Some(output.run_id)))
@@ -751,7 +770,7 @@ impl Conversation for TurnDelivery {
             if running
                 .pending
                 .front()
-                .is_none_or(|front| !accept(&front.text))
+                .is_none_or(|front| front.conv.preserving.load(SeqCst) || !accept(&front.text))
             {
                 None
             } else {

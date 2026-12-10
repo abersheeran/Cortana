@@ -13,7 +13,7 @@ use cortana_core::{
     AssistantMessage, BoxError, Delta, InMemoryTapeStore, LlmRequest, LlmResponse, Message, Model,
     RunContext, Tape, ToolCall, ToolContext, ToolSource,
 };
-use cortana_live::LiveConfig;
+use cortana_live::{LiveConfig, TaskRetryPolicy};
 use cortana_memory::{DreamSource, Memory};
 use cortana_skills::{Skills, SkillsConfig};
 use cortana_store_sqlite::SqliteTapeStore;
@@ -110,6 +110,7 @@ fn build_app(temp: &Temp, model: Arc<Script>) -> Arc<App> {
                     tasks_path: temp.0.join("tasks.json"),
                     offset: "+08:00".parse().unwrap(),
                     idle: Duration::ZERO,
+                    retry: TaskRetryPolicy::default(),
                 },
                 claude_code: None,
                 files: None,

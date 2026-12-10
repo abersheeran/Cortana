@@ -278,6 +278,17 @@ async fn managed_paths_redirect_before_file_access_or_approval() {
             );
         }
         cases.push((tasks_path.clone(), TASK_ADVICE, TASK_ADVICE));
+        for name in [
+            "pending-work.json",
+            "pending-work.json.lock",
+            "pending-work.json.tmp",
+        ] {
+            cases.push((
+                canonical_data.join(name),
+                "pending conversation work",
+                "pending conversation work",
+            ));
+        }
         cases.push((sessions_path.clone(), CLAUDE_ADVICE, CLAUDE_ADVICE));
 
         let mut calls = Vec::new();

@@ -5,6 +5,8 @@ use rusqlite::{
     Connection, TransactionBehavior, config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
 };
 
+pub(super) const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
 const SCHEMA: &str = r#"
 CREATE TABLE entries (
   seq     INTEGER PRIMARY KEY,  -- 全库追加顺序；稳定的 rowid（VACUUM 不变），留给以后可能加的 FTS
@@ -45,7 +47,7 @@ PRAGMA user_version = 1;
 
 pub(super) fn open(path: &Path) -> Result<Connection, BoxError> {
     let mut connection = Connection::open(path)?;
-    connection.busy_timeout(Duration::from_millis(5000))?;
+    connection.busy_timeout(BUSY_TIMEOUT)?;
     // Closing a rejected WAL database must not checkpoint its contents.
     connection.set_db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
     if needs_schema(&connection)? {

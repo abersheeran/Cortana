@@ -14,7 +14,7 @@ use cortana_channel_telegram::{DEFAULT_API_BASE, TelegramConfig};
 use cortana_claude_code::ClaudeCodeConfig;
 use cortana_core::BoxError;
 use cortana_files::FilesConfig;
-use cortana_live::{LiveConfig, UtcOffset};
+use cortana_live::{LiveConfig, TaskRetryPolicy, UtcOffset};
 use cortana_mcp::{
     ApprovalDefault, HttpAuth, McpConfig, ServerConfig, ServerName, ServerPolicy, ToolFilter,
     Transport,
@@ -287,6 +287,7 @@ impl Config {
             tasks_path: data_dir.join("tasks.json"),
             offset,
             idle,
+            retry: TaskRetryPolicy::default(),
         };
         let claude_code = file.claude_code.map(|settings| ClaudeCodeConfig {
             command: settings

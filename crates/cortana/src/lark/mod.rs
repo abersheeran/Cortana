@@ -91,6 +91,21 @@ impl LarkService {
         self.current().is_some() || self.data_dir.join("archive.db").is_file()
     }
 
+    /// Flush archive writes after polling, owner tools, and dreaming have stopped.
+    pub(super) async fn checkpoint(&self) -> Result<(), BoxError> {
+        if let Some(active) = self.current()
+            && let Some(client) = active.client.get()
+        {
+            client.archive().checkpoint().await?;
+        } else if self.data_dir.join("archive.db").is_file() {
+            LarkArchive::open(&self.data_dir)
+                .await?
+                .checkpoint()
+                .await?;
+        }
+        Ok(())
+    }
+
     async fn archive(&self) -> Result<LarkArchive, BoxError> {
         if let Some(active) = self.current() {
             return Ok(active.client().await?.archive().clone());

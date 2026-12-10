@@ -35,6 +35,7 @@ use crate::{
     loop_guard::LoopGuard,
     mcp_prompts::{clip, one_line},
     owner_scope::{OWNER_SPACE, OwnerScope, TapeTopic, TelegramPolicy},
+    pending_work::{PendingTurn, PendingWorkStore},
     prompt_args,
     prompt_surface::PromptContext,
     reply_context::{self, ReplyContext, ReplyTo, SentTool},
@@ -61,6 +62,7 @@ pub(super) struct App {
     pub(super) live: Live,
     pub(super) topics: Topics,
     pub(super) hub: Hub,
+    pub(super) pending_work: PendingWorkStore,
     pub(super) approvals: PendingApprovals,
     pub(super) task_progress: TaskTracker,
     pub(super) attachments: AttachmentStore,
@@ -318,6 +320,7 @@ impl App {
             live,
             topics,
             hub,
+            pending_work: PendingWorkStore::new(settings.data_dir),
             approvals,
             task_progress,
             attachments,
@@ -336,6 +339,16 @@ impl App {
     /// Current physical channel handling `run` (reflecting any mid-turn cross-channel switch).
     pub(super) fn active_origin(&self, run: &RunContext) -> String {
         self.conversations.active_origin(run)
+    }
+
+    /// Discard saved turns whose channel or authorization was removed.
+    pub(super) async fn discard_pending(
+        &self,
+        predicate: impl FnMut(&PendingTurn) -> bool + Send + 'static,
+    ) {
+        if let Err(error) = self.pending_work.discard_matching(predicate).await {
+            tracing::error!(%error, "Could not discard pending conversation work");
+        }
     }
 
     /// Apply a new Telegram sharing policy and synchronously revoke shared Telegram grants when it

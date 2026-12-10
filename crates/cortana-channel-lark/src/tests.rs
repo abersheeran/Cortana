@@ -123,6 +123,31 @@ fn message(chat: &Chat, id: &str, sender: &str, timestamp: i64, body: &str) -> M
     }
 }
 
+#[tokio::test]
+async fn archive_checkpoint_flushes_and_truncates_the_wal_while_open() {
+    let fake = Fake::new();
+    let dir = fake.config().data_dir;
+    let archive = LarkArchive::open(&dir).await.unwrap();
+    let chat = chat("oc_chat", "p2p");
+    let item = message(&chat, "om_checkpoint", "ou_peer", 1, "committed");
+    archive.ingest(chat, vec![item], Some(1)).await.unwrap();
+    let wal = dir.join("archive.db-wal");
+    assert!(fs::metadata(&wal).unwrap().len() > 0);
+
+    archive.checkpoint().await.unwrap();
+    assert_eq!(fs::metadata(wal).unwrap().len(), 0);
+    let copy = fake.0.join("copy");
+    fs::create_dir(&copy).unwrap();
+    fs::copy(dir.join("archive.db"), copy.join("archive.db")).unwrap();
+    let copied = LarkArchive::open(copy).await.unwrap();
+    let context = copied
+        .show_context("om_checkpoint", 0, 0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(context.message.content, "committed");
+}
+
 fn raw(id: &str, sender: &str, content: &str) -> Value {
     json!({"message_id":id,"sender":{"id":sender,"sender_type":"user","name":sender},
         "create_time":"2026-12-10 17:10","msg_type":"text","content":content})

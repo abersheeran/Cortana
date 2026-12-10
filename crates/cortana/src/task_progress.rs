@@ -22,7 +22,7 @@ use cortana_core::{
     BoxError, EntryKind, Error, Hook, LlmRequest, LlmResponse, Message, RunContext, RunEvent,
     RunOutput, ToolContext, Usage,
 };
-use cortana_live::{TaskObserver, TaskOutcome, TaskRunInfo, task_id};
+use cortana_live::{TaskObserver, TaskOutcome, TaskRetryInfo, TaskRunInfo, task_id};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -594,24 +594,19 @@ impl TaskObserver for TaskTracker {
         let Some(mut run) = state.active.remove(&id) else {
             return;
         };
-        let step_status = match &outcome {
-            TaskOutcome::Completed => "done",
-            TaskOutcome::Failed(_) => "error",
-            TaskOutcome::Cancelled | TaskOutcome::Interrupted => "interrupted",
+        let (outcome_name, step_status, error, retry) = match outcome {
+            TaskOutcome::Completed => ("completed", "done", None, None),
+            TaskOutcome::Failed(error) => ("failed", "error", sanitize_error_summary(&error), None),
+            TaskOutcome::Retrying(retry) => {
+                let retry = sanitize_task_retry(retry);
+                ("retrying", "error", Some(retry.error.clone()), Some(retry))
+            }
+            TaskOutcome::Cancelled => ("cancelled", "interrupted", None, None),
+            TaskOutcome::Interrupted => ("interrupted", "interrupted", None, None),
         };
-        let step_error = match &outcome {
-            TaskOutcome::Failed(error) => sanitize_error_summary(error),
-            _ => None,
-        };
-        if let Some(step_frame) = run.close_step(step_status, step_error.clone()) {
+        if let Some(step_frame) = run.close_step(step_status, error.clone()) {
             state.emit(step_frame);
         }
-        let (outcome_name, error) = match outcome {
-            TaskOutcome::Completed => ("completed", None),
-            TaskOutcome::Failed(error) => ("failed", sanitize_error_summary(&error)),
-            TaskOutcome::Cancelled => ("cancelled", None),
-            TaskOutcome::Interrupted => ("interrupted", None),
-        };
         let mut frame = json!({
             "event": "task_finished",
             "task": id,
@@ -621,6 +616,9 @@ impl TaskObserver for TaskTracker {
         });
         if let Some(error) = error {
             frame["error"] = json!(error);
+        }
+        if let Some(retry) = retry {
+            frame["retry"] = json!(retry);
         }
         state.emit(frame);
     }
@@ -803,7 +801,10 @@ impl Hook for TaskTracker {
         let mut state = self.0.lock().unwrap();
         let (status, error) = match outcome {
             Ok(_) => ("done", None),
-            Err(error) => ("error", sanitize_error_summary(&error.to_string())),
+            Err(error) => {
+                let status = error.model_error().and_then(|error| error.status());
+                ("error", model_error_summary(status, &error.to_string()))
+            }
         };
         let step_frame = state
             .active
@@ -1186,6 +1187,31 @@ pub(super) fn summarize_task_tool(name: &str, args: &Value) -> Option<String> {
     }
 }
 
+pub(super) fn sanitize_task_retry(mut retry: TaskRetryInfo) -> TaskRetryInfo {
+    retry.error = model_error_summary(retry.status, &retry.error)
+        .unwrap_or_else(|| "模型调用失败".to_owned());
+    retry
+}
+
+fn model_error_summary(status: Option<u16>, raw: &str) -> Option<String> {
+    status
+        .filter(|code| (400..=599).contains(code))
+        .map(http_error_summary)
+        .or_else(|| sanitize_error_summary(raw))
+}
+
+fn http_error_summary(code: u16) -> String {
+    match code {
+        401 | 403 => format!("接口认证或权限失败（HTTP {code}）"),
+        404 => "接口或资源未找到（HTTP 404）".to_owned(),
+        408 | 504 => format!("上游请求超时（HTTP {code}）"),
+        413 => "请求内容过大（HTTP 413）".to_owned(),
+        429 => "接口请求过于频繁（HTTP 429）".to_owned(),
+        500..=599 => format!("上游服务错误（HTTP {code}）"),
+        _ => format!("接口请求失败（HTTP {code}）"),
+    }
+}
+
 /// Classify a task failure string into a closed set of fixed diagnostic categories.
 ///
 /// Arbitrary free text from upstream HTTP bodies, headers, URLs, JSON payloads, or exception
@@ -1204,15 +1230,7 @@ pub(super) fn sanitize_error_summary(raw: &str) -> Option<String> {
         });
     }
     if let Some(code) = extract_http_status(&lower) {
-        return Some(match code {
-            401 | 403 => format!("接口认证或权限失败（HTTP {code}）"),
-            404 => "接口或资源未找到（HTTP 404）".to_owned(),
-            408 | 504 => format!("上游请求超时（HTTP {code}）"),
-            413 => "请求内容过大（HTTP 413）".to_owned(),
-            429 => "接口请求过于频繁（HTTP 429）".to_owned(),
-            500..=599 => format!("上游服务错误（HTTP {code}）"),
-            _ => format!("接口请求失败（HTTP {code}）"),
-        });
+        return Some(http_error_summary(code));
     }
     if lower.contains("context length")
         || lower.contains("maximum context")

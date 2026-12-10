@@ -226,6 +226,17 @@ impl FileToolGuard {
             false,
             ManagedBy::Tasks,
         )?);
+        for name in [
+            crate::pending_work::FILE_NAME,
+            crate::pending_work::LOCK_NAME,
+            crate::pending_work::TEMP_NAME,
+        ] {
+            paths.push(GuardedPath::new(
+                data.join(name),
+                false,
+                ManagedBy::PendingWork,
+            )?);
+        }
         if settings.claude_code.is_some() {
             paths.push(GuardedPath::new(
                 data.join("claude-code-sessions.json"),
@@ -318,6 +329,7 @@ enum ManagedBy {
     Skills,
     Transcripts,
     Tasks,
+    PendingWork,
     ClaudeCode,
     LarkArchive,
     LarkAttachments,
@@ -347,6 +359,7 @@ impl ManagedBy {
             Self::Tasks => {
                 "Use `task_list`, `task_create`, and `task_cancel` instead of file tools for Cortana's scheduled and background tasks."
             }
+            Self::PendingWork => "Cortana manages its pending conversation work at shutdown.",
             Self::ClaudeCode => {
                 "Use `claude_code_sessions` and `claude_code` instead of file tools for Claude Code sessions."
             }

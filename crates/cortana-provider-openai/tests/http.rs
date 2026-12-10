@@ -1,12 +1,13 @@
 use std::{
     collections::{HashMap, VecDeque},
+    error::Error as _,
     sync::{Arc, Mutex},
     time::Duration,
 };
 
 use cortana_core::{
-    AssistantMessage, Delta, Image, LlmRequest, Message, Model, ToolCall, ToolResult, ToolSpec,
-    Usage,
+    AssistantMessage, Delta, Image, LlmRequest, Message, Model, ModelError, ToolCall, ToolResult,
+    ToolSpec, Usage,
 };
 use cortana_provider_openai::{OpenAiConfig, OpenAiModel};
 use serde_json::{Value, json};
@@ -14,12 +15,14 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::TcpListener,
     task::JoinHandle,
+    time::{Instant, timeout},
 };
 
 struct Request {
     line: String,
     headers: HashMap<String, String>,
     body: Value,
+    at: Instant,
 }
 
 struct Mock {
@@ -33,7 +36,10 @@ impl Mock {
         Self::with_first_body_delay(replies, None).await
     }
 
-    async fn with_first_body_delay(replies: Vec<Vec<u8>>, mut delay: Option<Duration>) -> Self {
+    async fn with_first_body_delay(
+        replies: Vec<Vec<u8>>,
+        mut pause: Option<(usize, Duration)>,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base_url = format!("http://{}", listener.local_addr().unwrap());
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -61,23 +67,26 @@ impl Mock {
                     line: line.trim().into(),
                     headers,
                     body: serde_json::from_slice(&body).unwrap(),
+                    at: Instant::now(),
                 });
                 let reply = replies
                     .pop_front()
-                    .unwrap_or_else(|| plain("200 OK", "", "data: [DONE]\n"));
-                let mut body = reply.as_slice();
-                if let Some(delay) = delay.take() {
-                    let end = body
+                    .unwrap_or_else(|| plain("400 Bad Request", "", "unexpected request"));
+                if let Some((prefix, delay)) = pause.take() {
+                    let end = reply
                         .windows(4)
                         .position(|part| part == b"\r\n\r\n")
                         .unwrap()
-                        + 4;
-                    let (headers, rest) = body.split_at(end);
-                    stream.write_all(headers).await.unwrap();
-                    tokio::time::sleep(delay).await;
-                    body = rest;
+                        + 4
+                        + prefix;
+                    stream.write_all(&reply[..end]).await.unwrap();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(delay).await;
+                        let _ = stream.write_all(&reply[end..]).await;
+                    });
+                } else {
+                    let _ = stream.write_all(&reply).await;
                 }
-                let _ = stream.write_all(body).await;
             }
         });
         Self {
@@ -92,6 +101,7 @@ impl Mock {
             base_url: format!("{}/v1/", self.base_url),
             model: "unit-model".into(),
             read_timeout: Duration::from_secs(5),
+            retry_base_delay: Duration::from_millis(5),
             ..Default::default()
         }
     }
@@ -131,6 +141,14 @@ fn sse(chunks: &[Value]) -> String {
         .collect();
     body.push_str("data: [DONE]\n\n");
     body
+}
+
+fn recovered() -> Vec<u8> {
+    plain(
+        "200 OK",
+        "",
+        &sse(&[json!({"choices":[{"delta":{"content":"recovered"}}]})]),
+    )
 }
 
 fn request() -> LlmRequest {
@@ -251,7 +269,7 @@ async fn maps_chat_history_tools_extra_and_optional_reasoning_echo() {
             {"index":1,"id":"two","function":{"name":"lookup","arguments":"invalid{"}}
         ]}}]}),
     ]);
-    let done = plain("200 OK", "", "data: [DONE]\n");
+    let done = recovered();
     let mock = Mock::start(vec![plain("200 OK", "", &body), done.clone(), done]).await;
     let first = OpenAiModel::new(mock.config())
         .unwrap()
@@ -396,7 +414,7 @@ async fn places_tool_images_after_the_block_and_folds_an_adjacent_user_turn() {
             json!([tool_json("one"), {"role":"user","content":"next"}]),
         ),
     ];
-    let mock = Mock::start(vec![plain("200 OK", "", "data: [DONE]\n"); cases.len()]).await;
+    let mock = Mock::start(vec![recovered(); cases.len()]).await;
     let model = OpenAiModel::new(mock.config()).unwrap();
     for (index, (messages, expected)) in cases.into_iter().enumerate() {
         let request = LlmRequest {
@@ -416,7 +434,7 @@ async fn places_tool_images_after_the_block_and_folds_an_adjacent_user_turn() {
 
 #[tokio::test]
 async fn disabling_tool_calls_keeps_definitions_and_overrides_tool_choice() {
-    let mock = Mock::start(vec![]).await;
+    let mock = Mock::start(vec![recovered(); 5]).await;
     let model = OpenAiModel::new(mock.config()).unwrap();
     let mut config = mock.config();
     config.extra.insert("tool_choice".into(), json!("required"));
@@ -473,34 +491,76 @@ fn rejects_reserved_extras_at_construction() {
 }
 
 #[tokio::test]
-async fn retries_503_using_retry_after_and_succeeds() {
-    let mock = Mock::start(vec![
-        plain("503 Service Unavailable", "Retry-After: 0\r\n", "try again"),
+async fn retries_transient_statuses_with_escalating_backoff_even_with_zero_retry_after() {
+    let codes = [408, 409, 425, 429, 500, 502, 503, 529];
+    let retries = codes.map(|code| {
         plain(
-            "200 OK",
-            "",
-            &sse(&[json!({"choices":[{"delta":{"content":"recovered"}}]})]),
-        ),
-    ])
-    .await;
-    let model = OpenAiModel::new(mock.config()).unwrap();
+            &format!("{code} Temporary failure"),
+            "Retry-After: 0\r\n",
+            "try again",
+        )
+    });
+    let mock = Mock::start(retries.into_iter().chain([recovered()]).collect()).await;
+    let model = OpenAiModel::new(OpenAiConfig {
+        retry_max_delay: Duration::from_millis(24),
+        max_retries: codes.len(),
+        ..mock.config()
+    })
+    .unwrap();
     let result = model.complete(&request(), &mut |_| {}).await.unwrap();
     assert_eq!(result.message.content, "recovered");
     let log = mock.requests.lock().unwrap();
-    assert_eq!(log.len(), 2);
-    assert_eq!(log[0].body, log[1].body);
+    assert_eq!(log.len(), codes.len() + 1);
+    for (pair, delay_ms) in log.windows(2).zip([5, 10, 20, 24, 24, 24, 24, 24]) {
+        assert_eq!(pair[0].body, pair[1].body);
+        assert!(pair[1].at.duration_since(pair[0].at) >= Duration::from_millis(delay_ms));
+    }
+}
+
+#[tokio::test]
+async fn caps_large_retry_after_hints_from_seconds_and_http_dates() {
+    let mock = Mock::start(vec![
+        plain("429 Too Many Requests", "Retry-After: 120\r\n", "limited"),
+        plain(
+            "503 Service Unavailable",
+            "Retry-After: Thu, 31 Dec 2099 23:59:59 GMT\r\n",
+            "busy",
+        ),
+        recovered(),
+    ])
+    .await;
+    let cap = Duration::from_millis(35);
+    let model = OpenAiModel::new(OpenAiConfig {
+        retry_max_delay: cap,
+        ..mock.config()
+    })
+    .unwrap();
+    let request = request();
+    let output = timeout(
+        Duration::from_secs(2),
+        model.complete(&request, &mut |_| {}),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(output.message.content, "recovered");
+    let log = mock.requests.lock().unwrap();
+    assert_eq!(log.len(), 3);
+    assert!(
+        log.windows(2)
+            .all(|pair| pair[1].at.duration_since(pair[0].at) >= cap)
+    );
 }
 
 #[tokio::test]
 async fn idle_timeout_before_the_first_body_bytes_is_retried() {
-    let stream = sse(&[json!({"choices":[{"delta":{"content":"recovered"}}]})]);
     let mock = Mock::with_first_body_delay(
-        vec![plain("200 OK", "", &stream), plain("200 OK", "", &stream)],
-        Some(Duration::from_millis(750)),
+        vec![recovered(), recovered()],
+        Some((0, Duration::from_secs(1))),
     )
     .await;
     let mut config = mock.config();
-    config.read_timeout = Duration::from_millis(250);
+    config.read_timeout = Duration::from_millis(100);
     let model = OpenAiModel::new(config).unwrap();
     let mut deltas = Vec::new();
     let response = model
@@ -530,6 +590,168 @@ async fn returns_400_body_with_truncation_and_no_retry() {
 }
 
 #[tokio::test]
+async fn returns_non_retryable_http_statuses_without_exposing_credentials_or_urls() {
+    for code in [302, 400, 401, 402, 403, 404, 413, 415, 422] {
+        let body = "failure Bearer echoed-token at https://example.test/private?key=secret";
+        let mock = Mock::start(vec![plain(&format!("{code} Error"), "", body)]).await;
+        let model = OpenAiModel::new(mock.config()).unwrap();
+        let error = model.complete(&request(), &mut |_| {}).await.unwrap_err();
+        let error = error.downcast_ref::<ModelError>().unwrap();
+        assert_eq!(error.status(), Some(code));
+        assert!(!error.is_retryable());
+        let display = error.to_string();
+        assert!(!display.contains("echoed-token") && !display.contains("https://"));
+        assert_eq!(mock.requests.lock().unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn retries_a_transport_disconnect_before_response_headers() {
+    let mock = Mock::start(vec![vec![], recovered()]).await;
+    let model = OpenAiModel::new(mock.config()).unwrap();
+    assert_eq!(
+        model
+            .complete(&request(), &mut |_| {})
+            .await
+            .unwrap()
+            .message
+            .content,
+        "recovered"
+    );
+    assert_eq!(mock.requests.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn retries_empty_keepalive_and_unfinished_streams_before_output() {
+    let mock = Mock::start(vec![
+        plain("200 OK", "", ""),
+        plain("200 OK", "", "data: [DONE]\n"),
+        chunked(&[b": keepalive\n\n"], false),
+        recovered(),
+    ])
+    .await;
+    let model = OpenAiModel::new(mock.config()).unwrap();
+    let mut deltas = Vec::new();
+    assert_eq!(
+        model
+            .complete(&request(), &mut |delta| deltas.push(delta))
+            .await
+            .unwrap()
+            .message
+            .content,
+        "recovered"
+    );
+    assert_eq!(deltas, [Delta::Text("recovered".into())]);
+    assert_eq!(mock.requests.lock().unwrap().len(), 4);
+
+    let body = sse(&[json!({"choices":[{"delta":{"content":""},"finish_reason":"stop"}]})]);
+    let mock = Mock::start(vec![plain("200 OK", "", &body)]).await;
+    let model = OpenAiModel::new(mock.config()).unwrap();
+    assert!(
+        model
+            .complete(&request(), &mut |_| panic!("empty text emitted"))
+            .await
+            .unwrap()
+            .message
+            .content
+            .is_empty()
+    );
+    assert_eq!(mock.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn retries_keepalive_then_timeout_before_any_model_output() {
+    let keepalive = ": keepalive\n\n";
+    let body = format!(
+        "{keepalive}{}",
+        sse(&[json!({"choices":[{"delta":{"content":"too late"}}]})])
+    );
+    let mock = Mock::with_first_body_delay(
+        vec![plain("200 OK", "", &body), recovered()],
+        Some((keepalive.len(), Duration::from_secs(1))),
+    )
+    .await;
+    let model = OpenAiModel::new(OpenAiConfig {
+        read_timeout: Duration::from_millis(100),
+        ..mock.config()
+    })
+    .unwrap();
+    let mut deltas = Vec::new();
+    assert_eq!(
+        model
+            .complete(&request(), &mut |delta| deltas.push(delta))
+            .await
+            .unwrap()
+            .message
+            .content,
+        "recovered"
+    );
+    assert_eq!(deltas, [Delta::Text("recovered".into())]);
+    assert_eq!(mock.requests.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn retries_transient_sse_errors_after_metadata_but_before_output() {
+    for error in [
+        json!({"code":503}),
+        json!({"status":"529"}),
+        json!({"code":"429"}),
+        json!({"type":"overloaded_error"}),
+    ] {
+        let body = sse(&[
+            json!({"choices":[{"delta":{"role":"assistant","content":"","reasoning":""}}]}),
+            json!({"error":error}),
+        ]);
+        let mock = Mock::start(vec![plain("200 OK", "", &body), recovered()]).await;
+        let model = OpenAiModel::new(mock.config()).unwrap();
+        let mut deltas = Vec::new();
+        assert_eq!(
+            model
+                .complete(&request(), &mut |delta| deltas.push(delta))
+                .await
+                .unwrap()
+                .message
+                .content,
+            "recovered"
+        );
+        assert_eq!(deltas, [Delta::Text("recovered".into())]);
+        assert_eq!(mock.requests.lock().unwrap().len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn returns_permanent_and_exhausted_sse_errors_with_classification() {
+    for (payload, status, retryable, max_retries, requests) in [
+        (
+            json!({"status":400,"type":"server_error"}),
+            Some(400),
+            false,
+            5,
+            1,
+        ),
+        (json!({"type":"invalid_request_error"}), None, false, 5, 1),
+        (json!({"message":"opaque"}), None, false, 5, 1),
+        (json!({"status":529}), Some(529), true, 1, 2),
+    ] {
+        let body = sse(&[json!({"error":payload})]);
+        let mock = Mock::start(vec![plain("200 OK", "", &body); requests]).await;
+        let model = OpenAiModel::new(OpenAiConfig {
+            max_retries,
+            ..mock.config()
+        })
+        .unwrap();
+        let error = model
+            .complete(&request(), &mut |_| panic!("unexpected delta"))
+            .await
+            .unwrap_err();
+        let error = error.downcast_ref::<ModelError>().unwrap();
+        assert_eq!(error.status(), status);
+        assert_eq!(error.is_retryable(), retryable);
+        assert_eq!(mock.requests.lock().unwrap().len(), requests);
+    }
+}
+
+#[tokio::test]
 async fn returns_stream_error_without_retrying() {
     let body = sse(&[
         json!({"choices":[{"delta":{"content":"partial"}}]}),
@@ -543,8 +765,31 @@ async fn returns_stream_error_without_retrying() {
         .await
         .unwrap_err();
     assert!(error.to_string().contains("temporarily broken"));
+    assert!(!error.downcast_ref::<ModelError>().unwrap().is_retryable());
     assert_eq!(deltas, [Delta::Text("partial".into())]);
     assert_eq!(mock.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn transient_stream_errors_after_text_reasoning_or_tool_output_never_retry_in_place() {
+    for delta in [
+        json!({"content":"text"}),
+        json!({"reasoning_content":"thinking"}),
+        json!({"tool_calls":[{"index":0,"id":"call","function":{"name":"lookup"}}]}),
+    ] {
+        let body = sse(&[
+            json!({"choices":[{"delta":delta}]}),
+            json!({"error":{"code":503,"message":"upstream failure at https://example.test/private"}}),
+        ]);
+        let mock = Mock::start(vec![plain("200 OK", "", &body), recovered()]).await;
+        let model = OpenAiModel::new(mock.config()).unwrap();
+        let error = model.complete(&request(), &mut |_| {}).await.unwrap_err();
+        let error = error.downcast_ref::<ModelError>().unwrap();
+        assert!(error.is_retryable());
+        assert_eq!(error.status(), Some(503));
+        assert!(!error.to_string().contains("https://"));
+        assert_eq!(mock.requests.lock().unwrap().len(), 1);
+    }
 }
 
 #[tokio::test]
@@ -556,12 +801,19 @@ async fn interrupted_body_is_never_retried() {
     .await;
     let model = OpenAiModel::new(mock.config()).unwrap();
     let mut deltas = Vec::new();
-    assert!(
-        model
-            .complete(&request(), &mut |delta| deltas.push(delta))
-            .await
-            .is_err()
-    );
+    let error = model
+        .complete(&request(), &mut |delta| deltas.push(delta))
+        .await
+        .unwrap_err();
+    let error = error.downcast_ref::<ModelError>().unwrap();
+    assert!(error.is_retryable());
+    assert_eq!(error.status(), None);
+    let source = error
+        .source()
+        .unwrap()
+        .downcast_ref::<reqwest::Error>()
+        .unwrap();
+    assert!(source.url().is_none());
     assert_eq!(deltas, [Delta::Text("partial".into())]);
     assert_eq!(mock.requests.lock().unwrap().len(), 1);
 }

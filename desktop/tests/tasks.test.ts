@@ -6,6 +6,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { DesktopUpdate } from '../src/shared/desktop';
 import type { HistoryItem, ProtocolEvent, Task, TaskProtocolEvent } from '../src/shared/protocol';
 import { initialConversation } from '../src/renderer/conversation';
+import { dateTime } from '../src/renderer/format';
 import { ChatScreen } from '../src/renderer/screens/chat';
 import { TasksScreen } from '../src/renderer/screens/work';
 import { initialTasksState, tasksReducer } from '../src/renderer/tasks';
@@ -180,6 +181,28 @@ it('isolates concurrent tasks and distinguishes blocking vs deferred approval st
   expect(beta.active_run?.waiting_approval).toBe(false);
   expect(beta.active_run?.pending_approvals).toBe(1);
   expect(beta.active_run?.steps[0].tools.map((t) => t.name)).toEqual(['shell']);
+});
+
+it('keeps retrying tasks in the list and clears the retry when a new attempt starts', () => {
+  const retry = { attempts: 2, max_attempts: 9, next_retry: baseAt + 60_000, status: 503, error: '上游服务错误' };
+  let state = tasksReducer(initialTasksState, { type: 'snapshot', seq: 2, tasks: [makeTask(1)] });
+  state = tasksReducer(state, {
+    type: 'event',
+    event: { event: 'task_finished', seq: 3, task: 1, at: baseAt, outcome: 'retrying', retry },
+  });
+  expect(state.tasks[0]).toMatchObject({ running: false, retry, has_history: true });
+
+  state = tasksReducer(state, {
+    type: 'event',
+    event: {
+      event: 'task_started', seq: 4, task: 1, run_id: 'next', origin: 'desktop',
+      prompt: '检查服务', start: 'now', every_minutes: null, created: baseAt, next: baseAt,
+      cancellable: true, started_at: retry.next_retry, pending_approvals: 0, resumed: true,
+    },
+  });
+  expect(state.tasks[0].running).toBe(true);
+  expect(state.tasks[0].retry).toBeUndefined();
+  expect(state.tasks[0].active_run?.resumed).toBe(true);
 });
 
 let root: Root;
@@ -359,6 +382,29 @@ it('renders live expanded steps and deferred approval hint in TasksScreen', asyn
   expect(card.textContent).toContain('有 2 项待确认审批，任务仍在后台继续执行');
   expect(card.textContent).toContain('第 1 步 · 正在运行 shell');
   expect(card.textContent).toContain('make');
+});
+
+it('shows retry timing and the failure summary for a waiting task', async () => {
+  const retry = { attempts: 2, max_attempts: 9, next_retry: baseAt + 60_000, status: 503, error: '上游服务错误' };
+  bridge.request.mockImplementation(async (method: string) => method === 'tasks' ? {
+    tasks: [
+      makeTask(1, { running: false, retry }),
+      makeTask(2, { running: false, pending_delivery: true, retry }),
+      makeTask(3, { running: true, retry }),
+    ],
+  } : {});
+  await act(async () => root.render(createElement(TasksScreen, { timezone: '+08:00', notify: vi.fn(), actions: null })));
+  const retrying = container.querySelector('.task-card[data-task-id="1"]')!;
+  expect(retrying.querySelector('.badge')?.textContent).toBe('等待重试');
+  expect(retrying.querySelector('.task-time')?.textContent).toContain('下次重试');
+  expect(retrying.querySelector('time')?.textContent).toBe(dateTime(retry.next_retry, '+08:00'));
+  expect(retrying.textContent).toContain('第 2/9 次失败，等待重试：上游服务错误');
+  const delivering = container.querySelector('.task-card[data-task-id="2"]')!;
+  expect(delivering.querySelector('.badge')?.textContent).toBe('待投递');
+  expect(delivering.textContent).not.toContain('下次重试');
+  const running = container.querySelector('.task-card[data-task-id="3"]')!;
+  expect(running.querySelector('.badge')?.textContent).toBe('运行中');
+  expect(running.textContent).not.toContain('下次重试');
 });
 
 it('opens and closes ActivityRail from live task events without lagging on activity ticks or wiping cards on transient refresh errors', async () => {

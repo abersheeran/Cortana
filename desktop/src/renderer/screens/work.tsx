@@ -56,9 +56,11 @@ export function TasksScreen({
     {loaded && !tasks.length && <Empty>目前没有待执行的任务。</Empty>}
     {tasks.map((task) => {
       const run = task.active_run;
+      const retry = !task.running && !task.pending_delivery ? task.retry : undefined;
+      const next = retry?.next_retry ?? task.next;
       const badgeText = task.running
         ? (run?.waiting_approval ? '等待确认' : run?.delivering ? '投递中' : '运行中')
-        : task.pending_delivery ? '待投递' : '等待执行';
+        : task.pending_delivery ? '待投递' : retry ? '等待重试' : '等待执行';
       return <article className="surface task-card" key={task.id} data-task-id={task.id}>
         <header className="row-heading card-header">
           <span className="item-icon"><Icon name="tasks" /></span>
@@ -68,16 +70,17 @@ export function TasksScreen({
               {task.every_minutes != null && ' · ' + repeatInterval(task.every_minutes)}
             </p>
           </div>
-          <Badge tone={task.running || task.pending_delivery ? 'warning' : ''}>{badgeText}</Badge>
-          <div className="task-time"><span>下次执行</span>
-            {task.next == null ? <strong>{task.start === 'now' && !task.pending_delivery ? '立即' : '—'}</strong>
-              : <time dateTime={new Date(task.next).toISOString()}>{dateTime(task.next, timezone)}</time>}
+          <Badge tone={task.running || task.pending_delivery || retry ? 'warning' : ''}>{badgeText}</Badge>
+          <div className="task-time"><span>{retry ? '下次重试' : '下次执行'}</span>
+            {next == null ? <strong>{task.start === 'now' && !task.pending_delivery ? '立即' : '—'}</strong>
+              : <time dateTime={new Date(next).toISOString()}>{dateTime(next, timezone)}</time>}
           </div>
         </header>
         <details className="task-prompt">
           <summary><span className="task-preview">{task.prompt}</span><span className="task-expanded">任务说明</span></summary>
           <Markdown text={task.prompt} />
         </details>
+        {retry && <p className="meta">第 {retry.attempts}/{retry.max_attempts} 次失败，等待重试：{retry.error}</p>}
         {task.running && run && <div className="task-live-progress">
           {!run.waiting_approval && run.pending_approvals > 0 && <p className="meta task-approval-note">
             有 {run.pending_approvals} 项待确认审批，任务仍在后台继续执行。

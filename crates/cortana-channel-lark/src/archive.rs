@@ -20,6 +20,7 @@ use crate::{
 const MESSAGE_CURSOR: &str = "dreamed_through_message_id";
 const DOC_CURSOR: &str = "dreamed_through_doc_fetch";
 const DOC_SEQUENCE: &str = "doc_fetch_sequence";
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const RETRYABLE: &str =
     "a.status = 'failed' AND a.automatic = 1 AND a.retryable = 1 AND a.retry_count < 3";
 
@@ -49,6 +50,7 @@ type Result<T, E = ArchiveError> = std::result::Result<T, E>;
 #[derive(Clone)]
 pub struct LarkArchive {
     connection: Arc<Mutex<Connection>>,
+    operations: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl LarkArchive {
@@ -104,7 +106,7 @@ impl LarkArchive {
             options.open(&path).map_err(archive_error)?;
             let connection = Connection::open(path).map_err(archive_error)?;
             connection
-                .busy_timeout(Duration::from_secs(5))
+                .busy_timeout(BUSY_TIMEOUT)
                 .map_err(archive_error)?;
             connection
                 .execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;")
@@ -114,6 +116,7 @@ impl LarkArchive {
                 .map_err(archive_error)?;
             Ok(Self {
                 connection: Arc::new(Mutex::new(connection)),
+                operations: Arc::default(),
             })
         })
         .await
@@ -124,8 +127,11 @@ impl LarkArchive {
         &self,
         f: impl FnOnce(&mut Connection) -> rusqlite::Result<T> + Send + 'static,
     ) -> Result<T> {
+        // Keep already submitted writes ahead of a checkpoint when polling is cancelled.
+        let operation = self.operations.clone().lock_owned().await;
         let connection = self.connection.clone();
         tokio::task::spawn_blocking(move || {
+            let _operation = operation;
             let mut conn = connection
                 .lock()
                 .map_err(|_| archive_error(io::Error::other("archive lock poisoned")))?;
@@ -133,6 +139,26 @@ impl LarkArchive {
         })
         .await
         .map_err(archive_error)?
+    }
+
+    /// Flush committed WAL frames to the archive and truncate the WAL.
+    ///
+    /// Returns an error if another connection prevents the checkpoint.
+    pub async fn checkpoint(&self) -> Result<()> {
+        let busy: i64 = self
+            .run(|conn| {
+                conn.busy_timeout(Duration::from_millis(250))?;
+                let busy = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0));
+                conn.busy_timeout(BUSY_TIMEOUT)?;
+                busy
+            })
+            .await?;
+        if busy != 0 {
+            return Err(archive_error(io::Error::other(
+                "archive WAL checkpoint is busy",
+            )));
+        }
+        Ok(())
     }
 
     pub(crate) async fn bind_owner(&self, open_id: &str) -> Result<bool> {

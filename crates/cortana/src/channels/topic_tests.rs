@@ -12,7 +12,7 @@ use cortana_core::{
     AssistantMessage, Delta, EntryKind, InMemoryTapeStore, LlmRequest, LlmResponse, Message, Model,
     ToolCall,
 };
-use cortana_live::LiveConfig;
+use cortana_live::{LiveConfig, TaskRetryPolicy};
 use cortana_memory::Memory;
 use cortana_skills::{Skills, SkillsConfig};
 use cortana_topic::JudgeKind;
@@ -276,6 +276,7 @@ impl Bot {
                         tasks_path: temp.0.join("tasks.json"),
                         offset: Default::default(),
                         idle: Duration::ZERO,
+                        retry: TaskRetryPolicy::default(),
                     },
                     claude_code: None,
                     file_delivery: Some((
@@ -424,8 +425,9 @@ impl Bot {
             .unwrap();
         self.app
             .hub
-            .drain_prefix(&self.app, "telegram:", Duration::from_secs(2))
-            .await;
+            .drain_prefix(&self.app, "telegram:", Duration::from_secs(2), false)
+            .await
+            .unwrap();
         self.scheduler.abort();
         let _ = self.scheduler.await;
     }
