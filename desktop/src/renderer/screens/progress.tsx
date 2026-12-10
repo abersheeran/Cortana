@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import type { StepToolTrace, StepTrace, TaskActiveRun, TaskTrace, ToolActivity, TurnTrace } from '../../shared/protocol.js';
 import { api } from '../api';
 import { CopyButton, ErrorLine, Icon, useClock } from '../components';
@@ -26,16 +26,37 @@ export function runningDuration(ms: number) {
   return formatDuration(seconds * 1000);
 }
 
-export function latestToolActivity(step: StepTrace | undefined): ToolActivity | undefined {
-  if (!step) return undefined;
-  const runningTools = step.tools.filter((tool) => tool.status === 'running' && tool.activities?.length);
-  for (let i = runningTools.length - 1; i >= 0; i--) {
-    const activities = runningTools[i].activities!;
-    const active = activities.findLast((item) => item.status === 'waiting_approval' || item.status === 'running');
-    if (active) return active;
-    if (activities.length) return activities.at(-1);
+function latestToolActivity(tool: StepToolTrace | undefined): ToolActivity | undefined {
+  const activities = tool?.activities;
+  return activities?.findLast((item) => item.status === 'waiting_approval' || item.status === 'running')
+    ?? activities?.at(-1);
+}
+
+function activityLine(activity: ToolActivity | undefined): string | null {
+  if (!activity) return null;
+  if (activity.kind === 'note') return activity.summary ?? null;
+  const target = activity.summary ? ` ${activity.summary}` : '';
+  if (activity.status === 'waiting_approval') return `等待确认 ${activity.name}${target}`;
+  if (activity.status === 'denied') return `已拒绝 ${activity.name}${target}`;
+  if (activity.status === 'interrupted') return `已中断 ${activity.name}${target}`;
+  return `${activity.name}${target}`;
+}
+
+export function turnLiveDetail(step: StepTrace | undefined, replying: boolean, delivering = false) {
+  if (!step || delivering) return;
+  const tool = step.tools.findLast((tool) => tool.status === 'running') ?? (replying ? undefined : step.tools.at(-1));
+  if (tool) return { kind: 'tool' as const, tool };
+  const reasoning = step.status === 'running' && !replying && step.reasoning?.trim();
+  if (reasoning) {
+    const characters = Array.from(reasoning);
+    const preview = characters.length > 240 ? '…' + characters.slice(-240).join('') : reasoning;
+    const latestLine = (reasoning.split(/\r\n?|\n/).at(-1) ?? '').trim().replace(/\s+/g, ' ');
+    return { kind: 'reasoning' as const, preview, latestLine, count: characters.length };
   }
-  return undefined;
+}
+
+function contextLabel(tokens: number) {
+  return `上下文 ${tokens.toLocaleString('zh-CN')} token`;
 }
 
 export function runningLabel(step: StepTrace | undefined, waiting: boolean, replying: boolean, delivering = false) {
@@ -60,71 +81,89 @@ export function taskStatusLabel(run: TaskActiveRun | undefined) {
 }
 
 export function taskActivityLine(run: TaskActiveRun | undefined): string | null {
-  if (!run) return null;
-  const activity = latestToolActivity(run.steps.at(-1));
-  if (!activity) return null;
-  if (activity.kind === 'note') return activity.summary ?? null;
-  const target = activity.summary ? ` ${activity.summary}` : '';
-  if (activity.status === 'waiting_approval') return `等待确认 ${activity.name}${target}`;
-  if (activity.status === 'denied') return `已拒绝 ${activity.name}${target}`;
-  if (activity.status === 'interrupted') return `已中断 ${activity.name}${target}`;
-  return `${activity.name}${target}`;
+  const tool = run?.steps.at(-1)?.tools.findLast((tool) => tool.status === 'running' && tool.activities?.length);
+  return activityLine(latestToolActivity(tool));
 }
 
 function stepLabel(step: StepTrace) {
   if (step.status === 'interrupted') return '已中断';
-  if (step.tools.length) return '工具调用';
+  if (step.tools.length) return step.reasoning?.trim() ? '思考与工具调用' : '工具调用';
   if (step.status === 'error') return '执行失败';
   if (step.reasoning) return '思考与回复';
   return step.status === 'running' ? '处理中' : '回复';
 }
 
-function StepText({ label, text }: { label: string; text: string }) {
-  return <div className="step-section">
-    <header className="step-io-head">{label}<CopyButton text={text} label={`复制${label}`} iconOnly /></header>
-    <p className="step-text" aria-label={label} tabIndex={0}>{text}</p>
+function useExpandableText<T extends HTMLElement>(text: string, limit: number) {
+  const ref = useRef<T>(null);
+  const id = useId();
+  const [expanded, setExpanded] = useState(false);
+  const [long, setLong] = useState(false);
+  const measure = useCallback(() => {
+    if (ref.current) setLong(ref.current.scrollHeight > limit);
+  }, [limit]);
+  useEffect(measure, [measure, text]);
+  useEffect(() => {
+    if (!ref.current || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(ref.current);
+    return () => observer.disconnect();
+  }, [measure]);
+  const toggle = (long || expanded) && <button className="button quiet step-expand" type="button"
+    aria-expanded={expanded} aria-controls={id} onClick={() => setExpanded((value) => !value)}>
+    {expanded ? '收起' : '展开全文'}
+  </button>;
+  return { toggle, attrs: { ref, id, 'data-expanded': expanded } };
+}
+
+function StepText({ variant, text, thinking = false }: { variant: 'reasoning' | 'note'; text: string; thinking?: boolean }) {
+  const label = variant === 'reasoning' ? '思考过程' : '阶段说明';
+  const count = Array.from(text.trim()).length;
+  const { attrs, toggle } = useExpandableText<HTMLParagraphElement>(text, 320);
+  return <div className="step-section" data-variant={variant}>
+    <header className="step-io-head"><span className="step-io-label">{label}</span>
+      <span className="step-text-count">{count.toLocaleString('zh-CN')} 字</span>
+      {thinking && <span className="progress-thinking">思考中…</span>}
+      {toggle}<CopyButton text={text} label={`复制${label}`} iconOnly />
+    </header>
+    <p className="step-text" aria-label={label} tabIndex={0} {...attrs}>{text}</p>
   </div>;
 }
 
-function ToolIo({ label, text, display = text, truncated }: {
-  label: string; text: string; display?: string; truncated?: boolean;
-}) {
+function ToolIo({ label, text, truncated }: { label: string; text: string; truncated?: boolean }) {
+  const display = useMemo(() => truncated ? text : formatJsonDisplay(text), [text, truncated]);
+  const { attrs, toggle } = useExpandableText<HTMLPreElement>(display, 280);
   return <>
-    <div className="step-io-head">{label}{truncated && <span className="step-truncated">已截断</span>}
-      <CopyButton text={text} label={`复制${label}`} iconOnly />
+    <div className="step-io-head"><span className="step-io-label">{label}</span>
+      {truncated && <span className="step-truncated">已截断</span>}
+      {toggle}<CopyButton text={text} label={`复制${label}`} iconOnly />
     </div>
-    <pre className="step-io" aria-label={label} tabIndex={0}>{display}</pre>
+    <pre className="step-io" aria-label={label} tabIndex={0} {...attrs}>{display}</pre>
   </>;
 }
 
 function ToolActivities({ tool }: { tool: StepToolTrace }) {
   const activities = tool.activities ?? [];
   if (!activities.length && tool.context_tokens === undefined) return null;
-  return <div className="tool-activities" aria-label="子步骤进度">
-    <header className="step-io-head">
-      <span>子步骤</span>
+  return <>
+    <header className="step-io-head tool-activities" aria-label="子步骤进度">
+      <span className="step-io-label">子步骤</span>
       {tool.context_tokens !== undefined && <span className="tool-activity-meta">
-        上下文 {tool.context_tokens.toLocaleString('zh-CN')} token
+        {contextLabel(tool.context_tokens)}
       </span>}
     </header>
-    {activities.length > 0 && <ol className="tool-activity-list">
-      {activities.map((item) => {
-        const isNote = item.kind === 'note';
-        const duration = !isNote && item.duration_ms !== undefined && item.duration_ms > 0
-          ? formatDuration(item.duration_ms) : '';
-        const statusLabel = activityStatus[item.status] ?? item.status;
-        return <li className="tool-activity-item" key={item.id} data-status={item.status} data-kind={item.kind}>
-          <span className="tool-activity-dot" aria-hidden="true" />
-          {isNote ? <span className="tool-activity-note">{item.summary ?? item.name}</span> : <>
-            <code className="tool-activity-name">{item.name}</code>
-            {item.summary && <span className="tool-activity-summary" title={item.summary}>{item.summary}</span>}
-            <span className="tool-activity-status">{statusLabel}</span>
-            {duration && <span className="tool-activity-duration">{duration}</span>}
-          </>}
-        </li>;
-      })}
-    </ol>}
-  </div>;
+    {activities.map((item) => {
+      const duration = item.duration_ms ? formatDuration(item.duration_ms) : '';
+      const statusLabel = activityStatus[item.status] ?? item.status;
+      return <p className="tool-activity-item" key={item.id} data-status={item.status} data-kind={item.kind}>
+        {item.kind === 'note' ? <span className="tool-activity-note">{item.summary ?? item.name}</span> : <>
+          <code className="tool-activity-name">{item.name}</code>
+          {item.summary && <span className="tool-activity-summary" title={item.summary}>{item.summary}</span>}
+          <span className="tool-activity-status">{statusLabel}</span>
+          {duration && <span className="tool-activity-duration">{duration}</span>}
+        </>}
+      </p>;
+    })}
+  </>;
 }
 
 function StepTool({ tool }: { tool: StepToolTrace }) {
@@ -132,14 +171,13 @@ function StepTool({ tool }: { tool: StepToolTrace }) {
   const hasActivities = (tool.activities?.length ?? 0) > 0 || tool.context_tokens !== undefined;
   return <article className="step-tool" data-status={tool.status}>
     <header className="step-tool-head">
-      <span className="step-tool-dot" aria-hidden="true" /><code>{tool.name}</code>
+      <span className="step-tool-dot" aria-hidden="true" /><code title={tool.name}>{tool.name}</code>
       {tool.summary && <span className="step-tool-summary" title={tool.summary}>{tool.summary}</span>}
       <span className="step-tool-status">{toolStatus[tool.status]}</span>
       {duration && <span className="step-tool-duration">{duration}</span>}
     </header>
     {hasActivities && <ToolActivities tool={tool} />}
-    {tool.arguments !== undefined && <ToolIo label="参数" text={tool.arguments}
-      display={tool.arguments_truncated ? tool.arguments : formatJsonDisplay(tool.arguments)} truncated={tool.arguments_truncated} />}
+    {tool.arguments !== undefined && <ToolIo label="参数" text={tool.arguments} truncated={tool.arguments_truncated} />}
     {tool.output !== undefined && <ToolIo label={tool.is_error ? '错误输出' : '输出'} text={tool.output} truncated={tool.output_truncated} />}
     {tool.status === 'running' && tool.output === undefined && !hasActivities && <p className="step-tool-hint">等待工具返回结果…</p>}
     {tool.status !== 'running' && tool.summary === undefined && tool.arguments === undefined && tool.output === undefined && !hasActivities &&
@@ -147,8 +185,8 @@ function StepTool({ tool }: { tool: StepToolTrace }) {
   </article>;
 }
 
-function StepDetails({ step, timezone, showUsage = true }: {
-  step: StepTrace; timezone: string; showUsage?: boolean;
+function StepDetails({ step, timezone, showUsage, thinking }: {
+  step: StepTrace; timezone: string; showUsage: boolean; thinking: boolean;
 }) {
   const duration = formatDuration(step.duration_ms);
   const modelDuration = formatDuration(step.llm_duration_ms);
@@ -159,11 +197,30 @@ function StepDetails({ step, timezone, showUsage = true }: {
   ].filter(Boolean).join(' · ');
   return <>
     {facts && <p className="step-facts">{facts}</p>}
-    {step.reasoning && <StepText label="思考过程" text={step.reasoning} />}
-    {step.note && <StepText label="阶段说明" text={step.note} />}
+    {step.reasoning && <StepText variant="reasoning" text={step.reasoning} thinking={thinking} />}
+    {step.note && <StepText variant="note" text={step.note} />}
     {step.tools.map((tool, index) => <StepTool key={`${tool.call_id}:${index}`} tool={tool} />)}
     {step.error && <p className="step-error">{step.error}</p>}
   </>;
+}
+
+function LivePreview({ detail, completed, onOpen }: {
+  detail: ReturnType<typeof turnLiveDetail>; completed: number; onOpen: () => void;
+}) {
+  if (!detail && !completed) return null;
+  return <button className="progress-live" type="button" onClick={onOpen} aria-expanded={false}>
+    {detail?.kind === 'reasoning' && <>
+      <span className="progress-live-caption"><span className="progress-thinking">思考中</span>
+        <span>{detail.count.toLocaleString('zh-CN')} 字</span></span>
+      <span className="progress-live-text"><span>{detail.preview}</span></span>
+    </>}
+    {detail?.kind === 'tool' &&
+      <span className="progress-live-tool" data-status={detail.tool.status}>
+        <code title={detail.tool.name}>{detail.tool.name}</code>
+        {detail.tool.summary && <span className="progress-live-target" title={detail.tool.summary}>{detail.tool.summary}</span>}
+      </span>}
+    {completed > 0 && <span className="progress-live-completed">已完成 {completed} 步</span>}
+  </button>;
 }
 
 export function TurnProgress({
@@ -173,22 +230,24 @@ export function TurnProgress({
   trace: TurnTrace; timezone: string; waiting?: boolean; replying?: boolean; delivering?: boolean; stopped?: boolean;
   defaultOpen?: boolean; compact?: boolean; ariaLabel?: string; resumed?: boolean; pendingApprovals?: number;
 }) {
-  const [open, setOpen] = useState(defaultOpen);
-  const [expanded, setExpanded] = useState<Set<number> | null>(null);
   const { steps, status } = trace;
   const running = status === 'running';
+  const [open, setOpen] = useState(defaultOpen);
+  const [expanded, setExpanded] = useState<Set<number> | null>(null);
   const now = useClock(running);
   if (status === 'ok' && !hasProgress(steps) && !defaultOpen) return null;
 
-  const autoStep = running ? steps.findLast((step) => step.status === 'running')?.step ?? steps.at(-1)?.step
+  const activeStep = steps.at(-1);
+  const awaiting = running && waiting;
+  const autoStep = running
+    ? steps.findLast((step) => step.status === 'running')?.step ?? activeStep?.step
     : steps.length === 1 ? steps[0].step : undefined;
+  const autoExpanded = () => new Set(autoStep === undefined ? [] : [autoStep]);
   const toggleOpen = () => {
-    if (!open && expanded === null) {
-      setExpanded(new Set(autoStep !== undefined ? [autoStep] : []));
-    }
+    if (!open && expanded === null) setExpanded(autoExpanded());
     setOpen(!open);
   };
-  const isExpanded = (step: number) => expanded ? expanded.has(step) : (open && defaultOpen && step === autoStep);
+  const isExpanded = (step: number) => expanded?.has(step) ?? step === autoStep;
   const allExpanded = steps.length > 0 && steps.every(({ step }) => isExpanded(step));
   const toolCount = steps.reduce((count, step) => count + step.tools.length, 0);
   const toolErrors = steps.reduce((count, step) => count + step.tools.filter((tool) => tool.status === 'error').length, 0);
@@ -199,7 +258,7 @@ export function TurnProgress({
     : formatDuration(trace.duration_ms);
   const completeSummary = toolCount || steps.length > 1 ? `${steps.length} 步${toolCount ? ` · ${toolCount} 次工具调用` : ''}`
     : steps[0]?.reasoning ? '已思考' : steps[0]?.compacted ? '已压缩上下文' : `${steps.length} 步`;
-  const summary = running ? runningLabel(steps.at(-1), waiting, replying, delivering)
+  const summary = running ? runningLabel(activeStep, awaiting, replying, delivering)
     : status === 'interrupted' ? stopped ? '已停止' : '已中断'
     : status === 'error' ? '执行失败' : completeSummary;
   const extraSummary = !running && (status === 'interrupted' || status === 'error') &&
@@ -211,52 +270,68 @@ export function TurnProgress({
 
   return <section className="progress" data-open={open} data-status={status}
     data-compact={compact ? 'true' : undefined}
-    data-waiting={waiting ? 'true' : undefined}
+    data-waiting={awaiting ? 'true' : undefined}
     data-has-errors={errors > 0 ? 'true' : undefined} aria-label={ariaLabel}>
     <button className="progress-toggle" type="button" aria-expanded={open} disabled={!steps.length} onClick={toggleOpen}>
       <span className="progress-mark" aria-hidden="true">{status === 'ok' && errors === 0 && <Icon name="check" />}</span>
       <span className="progress-summary" aria-live={running ? 'polite' : undefined}>{summary}</span>
       {extraSummary && <span className="progress-detail">· {extraSummary}</span>}
-      {running && !waiting && pendingApprovals > 0 && <span className="progress-detail">· {pendingApprovals} 项待确认</span>}
+      {running && !awaiting && pendingApprovals > 0 && <span className="progress-detail">· {pendingApprovals} 项待确认</span>}
       {badgeErrors > 0 && <span className="progress-errors">· {badgeErrors} 项出错</span>}
       {duration && <span className="progress-duration">{duration}</span>}
+      {steps.length > 0 && <Icon name="down" />}
     </button>
+    {running && !open && !compact && <LivePreview onOpen={toggleOpen}
+      detail={turnLiveDetail(activeStep, replying, delivering)}
+      completed={steps.length > 1 ? steps.filter(({ status }) => status === 'done').length : 0} />}
     {open && <>
       <div className="progress-toolbar">
         <span>{steps.length} 步</span>
+        {toolCount > 0 && <span>{toolCount} 次工具调用</span>}
         {duration && <span>总耗时 {duration}</span>}
         {usage && <span>{formatTokens(usage)}</span>}
         {resumed && <span className="progress-compact">中断后继续</span>}
         {steps.some(({ compacted }) => compacted) && <span className="progress-compact">已压缩上下文</span>}
-        {steps.length > 1 && <button className="button quiet" type="button" onClick={() =>
+        {steps.length > 1 && <button className="button quiet" type="button" aria-expanded={allExpanded} onClick={() =>
           setExpanded(new Set(allExpanded ? [] : steps.map(({ step }) => step)))}>
           {allExpanded ? '收起全部' : '展开全部'}
         </button>}
       </div>
       {steps.map((step) => {
-        const names = [...new Set(step.tools.map(({ name }) => name))];
+        const { tools } = step;
+        const reasoningLength = Array.from(step.reasoning?.trim() ?? '').length;
         const hasError = step.status === 'error' || step.tools.some((tool) => tool.status === 'error');
         const selected = isExpanded(step.step);
         const time = formatDuration(step.duration_ms);
         return <div className="step" key={step.step} data-status={hasError ? 'error' : step.status}>
           <button className="step-toggle" type="button" aria-expanded={selected} onClick={() => {
-            const current = expanded ?? new Set(defaultOpen && autoStep !== undefined ? [autoStep] : []);
-            const next = new Set(current);
+            const next = new Set(expanded ?? autoExpanded());
             if (selected) next.delete(step.step);
             else next.add(step.step);
             setExpanded(next);
           }}>
             <span className="step-index" aria-label={`第 ${step.step} 步`}>{step.step}</span>
-            <span>{stepLabel(step)}</span>
-            {step.compacted && <span className="step-chip compacted">已压缩</span>}
-            {names.slice(0, 3).map((name) => <code key={name} className="step-chip" title={name}>{name}</code>)}
-            {names.length > 3 && <span className="step-chip">+{names.length - 3}</span>}
-            {hasError && <span className="progress-errors">出错</span>}
-            {time && <span className="step-duration">{time}</span>}
+            <span className="step-main">
+              <span className="step-title">{stepLabel(step)}</span>
+              {reasoningLength > 0 && <span className="step-chip reasoning">思考 · {reasoningLength.toLocaleString('zh-CN')} 字</span>}
+              {step.note?.trim() && <span className="step-chip">说明</span>}
+              {step.compacted && <span className="step-chip compacted">已压缩</span>}
+              {tools.slice(0, 3).map(({ call_id, name, summary }, index) => {
+                const target = summary ? `${name} · ${summary}` : name;
+                return <code key={`${call_id}:${index}`} className="step-chip step-target" title={target}>{tools.length <= 2 ? target : name}</code>;
+              })}
+              {tools.length > 3 && <span className="step-chip">+{tools.length - 3}</span>}
+            </span>
+            <span className="step-trailing">
+              {hasError && <span className="progress-errors">出错</span>}
+              {time && <span className="step-duration">{time}</span>}
+              <Icon name="down" />
+            </span>
           </button>
           {selected && <StepDetails
             step={step}
             timezone={timezone}
+            thinking={running && step.status === 'running' && !step.tools.length && !replying && !delivering && !awaiting}
             showUsage={!(steps.length === 1 && usage && step.usage
               && usage.input_tokens === step.usage.input_tokens
               && usage.output_tokens === step.usage.output_tokens)}
@@ -313,6 +388,7 @@ export function TaskTraceLoader({
       <button className="progress-toggle" type="button" disabled={state.phase === 'loading'} onClick={() => void load()}>
         <span className="progress-mark" aria-hidden="true"><Icon name="records" /></span>
         <span className="progress-summary">{state.phase === 'loading' ? '载入执行步骤…' : label}</span>
+        <Icon name="down" />
       </button>
     </section>
     {state.phase === 'error' && <ErrorLine>{state.error}</ErrorLine>}

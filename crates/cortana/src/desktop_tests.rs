@@ -969,7 +969,7 @@ async fn streams_turns_and_only_interjects_before_a_command_barrier() {
             release.clone(),
             vec![
                 call("reply", json!({"text": progress})),
-                call("missing_offline_tool", json!({})),
+                call("missing_offline_tool", json!({"date":"today"})),
             ],
         ),
         Step::Reply("Final reply"),
@@ -1006,13 +1006,31 @@ async fn streams_turns_and_only_interjects_before_a_command_barrier() {
         gui.event("text").await["delta"],
         "Checking the saved records"
     );
+    let metrics = gui.event("step_updated").await;
+    assert_eq!(
+        metrics,
+        json!({
+            "event":"step_updated", "turn":"one", "step":1,
+            "llm_duration_ms":metrics["llm_duration_ms"], "usage":{"input_tokens":50,"output_tokens":6},
+        })
+    );
+    assert!(metrics["llm_duration_ms"].is_u64());
+    assert!(
+        !gui.saved
+            .iter()
+            .any(|frame| frame["event"] == "tool_started")
+    );
     let start = gui.event("tool_started").await;
     assert_eq!(start["call_id"], "call-reply");
     assert_eq!(start["step"], 1);
+    assert_eq!(start["summary"], format!("{}桌…", "桌面".repeat(59)));
     assert!(start["at"].is_u64());
     assert_eq!(start["arguments"].as_str().unwrap().chars().count(), 4_000);
     assert_eq!(start["arguments_truncated"], true);
     assert!(start["arguments"].as_str().unwrap().ends_with('…'));
+    let missing = gui.event("tool_started").await;
+    assert_eq!(missing["name"], "missing_offline_tool");
+    assert!(missing.get("summary").is_none());
     let reply = gui.event("message").await;
     assert_eq!(reply["kind"], "reply");
     assert_eq!(reply["turn"], "one");
@@ -1033,7 +1051,7 @@ async fn streams_turns_and_only_interjects_before_a_command_barrier() {
     assert_eq!(end1["step"], 1);
     assert_eq!(end1["status"], "done");
     assert!(end1["duration_ms"].as_u64() >= end1["llm_duration_ms"].as_u64());
-    assert!(end1["llm_duration_ms"].is_u64());
+    assert_eq!(end1["llm_duration_ms"], metrics["llm_duration_ms"]);
     assert_eq!(end1["usage"], json!({"input_tokens":50,"output_tokens":6}));
     let step2 = gui.event("step_started").await;
     assert_eq!(step2["step"], 2);
@@ -1044,6 +1062,11 @@ async fn streams_turns_and_only_interjects_before_a_command_barrier() {
     let end2 = gui.event("step_finished").await;
     assert_eq!(end2["step"], 2);
     assert_eq!(end2["status"], "done");
+    assert!(
+        !gui.saved
+            .iter()
+            .any(|frame| frame["event"] == "step_updated")
+    );
     assert!(
         !gui.saved
             .iter()

@@ -188,10 +188,14 @@ function handleEvent(state: Conversation, event: ProtocolEvent, sequence: number
         return withStep(closed, event.step, event.at, (step) =>
           ({ ...step, started_at: event.at, compacted: event.compacted }));
       });
+    case 'step_updated':
+      return withActiveTurn(state, event.turn, at, (turn) => withStep(turn, event.step, undefined, (step) => ({
+        ...step, llm_duration_ms: event.llm_duration_ms ?? step.llm_duration_ms, usage: event.usage ?? step.usage,
+      })));
     case 'step_finished':
       return withActiveTurn(state, event.turn, at, (turn) => withStep(turn, event.step, event.at - event.duration_ms, (step) => ({
         ...step, status: event.status, finished_at: event.at, duration_ms: event.duration_ms,
-        llm_duration_ms: event.llm_duration_ms, usage: event.usage, error: event.error,
+        llm_duration_ms: event.llm_duration_ms ?? step.llm_duration_ms, usage: event.usage ?? step.usage, error: event.error,
         tools: interruptTools(step.tools, event.at),
       })));
     case 'text':
@@ -208,7 +212,7 @@ function handleEvent(state: Conversation, event: ProtocolEvent, sequence: number
     case 'tool_started': {
       const startedAt = event.at ?? at;
       const tool: StepToolTrace = { call_id: event.call_id, name: event.name, arguments: event.arguments,
-        arguments_truncated: event.arguments_truncated, started_at: startedAt, status: 'running' };
+        arguments_truncated: event.arguments_truncated, summary: event.summary, started_at: startedAt, status: 'running' };
       return withActiveTurn(state, event.turn, at, (turn) => {
         const number = event.step ?? turn.steps.at(-1)?.step ?? 1;
         const note = turn.textStep === number ? turn.text : '';

@@ -15,6 +15,19 @@ const started = (turn: string) => event({ event: 'turn_started', turn });
 const cancelled = (turn: string) => event({ event: 'turn_finished', turn, cancelled: true, text: null, error: null });
 
 describe('conversation reducer', () => {
+  it('updates LLM metrics before tools finish and retains metrics omitted from the final step event', () => {
+    const usage = { input_tokens: 1000, output_tokens: 100 };
+    const state = reduce(started('metrics'), event({ event: 'step_started', turn: 'metrics', step: 1, at }),
+      event({ event: 'step_updated', turn: 'metrics', step: 1, llm_duration_ms: 380, usage }),
+      event({ event: 'tool_started', turn: 'metrics', step: 1, call_id: 'search', name: 'memory_search',
+        arguments: '{"query":"备份"}', summary: '备份', at: at + 380 }));
+    expect(state.items[0]).toMatchObject({ steps: [{ status: 'running', llm_duration_ms: 380, usage,
+      tools: [{ status: 'running', summary: '备份' }] }] });
+    const finished = conversationReducer(state, event({ event: 'step_finished', turn: 'metrics', step: 1,
+      status: 'done', at: at + 500, duration_ms: 500 }));
+    expect(finished.items[0]).toMatchObject({ steps: [{ status: 'done', llm_duration_ms: 380, usage }] });
+  });
+
   it('moves queued messages to started and interjected on their corresponding events', () => {
     const state = reduce(enqueue('m1'), started('m1'), enqueue('m2'), enqueue('m3'),
       event({ event: 'interjected', turn: 'm1', message_id: 'm2' }));

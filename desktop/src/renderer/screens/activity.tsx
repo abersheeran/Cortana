@@ -4,7 +4,7 @@ import { Badge, duringComposition, ErrorLine, Icon, PromptHtml, useClock, useRes
 import { promptKey, turnStartedAt, type Owner, type PromptCard, type Turn } from '../conversation';
 import { errorText, originLabel } from '../format';
 import type { TasksState } from '../tasks';
-import { runningDuration, runningLabel, taskActivityLine, TurnProgress } from './progress';
+import { runningDuration, runningLabel, taskActivityLine, turnLiveDetail, TurnProgress } from './progress';
 import { loadTasks, taskKind } from './work';
 
 function OpenPromptCard({ prompt, answer, disabled }: {
@@ -116,14 +116,18 @@ export function ActivityRail({ open, pending, promptsRef, answer, answering, rep
         </header>
         {runningTurns.map((turn) => {
           const summary = ownerSummary(owners.get(turn.id), '进行中的回复');
-          const status = runningLabel(turn.steps.at(-1), waitingTurns.has(turn.id), !!turn.text);
+          const step = turn.steps.at(-1);
+          const status = runningLabel(step, waitingTurns.has(turn.id), !!turn.text);
           const duration = runningDuration(Math.max(0, now - turnStartedAt(turn))) || '0s';
+          const detail = turnLiveDetail(step, !!turn.text);
+          const live = detail?.kind === 'tool' ? detail.tool.summary : detail?.latestLine;
           return <article className="activity-card activity-reply" key={turn.id}>
             <button type="button" className="activity-jump" onClick={() => onJump(turn.key)}>
               <span className="activity-summary" title={summary}>{summary}</span>
               <span className="activity-reply-status">
                 <span className="activity-state" title={status}>{status}</span><span className="activity-duration">{duration}</span>
               </span>
+              {live && <span className="activity-live-detail" data-kind={detail?.kind} title={live}>{live}</span>}
             </button>
             <button type="button" className="button quiet icon-button" aria-label="停止此回复" title="停止此回复"
               disabled={stopping} onClick={() => onStopTurn(turn.id)}><Icon name="stop" /></button>

@@ -16,7 +16,7 @@ use cortana_core::{
 };
 use cortana_live::{ORIGIN, THREAD, Turn};
 use cortana_topic::{TOPIC_STATE_KEY, TopicInfo, TopicState, Topics};
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::{task::JoinHandle, time};
 
 use super::{ConvState, QueuedTurn, ResumeMode, SpaceState, TURN_STATE_KEY};
@@ -27,7 +27,7 @@ use crate::{
     channels::chat_id,
     desktop::{
         DESKTOP_TAPE, Desktop, REPLY_EVENT, TRACE_ARGUMENT_CHARS, TRACE_OUTPUT_CHARS, now,
-        trace_excerpt,
+        summarize_turn_tool, trace_excerpt,
     },
     mcp_prompts::clip,
     owner_scope::{OWNER_SPACE, OwnerScope},
@@ -248,23 +248,29 @@ struct ProgressStep {
     remaining_tools: usize,
 }
 
+impl ProgressStep {
+    fn write_llm_metrics(&self, frame: &mut Value) {
+        if let Some(ms) = self.llm_duration_ms {
+            frame["llm_duration_ms"] = json!(ms);
+        }
+        if self.usage != Usage::default() {
+            frame["usage"] = json!(self.usage);
+        }
+    }
+}
+
 impl TurnProgress {
     fn take_step_finished(
         &mut self,
         turn: &str,
         status: &str,
         error: Option<&dyn std::error::Error>,
-    ) -> Option<serde_json::Value> {
+    ) -> Option<Value> {
         let step = self.step.take()?;
         self.tools.clear();
         let mut frame = json!({"event": "step_finished", "turn": turn,
             "step": step.number, "at": now(), "duration_ms": elapsed_ms(step.started), "status": status});
-        if let Some(ms) = step.llm_duration_ms {
-            frame["llm_duration_ms"] = json!(ms);
-        }
-        if step.usage != Usage::default() {
-            frame["usage"] = json!(step.usage);
-        }
+        step.write_llm_metrics(&mut frame);
         if let Some(error) = error {
             frame["error"] = json!(error.to_string());
         }
@@ -549,6 +555,9 @@ impl TurnDelivery {
                             "name": call.name, "arguments": arguments, "at": at});
                         if truncated {
                             frame["arguments_truncated"] = json!(true);
+                        }
+                        if let Some(summary) = summarize_turn_tool(&call.name, &call.arguments) {
+                            frame["summary"] = json!(summary);
                         }
                         frame
                     }
@@ -979,16 +988,27 @@ impl Conversation for TurnDelivery {
     }
 
     fn on_llm_finished(&self, _run: &RunContext, response: &LlmResponse) {
-        if self.desktop_turn.lock().unwrap().is_none() {
+        let Some((desktop, turn_id)) = self.desktop_turn.lock().unwrap().clone() else {
             return;
-        }
-        if let Some(step) = &mut self.progress.lock().unwrap().step {
+        };
+        let has_tools = !response.message.tool_calls.is_empty();
+        {
+            let mut progress = self.progress.lock().unwrap();
+            let Some(step) = &mut progress.step else {
+                return;
+            };
             step.llm_duration_ms = step.llm_started.map(elapsed_ms);
             step.usage = response.usage;
             step.remaining_tools = response.message.tool_calls.len();
+            if has_tools && (step.llm_duration_ms.is_some() || step.usage != Usage::default()) {
+                let mut frame =
+                    json!({"event": "step_updated", "turn": turn_id, "step": step.number});
+                step.write_llm_metrics(&mut frame);
+                let _ = desktop.emit(frame);
+            }
         }
-        if response.message.tool_calls.is_empty() {
-            self.close_step("done", None);
+        if !has_tools {
+            self.close_step_for(&desktop, &turn_id, "done", None);
         }
     }
 

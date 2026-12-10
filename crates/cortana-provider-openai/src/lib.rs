@@ -467,17 +467,31 @@ impl Completion {
             self.text.push_str(text);
             on_delta(Delta::Text(text.to_owned()));
         }
-        if let Some(text) = delta["reasoning_content"]
-            .as_str()
-            .filter(|text| !text.is_empty())
-            .or_else(|| delta["reasoning"].as_str())
-            .filter(|text| !text.is_empty())
-        {
+        let reasoning = ["reasoning_content", "reasoning"]
+            .into_iter()
+            .filter_map(|key| delta[key].as_str())
+            .find(|text| !text.is_empty())
+            .map_or_else(
+                || {
+                    delta["reasoning_details"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|detail| match detail["type"].as_str() {
+                            Some("reasoning.text") => detail["text"].as_str(),
+                            Some("reasoning.summary") => detail["summary"].as_str(),
+                            _ => None,
+                        })
+                        .collect::<String>()
+                },
+                str::to_owned,
+            );
+        if !reasoning.is_empty() {
             self.has_output = true;
             self.reasoning
                 .get_or_insert_with(String::new)
-                .push_str(text);
-            on_delta(Delta::Reasoning(text.to_owned()));
+                .push_str(&reasoning);
+            on_delta(Delta::Reasoning(reasoning));
         }
         for data in delta["tool_calls"].as_array().into_iter().flatten() {
             let Some(index) = data["index"].as_u64() else {
@@ -540,6 +554,55 @@ impl Completion {
 #[cfg(test)]
 mod stream_tests {
     use super::*;
+
+    #[test]
+    fn reasoning_details_stream_and_save_with_legacy_fields_taking_priority() {
+        let model = OpenAiModel::new(OpenAiConfig {
+            model: "offline".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let mut completion = Completion::default();
+        let mut pending = Vec::new();
+        let mut deltas = Vec::new();
+        for delta in [
+            json!({"reasoning_details":[{"type":"reasoning.encrypted", "text":"hidden"}]}),
+            json!({"reasoning_content":"", "reasoning":"", "reasoning_details":[
+                {"type":"reasoning.text", "text":"Check "},
+                {"type":"reasoning.text", "text":""},
+                {"type":"reasoning.summary", "summary":"the records. "}
+            ]}),
+            json!({"reasoning_details":[{"type":"reasoning.summary", "summary":"Compare. "}]}),
+            json!({"reasoning_content":"First. ", "reasoning":"duplicate", "reasoning_details":[
+                {"type":"reasoning.text", "text":"duplicate"}
+            ]}),
+            json!({"reasoning_content":"", "reasoning":"Done.", "reasoning_details":[
+                {"type":"reasoning.summary", "summary":"duplicate"}
+            ]}),
+        ] {
+            let chunk = json!({"choices":[{"delta":delta}]});
+            model
+                .consume(
+                    format!("data: {chunk}\n").as_bytes(),
+                    &mut pending,
+                    &mut completion,
+                    &mut |delta| match delta {
+                        Delta::Reasoning(text) => deltas.push(text),
+                        Delta::Text(_) => panic!("emitted a text delta"),
+                    },
+                )
+                .unwrap();
+        }
+        assert!(completion.has_output);
+        assert_eq!(
+            deltas,
+            ["Check the records. ", "Compare. ", "First. ", "Done."]
+        );
+        assert_eq!(
+            completion.finish().message.provider_data,
+            Some(json!({"reasoning_content":"Check the records. Compare. First. Done."}))
+        );
+    }
 
     #[test]
     fn metadata_keeps_the_stream_eligible_for_retry_and_model_deltas_end_it() {

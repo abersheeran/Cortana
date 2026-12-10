@@ -77,6 +77,19 @@ async function run() {
     { id: 7, origin: 'telegram:sample', prompt: '每天检查备份状态。发现异常时告诉我。', start: 'at', every_minutes: 1440, created: ago(180), next: now + hour, running: false, cancellable: false },
     { id: 9, origin: 'cli', prompt: '稍后提醒我查看本周的阅读笔记。', start: 'delay', every_minutes: null, created: ago(2), next: now + 2 * hour, running: false, cancellable: false },
   ].map((task) => ({ pending_delivery: false, ...task }));
+  if (process.env.CORTANA_FAKE_TASK_SUBSTEPS === '1') {
+    const startedAt = ago(1);
+    tasks[0].active_run = {
+      run_id: 'fixture-task-run', started_at: startedAt, waiting_approval: false, pending_approvals: 0,
+      steps: [{ step: 1, started_at: startedAt, status: 'running', tools: [{
+        call_id: 'claude-1', name: 'claude_code', status: 'running', started_at: startedAt, context_tokens: 5000,
+        activities: [
+          { id: 'note-1', kind: 'note', name: 'Claude Code', summary: '已定位入口文件', status: 'done', started_at: startedAt },
+          { id: 'edit-1', kind: 'tool', name: 'Edit', summary: 'src/server.py', status: 'running', started_at: startedAt },
+        ],
+      }] }],
+    };
+  }
   const sessions = [
     { id: 'session-sample-01', title: '整理读书笔记索引', cwd: join(data, '示例项目'), last_used: ago(12), turns: 4,
       context_tokens: 28400, last_request: '把最近的读书笔记按主题归档。', last_reply: '已整理索引，补齐了书名和章节链接。', running: true },
@@ -115,7 +128,7 @@ async function run() {
         steps: [
           { step: 1, status: 'done', started_at: ago(34) - 1400, finished_at: ago(34) - 600,
             duration_ms: 800, llm_duration_ms: 380, reasoning: '先读归档记录，再核对完成情况。', note: '先从已有的笔记找起。', tools: [
-              { call_id: 'archive-1', name: 'memory_search', status: 'done', arguments: '{"query":"归档"}',
+              { call_id: 'archive-1', name: 'memory_search', summary: '归档', status: 'done', arguments: '{"query":"归档"}',
                 output: '找到今天的归档笔记。', started_at: ago(34) - 1020, finished_at: ago(34) - 600, duration_ms: 420 },
               { call_id: 'backup-1', name: 'backup_status', status: 'error', is_error: true, arguments: '{"date":"today"}',
                 output: '备份服务暂时不可用。', duration_ms: 120 },
@@ -218,6 +231,31 @@ async function run() {
     turn.step = null;
   }
 
+  function streamDetailedProgress(turn) {
+    startStep(turn, 1);
+    const target = { turn: turn.id, step: 1 };
+    event('reasoning', { ...target, delta: '核对工作区中的入口、配置和现有测试。\n'.repeat(22) + '先检查   服务端入口。\r\n  ' });
+    later(() => {
+      if (active.get(turn.context) !== turn) return;
+      const at = Date.now();
+      const metrics = { llm_duration_ms: 380, usage: { input_tokens: 1000, output_tokens: 100 } };
+      const call = { ...target, call_id: 'read-1', name: 'file_read' };
+      event('text', { ...target, delta: '先核对相关文件。' });
+      event('step_updated', { ...target, ...metrics });
+      event('tool_started', { ...call, at, summary: 'src/checks', arguments: '{"path":"src/checks"}' });
+      later(() => {
+        if (active.get(turn.context) !== turn) return;
+        const finishedAt = Date.now();
+        event('tool_finished', { ...call, at: finishedAt, duration_ms: finishedAt - at, is_error: false,
+          output: JSON.stringify({ files: Array.from({ length: 30 }, (_, i) => `src/check-${i}.py`) }) });
+        finishStep(turn, 'done', metrics);
+        startStep(turn, 2, true);
+        event('reasoning', { turn: turn.id, step: 2, delta: '整理核对结果。' });
+        later(() => finish(turn, '服务端核对完成。'), 350);
+      }, 3500);
+    }, 1800);
+  }
+
   function startSleep(done) {
     sleeping = true;
     announce();
@@ -297,6 +335,10 @@ async function run() {
       later(() => finish(turn, '已收到 MCP 命令。'), 140);
       return;
     }
+    if (turn.text === '查看实时处理过程') {
+      streamDetailedProgress(turn);
+      return;
+    }
     startStep(turn, 1);
     event('reasoning', { turn: turn.id, step: 1, delta: '先核对已有笔记，再给出简短的结论。' });
     if (turn.text === '请等一下') {
@@ -312,7 +354,9 @@ async function run() {
     }
     event('text', { turn: turn.id, step: 1, delta: '我会先核对已有记录。' });
     const toolAt = Date.now();
-    event('tool_started', { turn: turn.id, step: 1, at: toolAt, call_id: 'memory-1', name: 'memory_search', arguments: '{"query":"备份"}' });
+    const metrics = { llm_duration_ms: toolAt - turn.step.at, usage: { input_tokens: 800, output_tokens: 100 } };
+    event('step_updated', { turn: turn.id, step: 1, ...metrics });
+    event('tool_started', { turn: turn.id, step: 1, at: toolAt, call_id: 'memory-1', name: 'memory_search', summary: '备份', arguments: '{"query":"备份"}' });
     event('tool_started', { turn: turn.id, step: 1, at: toolAt, call_id: 'backup-1', name: 'backup_status', arguments: '{"date":"today"}' });
     later(() => {
       if (active.get(turn.context) !== turn) return;
@@ -325,7 +369,7 @@ async function run() {
       const text = '我找到了相关记录。';
       const at = save('cortana', text, 'reply');
       event('message', { kind: 'reply', turn: turn.id, text, at });
-      finishStep(turn, 'done', { llm_duration_ms: toolAt - turn.step.at, usage: { input_tokens: 800, output_tokens: 100 } });
+      finishStep(turn, 'done', metrics);
       startStep(turn, 2, true);
       event('reasoning', { turn: turn.id, step: 2, delta: '根据备份笔记总结。' });
       event('text', { turn: turn.id, step: 2, delta: '已查到备份' });

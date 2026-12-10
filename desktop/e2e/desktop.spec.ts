@@ -4,7 +4,7 @@ import { dirname, join, resolve } from 'node:path';
 import { _electron, expect, test as base, type ElectronApplication, type Page } from '@playwright/test';
 
 type Session = { app: ElectronApplication; page: Page; data: string; config: string; close: () => Promise<void> };
-type Launch = (options?: { invalid?: boolean; worker?: boolean }) => Promise<Session>;
+type Launch = (options?: { invalid?: boolean; worker?: boolean; taskSubsteps?: boolean }) => Promise<Session>;
 
 function running(pid: number) {
   try {
@@ -39,7 +39,7 @@ const test = base.extend<{ launch: Launch }>({
         writeFile(join(data, 'memory/主题/备份.md'), '# 每周备份\n\n## 核对清单\n\n检查文件同步是否完成，以及离线副本是否可读。\n'),
         writeFile(join(data, 'memory/主题/阅读.txt'), '阅读主题：工具、习惯和工作流程。\n'),
       ]);
-      await use(async ({ invalid = false, worker = false } = {}) => {
+      await use(async ({ invalid = false, worker = false, taskSubsteps = false } = {}) => {
         await writeFile(config, invalid ? '# invalid fixture\n' : '# isolated test config\n');
         app = await _electron.launch({
           args: [resolve('.')],
@@ -55,6 +55,7 @@ const test = base.extend<{ launch: Launch }>({
             CORTANA_CONFIG: config,
             CORTANA_FAKE_DATA: data,
             CORTANA_FAKE_WORKER: worker ? '1' : '0',
+            CORTANA_FAKE_TASK_SUBSTEPS: taskSubsteps ? '1' : '0',
             https_proxy: 'http://fixture-proxy.invalid:9000',
             PATH: dirname(process.execPath) + ':/usr/bin:/bin',
           },
@@ -142,10 +143,15 @@ async function workspaceGeometry(page: Page) {
     const scrollers = [document.documentElement, workspace, ...workspace.querySelectorAll(
       '.pane-scroll, .split-nav, .split-reader, .chat-scroll, .progress, .step-io, .step-text, .activity-body, .feature-menu',
     )];
+    const stepIndexOffset = Math.max(0, ...[...workspace.querySelectorAll('.progress[data-open="true"]')].map((card) => {
+      const lefts = [...card.querySelectorAll('.step-index')].map((node) => node.getBoundingClientRect().left);
+      return lefts.length > 1 ? Math.max(...lefts) - Math.min(...lefts) : 0;
+    }));
     return {
       workspace: Math.max(...elements.map(depth)),
       progress: Math.max(0, ...elements.filter((element) => element.closest('.progress')).map(depth)),
       overflow: Math.max(...scrollers.map((element) => element.scrollWidth - element.clientWidth)),
+      stepIndexOffset,
       frame: { left: frame.left, width: frame.width, bottom: frame.bottom },
       header: { height: bar.height, firstButtonLeft: button.left, border: getComputedStyle(header).borderBottomWidth,
         centerOffset: Math.abs(button.y + button.height / 2 - bar.y - bar.height / 2) },
@@ -349,6 +355,7 @@ test('streams turns with IME-safe sending and opens progress on demand', async (
   await archived.locator('.progress-toggle').click();
   await archived.getByRole('button', { name: '展开全部' }).click();
   await expect(archived.getByText('先读归档记录，再核对完成情况。')).toBeVisible();
+  await expect(archived.locator('.step-tool-summary')).toHaveText('归档');
   await expect(archived.locator('.step-tool[data-status="error"]')).toContainText('备份服务暂时不可用。');
   await expect(page.getByLabel('对话消息')).not.toContainText(/\btopic\b|话题|〔/i);
 
@@ -360,17 +367,10 @@ test('streams turns with IME-safe sending and opens progress on demand', async (
   });
   await expect.poll(() => page.evaluate(() => innerWidth)).toBe(680);
   const geometry = await workspaceGeometry(page);
-  const offset = await page.evaluate(async () => {
-    await document.fonts.ready;
-    return Math.max(...[...document.querySelectorAll('.progress[data-open="true"]')].map((card) => {
-      const lefts = [...card.querySelectorAll('.step-index')].map((node) => node.getBoundingClientRect().left);
-      return Math.max(...lefts) - Math.min(...lefts);
-    }));
-  });
   expect(geometry.workspace).toBeLessThanOrEqual(10);
   expect(geometry.progress).toBeLessThanOrEqual(9);
   expect(geometry.overflow).toBeLessThanOrEqual(1);
-  expect(offset).toBeLessThanOrEqual(0.5);
+  expect(geometry.stepIndexOffset).toBeLessThanOrEqual(0.5);
   await live.scrollIntoViewIfNeeded();
   await page.screenshot({ path: info.outputPath('progress-680.png'), animations: 'disabled' });
   await expect(page.getByRole('button', { name: '复制代码' })).toBeVisible();
@@ -390,6 +390,90 @@ test('streams turns with IME-safe sending and opens progress on demand', async (
   await composer(page).fill('/');
   await composer(page).press('Escape');
   await expect(menu).toHaveCount(0);
+});
+
+test('shows live reply detail and keeps the expanded timeline aligned at all window sizes', async ({ launch }, info) => {
+  const { app, page } = await launch();
+  await page.emulateMedia({ colorScheme: 'light', reducedMotion: 'reduce' });
+  await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setMinimumSize(680, 540));
+  await resize(app, page, 1120, 760);
+  await expect(composer(page)).toBeEnabled();
+  await send(page, '查看实时处理过程');
+
+  const progress = page.locator('[id^="turn:"] .progress');
+  const preview = progress.locator('.progress-live');
+  const railDetail = rail(page).locator('.activity-reply .activity-live-detail');
+  await expect(preview).toContainText('思考中');
+  await expect(preview.locator('.progress-live-text')).toContainText('先检查 服务端入口。');
+  await expect(railDetail).toHaveText('先检查 服务端入口。');
+  await page.screenshot({ path: info.outputPath('progress-live-light.png'), animations: 'disabled' });
+
+  await expect(preview).toContainText('src/checks');
+  await expect(railDetail).toHaveText('src/checks');
+  await expect(progress).not.toContainText('先核对相关文件。');
+  await preview.click();
+  await expect(progress.locator('.step-facts')).toContainText('模型 380ms');
+  await expect(progress.locator('.progress-toolbar')).toContainText('输入 1,000 · 输出 100');
+  await expect(progress.locator('.step-tool[data-status="running"] .step-tool-summary')).toHaveText('src/checks');
+  const live = await workspaceGeometry(page);
+  expect(live.workspace).toBeLessThanOrEqual(10);
+  expect(live.progress).toBeLessThanOrEqual(9);
+  expect(live.overflow).toBeLessThanOrEqual(1);
+
+  await expect(page.getByText('服务端核对完成。', { exact: true })).toBeVisible();
+  await expect(preview).toHaveCount(0);
+  await expect(progress.locator('.progress-toggle')).toHaveAttribute('aria-expanded', 'true');
+  const steps = progress.locator('.step-toggle');
+  await expect(steps.nth(0)).toHaveAttribute('aria-expanded', 'true');
+  await expect(steps.nth(1)).toHaveAttribute('aria-expanded', 'false');
+  await progress.getByRole('button', { name: '展开全部' }).click();
+  await expect(progress.locator('.step-tool-summary')).toHaveText('src/checks');
+
+  const reasoning = progress.locator('.step-section[data-variant="reasoning"]').first();
+  const reasoningText = reasoning.getByLabel('思考过程', { exact: true });
+  const output = progress.getByLabel('输出', { exact: true });
+  const outputHeader = progress.locator('.step-tool .step-io-head').filter({ has: page.getByText('输出', { exact: true }) });
+  for (const [section, body, maxHeight] of [[reasoning, reasoningText, '320px'], [outputHeader, output, '280px']] as const) {
+    await expect(body).toHaveCSS('max-height', maxHeight);
+    await expect(body).toHaveCSS('overflow-y', 'auto');
+    expect(await body.evaluate((node) => {
+      node.scrollTop = 48;
+      return node.scrollTop;
+    })).toBeGreaterThan(0);
+    await section.getByRole('button', { name: '展开全文' }).click();
+    await expect(body).toHaveCSS('max-height', 'none');
+    await section.getByRole('button', { name: '收起', exact: true }).click();
+    await expect(body).toHaveCSS('max-height', maxHeight);
+  }
+
+  const measurements = [{ width: 1120, height: 760, state: 'live', ...live }];
+  await page.emulateMedia({ colorScheme: 'dark', reducedMotion: 'reduce' });
+  for (const [width, height] of [[1120, 760], [760, 540], [680, 600]]) {
+    await resize(app, page, width, height);
+    const geometry = await workspaceGeometry(page);
+    expect(geometry.workspace).toBeLessThanOrEqual(10);
+    expect(geometry.progress).toBeLessThanOrEqual(9);
+    expect(geometry.overflow).toBeLessThanOrEqual(1);
+    expect(geometry.stepIndexOffset).toBeLessThanOrEqual(0.5);
+    measurements.push({ width, height, state: 'expanded', ...geometry });
+  }
+  await progress.locator('.step-tool-head').scrollIntoViewIfNeeded();
+  await page.screenshot({ path: info.outputPath('progress-expanded-dark-680.png'), animations: 'disabled' });
+  await info.attach('progress-geometry', { body: JSON.stringify(measurements, null, 2), contentType: 'application/json' });
+});
+
+test('keeps expanded background task substeps inside the progress geometry budget', async ({ launch }) => {
+  const { app, page } = await launch({ taskSubsteps: true });
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await resize(app, page, 760, 540);
+  await openView(page, '任务');
+  const progress = page.getByRole('region', { name: '任务 #4 执行进度' });
+  await expect(progress.locator('.tool-activity-summary')).toHaveText('src/server.py');
+  await expect(progress.locator('.tool-activity-meta')).toHaveText('上下文 5,000 token');
+  const geometry = await workspaceGeometry(page);
+  expect(geometry.workspace).toBeLessThanOrEqual(10);
+  expect(geometry.progress).toBeLessThanOrEqual(9);
+  expect(geometry.overflow).toBeLessThanOrEqual(1);
 });
 
 test('streams four replies, queues a same-context command, and stops from the rail, keyboard and composer', async ({ launch }) => {

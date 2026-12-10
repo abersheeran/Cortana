@@ -368,6 +368,123 @@ it('mounts live progress details only when opened and expands steps independentl
   expect(progress.querySelector('.step')).toBeNull();
 });
 
+it('shows live reasoning and tool targets with immediate model metrics', async () => {
+  await act(async () => root.render(createElement(DesktopChat)));
+  const reasoning = '早期思考。\r\n' + '核'.repeat(240) + '仍在寻找。\r\n  检查\t  应用入口。  \r\n\t';
+  await emit(
+    { event: 'turn_started', turn: 'live-detail' },
+    { event: 'step_started', turn: 'live-detail', step: 1, at },
+    { event: 'reasoning', turn: 'live-detail', step: 1, delta: reasoning },
+  );
+  const progress = container.querySelector('[id="turn:live-detail"] .progress')!;
+  const preview = () => progress.querySelector<HTMLButtonElement>('.progress-live');
+  const railDetail = () => container.querySelector('.activity-reply .activity-live-detail');
+  const toggle = progress.querySelector<HTMLButtonElement>('.progress-toggle')!;
+  expect(preview()?.textContent).toContain('思考中');
+  expect(preview()?.textContent).not.toContain('早期思考');
+  expect(preview()?.textContent).toContain('仍在寻找。');
+  expect(preview()?.textContent).toContain('检查\t  应用入口。');
+  expect(railDetail()?.textContent).toBe('检查 应用入口。');
+  expect(progress.querySelector('.step')).toBeNull();
+
+  await emit(
+    { event: 'text', turn: 'live-detail', step: 1, delta: '先核对本地文件。' },
+    { event: 'step_updated', turn: 'live-detail', step: 1, llm_duration_ms: 380, usage: { input_tokens: 1000, output_tokens: 100 } },
+    { event: 'tool_started', turn: 'live-detail', step: 1, call_id: 'main', name: 'file_read',
+      arguments: '{"path":"src/main.rs"}', summary: 'src/main.rs' },
+    { event: 'tool_started', turn: 'live-detail', step: 1, call_id: 'server', name: 'file_read',
+      arguments: '{"path":"src/server.rs"}', summary: 'src/server.rs' },
+  );
+  expect(preview()?.textContent).toBe('file_readsrc/server.rs');
+  expect(railDetail()?.textContent).toBe('src/server.rs');
+  expect(container.textContent).not.toContain('先核对本地文件。');
+  await act(async () => preview()!.click());
+  expect(preview()).toBeNull();
+  expect([...progress.querySelectorAll('.step-toggle .step-target')].map((node) => node.textContent)).toEqual([
+    'file_read · src/main.rs', 'file_read · src/server.rs',
+  ]);
+  expect([...progress.querySelectorAll('.step-tool-summary')].map((node) => node.textContent))
+    .toEqual(['src/main.rs', 'src/server.rs']);
+  expect(progress.querySelector('.step-facts')?.textContent).toBe('开始 22:13:20 · 模型 380ms');
+  expect(progress.querySelector('.progress-toolbar')?.textContent).toContain('输入 1,000 · 输出 100');
+  await act(async () => toggle.click());
+
+  await emit(
+    { event: 'tool_finished', turn: 'live-detail', step: 1, call_id: 'main', name: 'file_read', is_error: false, output: '入口' },
+    { event: 'tool_finished', turn: 'live-detail', step: 1, call_id: 'server', name: 'file_read', is_error: false, output: '配置' },
+  );
+  expect(preview()?.textContent).toBe('file_readsrc/server.rs');
+  await emit({ event: 'turn_finished', turn: 'live-detail', text: '检查完成。', error: null, cancelled: false });
+  expect(preview()).toBeNull();
+  expect(railDetail()).toBeNull();
+  expect(progress.querySelector('.step')).toBeNull();
+  expect(toggle.getAttribute('aria-expanded')).toBe('false');
+  expect(toggle.textContent).toContain('1 步 · 2 次工具调用');
+});
+
+it('opens the active second step from the preview and preserves the selection after completion', async () => {
+  await act(async () => root.render(createElement(DesktopChat)));
+  await emit(
+    { event: 'turn_started', turn: 'active-step' },
+    { event: 'step_started', turn: 'active-step', step: 1, at },
+    { event: 'reasoning', turn: 'active-step', step: 1, delta: '检查索引。' },
+    { event: 'step_finished', turn: 'active-step', step: 1, at: at + 500, duration_ms: 500, status: 'done' },
+    { event: 'step_started', turn: 'active-step', step: 2, at: at + 510 },
+    { event: 'reasoning', turn: 'active-step', step: 2, delta: '汇总核对结果。' },
+  );
+  const progress = container.querySelector('[id="turn:active-step"] .progress')!;
+  const preview = progress.querySelector<HTMLButtonElement>('.progress-live')!;
+  const selectedSteps = () => [...progress.querySelectorAll('.step-toggle')].map((node) => node.getAttribute('aria-expanded'));
+  expect(preview.textContent).toContain('已完成 1 步');
+  await act(async () => preview.click());
+  expect(selectedSteps()).toEqual(['false', 'true']);
+  expect(progress.querySelector('[aria-label="思考过程"]')?.textContent).toBe('汇总核对结果。');
+
+  await emit({ event: 'turn_finished', turn: 'active-step', text: '检查完成。', error: null, cancelled: false });
+  expect(progress.querySelector('.progress-live')).toBeNull();
+  expect(progress.querySelector('.progress-toggle')?.getAttribute('aria-expanded')).toBe('true');
+  expect(selectedSteps()).toEqual(['false', 'true']);
+  expect(progress.querySelector('[aria-label="思考过程"]')?.textContent).toBe('汇总核对结果。');
+});
+
+it('expands and collapses long reasoning, notes and formatted output while keeping copied text intact', async () => {
+  const reasoning = '检查第一份记录。\n'.repeat(90);
+  const note = '正在核对归档记录的日期。\n'.repeat(90);
+  const payload = JSON.stringify({ files: Array.from({ length: 40 }, (_, i) => `record-${i}.json`) });
+  const scrollHeight = vi.spyOn(HTMLElement.prototype, 'scrollHeight', 'get')
+    .mockImplementation(function (this: HTMLElement) { return (this.textContent?.length ?? 0) > 300 ? 900 : 0; });
+  try {
+    await act(async () => root.render(createElement(DesktopChat)));
+    await emit(
+      { event: 'step_started', turn: 'long', step: 1, at },
+      { event: 'reasoning', turn: 'long', step: 1, delta: reasoning },
+      { event: 'text', turn: 'long', step: 1, delta: note },
+      { event: 'tool_started', turn: 'long', step: 1, call_id: 'lookup', name: 'lookup', arguments: '{}' },
+      { event: 'tool_finished', turn: 'long', step: 1, call_id: 'lookup', name: 'lookup', is_error: false, output: payload },
+      { event: 'turn_finished', turn: 'long', text: '完成', error: null, cancelled: false },
+    );
+    const progress = container.querySelector('[id="turn:long"] .progress')!;
+    await act(async () => progress.querySelector<HTMLButtonElement>('.progress-toggle')!.click());
+    for (const [label, text] of [['思考过程', reasoning], ['阶段说明', note], ['输出', JSON.stringify(JSON.parse(payload), null, 2)]]) {
+      const content = progress.querySelector<HTMLElement>(`[aria-label="${label}"]`)!;
+      const toggle = content.previousElementSibling!.querySelector<HTMLButtonElement>('.step-expand')!;
+      expect(content.textContent).toBe(text);
+      expect(content.tabIndex).toBe(0);
+      expect(content.getAttribute('data-expanded')).toBe('false');
+      expect(toggle.textContent).toBe('展开全文');
+      await act(async () => toggle.click());
+      expect(content.getAttribute('data-expanded')).toBe('true');
+      expect(toggle.textContent).toBe('收起');
+      await act(async () => toggle.click());
+      expect(content.getAttribute('data-expanded')).toBe('false');
+    }
+    await act(async () => progress.querySelector<HTMLButtonElement>('[aria-label="复制输出"]')!.click());
+    expect(bridge.copy).toHaveBeenCalledWith(payload);
+  } finally {
+    scrollHeight.mockRestore();
+  }
+});
+
 it('uses the same progress controls for saved traces and legacy tool summaries', async () => {
   const saved: HistoryItem[] = [
     { id: 10, at, role: 'cortana', text: '保存的回复。', trace: { status: 'ok', duration_ms: 1810,

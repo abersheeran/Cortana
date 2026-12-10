@@ -16,7 +16,7 @@ use crate::{
         DESKTOP_CLARIFICATION_OWNER_EVENT, DESKTOP_CLARIFICATION_REPLY_EVENT, MOVE_IGNORE_FRAME,
         task_reply_id,
     },
-    mcp_prompts::clip,
+    mcp_prompts::{clip, one_line},
     pending_work::RESUME_SOURCE,
     task_progress::{sanitize_error_summary, summarize_task_tool},
 };
@@ -117,6 +117,8 @@ impl Timing {
 struct ToolTrace<'a> {
     call_id: &'a str,
     name: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    summary: Option<String>,
     status: &'static str,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     is_error: bool,
@@ -143,6 +145,7 @@ impl<'a> ToolTrace<'a> {
         Self {
             call_id: &call.id,
             name: &call.name,
+            summary: summarize_turn_tool(&call.name, &call.arguments),
             status: match result {
                 Some((result, _)) if result.is_error => "error",
                 Some(_) => "done",
@@ -156,6 +159,112 @@ impl<'a> ToolTrace<'a> {
             output_truncated,
         }
     }
+}
+
+/// Describe the target of a foreground conversation tool for Desktop progress.
+pub(crate) fn summarize_turn_tool(name: &str, args: &Value) -> Option<String> {
+    let args = args.as_object()?;
+    let text = |key: &str| nonempty_string(args.get(key)?);
+    let first = |keys: &[&str]| keys.iter().find_map(|key| text(key)).map(str::to_owned);
+    let number = |key: &str| args.get(key)?.as_u64();
+    let tape = || text("tape").and_then(logical_tape);
+    let target = match name {
+        "shell" => first(&["command"]),
+        "file_read" => text("path").map(|path| match number("offset") {
+            Some(offset) => format!("{path}:{offset}"),
+            None => path.to_owned(),
+        }),
+        "file_write" | "file_edit" | "send_file" => first(&["path"]),
+        "memory" => {
+            let command = text("command")?;
+            Some(
+                match (
+                    command,
+                    text("path"),
+                    text("old_path").zip(text("new_path")),
+                ) {
+                    ("rename", _, Some((old, new))) => format!("rename {old} → {new}"),
+                    (_, Some(path), _) => format!("{command} {path}"),
+                    _ => command.to_owned(),
+                },
+            )
+        }
+        "memory_search" | "transcript_search" | "lark_search" => text("query")
+            .or_else(|| text("conversation").and_then(logical_tape))
+            .or_else(tape)
+            .or_else(|| text("chat_name"))
+            .or_else(|| text("chat_id"))
+            .map(str::to_owned),
+        "transcript_read" => {
+            let mut target = tape()?.to_owned();
+            if let Some(id) = number("from_id").or_else(|| number("from")) {
+                target.push_str(&format!(" #{id}"));
+            }
+            if let Some(offset) = number("char_offset") {
+                target.push_str(&format!(" · 偏移 {offset}"));
+            }
+            Some(target)
+        }
+        "claude_code" => first(&["title", "cwd", "session"]),
+        "mcp_call" => {
+            let (server, tool) = text("server")
+                .zip(text("tool"))
+                .or_else(|| text("name")?.split_once("__"))?;
+            let mut target = format!("{server}/{tool}");
+            if let Some(arguments) = args.get("arguments").and_then(Value::as_object)
+                && let Some(detail) = ["query", "path", "url", "id"].into_iter().find_map(|key| {
+                    short_line(arguments.get(key)?).filter(|value| value.chars().count() <= 60)
+                })
+            {
+                target.push_str(" · ");
+                target.push_str(detail);
+            }
+            Some(target)
+        }
+        "mcp_read" => first(&["uri", "server"]),
+        "mcp_search" => first(&["query", "server"]),
+        "skill" => {
+            let name = text("name")?;
+            Some(match text("path") {
+                Some(path) => format!("{name}: {path}"),
+                None => name.to_owned(),
+            })
+        }
+        "task_create" => Some(if let Some(prompt) = text("prompt") {
+            prompt.to_owned()
+        } else if let Some(at) = text("at") {
+            at.to_owned()
+        } else if let Some(delay) = number("delay_minutes") {
+            format!("{delay} 分钟后")
+        } else if let Some(every) = number("every_minutes") {
+            format!("每 {every} 分钟")
+        } else {
+            "后台任务".to_owned()
+        }),
+        "task_cancel" => number("id").map(|id| format!("#{id}")),
+        "reply" => first(&["text"]),
+        "lark_pending" => Some(match number("limit") {
+            Some(limit) => format!("待处理消息 · 最多 {limit} 条"),
+            None => "待处理消息".to_owned(),
+        }),
+        "lark_show" | "lark_mark_done" | "lark_reply" => first(&["message_id", "text"]),
+        "lark_fetch_doc" => first(&["url"]),
+        _ => ["query", "path", "url", "command", "title", "name"]
+            .into_iter()
+            .filter_map(|key| args.get(key))
+            .find_map(short_line)
+            .map(str::to_owned),
+    }?;
+    Some(clip(&one_line(&target), 120))
+}
+
+fn nonempty_string(value: &Value) -> Option<&str> {
+    let text = value.as_str()?.trim();
+    (!text.is_empty()).then_some(text)
+}
+
+fn short_line(value: &Value) -> Option<&str> {
+    nonempty_string(value).filter(|text| !text.contains(['\n', '\r', '\u{2028}', '\u{2029}']))
 }
 
 #[derive(Serialize)]
@@ -1333,6 +1442,137 @@ mod tests {
     }
 
     #[test]
+    fn summarizes_foreground_tool_targets_on_one_line() {
+        for (name, args, expected) in [
+            ("shell", json!({"command":"  ls\n -l  "}), Some("ls -l")),
+            (
+                "file_read",
+                json!({"path":"notes.md", "offset":7}),
+                Some("notes.md:7"),
+            ),
+            (
+                "file_write",
+                json!({"path":"notes.md", "text":"body"}),
+                Some("notes.md"),
+            ),
+            ("file_edit", json!({"path":"notes.md"}), Some("notes.md")),
+            ("send_file", json!({"path":"notes.md"}), Some("notes.md")),
+            (
+                "memory",
+                json!({"command":"view", "path":"MEMORY.md"}),
+                Some("view MEMORY.md"),
+            ),
+            (
+                "memory",
+                json!({"command":"rename", "old_path":"a.md", "new_path":"b.md"}),
+                Some("rename a.md → b.md"),
+            ),
+            (
+                "memory_search",
+                json!({"query":"备份  归档"}),
+                Some("备份 归档"),
+            ),
+            (
+                "transcript_search",
+                json!({"query":" ", "conversation":"desktop"}),
+                Some("desktop"),
+            ),
+            (
+                "transcript_read",
+                json!({"tape":"desktop~t9", "from":3, "char_offset":32}),
+                Some("desktop #3 · 偏移 32"),
+            ),
+            (
+                "claude_code",
+                json!({"title":"检查脚本", "cwd":"/project", "session":"s1"}),
+                Some("检查脚本"),
+            ),
+            (
+                "claude_code",
+                json!({"title":" ", "session":"s1"}),
+                Some("s1"),
+            ),
+            (
+                "mcp_call",
+                json!({"name":"wiki__search", "arguments":{"query":"备份"}}),
+                Some("wiki/search · 备份"),
+            ),
+            (
+                "mcp_call",
+                json!({"server":"wiki", "tool":"search", "arguments":{"query":"line\nbreak", "id":"page"}}),
+                Some("wiki/search · page"),
+            ),
+            (
+                "mcp_read",
+                json!({"server":"wiki", "uri":"file:///index"}),
+                Some("file:///index"),
+            ),
+            (
+                "mcp_read",
+                json!({"uri":"file:///index"}),
+                Some("file:///index"),
+            ),
+            (
+                "mcp_read",
+                json!({"server":"wiki", "uri":"  "}),
+                Some("wiki"),
+            ),
+            ("mcp_search", json!({"server":"wiki"}), Some("wiki")),
+            (
+                "skill",
+                json!({"name":"docs", "path":"references/api.md"}),
+                Some("docs: references/api.md"),
+            ),
+            (
+                "task_create",
+                json!({"prompt":"核对\n备份", "delay_minutes":5}),
+                Some("核对 备份"),
+            ),
+            ("task_create", json!({"delay_minutes":5}), Some("5 分钟后")),
+            ("task_cancel", json!({"id":8}), Some("#8")),
+            ("reply", json!({"text":"完成\n核对"}), Some("完成 核对")),
+            ("lark_search", json!({"chat_name":"工程群"}), Some("工程群")),
+            (
+                "lark_pending",
+                json!({"limit":5}),
+                Some("待处理消息 · 最多 5 条"),
+            ),
+            ("lark_show", json!({"message_id":"om_123"}), Some("om_123")),
+            (
+                "lark_mark_done",
+                json!({"message_id":"om_123"}),
+                Some("om_123"),
+            ),
+            (
+                "lark_reply",
+                json!({"message_id":"om_123", "text":"收到"}),
+                Some("om_123"),
+            ),
+            (
+                "lark_fetch_doc",
+                json!({"url":"https://example.test/docx/a"}),
+                Some("https://example.test/docx/a"),
+            ),
+            (
+                "lookup",
+                json!({"query":"a\nb", "path":"  ", "url":"target", "title":"other"}),
+                Some("target"),
+            ),
+            ("backup_status", json!({"date":"today"}), None),
+            ("lookup", json!({"text":"first\nsecond", "limit":1}), None),
+            ("lookup", json!(["target"]), None),
+        ] {
+            assert_eq!(
+                summarize_turn_tool(name, &args).as_deref(),
+                expected,
+                "{name}: {args}"
+            );
+        }
+        let long = summarize_turn_tool("reply", &json!({"text":"档".repeat(121)})).unwrap();
+        assert_eq!(long, format!("{}…", "档".repeat(119)));
+    }
+
+    #[test]
     fn builds_a_paginated_trace_with_notes_reasoning_tools_and_usage() {
         let meta = json!({"run_id":"current"});
         let entries = rows([
@@ -1438,6 +1678,7 @@ mod tests {
         assert!(first.get("compacted").is_none());
         let success = &first["tools"][0];
         assert_eq!(success["status"], "done");
+        assert_eq!(success["summary"], format!("{}…", "档".repeat(119)));
         assert!(success.get("is_error").is_none());
         assert_eq!(success["started_at"], 1_380);
         assert_eq!(success["finished_at"], 1_760);

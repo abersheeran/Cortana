@@ -44,7 +44,7 @@ use crate::{
     task_progress::sanitize_task_retry,
 };
 
-pub(super) use history::REPLY_EVENT;
+pub(super) use history::{REPLY_EVENT, summarize_turn_tool};
 pub(super) use prompts::DesktopPrompt;
 pub(super) use stdio::{Stdin, Stdout};
 

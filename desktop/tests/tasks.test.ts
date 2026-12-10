@@ -350,7 +350,7 @@ it('streams live task steps and Claude Code sub-steps into ActivityRail and supp
   expect(msg4.textContent).toContain('无法唯一对应本次步骤');
 });
 
-it('renders live expanded steps and deferred approval hint in TasksScreen', async () => {
+it('renders expanded task substeps within the progress depth budget and shows deferred approvals', async () => {
   bridge.request.mockImplementation(async (method: string) => {
     switch (method) {
       case 'state': return { ...initialConversation.activity, tasks_running: 1 };
@@ -367,7 +367,11 @@ it('renders live expanded steps and deferred approval hint in TasksScreen', asyn
             pending_approvals: 2,
             steps: [{
               step: 1, status: 'running', started_at: baseAt + 5,
-              tools: [{ call_id: 's1', name: 'shell', status: 'running', started_at: baseAt + 10, arguments: '{"command":"make"}' }],
+              tools: [
+                { call_id: 's1', name: 'shell', status: 'running', started_at: baseAt + 10, arguments: '{"command":"make"}' },
+                { call_id: 'cc-1', name: 'claude_code', status: 'running', started_at: baseAt + 10, context_tokens: 5000,
+                  activities: [{ id: 'edit', kind: 'tool', name: 'Edit', summary: 'src/server.py', status: 'running', started_at: baseAt + 20 }] },
+              ],
             }],
           },
         })],
@@ -376,12 +380,25 @@ it('renders live expanded steps and deferred approval hint in TasksScreen', asyn
     }
   });
 
-  await act(async () => root.render(createElement(DesktopApp, { view: 'tasks' })));
+  await act(async () => root.render(createElement('main', { className: 'workspace' }, createElement(DesktopApp, { view: 'tasks' }))));
   const card = container.querySelector('.task-card[data-task-id="9"]')!;
   expect(card.querySelector('.badge')?.textContent).toBe('运行中');
   expect(card.textContent).toContain('有 2 项待确认审批，任务仍在后台继续执行');
   expect(card.textContent).toContain('第 1 步 · 正在运行 shell');
   expect(card.textContent).toContain('make');
+  const progress = card.querySelector('.progress')!;
+  const toggle = progress.querySelector<HTMLButtonElement>('.step-toggle')!;
+  await act(async () => toggle.click());
+  expect(progress.querySelector('.tool-activity-item')).toBeNull();
+  await act(async () => toggle.click());
+  expect(progress.querySelector('.tool-activity-summary')?.textContent).toBe('src/server.py');
+  expect(progress.querySelector('.tool-activity-meta')?.textContent).toBe('上下文 5,000 token');
+  const depth = (node: Element) => {
+    let count = 1;
+    for (let parent = node.parentElement; parent && parent !== container; parent = parent.parentElement) count++;
+    return count;
+  };
+  expect(Math.max(...[...progress.querySelectorAll('*')].filter((node) => !node.closest('svg')).map(depth))).toBeLessThanOrEqual(9);
 });
 
 it('shows retry timing and the failure summary for a waiting task', async () => {
