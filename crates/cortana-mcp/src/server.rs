@@ -10,7 +10,8 @@ use std::{
 
 use cortana_core::BoxError;
 use rmcp::model::{
-    CallToolResponse, CallToolResult, GetPromptResponse, ReadResourceResponse, Resource,
+    CallToolResponse, CallToolResult, ContentBlock, GetPromptResponse, ReadResourceResponse,
+    Resource,
 };
 use serde_json::{Map, Value};
 use tokio::{
@@ -22,7 +23,9 @@ use crate::{
     catalog::{self, CatalogStore, ServerEntry},
     config::{HttpAuth, ServerConfig, Transport},
     connect::{self, Changes, ConnectError, Connection, Connector, Fetched, PeerInfo},
+    glob, sites, stdio,
     tabs::{self, Call, CloseTarget, TabState},
+    tools,
 };
 
 /// Longest wait between connection attempts.
@@ -123,10 +126,14 @@ impl Guard {
         call: Call,
         result: &CallToolResult,
         owner: Option<&str>,
+        requested_url: Option<&str>,
         previous_page: Option<String>,
     ) -> bool {
         let mut usage = self.usage.lock().unwrap();
-        let (page, reported_tabs) = usage.tabs.observe(tool, call, result, owner, previous_page);
+        let (page, reported_tabs) =
+            usage
+                .tabs
+                .observe(tool, call, result, owner, requested_url, previous_page);
         usage.page = page;
         reported_tabs
     }
@@ -134,6 +141,11 @@ impl Guard {
     /// The tab state of this connection.
     pub(crate) fn tabs(&self) -> TabState {
         self.usage.lock().unwrap().tabs.clone()
+    }
+
+    /// Claims this connection's startup blank for the tape.
+    pub(crate) fn claim_lone_blank(&self, owner: Option<&str>) -> bool {
+        self.usage.lock().unwrap().tabs.claim_lone_blank(owner)
     }
 
     /// Forgets failed cleanup targets on this connection.
@@ -282,6 +294,32 @@ impl Server {
             changes: Changes::default(),
             refreshing: Mutex::new(()),
         }
+    }
+
+    /// Whether this server uses Playwright extension mode for its browser window.
+    pub(crate) fn uses_extension_window(&self) -> bool {
+        stdio::is_playwright_extension(&self.config)
+    }
+
+    fn can_navigate_blank(&self) -> bool {
+        let tool = tabs::BROWSER_NAVIGATE;
+        self.config.allows_tool(tool)
+            && !self
+                .config
+                .policy
+                .ask
+                .iter()
+                .any(|p| glob::matches(p, tool))
+            && self
+                .catalog
+                .get(self.config.name.as_ref())
+                .is_some_and(|entry| {
+                    entry.config_hash == catalog::config_hash(&self.config.transport)
+                        && tools::listing(&self.config, &entry)
+                            .tools
+                            .iter()
+                            .any(|listed| listed.name == tool)
+                })
     }
 
     /// The open connection, connecting first if needed.
@@ -542,49 +580,216 @@ impl Server {
         } else {
             self.ensure_ready().await?
         };
-        // A cancelled call may have run. Keep the old page only once the server answers.
-        let browser = self.config.sites.then(|| {
-            let call = Call::new(name, &arguments);
-            let (had_known_tabs, prune_blank) = if matches!(call, Call::New) {
-                let tabs = conn.tabs();
-                (
-                    tabs.has_known_tabs(),
-                    tabs.can_prune_startup_blank(owner_tape),
-                )
-            } else {
-                (false, false)
-            };
-            (call, had_known_tabs, prune_blank, conn.take_page())
+        if !self.config.sites {
+            return self
+                .bounded(&conn, Request::Call(name), conn.call_tool(name, arguments))
+                .await;
+        }
+
+        let call = Call::new(name, &arguments);
+        let url = tabs::url_argument(&arguments);
+        if matches!(call, Call::New)
+            && !tabs::has_isolated_context(&arguments)
+            && url.is_none_or(Value::is_string)
+            && let Some(response) = self
+                .reuse_browser_tab(&conn, url.and_then(Value::as_str), owner_tape)
+                .await?
+        {
+            return Ok(response);
+        }
+
+        let prior_tabs = matches!(call, Call::New).then(|| {
+            let usage = conn.usage.lock().unwrap();
+            (
+                usage.tabs.has_known_tabs(),
+                usage.tabs.can_prune_startup_blank(owner_tape),
+            )
         });
-        let request = conn.call_tool(name, arguments);
-        let mut response = self.bounded(&conn, Request::Call(name), request).await;
-        if let Some((call, had_known_tabs, prune_blank, previous)) = browser {
-            match &mut response {
-                Ok(CallToolResponse::Complete(result)) => {
-                    let reported_tabs = conn.observe_tabs(name, call, result, owner_tape, previous);
-                    if matches!(call, Call::New)
-                        && result.is_error == Some(true)
-                        && !reported_tabs
-                        && had_known_tabs
-                        && let Some(owner) = owner_tape
-                    {
-                        self.probe_failed_new(&conn, owner).await;
-                    } else if prune_blank
-                        && reported_tabs
-                        && result.is_error != Some(true)
-                        && let Some(index) = conn.tabs().startup_blank_to_close(owner_tape)
-                    {
-                        self.prune_startup_blank(&conn, index, result).await;
-                    }
+        let (mut response, reported_tabs) = self
+            .call_browser_tool(&conn, name, arguments, call, owner_tape)
+            .await?;
+        if let CallToolResponse::Complete(result) = &mut response {
+            if let Some((had_known_tabs, prune_blank)) = prior_tabs {
+                if result.is_error == Some(true)
+                    && !reported_tabs
+                    && had_known_tabs
+                    && let Some(owner) = owner_tape
+                {
+                    self.probe_failed_new(&conn, owner).await;
+                } else if prune_blank
+                    && reported_tabs
+                    && result.is_error != Some(true)
+                    && let Some(index) = conn.tabs().startup_blank_to_close(owner_tape)
+                {
+                    self.prune_startup_blank(&conn, index, result).await;
                 }
-                Ok(_) => conn.usage.lock().unwrap().page = previous,
-                Err(error) if connect::error_code(error).is_some() => {
-                    conn.usage.lock().unwrap().page = previous;
-                }
-                Err(_) => {}
+            } else if matches!(call, Call::Close(_) | Call::CloseBrowser)
+                && self.uses_extension_window()
+                && conn.tabs().is_known_empty()
+            {
+                self.close_empty(&conn).await;
             }
         }
-        response
+        Ok(response)
+    }
+
+    async fn call_browser_tool(
+        &self,
+        conn: &Guard,
+        name: &str,
+        arguments: Map<String, Value>,
+        call: Call,
+        owner: Option<&str>,
+    ) -> Result<(CallToolResponse, bool), BoxError> {
+        let requested_url = tabs::url_argument(&arguments)
+            .filter(|_| matches!(call, Call::New | Call::Navigate))
+            .and_then(Value::as_str)
+            .and_then(sites::normalize_argument_url)
+            .filter(|url| url != tabs::BLANK);
+        // A cancelled call may have run. Keep the old page only once the server answers.
+        let previous = conn.take_page();
+        let response = self
+            .bounded(conn, Request::Call(name), conn.call_tool(name, arguments))
+            .await;
+        let mut reported_tabs = false;
+        if let Ok(CallToolResponse::Complete(result)) = &response {
+            reported_tabs = conn.observe_tabs(
+                name,
+                call,
+                result,
+                owner,
+                requested_url.as_deref(),
+                previous,
+            );
+        } else if response.is_ok()
+            || response
+                .as_ref()
+                .is_err_and(|error| connect::error_code(error).is_some())
+        {
+            conn.usage.lock().unwrap().page = previous;
+        }
+        Ok((response?, reported_tabs))
+    }
+
+    async fn reuse_browser_tab(
+        &self,
+        conn: &Guard,
+        target_url: Option<&str>,
+        owner: Option<&str>,
+    ) -> Result<Option<CallToolResponse>, BoxError> {
+        let extension = self.uses_extension_window();
+        let can_navigate_blank = extension && self.can_navigate_blank();
+        let probe_needed = {
+            let usage = conn.usage.lock().unwrap();
+            let cached = &usage.tabs;
+            extension && !cached.has_known_tabs()
+                || match target_url {
+                    Some(url) => {
+                        cached.reusable_tab(url, owner).is_some()
+                            || can_navigate_blank && cached.lone_reusable_blank(owner)
+                    }
+                    None => cached.lone_reusable_blank(owner),
+                }
+        };
+        if !probe_needed {
+            return Ok(None);
+        }
+
+        let (response, reported_tabs) = self
+            .call_browser_tool(
+                conn,
+                tabs::BROWSER_TABS,
+                Map::from_iter([("action".into(), Value::from("list"))]),
+                Call::List,
+                owner,
+            )
+            .await?;
+        let CallToolResponse::Complete(result) = response else {
+            return Ok(Some(response));
+        };
+        if result.is_error == Some(true) || !reported_tabs {
+            return Ok(None);
+        }
+
+        let live = conn.tabs();
+        let (index, mut note) = if let Some(url) = target_url {
+            if let Some(index) = live.reusable_tab(url, owner) {
+                let reused_url = live.url_at(index).unwrap_or(url);
+                (
+                    index,
+                    format!(
+                        "Reused existing tab {index} already open at {reused_url} instead of opening a duplicate tab."
+                    ),
+                )
+            } else if can_navigate_blank && live.lone_reusable_blank(owner) {
+                let (response, _) = self
+                    .call_browser_tool(
+                        conn,
+                        tabs::BROWSER_NAVIGATE,
+                        Map::from_iter([("url".into(), Value::from(url))]),
+                        Call::Navigate,
+                        owner,
+                    )
+                    .await?;
+                return Ok(Some(response));
+            } else {
+                return Ok(None);
+            }
+        } else if live.lone_reusable_blank(owner) {
+            (
+                0,
+                "Reused existing blank tab 0 instead of opening another blank tab.".into(),
+            )
+        } else {
+            return Ok(None);
+        };
+
+        let mut result = if live.current_index() == Some(index) {
+            result
+        } else {
+            let selected = self
+                .call_browser_tool(
+                    conn,
+                    tabs::BROWSER_TABS,
+                    Map::from_iter([
+                        ("action".into(), Value::from("select")),
+                        ("index".into(), Value::from(index)),
+                    ]),
+                    Call::Select(Some(index)),
+                    owner,
+                )
+                .await;
+            let result = match selected {
+                Ok((CallToolResponse::Complete(result), _)) if result.is_error != Some(true) => {
+                    result
+                }
+                Ok((CallToolResponse::Complete(_), _)) => return Ok(None),
+                Ok((response, _)) => return Ok(Some(response)),
+                Err(error) if connect::error_code(&error).is_some() => return Ok(None),
+                Err(error) => return Err(error),
+            };
+            if let Some(url) = target_url {
+                let after = conn.tabs();
+                let Some(selected_index) = after
+                    .current_index()
+                    .filter(|&i| after.is_reusable_at(i, url, owner))
+                else {
+                    return Ok(None);
+                };
+                let reused_url = after.url_at(selected_index).unwrap_or(url);
+                note = format!(
+                    "Reused existing tab {selected_index} already open at {reused_url} instead of opening a duplicate tab."
+                );
+            }
+            result
+        };
+        if target_url.is_none() && !conn.claim_lone_blank(owner) {
+            return Ok(None);
+        }
+        result
+            .content
+            .push(ContentBlock::text(format!("\n### Note\n{note}")));
+        Ok(Some(CallToolResponse::Complete(result)))
     }
 
     async fn probe_failed_new(&self, conn: &Guard, owner: &str) {
@@ -602,6 +807,7 @@ impl Server {
                 Call::FailedNewProbe,
                 &result,
                 Some(owner),
+                None,
                 None,
             );
         }
@@ -624,6 +830,7 @@ impl Server {
                 tabs::BROWSER_TABS,
                 Call::Close(CloseTarget::Index(index)),
                 &closed,
+                None,
                 None,
                 previous,
             );
@@ -792,6 +999,24 @@ impl Server {
         };
         self.show_idle();
         ready.conn.terminate(grace).await;
+    }
+
+    /// Disconnects an extension session once its current connection reports no tabs.
+    pub(crate) async fn close_empty(&self, conn: &Guard) {
+        let mut state = self.state.lock().await;
+        let empty = matches!(&*state, State::Ready(ready)
+            if Arc::ptr_eq(&ready.usage, &conn.usage)
+                && ready.usage.lock().unwrap().tabs.is_known_empty());
+        if !empty {
+            return;
+        }
+        let Some(ready) = take_ready(&mut state) else {
+            return;
+        };
+        self.show_idle();
+        drop(state);
+        tracing::debug!(server = %self.config.name, "closing empty browser extension session");
+        ready.conn.terminate(CLOSE_GRACE).await;
     }
 
     /// Lets a server that failed connect again on next use, as after the owner logs in.

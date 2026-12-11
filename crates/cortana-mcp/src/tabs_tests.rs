@@ -111,6 +111,7 @@ fn tab_actions_use_the_reported_current_url_without_a_page_section() {
             Call::new(BROWSER_TABS, args.as_object().unwrap()),
             &result,
             Some("tape"),
+            None,
             previous_page,
         );
         assert!(reported, "{args}");
@@ -153,8 +154,14 @@ fn absent_current_url_preserves_the_page_only_when_no_switch_or_empty_report() {
         };
         let result =
             CallToolResult::success(vec![ContentBlock::text(format!("### Result\n{report}"))]);
-        let (page, reported) =
-            state.observe(BROWSER_TABS, call, &result, Some("tape"), Some(A.into()));
+        let (page, reported) = state.observe(
+            BROWSER_TABS,
+            call,
+            &result,
+            Some("tape"),
+            None,
+            Some(A.into()),
+        );
         assert!(reported, "{report}");
         assert_eq!(page.as_deref(), expected, "{report}");
     }
@@ -253,7 +260,7 @@ fn observed(state: &mut TabState, tool: &str, args: Value, error: bool, reply: &
     } else {
         CallToolResult::success(content)
     };
-    state.observe(tool, call, &result, Some("tape"), None);
+    state.observe(tool, call, &result, Some("tape"), None, None);
 }
 
 fn owners(state: &TabState) -> Vec<Option<&str>> {
@@ -264,6 +271,94 @@ fn owners(state: &TabState) -> Vec<Option<&str>> {
         .iter()
         .map(|tab| tab.owner.as_deref())
         .collect()
+}
+
+#[test]
+fn reusable_tabs_prefer_owner_then_current_then_lowest_index() {
+    let mut state = TabState {
+        tabs: Some(vec![
+            tracked(A, None),
+            tracked(A, Some("other")),
+            tracked(A, Some("tape")),
+            tracked(A, Some("tape")),
+            tracked(A, None),
+            tracked(BLANK, Some("tape")),
+        ]),
+        current_index: None,
+    };
+    for (owner, current, expected) in [
+        (Some("tape"), Some(3), 3),
+        (Some("tape"), Some(4), 2),
+        (Some("tape"), None, 2),
+        (Some("other"), Some(3), 1),
+        (Some("third"), Some(1), 0),
+        (None, Some(4), 4),
+        (None, Some(1), 0),
+    ] {
+        state.current_index = current;
+        assert_eq!(state.reusable_tab(A, owner), Some(expected));
+    }
+    assert_eq!(state.reusable_tab(BLANK, Some("tape")), None);
+    assert_eq!(state.reusable_tab("https://", Some("tape")), None);
+}
+
+#[test]
+fn requested_url_stays_with_an_unchanged_redirected_page() {
+    let mut state = TabState::default();
+    let result = CallToolResult::success(vec![ContentBlock::text(format!(
+        "### Page\n- Page URL: {B}"
+    ))]);
+    state.observe(
+        BROWSER_TABS,
+        Call::New,
+        &result,
+        Some("tape"),
+        Some(A),
+        None,
+    );
+    assert_eq!(state.reusable_tab(A, Some("tape")), Some(0));
+
+    for (url, expected) in [(B, Some(0)), (C, None)] {
+        observed(
+            &mut state,
+            "browser_snapshot",
+            json!({}),
+            false,
+            &format!("### Page\n- Page URL: {url}"),
+        );
+        assert_eq!(state.reusable_tab(A, Some("tape")), expected);
+        assert_eq!(owners(&state), [Some("tape")]);
+    }
+}
+
+#[test]
+fn failed_navigation_claims_a_startup_blank_even_with_no_page_report() {
+    let mut startup = tracked(BLANK, Some("other"));
+    startup.list_blank = true;
+    for (blank, owner) in [
+        (tracked(BLANK, None), "tape"),
+        (startup, "tape"),
+        (tracked(BLANK, Some("other")), "other"),
+    ] {
+        let mut state = TabState {
+            tabs: Some(vec![blank]),
+            current_index: Some(0),
+        };
+        let result =
+            CallToolResult::error(vec![ContentBlock::text("### Error\nNavigation failed")]);
+        state.observe(
+            BROWSER_NAVIGATE,
+            Call::Navigate,
+            &result,
+            Some("tape"),
+            Some(A),
+            None,
+        );
+        let tab = &state.tabs.as_ref().unwrap()[0];
+        assert_eq!(tab.owner.as_deref(), Some(owner));
+        assert_eq!(tab.requested_url, None);
+        assert!(!tab.list_blank);
+    }
 }
 
 #[test]

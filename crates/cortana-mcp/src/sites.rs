@@ -3,8 +3,13 @@ use std::net::Ipv4Addr;
 use reqwest::Url;
 use rmcp::model::ContentBlock;
 
-/// Resolves a `url` argument using Playwright's scheme and loopback defaults.
+/// The site of a `url` argument, resolved with Playwright's defaults.
 pub(crate) fn from_argument(value: &str) -> Option<String> {
+    site(&resolve_url(value)?)
+}
+
+/// Resolves a `url` argument using Playwright's scheme and loopback defaults.
+pub(crate) fn resolve_url(value: &str) -> Option<Url> {
     let has_scheme = value.split_once("://").is_some_and(|(scheme, _)| {
         let mut bytes = scheme.bytes();
         bytes.next().is_some_and(|byte| byte.is_ascii_alphabetic())
@@ -13,7 +18,7 @@ pub(crate) fn from_argument(value: &str) -> Option<String> {
         .iter()
         .any(|scheme| value.starts_with(scheme));
     if has_scheme {
-        return from_url(value);
+        return Url::parse(value).ok();
     }
     let scheme = if ["localhost", "127.0.0.1", "0.0.0.0", "[::1]"]
         .iter()
@@ -23,12 +28,25 @@ pub(crate) fn from_argument(value: &str) -> Option<String> {
     } else {
         "https"
     };
-    from_url(&format!("{scheme}://{value}"))
+    Url::parse(&format!("{scheme}://{value}")).ok()
+}
+
+/// The normalized URL for an argument, including Playwright's default scheme.
+pub(crate) fn normalize_argument_url(value: &str) -> Option<String> {
+    resolve_url(value).map(String::from)
+}
+
+/// The normalized form of an absolute URL reported by the browser.
+pub(crate) fn normalize_url(value: &str) -> Option<String> {
+    Url::parse(value).ok().map(String::from)
 }
 
 /// The normalized host and optional non-default port of an HTTP(S) URL.
 pub(crate) fn from_url(value: &str) -> Option<String> {
-    let url = Url::parse(value).ok()?;
+    site(&Url::parse(value).ok()?)
+}
+
+fn site(url: &Url) -> Option<String> {
     if !matches!(url.scheme(), "http" | "https") {
         return None;
     }

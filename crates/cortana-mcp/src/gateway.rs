@@ -258,7 +258,19 @@ impl Mcp {
     /// is not an error: the catalog is rebuilt and the owner is asked again.
     pub fn open(config: McpConfig, owner: Arc<dyn Owner>) -> Result<Self, BoxError> {
         let credentials = Arc::new(Credentials::new(config.credentials_path.clone()));
-        Self::open_with(config, owner, Arc::new(Transports { credentials }))
+        let launchers_dir = config
+            .catalog_path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map_or_else(
+                || PathBuf::from("mcp-launchers"),
+                |parent| parent.join("mcp-launchers"),
+            );
+        let connector = Transports {
+            credentials,
+            launchers_dir,
+        };
+        Self::open_with(config, owner, Arc::new(connector))
     }
 
     pub(crate) fn open_with(

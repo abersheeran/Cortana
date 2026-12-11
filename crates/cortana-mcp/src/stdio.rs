@@ -1,6 +1,9 @@
 //! One stdio MCP server: a child process leading its own process group.
 
 use std::{
+    collections::HashMap,
+    io,
+    path::{self, Path},
     process::Stdio,
     sync::{Arc, Mutex},
     time::Duration,
@@ -21,10 +24,104 @@ use tokio::{
 };
 
 use crate::{
-    config::Transport,
+    config::{ServerConfig, Transport},
     connect::{ConnectError, Watcher},
+    files,
     names::ServerName,
 };
+
+const EXECUTABLE_PATH: &str = "PLAYWRIGHT_MCP_EXECUTABLE_PATH";
+
+/// Whether the site-enabled stdio server requests Playwright's extension mode.
+pub(crate) fn is_playwright_extension(config: &ServerConfig) -> bool {
+    let Transport::Stdio { args, env, .. } = &config.transport else {
+        return false;
+    };
+    config.sites
+        && (args
+            .iter()
+            .take_while(|arg| arg.as_str() != "--")
+            .any(|arg| arg == "--extension")
+            || env.get("PLAYWRIGHT_MCP_EXTENSION").is_some_and(|value| {
+                ["1", "true", "yes"]
+                    .iter()
+                    .any(|truthy| value.eq_ignore_ascii_case(truthy))
+            }))
+}
+
+/// Copies an extension transport for spawning with wrappers around its browser executables.
+/// Returns `None` when there are no paths to wrap.
+pub(crate) fn extension_window_transport(
+    server: &ServerConfig,
+    launchers_dir: &Path,
+) -> io::Result<Option<Transport>> {
+    if !is_playwright_extension(server) {
+        return Ok(None);
+    }
+    let mut transport = server.transport.clone();
+    let Transport::Stdio { args, env, .. } = &mut transport else {
+        return Ok(None);
+    };
+    let mut launchers = HashMap::<String, String>::new();
+    let mut wrap = |target: &str, from_env: bool| -> io::Result<Option<String>> {
+        if target.is_empty() || target.contains('\0') {
+            return Ok(None);
+        }
+        if let Some(path) = launchers.get(target) {
+            return Ok(Some(path.clone()));
+        }
+        let suffix = match (from_env, launchers.len()) {
+            (_, 0) => String::new(),
+            (true, _) => "-env".into(),
+            (false, count) => format!("-{}", count + 1),
+        };
+        // Resolve the launcher in Cortana's working directory before the child changes cwd.
+        let path = path::absolute(launchers_dir)?
+            .join(format!("{}-browser-window{suffix}.sh", server.name));
+        let path_string = path
+            .to_str()
+            .ok_or_else(|| io::Error::other("browser launcher path is not UTF-8"))?;
+        write_window_launcher(&path, target)?;
+        launchers.insert(target.to_owned(), path_string.to_owned());
+        Ok(Some(path_string.to_owned()))
+    };
+    let mut args = args.iter_mut().take_while(|arg| arg.as_str() != "--");
+    while let Some(arg) = args.next() {
+        if arg == "--executable-path" {
+            if let Some(target) = args.next()
+                && let Some(path) = wrap(target, false)?
+            {
+                *target = path;
+            }
+        } else if let Some(target) = arg.strip_prefix("--executable-path=")
+            && let Some(path) = wrap(target, false)?
+        {
+            *arg = format!("--executable-path={path}");
+        }
+    }
+    if let Some(target) = env.get_mut(EXECUTABLE_PATH)
+        && let Some(path) = wrap(target, true)?
+    {
+        *target = path;
+    }
+    Ok((!launchers.is_empty()).then_some(transport))
+}
+
+fn write_window_launcher(path: &Path, target: &str) -> io::Result<()> {
+    let target = target.replace('\'', "'\\''");
+    let script = format!(
+        r#"#!/bin/sh
+for arg in "$@"; do
+  if [ "$arg" = "--new-window" ]; then
+    exec '{target}' "$@"
+  fi
+done
+exec '{target}' --new-window "$@"
+"#
+    );
+    files::create_private_parent(path)?;
+    files::replace_private_executable(path, script.as_bytes())
+}
 
 /// Bytes of stderr kept for error messages.
 const STDERR_TAIL: usize = 4_096;

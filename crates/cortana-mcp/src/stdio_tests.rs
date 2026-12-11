@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, fs, os::unix::fs::PermissionsExt};
 
 use rmcp::model::CallToolResponse;
 use serde_json::Map;
@@ -6,8 +6,11 @@ use tokio::io::AsyncBufReadExt;
 
 use super::*;
 use crate::{
-    connect::{Connection, Watcher},
+    catalog,
+    connect::{Changes, Connection, Connector, Transports, Watcher},
+    credentials::Credentials,
     render,
+    testing::{TempDir, server, transport},
 };
 
 /// A pre-2026 stdio server in `sh`: it rejects `server/discover`, so the client falls back to
@@ -81,6 +84,251 @@ async fn gone(pgid: u32, within: Duration) -> bool {
         time::sleep(POLL).await;
     }
     false
+}
+
+fn extension_config(args: &[&str], extension: Option<&str>, target: Option<&str>) -> ServerConfig {
+    let mut config = server("edge");
+    config.sites = true;
+    config.transport = transport(args);
+    let Transport::Stdio { env, .. } = &mut config.transport else {
+        unreachable!();
+    };
+    if let Some(value) = extension {
+        env.insert("PLAYWRIGHT_MCP_EXTENSION".into(), value.into());
+    }
+    if let Some(target) = target {
+        env.insert(EXECUTABLE_PATH.into(), target.into());
+    }
+    config
+}
+
+#[test]
+fn extension_mode_uses_effective_arguments_and_truthy_environment() {
+    for (args, env, expected) in [
+        (&["--extension"][..], None, true),
+        (&["--", "--extension"], None, false),
+        (&["--extension"], Some("no"), true),
+        (&[], Some("1"), true),
+        (&[], Some("TrUe"), true),
+        (&["--", "--extension"], Some("YeS"), true),
+        (&[], Some("true "), false),
+        (&[], Some("false"), false),
+        (&[], Some(""), false),
+    ] {
+        let mut config = extension_config(args, env, None);
+        assert_eq!(
+            is_playwright_extension(&config),
+            expected,
+            "{args:?} {env:?}"
+        );
+        config.sites = false;
+        assert!(!is_playwright_extension(&config));
+    }
+    let mut config = extension_config(&[], None, None);
+    config.transport = Transport::Http {
+        url: "https://mcp.test/".into(),
+        headers: BTreeMap::new(),
+        auth: crate::HttpAuth::None,
+    };
+    assert!(!is_playwright_extension(&config));
+}
+
+#[test]
+fn browser_window_launchers_quote_targets_and_preserve_arguments() {
+    let dir = TempDir::new();
+    let launchers_dir = dir.path("mcp-launchers");
+    let targets =
+        ["fake Edge's browser", "second browser", "env browser"].map(|name| dir.path(name));
+    fs::create_dir_all(targets[0].parent().unwrap()).unwrap();
+    for target in &targets {
+        files::replace_private_executable(target, b"#!/bin/sh\nprintf '%s\\n' \"$0\" \"$@\"\n")
+            .unwrap();
+    }
+    let [first, second, env_target] = targets.each_ref().map(|path| path.to_str().unwrap());
+    let config = extension_config(
+        &[
+            "--extension",
+            "--executable-path",
+            first,
+            &format!("--executable-path={second}"),
+            &format!("--executable-path={first}"),
+            "--",
+            "--executable-path",
+            first,
+        ],
+        None,
+        Some(env_target),
+    );
+    let original = config.transport.clone();
+    let hash = catalog::config_hash(&original);
+    let spawn = extension_window_transport(&config, &launchers_dir)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        extension_window_transport(&config, &launchers_dir)
+            .unwrap()
+            .unwrap(),
+        spawn
+    );
+    assert_eq!(config.transport, original);
+    assert_eq!(catalog::config_hash(&config.transport), hash);
+
+    let Transport::Stdio { args, env, .. } = spawn else {
+        panic!("expected stdio");
+    };
+    let wrappers = [
+        "edge-browser-window.sh",
+        "edge-browser-window-2.sh",
+        "edge-browser-window-env.sh",
+    ]
+    .map(|name| launchers_dir.join(name));
+    assert_eq!(args[0..2], ["--extension", "--executable-path"]);
+    assert_eq!(Path::new(&args[2]), wrappers[0]);
+    assert_eq!(
+        args[3],
+        format!("--executable-path={}", wrappers[1].display())
+    );
+    assert_eq!(
+        args[4],
+        format!("--executable-path={}", wrappers[0].display())
+    );
+    assert_eq!(args[5..], ["--", "--executable-path", first]);
+    assert_eq!(Path::new(&env[EXECUTABLE_PATH]), wrappers[2]);
+    assert_eq!(fs::read_dir(&launchers_dir).unwrap().count(), 3);
+    assert_eq!(
+        fs::metadata(launchers_dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+
+    for (wrapper, target) in wrappers.iter().zip([first, second, env_target]) {
+        assert_eq!(
+            fs::metadata(wrapper).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        for (args, expected) in [
+            (
+                &["has spaces", "isn't a flag"][..],
+                format!("{target}\n--new-window\nhas spaces\nisn't a flag\n"),
+            ),
+            (
+                &["has spaces", "--new-window", ""][..],
+                format!("{target}\nhas spaces\n--new-window\n\n"),
+            ),
+        ] {
+            let output = std::process::Command::new(wrapper)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
+        }
+    }
+}
+
+#[test]
+fn launcher_setup_skips_ineligible_servers_and_invalid_paths() {
+    let dir = TempDir::new();
+    let launchers_dir = dir.path("mcp-launchers");
+    let mut disabled = extension_config(&["--extension"], None, Some("valid"));
+    disabled.sites = false;
+    for config in [
+        disabled,
+        extension_config(
+            &["--executable-path=/fake", "--", "--extension"],
+            None,
+            Some("valid"),
+        ),
+        extension_config(
+            &[
+                "--extension",
+                "--executable-path=",
+                "--",
+                "--executable-path=/fake",
+            ],
+            None,
+            Some("bad\0path"),
+        ),
+        extension_config(
+            &["--extension", "--executable-path", "--", "/fake"],
+            None,
+            Some(""),
+        ),
+    ] {
+        assert_eq!(
+            extension_window_transport(&config, &launchers_dir).unwrap(),
+            None
+        );
+        assert!(!launchers_dir.exists());
+    }
+
+    let config = extension_config(
+        &["--", "--executable-path=/fake"],
+        Some("yes"),
+        Some("env browser"),
+    );
+    let Transport::Stdio { args, env, .. } = extension_window_transport(&config, &launchers_dir)
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("expected stdio");
+    };
+    assert_eq!(args, ["--", "--executable-path=/fake"]);
+    assert_eq!(
+        Path::new(&env[EXECUTABLE_PATH]),
+        launchers_dir.join("edge-browser-window.sh")
+    );
+    assert!(Path::new(&env[EXECUTABLE_PATH]).is_file());
+    let config = extension_config(
+        &["--extension", "--executable-path", "env browser"],
+        None,
+        Some("env browser"),
+    );
+    let Transport::Stdio { args, env, .. } = extension_window_transport(&config, &launchers_dir)
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("expected stdio");
+    };
+    assert_eq!(args[2], env[EXECUTABLE_PATH]);
+    assert_eq!(fs::read_dir(launchers_dir).unwrap().count(), 1);
+}
+
+#[tokio::test]
+async fn stdio_connect_passes_wrapped_paths_and_falls_back_on_io_errors() {
+    for blocked in [false, true] {
+        let dir = TempDir::new();
+        let launchers_dir = dir.path("mcp-launchers");
+        if blocked {
+            fs::create_dir_all(launchers_dir.parent().unwrap()).unwrap();
+            fs::write(&launchers_dir, "file blocking the launcher directory").unwrap();
+        }
+        let connector = Transports {
+            credentials: Arc::new(Credentials::new(dir.path("credentials.json"))),
+            launchers_dir: launchers_dir.clone(),
+        };
+        let mut config = extension_config(&[], None, None);
+        config.transport = sh("printf '%s' \"$2\" >&2; exit 3");
+        let Transport::Stdio { args, .. } = &mut config.transport else {
+            unreachable!();
+        };
+        args.extend(["fake-mcp", "--extension", "--executable-path=/fake"].map(str::to_owned));
+        let expected = if blocked {
+            "--executable-path=/fake".to_owned()
+        } else {
+            format!(
+                "--executable-path={}",
+                launchers_dir.join("edge-browser-window.sh").display()
+            )
+        };
+        let attempt = time::timeout(
+            Duration::from_secs(10),
+            connector.connect(&config, Changes::default()),
+        );
+        let Err(error) = attempt.await.unwrap() else {
+            panic!("the fake server should exit after printing its argument");
+        };
+        assert_eq!(error.stderr, expected);
+    }
 }
 
 #[tokio::test]

@@ -42,7 +42,7 @@ async fn build_agent(
 
 | API | Host use |
 | --- | --- |
-| `ServerConfig::sites` | Opt in to browser defaults, site approvals, and page tracking. Calls are serialized, with the lock released during owner approval. If the page changes while approval is pending, the call stops. Playwright tabs opened by a run are tracked and cleaned up after the run and at shutdown when `browser_tabs` is visible. Defaults to `false`. |
+| `ServerConfig::sites` | Enable browser defaults, site approvals, and serialized page tracking. Other calls can run during owner approval. A page change can invalidate an approved call. When `browser_tabs` is visible, Cortana reuses eligible tabs and cleans up tabs opened by a run. Playwright extension servers with a browser executable path open a separate window. Empty extension sessions disconnect. Defaults to `false`. |
 | `Mcp::has_site_servers()` | Reports whether any configured server sets `sites = true`. |
 | `site_matches(site, approved)` | Matches normalized sites by host and port, including subdomains at the same port. IP addresses match exactly. |
 | `Owner::is_site_allowed` | Checks an in-memory site grant for the originating topic or task. The default returns false. |

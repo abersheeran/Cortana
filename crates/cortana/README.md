@@ -369,15 +369,19 @@ sites = true
 mount = true
 ```
 
+With `sites = true` and `--extension`, supplying the browser executable through `--executable-path` or `PLAYWRIGHT_MCP_EXECUTABLE_PATH` opens the Cortana tab group in a separate window using `--new-window`. When the last tab closes, Cortana disconnects the empty extension session so the next session also opens in a separate window.
+
 With `sites = true`, 「允许」 authorizes routine browsing and interaction for the current context or background task. 「始终允许此网站」 saves that access across contexts and restarts. Both cover the site and its subdomains at the same port. Ordinary link clicks, read-only page scripts, and searches proceed under either grant. Cortana asks for one-time confirmation when an action may enter or submit sensitive information, save or modify data, or confirm a destructive dialog. The card gives a short reason and offers 「允许」 and 「拒绝」. An incomplete risk review also requires confirmation. If the current page changes during review or while approval is pending, Cortana asks you to retry on the intended page.
 
 The built-in policy hides `browser_run_code_unsafe` and `browser_close`, asks on every `browser_file_upload` and `browser_drop`, and allows observation and viewport tools. Routine `browser_tabs` actions include listing tabs, opening a blank tab, selecting by index, and closing a tab opened for the current topic or task. Opening a tab at a URL uses that URL's site. Closing other tabs requires approval under the default policy. Saved approvals for individual tools only apply when `sites` is off.
 
 Use `exclude` to hide additional tools, `ask` to require confirmation every time, and `allow` to explicitly permit a tool. Filtering runs first, then `ask`, then `allow`.
 
+When asked to open a URL, Cortana reuses an already-open tab at the same address if it belongs to the current topic or task or has no run owner. It reuses a lone startup blank tab for a blank-tab request. In extension mode it can also navigate that startup tab to the requested URL when `browser_navigate` is visible and outside the `ask` rules.
+
 Cortana uses `browser_tabs` to close individual tabs and automatically closes tabs a run opened when it finishes. Tabs you drag into the group and tabs tracked for other concurrent runs stay open. A pending approval keeps the run's tabs open until the follow-up can finish.
 
-`--background` keeps Edge from taking focus. Without `--executable-path`, Playwright first looks for the extension in Edge's profile folder, which macOS can block for apps other than Edge, and then reports that the extension is not installed. With the path, it hands the connection to the running Edge directly.
+`--background` keeps Edge from taking focus. The executable path lets Playwright hand the connection to the running Edge directly. macOS can block Playwright's fallback extension lookup in Edge's profile folder.
 
 ### Your Mac desktop (Computer Use)
 

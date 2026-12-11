@@ -2756,10 +2756,12 @@ async fn browser_guidance_requires_a_site_enabled_server() {
         for clause in [
             "CLI tools, APIs, local files, or scripts",
             "interactive UI, client-side rendering",
-            "Open a dedicated tab with `browser_tabs` (action `new`)",
-            "unless the owner asked you to work in a tab they opened",
-            "Reuse your tab with `browser_navigate`",
-            "`browser_tabs` (action `close`)",
+            "When unsure, check open tabs with `browser_tabs` (action `list`)",
+            "Select a tab already open at the same URL with `browser_tabs` (action `select`)",
+            "navigate your existing tab with `browser_navigate`",
+            "Use `browser_tabs` (action `new`) only when you need a separate tab",
+            "Close the tabs you opened with `browser_tabs` (action `close`)",
+            "Never close tabs you did not open",
             "never call `browser_close`",
         ] {
             assert_eq!(system.contains(clause), enabled, "{system}");

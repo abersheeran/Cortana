@@ -149,9 +149,11 @@ fn guidance(
         prompt.push_str(
             "\n- Prefer CLI tools, APIs, local files, or scripts when they can do the job. Use \
              browser MCP tools only when you need interactive UI, client-side rendering, or the \
-             owner's signed-in session. Open a dedicated tab with `browser_tabs` (action `new`) unless the owner \
-             asked you to work in a tab they opened. Reuse your tab with `browser_navigate` and \
-             close the tabs you opened with `browser_tabs` (action `close`) as soon as you finish. \
+             owner's signed-in session. When unsure, check open tabs with `browser_tabs` (action \
+             `list`). Select a tab already open at the same URL with `browser_tabs` (action `select`), \
+             or navigate your existing tab with `browser_navigate`. Use `browser_tabs` (action `new`) \
+             only when you need a separate tab. Close the tabs you opened with `browser_tabs` (action \
+             `close`) as soon as you finish. \
              Never close tabs you did not open, and never call `browser_close`.",
         );
     }

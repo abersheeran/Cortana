@@ -15,7 +15,10 @@ use crate::{gateway::Inner, server::Server, sites, tools::listing};
 
 /// Playwright's tab management tool.
 pub(crate) const BROWSER_TABS: &str = "browser_tabs";
-const BLANK: &str = "about:blank";
+/// Playwright's page navigation tool.
+pub(crate) const BROWSER_NAVIGATE: &str = "browser_navigate";
+/// URL of a blank browser tab.
+pub(crate) const BLANK: &str = "about:blank";
 /// Time available for best-effort browser tab housekeeping.
 pub(crate) const CLEANUP_TIMEOUT: Duration = Duration::from_secs(10);
 /// Time available to clean up each browser before shutting down its connection.
@@ -24,14 +27,26 @@ pub(crate) const SHUTDOWN_TAB_CLEANUP_TIMEOUT: Duration = Duration::from_secs(1)
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct TrackedTab {
     url: String,
+    /// The normalized destination last requested for this URL, which may have redirected.
+    pub(crate) requested_url: Option<String>,
     owner: Option<String>,
     list_blank: bool,
 }
 
 impl TrackedTab {
     fn set_url(&mut self, url: &str) {
-        self.list_blank &= self.url == BLANK && url == BLANK;
-        self.url = url.to_owned();
+        if self.url != url {
+            self.requested_url = None;
+            self.list_blank = false;
+            self.url = url.to_owned();
+        }
+    }
+
+    fn matches_url(&self, target: &str) -> bool {
+        target != BLANK
+            && self.url != BLANK
+            && (sites::normalize_url(&self.url).as_deref() == Some(target)
+                || self.requested_url.as_deref() == Some(target))
     }
 
     fn available_startup_blank(&self, owner: Option<&str>) -> bool {
@@ -106,6 +121,15 @@ pub(crate) fn url_argument(args: &Map<String, Value>) -> Option<&Value> {
         .filter(|url| !url.is_null() && url.as_str() != Some(""))
 }
 
+/// Whether the call requests a non-default isolated browser context.
+pub(crate) fn has_isolated_context(args: &Map<String, Value>) -> bool {
+    match args.get("isolatedContext") {
+        None | Some(Value::Null) => false,
+        Some(Value::String(name)) => !name.is_empty() && name != "default",
+        Some(_) => true,
+    }
+}
+
 impl Call {
     /// Classifies a tool call before its arguments are sent.
     pub(crate) fn new(tool: &str, args: &Map<String, Value>) -> Self {
@@ -126,7 +150,7 @@ impl Call {
                 _ => Self::Other,
             },
             "browser_close" => Self::CloseBrowser,
-            "browser_navigate" => Self::Navigate,
+            BROWSER_NAVIGATE => Self::Navigate,
             _ => Self::Other,
         }
     }
@@ -307,6 +331,7 @@ fn reconcile(
         }
         if i < prev.len() {
             tabs[j].owner.clone_from(&prev[i].owner);
+            tabs[j].requested_url.clone_from(&prev[i].requested_url);
             tabs[j].list_blank = prev[i].url == BLANK && prev[i].list_blank;
             (from_i, from_j) = (i + 1, j + 1);
         }
@@ -376,6 +401,7 @@ fn matches(
 fn tracked(url: &str, owner: Option<&str>) -> TrackedTab {
     TrackedTab {
         url: url.to_owned(),
+        requested_url: None,
         owner: owner.map(str::to_owned),
         list_blank: false,
     }
@@ -389,9 +415,21 @@ impl TabState {
         call: Call,
         result: &CallToolResult,
         owner: Option<&str>,
+        requested_url: Option<&str>,
         previous_page: Option<String>,
     ) -> (Option<String>, bool) {
         let ok = result.is_error != Some(true);
+        let requested_url = requested_url.filter(|_| ok);
+        if !ok
+            && matches!(call, Call::Navigate)
+            && let Some(owner) = owner
+            && let Some([tab]) = self.tabs.as_deref_mut()
+            && tab.claimable_blank()
+        {
+            // Navigation may have used the startup tab even when it returns an error.
+            tab.owner = Some(owner.to_owned());
+            tab.list_blank = false;
+        }
         let page = sites::page_url(&result.content);
         let open = section(&result.content, "Open tabs");
         let tab_tool = matches!(tool, BROWSER_TABS | "browser_close");
@@ -414,12 +452,12 @@ impl TabState {
             self.tabs = Some(Vec::new());
             self.current_index = None;
         } else if let Some(live) = &live {
-            self.update(call, ok, live, owner);
+            self.update(call, ok, live, owner, requested_url);
         } else if uncertain_new {
             // A failed new call can change the active index without reporting the tab.
             self.current_index = None;
         } else if let Some(url) = page.filter(|_| open.is_none()) {
-            self.observe_page(call, ok, url, owner);
+            self.observe_page(call, ok, url, owner, requested_url);
         } else if ok {
             match call {
                 Call::Select(Some(index)) => self.current_index = Some(index),
@@ -444,7 +482,14 @@ impl TabState {
         (page, live.is_some())
     }
 
-    fn observe_page(&mut self, call: Call, ok: bool, url: &str, owner: Option<&str>) {
+    fn observe_page(
+        &mut self,
+        call: Call,
+        ok: bool,
+        url: &str,
+        owner: Option<&str>,
+        requested_url: Option<&str>,
+    ) {
         if let Some(tabs) = self.tabs.as_mut().filter(|tabs| !tabs.is_empty()) {
             if ok {
                 match call {
@@ -469,10 +514,14 @@ impl TabState {
             } else if ok
                 && matches!(call, Call::Navigate)
                 && let [tab] = tabs.as_mut_slice()
-                && tab.claimable_blank()
+                && tab.url == BLANK
             {
                 self.current_index = Some(0);
-                *tab = tracked(url, owner);
+                if tab.claimable_blank() {
+                    *tab = tracked(url, owner);
+                } else {
+                    tab.set_url(url);
+                }
             } else if let Some(tab) = self.current_index.and_then(|i| tabs.get_mut(i)) {
                 tab.set_url(url);
             } else {
@@ -487,16 +536,30 @@ impl TabState {
             self.tabs = Some(vec![tracked(url, owner.filter(|_| opened))]);
             self.current_index = Some(0);
         }
+        if let Some(requested_url) = requested_url
+            && let Some(tab) = self
+                .current_index
+                .and_then(|index| self.tabs.as_mut()?.get_mut(index))
+        {
+            tab.requested_url = Some(requested_url.to_owned());
+        }
     }
 
-    fn update(&mut self, call: Call, ok: bool, live: &[TabInfo<'_>], owner: Option<&str>) {
+    fn update(
+        &mut self,
+        call: Call,
+        ok: bool,
+        live: &[TabInfo<'_>],
+        owner: Option<&str>,
+        requested_url: Option<&str>,
+    ) {
         let current = live.iter().position(|tab| tab.current);
         let prev = self.tabs.as_deref().unwrap_or_default();
         let active = match call {
             Call::Navigate | Call::Other => self.current_index.zip(current),
             _ => None,
         };
-        let tabs = match call {
+        let mut tabs = match call {
             // A failed new call or its probe can report the group without having created a tab.
             Call::New | Call::FailedNewProbe
                 if !live.is_empty()
@@ -507,7 +570,9 @@ impl TabState {
                 let mut others = live.to_vec();
                 let new = others.remove(index);
                 let mut tabs = reconcile(prev, &others, None);
-                tabs.insert(index, tracked(new.url, owner));
+                let mut tab = tracked(new.url, owner);
+                tab.requested_url = requested_url.map(str::to_owned);
+                tabs.insert(index, tab);
                 tabs
             }
             Call::Close(target) if ok && prev.len() == live.len() + 1 => {
@@ -554,6 +619,14 @@ impl TabState {
             }
             _ => reconcile(prev, live, active),
         };
+        if matches!(call, Call::Navigate)
+            && let Some(requested_url) = requested_url
+            && let Some(tab) = current
+                .or_else(|| (tabs.len() == 1).then_some(0))
+                .and_then(|index| tabs.get_mut(index))
+        {
+            tab.requested_url = Some(requested_url.to_owned());
+        }
         self.tabs = Some(tabs);
         self.current_index = current;
     }
@@ -561,6 +634,77 @@ impl TabState {
     /// Whether this connection has observed a tab group, including a known empty group.
     pub(crate) fn has_known_tabs(&self) -> bool {
         self.tabs.is_some()
+    }
+
+    /// Whether the browser has reported that no tabs remain.
+    pub(crate) fn is_known_empty(&self) -> bool {
+        self.tabs.as_deref() == Some(&[])
+    }
+
+    /// The current tab index reported by the browser, if known.
+    pub(crate) fn current_index(&self) -> Option<usize> {
+        self.current_index
+    }
+
+    /// The reported URL of a tab at this index, if known.
+    pub(crate) fn url_at(&self, index: usize) -> Option<&str> {
+        self.tabs.as_ref()?.get(index).map(|tab| tab.url.as_str())
+    }
+
+    /// Picks a tab matching the requested URL, preferring this tape's tabs and then the
+    /// current tab within that ownership class.
+    pub(crate) fn reusable_tab(&self, target_argument: &str, owner: Option<&str>) -> Option<usize> {
+        let target = sites::normalize_argument_url(target_argument)?;
+        self.tabs
+            .as_ref()?
+            .iter()
+            .enumerate()
+            .filter(|(_, tab)| {
+                (tab.owner.is_none() || tab.owner.as_deref() == owner) && tab.matches_url(&target)
+            })
+            .min_by_key(|(index, tab)| {
+                (
+                    tab.owner.is_none(),
+                    Some(*index) != self.current_index,
+                    *index,
+                )
+            })
+            .map(|(index, _)| index)
+    }
+
+    /// Whether the tab at `index` still matches `target_argument` and can be reused by `owner`.
+    pub(crate) fn is_reusable_at(
+        &self,
+        index: usize,
+        target_argument: &str,
+        owner: Option<&str>,
+    ) -> bool {
+        let Some(target) = sites::normalize_argument_url(target_argument) else {
+            return false;
+        };
+        self.tabs
+            .as_ref()
+            .and_then(|tabs| tabs.get(index))
+            .is_some_and(|tab| {
+                (tab.owner.is_none() || tab.owner.as_deref() == owner) && tab.matches_url(&target)
+            })
+    }
+
+    /// Whether the tape can use the browser's lone startup blank.
+    pub(crate) fn lone_reusable_blank(&self, owner: Option<&str>) -> bool {
+        owner.is_some()
+            && matches!(self.tabs.as_deref(), Some([tab]) if tab.available_startup_blank(owner))
+    }
+
+    /// Records that the tape took the startup tab for its own use.
+    pub(crate) fn claim_lone_blank(&mut self, owner: Option<&str>) -> bool {
+        if !self.lone_reusable_blank(owner) {
+            return false;
+        }
+        let tab = &mut self.tabs.as_mut().unwrap()[0];
+        tab.owner = owner.map(str::to_owned);
+        tab.list_blank = false;
+        true
     }
 
     /// Whether opening a new tab could leave a lone startup tab behind.
@@ -843,7 +987,15 @@ async fn cleanup(inner: &Inner, server: &Server, mode: Cleanup<'_>, timeout: Dur
         Ok::<_, BoxError>(())
     };
     let error = match time::timeout_at(deadline, close_tabs).await {
-        Ok(Ok(())) => return,
+        Ok(Ok(())) => {
+            if !matches!(mode, Cleanup::Shutdown)
+                && server.uses_extension_window()
+                && conn.tabs().is_known_empty()
+            {
+                server.close_empty(&conn).await;
+            }
+            return;
+        }
         Ok(Err(error)) => error,
         Err(error) => error.into(),
     };
@@ -863,7 +1015,7 @@ async fn cleanup_call(
     else {
         return Err("browser_tabs did not return a complete result".into());
     };
-    let reported_tabs = conn.observe_tabs(BROWSER_TABS, call, &result, None, previous);
+    let reported_tabs = conn.observe_tabs(BROWSER_TABS, call, &result, None, None, previous);
     if result.is_error == Some(true) {
         return Err("browser_tabs returned an error".into());
     }

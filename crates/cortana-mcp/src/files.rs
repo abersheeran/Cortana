@@ -45,6 +45,15 @@ pub(crate) fn replace_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     )
 }
 
+/// [`replace`] for an executable accessible only to the owner (mode 0700).
+pub(crate) fn replace_private_executable(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_through(
+        path,
+        bytes,
+        OpenOptions::new().write(true).create_new(true).mode(0o700),
+    )
+}
+
 fn write_through(path: &Path, bytes: &[u8], options: &OpenOptions) -> io::Result<()> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let (temp, mut file) = loop {

@@ -4,6 +4,7 @@
 
 use std::{
     error::Error,
+    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -34,7 +35,7 @@ use crate::{
     credentials::Credentials,
     http::HttpConnection,
     names::ServerName,
-    stdio::{StdioProcess, client_config},
+    stdio::{StdioProcess, client_config, extension_window_transport},
 };
 
 /// Opens connections to servers.
@@ -369,7 +370,10 @@ pub(crate) fn error_code(error: &BoxError) -> Option<i32> {
 /// Connects to servers over their configured transport: spawns stdio processes and reaches
 /// HTTP endpoints with the stored OAuth credentials.
 pub(crate) struct Transports {
+    /// OAuth credentials for remote servers.
     pub(crate) credentials: Arc<Credentials>,
+    /// Private browser launchers for Playwright extension servers.
+    pub(crate) launchers_dir: PathBuf,
 }
 
 #[async_trait]
@@ -382,8 +386,15 @@ impl Connector for Transports {
         let watcher = Watcher::new(server, changes);
         match &server.transport {
             Transport::Stdio { .. } => {
-                let process =
-                    StdioProcess::start(&server.name, &server.transport, watcher.clone()).await?;
+                let spawn = match extension_window_transport(server, &self.launchers_dir) {
+                    Ok(spawn) => spawn,
+                    Err(error) => {
+                        tracing::warn!(server = %server.name, %error, "cannot write browser window launcher");
+                        None
+                    }
+                };
+                let transport = spawn.as_ref().unwrap_or(&server.transport);
+                let process = StdioProcess::start(&server.name, transport, watcher.clone()).await?;
                 subscribe(process.peer(), &server.name, &watcher);
                 Ok(Box::new(process))
             }

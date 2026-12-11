@@ -970,6 +970,12 @@ fn browser_config() -> ServerConfig {
     config
 }
 
+fn extension_browser_config() -> ServerConfig {
+    let mut config = browser_config();
+    config.transport = crate::testing::transport(&["--extension"]);
+    config
+}
+
 fn browser() -> (Harness, Arc<FakeConnector>) {
     let conn = FakeConnector::new(&[NAVIGATE, TABS, SNAPSHOT, CLICK]);
     (Harness::new(vec![browser_config()], conn.clone()), conn)
@@ -995,6 +1001,10 @@ fn list_tabs() -> Value {
 
 fn close_tab(index: usize) -> Value {
     json!({"action":"close","index":index})
+}
+
+fn select_tab(index: usize) -> Value {
+    json!({"action":"select","index":index})
 }
 
 enum BrowserStep {
@@ -1958,6 +1968,448 @@ fn ask_browser(conn: Arc<FakeConnector>, edit: impl FnOnce(&mut ServerConfig)) -
 
 fn browser_args(tool: &str, args: Value) -> Value {
     json!({"name":format!("edge__{tool}"),"arguments":args})
+}
+
+#[tokio::test]
+async fn empty_extension_sessions_disconnect_cleanly_and_reconnect_on_next_use() {
+    for (extension, explicit_close, keep_owner_tab) in [
+        (true, false, false),
+        (true, true, false),
+        (true, false, true),
+        (false, false, false),
+        (false, true, false),
+    ] {
+        let conn = FakeConnector::new(&[NAVIGATE, TABS]);
+        let config = if extension {
+            extension_browser_config()
+        } else {
+            browser_config()
+        };
+        let harness = Harness::new(vec![config], conn.clone());
+        let navigate = json!({"url":FIRST_URL});
+        script(&conn, NAVIGATE, navigate.clone(), page(FIRST_URL));
+        harness
+            .call(browser_args(NAVIGATE, navigate))
+            .await
+            .unwrap();
+
+        if keep_owner_tab {
+            script(
+                &conn,
+                TABS,
+                list_tabs(),
+                tab_list(&[FIRST_URL, OWNER_URL], 0),
+            );
+            script(&conn, TABS, close_tab(0), tab_list(&[OWNER_URL], 0));
+        } else {
+            if !explicit_close {
+                script(&conn, TABS, list_tabs(), tab_list(&[FIRST_URL], 0));
+            }
+            script(&conn, TABS, close_tab(0), EMPTY_TABS);
+        }
+        if explicit_close {
+            assert_eq!(
+                harness
+                    .call(browser_args(TABS, close_tab(0)))
+                    .await
+                    .unwrap(),
+                EMPTY_TABS
+            );
+        } else {
+            harness.mcp.cleanup_tabs(harness.ctx.run.tape.name()).await;
+        }
+
+        let server = &harness.mcp.0.servers[0];
+        let detached = extension && !keep_owner_tab;
+        let status = server.status();
+        assert_eq!(status.state, if detached { "idle" } else { "ready" });
+        assert_eq!(status.last_error, None);
+        assert_eq!(status.retry_in, None);
+        assert_eq!(conn.link(0).terminated(), detached);
+        assert_eq!(
+            conn.link(0).calls().len(),
+            if explicit_close { 2 } else { 3 }
+        );
+        assert!(!server.has_owned_tabs(None));
+        assert_eq!(
+            approval_page(&harness).await.as_deref(),
+            keep_owner_tab.then_some(OWNER_URL)
+        );
+        assert_eq!(conn.connects(), 1);
+        if detached {
+            script(&conn, TABS, list_tabs(), tab_list(&[OWNER_URL], 0));
+            let response = harness
+                .call(browser_args(TABS, new_tab(OWNER_URL)))
+                .await
+                .unwrap();
+            assert!(response.contains("Reused existing tab 0"));
+            assert_eq!(conn.connects(), 2);
+            assert_eq!(conn.link(1).calls().len(), 1);
+            assert_eq!(server.status().state, "ready");
+        }
+    }
+}
+
+#[tokio::test]
+async fn new_reuses_a_matching_tab_by_url_or_requested_redirect() {
+    for (requested, reported, retry_url, select, context) in [
+        (FIRST_URL, FIRST_URL, FIRST_URL, false, Value::Null),
+        (
+            FIRST_URL,
+            FIRST_URL,
+            "HTTPS://FIRST.TEST:443",
+            true,
+            json!("default"),
+        ),
+        (FIRST_URL, FIRST_URL, "first.test", false, json!("")),
+        (FIRST_URL, SECOND_URL, FIRST_URL, true, Value::Null),
+    ] {
+        let (harness, conn) = browser();
+        script(
+            &conn,
+            TABS,
+            new_tab(requested),
+            tab_list(&[OWNER_URL, reported], 1),
+        );
+        harness
+            .call(browser_args(TABS, new_tab(requested)))
+            .await
+            .unwrap();
+        script(
+            &conn,
+            TABS,
+            list_tabs(),
+            tab_list(&[OWNER_URL, reported], if select { 0 } else { 1 }),
+        );
+        if select {
+            script(
+                &conn,
+                TABS,
+                select_tab(1),
+                tab_list(&[OWNER_URL, reported], 1),
+            );
+        }
+        let args = json!({"action":"new","url":retry_url,"isolatedContext":context});
+        let response = harness.call(browser_args(TABS, args)).await.unwrap();
+        assert!(response.ends_with(&format!(
+            "\n\n### Note\nReused existing tab 1 already open at {reported} instead of opening a duplicate tab."
+        )), "{response}");
+        let calls = conn.link(0).calls();
+        assert_eq!(calls.len(), if select { 3 } else { 2 });
+        assert_eq!(approval_page(&harness).await.as_deref(), Some(reported));
+    }
+}
+
+#[tokio::test]
+async fn reusing_an_unowned_tab_on_a_fresh_extension_connection_leaves_it_unowned() {
+    let conn = FakeConnector::new(&[TABS]);
+    let harness = Harness::new(vec![extension_browser_config()], conn.clone());
+    script(
+        &conn,
+        TABS,
+        list_tabs(),
+        tab_list(&[OWNER_URL, FIRST_URL], 1),
+    );
+    let response = harness
+        .call(browser_args(TABS, new_tab(FIRST_URL)))
+        .await
+        .unwrap();
+    assert!(response.contains("Reused existing tab 1"), "{response}");
+    let server = &harness.mcp.0.servers[0];
+    assert!(!server.has_owned_tabs(None));
+    harness.mcp.cleanup_tabs(harness.ctx.run.tape.name()).await;
+    assert_eq!(conn.link(0).calls().len(), 1);
+    assert!(!conn.link(0).terminated());
+}
+
+#[tokio::test]
+async fn another_tapes_matching_tab_does_not_get_reused() {
+    let (harness, conn) = browser();
+    let args = browser_args(TABS, new_tab(FIRST_URL));
+    script(&conn, TABS, new_tab(FIRST_URL), tab_list(&[FIRST_URL], 0));
+    harness.call(args.clone()).await.unwrap();
+
+    let mut other = harness.ctx.clone();
+    other.run.tape = Tape::new(
+        "other",
+        Arc::new(cortana_core::InMemoryTapeStore::default()),
+    );
+    script(
+        &conn,
+        TABS,
+        new_tab(FIRST_URL),
+        tab_list(&[FIRST_URL, FIRST_URL], 1),
+    );
+    harness.mcp.tools()[1].call(&other, args).await.unwrap();
+    let server = &harness.mcp.0.servers[0];
+    assert!(server.is_safe_tab_call(
+        TABS,
+        close_tab(0).as_object().unwrap(),
+        harness.ctx.run.tape.name()
+    ));
+    assert!(server.is_safe_tab_call(
+        TABS,
+        close_tab(1).as_object().unwrap(),
+        other.run.tape.name()
+    ));
+    assert_eq!(conn.link(0).calls().len(), 2);
+}
+
+#[tokio::test]
+async fn non_default_contexts_and_non_string_urls_go_directly_to_new() {
+    for args in [
+        json!({"action":"new","url":FIRST_URL,"isolatedContext":"separate"}),
+        json!({"action":"new","url":FIRST_URL,"isolatedContext":true}),
+        json!({"action":"new","url":42}),
+    ] {
+        let conn = FakeConnector::new(&[TABS]);
+        let harness = Harness::new(vec![extension_browser_config()], conn.clone());
+        let context_requested = args["url"].is_string();
+        if context_requested {
+            script(&conn, TABS, list_tabs(), tab_list(&[FIRST_URL], 0));
+            harness.call(browser_args(TABS, list_tabs())).await.unwrap();
+        }
+        script(
+            &conn,
+            TABS,
+            args.clone(),
+            tab_list(&[FIRST_URL, FIRST_URL], 1),
+        );
+        let response = harness.call(browser_args(TABS, args)).await.unwrap();
+        assert_eq!(response, tab_list(&[FIRST_URL, FIRST_URL], 1));
+        assert_eq!(
+            conn.link(0).calls().len(),
+            if context_requested { 2 } else { 1 }
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_live_list_drops_reuse_candidates_that_closed_or_navigated() {
+    let redirected = "https://redirected.test/initial";
+    let changed = "https://redirected.test/elsewhere";
+    for live in [&[OWNER_URL][..], &[OWNER_URL, changed]] {
+        let (harness, conn) = browser();
+        script(
+            &conn,
+            TABS,
+            new_tab(FIRST_URL),
+            tab_list(&[OWNER_URL, redirected], 1),
+        );
+        harness
+            .call(browser_args(TABS, new_tab(FIRST_URL)))
+            .await
+            .unwrap();
+        script(&conn, TABS, list_tabs(), tab_list(live, 0));
+        let mut tabs = live.to_vec();
+        tabs.push(FIRST_URL);
+        let added = tab_list(&tabs, tabs.len() - 1);
+        script(&conn, TABS, new_tab(FIRST_URL), &added);
+        assert_eq!(
+            harness
+                .call(browser_args(TABS, new_tab(FIRST_URL)))
+                .await
+                .unwrap(),
+            added
+        );
+        assert_eq!(conn.link(0).calls().len(), 3);
+    }
+}
+
+#[tokio::test]
+async fn a_list_without_tabs_or_a_tool_error_during_reuse_falls_back_to_new() {
+    let matching = tab_list(&[FIRST_URL, OWNER_URL], 1);
+    for (probe, failed_tool) in [
+        (Some("No tab list in this response."), None),
+        (None, Some(list_tabs())),
+        (Some(matching.as_str()), Some(select_tab(0))),
+    ] {
+        let (harness, conn) = browser();
+        script(&conn, TABS, list_tabs(), &matching);
+        harness.call(browser_args(TABS, list_tabs())).await.unwrap();
+        if let Some(probe) = probe {
+            script(&conn, TABS, list_tabs(), probe);
+        }
+        let count = 2 + usize::from(probe.is_some()) + usize::from(failed_tool.is_some());
+        if let Some(args) = failed_tool {
+            conn.offer(|offer| {
+                offer.scripted_calls.push_back((
+                    TABS.into(),
+                    args,
+                    CallToolResult::error(vec![ContentBlock::text("### Error\nTab unavailable")]),
+                ))
+            });
+        }
+        let added = tab_list(&[FIRST_URL, OWNER_URL, FIRST_URL], 2);
+        script(&conn, TABS, new_tab(FIRST_URL), &added);
+        assert_eq!(
+            harness
+                .call(browser_args(TABS, new_tab(FIRST_URL)))
+                .await
+                .unwrap(),
+            added
+        );
+        assert_eq!(conn.link(0).calls().len(), count);
+    }
+}
+
+#[tokio::test]
+async fn select_changing_to_a_different_tab_during_reuse_falls_back_to_new() {
+    let (harness, conn) = browser();
+    let matching = tab_list(&[FIRST_URL, OWNER_URL], 1);
+    script(&conn, TABS, list_tabs(), &matching);
+    harness.call(browser_args(TABS, list_tabs())).await.unwrap();
+    script(&conn, TABS, list_tabs(), &matching);
+    // Tab 0 closed between `list` and `select`, so selecting index 0 activates OWNER_URL instead.
+    script(&conn, TABS, select_tab(0), tab_list(&[OWNER_URL], 0));
+    let opened = tab_list(&[OWNER_URL, FIRST_URL], 1);
+    script(&conn, TABS, new_tab(FIRST_URL), &opened);
+    assert_eq!(
+        harness
+            .call(browser_args(TABS, new_tab(FIRST_URL)))
+            .await
+            .unwrap(),
+        opened
+    );
+    assert_eq!(conn.link(0).calls().len(), 4);
+    assert_eq!(approval_page(&harness).await.as_deref(), Some(FIRST_URL));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reuse_probe_timeout_fails_the_call_without_opening_a_tab() {
+    for call_timeout in [Duration::from_secs(3), Duration::from_secs(20)] {
+        let conn = FakeConnector::new(&[TABS]);
+        let mut config = browser_config();
+        config.call_timeout = call_timeout;
+        let harness = Harness::new(vec![config], conn.clone());
+        let listed = tab_list(&[FIRST_URL], 0);
+        script(&conn, TABS, list_tabs(), &listed);
+        harness.call(browser_args(TABS, list_tabs())).await.unwrap();
+        script(&conn, TABS, list_tabs(), listed);
+        let link = conn.link(0);
+        let _release = link.hold_next_call();
+        let started = Instant::now();
+        let error = harness
+            .call(browser_args(TABS, new_tab(FIRST_URL)))
+            .await
+            .unwrap_err();
+        assert!(error.contains("timed out"), "{error}");
+        assert_eq!(started.elapsed(), call_timeout);
+        assert_eq!(link.calls().len(), 2);
+        assert!(link.terminated());
+        assert_eq!(harness.mcp.0.servers[0].status().state, "failed");
+    }
+}
+
+#[tokio::test]
+async fn a_disconnected_reuse_probe_fails_without_opening_a_tab() {
+    let (harness, conn) = browser();
+    script(&conn, TABS, list_tabs(), tab_list(&[FIRST_URL], 0));
+    harness.call(browser_args(TABS, list_tabs())).await.unwrap();
+    let link = conn.link(0);
+    link.lose();
+    let error = harness
+        .call(browser_args(TABS, new_tab(FIRST_URL)))
+        .await
+        .unwrap_err();
+    assert!(error.contains("was lost during the call"), "{error}");
+    assert_eq!(link.calls().len(), 2);
+    assert!(link.terminated());
+}
+
+#[tokio::test]
+async fn an_extension_navigates_a_startup_blank_only_when_navigation_is_available() {
+    for policy in ["visible", "excluded", "ask", "unlisted"] {
+        let tools = if policy == "unlisted" {
+            &[TABS][..]
+        } else {
+            &[TABS, NAVIGATE]
+        };
+        let conn = FakeConnector::new(tools);
+        let mut config = extension_browser_config();
+        match policy {
+            "excluded" => config.filter.exclude = vec![NAVIGATE.into()],
+            "ask" => config.policy.ask = vec!["browser_nav*".into()],
+            _ => {}
+        }
+        let harness = Harness::new(vec![config], conn.clone());
+        let argument = "first.test";
+        script(&conn, TABS, list_tabs(), tab_list(&[BLANK_URL], 0));
+        if policy == "visible" {
+            script(&conn, NAVIGATE, json!({"url":argument}), page(SECOND_URL));
+        } else {
+            script(
+                &conn,
+                TABS,
+                new_tab(argument),
+                tab_list(&[BLANK_URL, SECOND_URL], 1),
+            );
+            script(&conn, TABS, close_tab(0), tab_list(&[SECOND_URL], 0));
+        }
+        let response = harness
+            .call(browser_args(TABS, new_tab(argument)))
+            .await
+            .unwrap();
+        let calls = conn.link(0).calls();
+        if policy == "visible" {
+            assert_eq!(response, page(SECOND_URL));
+            assert_eq!(calls.len(), 2);
+            assert_eq!(calls[1].0, NAVIGATE);
+            script(&conn, TABS, list_tabs(), tab_list(&[SECOND_URL], 0));
+            let reused = harness
+                .call(browser_args(TABS, new_tab(FIRST_URL)))
+                .await
+                .unwrap();
+            assert!(reused.contains(&format!(
+                "Reused existing tab 0 already open at {SECOND_URL}"
+            )));
+        } else {
+            assert_eq!(response, tab_list(&[SECOND_URL], 0));
+            assert_eq!(calls.len(), 3);
+            assert!(calls.iter().all(|(tool, _)| tool == TABS));
+        }
+        assert!(harness.owner.requests().is_empty());
+        assert!(harness.mcp.0.servers[0].has_owned_tabs(Some(harness.ctx.run.tape.name())));
+    }
+}
+
+#[tokio::test]
+async fn a_fresh_extension_reuses_and_claims_the_lone_blank_tab() {
+    for current in [true, false] {
+        let conn = FakeConnector::new(&[TABS]);
+        let harness = Harness::new(vec![extension_browser_config()], conn.clone());
+        let blank = tab_list(&[BLANK_URL], 0);
+        script(
+            &conn,
+            TABS,
+            list_tabs(),
+            tab_list(&[BLANK_URL], if current { 0 } else { usize::MAX }),
+        );
+        if !current {
+            script(&conn, TABS, select_tab(0), &blank);
+        }
+        let response = harness
+            .call(browser_args(TABS, json!({"action":"new"})))
+            .await
+            .unwrap();
+        assert_eq!(
+            response,
+            format!(
+                "{blank}\n\n### Note\nReused existing blank tab 0 instead of opening another blank tab."
+            )
+        );
+        let server = &harness.mcp.0.servers[0];
+        let (guard, _) = server.current_page().await.unwrap();
+        assert!(!guard.tabs().lone_reusable_blank(Some("other")));
+        let calls = if current { 1 } else { 2 };
+        assert_eq!(conn.link(0).calls().len(), calls);
+        script(&conn, TABS, list_tabs(), &blank);
+        script(&conn, TABS, close_tab(0), EMPTY_TABS);
+        harness.mcp.cleanup_tabs(harness.ctx.run.tape.name()).await;
+        assert_eq!(conn.link(0).calls().len(), calls + 2);
+        assert!(conn.link(0).terminated());
+        assert_eq!(server.status().state, "idle");
+    }
 }
 
 #[tokio::test]
