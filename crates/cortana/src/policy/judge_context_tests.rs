@@ -284,7 +284,7 @@ async fn browser_payload_keeps_the_page_and_action_without_reasoning_or_invisibl
     assistant(&ctx, vec![call("nav", "mcp_call", json!({"name":"edge__browser_navigate", "arguments":{"url":"https://example.test/list"}}))]).await;
     let script = format!(
         "() => {{ /* {} */\nreturn document.title; }}",
-        "x".repeat(3_750)
+        "x".repeat(11_500)
     );
     let args = json!({
         "function": format!("\t{script}\u{202e}"),
@@ -332,13 +332,18 @@ async fn browser_payload_keeps_the_page_and_action_without_reasoning_or_invisibl
 #[tokio::test]
 async fn browser_payload_marks_per_string_and_total_argument_truncation() {
     let ctx = context();
-    for (args, preview) in [
+    let overhead = json!({"fields": ["", ""]}).to_string().chars().count();
+    for (args, truncated, preview) in [
+        (json!({"function": "文".repeat(12_000)}), false, false),
+        (json!({"function": "文".repeat(12_001)}), true, false),
         (
-            json!({"function": "文".repeat(BROWSER_STRING_CHARS + 1)}),
+            json!({"fields": ["文".repeat(8_000), "文".repeat(8_000 - overhead)]}),
+            false,
             false,
         ),
         (
-            json!({"fields": ["文".repeat(3_000), "文".repeat(3_000), "文".repeat(3_000)]}),
+            json!({"fields": ["文".repeat(8_000), "文".repeat(8_001 - overhead)]}),
+            true,
             true,
         ),
     ] {
@@ -357,10 +362,12 @@ async fn browser_payload_marks_per_string_and_total_argument_truncation() {
         let data: Value =
             serde_json::from_str(&browser_payload(&ctx, "edge", &target).await.unwrap()).unwrap();
         assert!(data.get("page").is_none());
-        assert_eq!(data["arguments_truncated"], true);
+        assert_eq!(data["arguments_truncated"], truncated);
         assert_eq!(data["arguments"].is_string(), preview);
         assert!(data["arguments"].to_string().chars().count() <= BROWSER_ARGUMENT_CHARS);
-        if !preview {
+        if !truncated {
+            assert_eq!(data["arguments"], args);
+        } else if !preview {
             assert_eq!(
                 data["arguments"]["function"]
                     .as_str()

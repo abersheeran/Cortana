@@ -857,33 +857,37 @@ impl PendingApprovals {
         let Some(app) = delivery.target.app.upgrade() else {
             return;
         };
-        let flush = {
+        let (flush, discarded) = {
             let mut state = self.state.lock().unwrap();
             // Removing the completed card and adding its update are one operation. In particular
             // two simultaneous completions cannot each see an empty set of other pending cards.
-            let Some(removed) = state.open.remove(id) else {
-                return;
-            };
-            if let RunSource::Task { id, .. } = removed.source {
-                state.notify_task_change(id);
-            }
-            if let Some(run) = state.active.get_mut(tape)
-                && match run.source {
-                    RunSource::Turn(_) => true,
-                    RunSource::Task { id, .. } => app.live.is_task_running(id),
+            if let Some(removed) = state.open.remove(id) {
+                if let RunSource::Task { id, .. } = removed.source {
+                    state.notify_task_change(id);
                 }
-            {
-                run.updates.push(delivery);
-                state.ready_batch(tape)
+                let flush = if let Some(run) = state.active.get_mut(tape)
+                    && match run.source {
+                        RunSource::Turn(_) => true,
+                        RunSource::Task { id, .. } => app.live.is_task_running(id),
+                    } {
+                    run.updates.push(delivery);
+                    state.ready_batch(tape)
+                } else {
+                    let remaining = state.remaining(tape);
+                    state
+                        .batches
+                        .stage(tape, [delivery], remaining, Instant::now())
+                };
+                (flush, false)
             } else {
-                let remaining = state.remaining(tape);
-                state
-                    .batches
-                    .stage(tape, [delivery], remaining, Instant::now())
+                // A stop or disconnect can remove the card while its approved tool is running.
+                (None, !state.batches.entries.contains_key(tape))
             }
         };
         if let Some(flush) = flush {
             self.flush_when_ready(tape, flush).await;
+        } else if discarded && let Some(mcp) = &app.mcp {
+            mcp.cleanup_tabs(tape).await;
         }
     }
 
@@ -906,19 +910,26 @@ impl PendingApprovals {
             };
             sleep_until(deadline).await;
         };
-        if let Some(app) = target.app.upgrade() {
-            app.hub
-                .deliver_approval(
-                    &app,
-                    &target.conversation,
-                    &target.thread,
-                    target.reply_to,
-                    || self.take_batch(tape, flush.id),
-                )
-                .await;
-        }
+        let Some(app) = target.app.upgrade() else {
+            drop(self.take_batch(tape, flush.id));
+            return;
+        };
+        app.hub
+            .deliver_approval(
+                &app,
+                &target.conversation,
+                &target.thread,
+                tape,
+                target.reply_to,
+                || self.take_batch(tape, flush.id),
+            )
+            .await;
         // The destination may have gone offline or failed to resolve before taking the batch.
-        drop(self.take_batch(tape, flush.id));
+        if self.take_batch(tape, flush.id).is_some()
+            && let Some(mcp) = &app.mcp
+        {
+            mcp.cleanup_tabs(tape).await;
+        }
     }
 
     fn spawn_flush(&self, tape: String, flush: Flush) {
@@ -1121,18 +1132,12 @@ impl PendingApprovals {
         self.state
             .lock()
             .unwrap()
-            .batches
-            .entries
-            .retain(|_, batch| {
-                batch.deliveries.retain(|delivery| match thread {
-                    Some(thread) if allow_cross_channel => delivery.target.thread != thread,
-                    Some(thread) => {
-                        delivery.target.thread != thread
-                            || delivery.target.conversation != conversation
-                    }
-                    None => delivery.target.conversation != conversation,
-                });
-                !batch.deliveries.is_empty()
+            .retain_deliveries(|_, delivery| match thread {
+                Some(thread) if allow_cross_channel => delivery.target.thread != thread,
+                Some(thread) => {
+                    delivery.target.thread != thread || delivery.target.conversation != conversation
+                }
+                None => delivery.target.conversation != conversation,
             });
     }
 
@@ -1188,6 +1193,23 @@ impl State {
         })
     }
 
+    fn retain_deliveries(&mut self, keep: impl Fn(&str, &Delivery) -> bool) {
+        self.batches.entries.retain(|tape, batch| {
+            let app = batch.target().app.clone();
+            batch.deliveries.retain(|delivery| keep(tape, delivery));
+            if !batch.deliveries.is_empty() {
+                return true;
+            }
+            if let Some(mcp) = app.upgrade().and_then(|app| app.mcp.clone())
+                && let Ok(runtime) = tokio::runtime::Handle::try_current()
+            {
+                let tape = tape.clone();
+                runtime.spawn(async move { mcp.cleanup_tabs(&tape).await });
+            }
+            false
+        });
+    }
+
     fn cancel(&mut self, matches: impl Fn(&str, &str, &str, &RunSource) -> bool) {
         let mut revoke_tapes = Vec::new();
         self.active.retain(|tape, run| {
@@ -1208,16 +1230,13 @@ impl State {
             }
             !drop_entry
         });
-        self.batches.entries.retain(|tape, batch| {
-            batch.deliveries.retain(|delivery| {
-                !matches(
-                    tape,
-                    &delivery.target.thread,
-                    &delivery.target.conversation,
-                    &delivery.source,
-                )
-            });
-            !batch.deliveries.is_empty()
+        self.retain_deliveries(|tape, delivery| {
+            !matches(
+                tape,
+                &delivery.target.thread,
+                &delivery.target.conversation,
+                &delivery.source,
+            )
         });
         affected.sort_unstable();
         affected.dedup();

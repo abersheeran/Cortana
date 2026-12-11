@@ -70,7 +70,7 @@ pub(super) struct App {
     pub(super) memory: Memory,
     pub(super) store: Arc<dyn TapeStore>,
     pub(super) conversations: Arc<Conversations>,
-    mcp: Option<Mcp>,
+    pub(super) mcp: Option<Mcp>,
     skills: Skills,
     home: Option<PathBuf>,
     ask: Option<Arc<dyn Ask>>,

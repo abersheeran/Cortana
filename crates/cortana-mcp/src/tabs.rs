@@ -2,7 +2,7 @@
 
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, PoisonError},
     time::Duration,
 };
 
@@ -25,6 +25,23 @@ pub(crate) const SHUTDOWN_TAB_CLEANUP_TIMEOUT: Duration = Duration::from_secs(1)
 struct TrackedTab {
     url: String,
     owner: Option<String>,
+    list_blank: bool,
+}
+
+impl TrackedTab {
+    fn set_url(&mut self, url: &str) {
+        self.list_blank &= self.url == BLANK && url == BLANK;
+        self.url = url.to_owned();
+    }
+
+    fn available_startup_blank(&self, owner: Option<&str>) -> bool {
+        self.url == BLANK
+            && (self.owner.is_none() || self.owner.as_deref() == owner || self.list_blank)
+    }
+
+    fn claimable_blank(&self) -> bool {
+        self.url == BLANK && (self.owner.is_none() || self.list_blank)
+    }
 }
 
 /// The last known tabs and active index of one site-enabled connection.
@@ -46,6 +63,8 @@ struct TabInfo<'a> {
 pub(crate) enum Call {
     /// Open a tab, optionally navigating it.
     New,
+    /// List tabs to recover ownership after a failed new call.
+    FailedNewProbe,
     /// List tabs, ensuring one exists.
     List,
     /// Close one tab, defaulting to the active tab.
@@ -288,6 +307,7 @@ fn reconcile(
         }
         if i < prev.len() {
             tabs[j].owner.clone_from(&prev[i].owner);
+            tabs[j].list_blank = prev[i].url == BLANK && prev[i].list_blank;
             (from_i, from_j) = (i + 1, j + 1);
         }
     }
@@ -357,6 +377,7 @@ fn tracked(url: &str, owner: Option<&str>) -> TrackedTab {
     TrackedTab {
         url: url.to_owned(),
         owner: owner.map(str::to_owned),
+        list_blank: false,
     }
 }
 
@@ -387,11 +408,16 @@ impl TabState {
             }
         });
         let switches = ok && call.switches_active(self.current_index);
+        let uncertain_new =
+            matches!(call, Call::FailedNewProbe) || !ok && matches!(call, Call::New);
         if matches!(call, Call::CloseBrowser) && ok || no_tabs && page.is_none() {
             self.tabs = Some(Vec::new());
             self.current_index = None;
         } else if let Some(live) = &live {
             self.update(call, ok, live, owner);
+        } else if uncertain_new {
+            // A failed new call can change the active index without reporting the tab.
+            self.current_index = None;
         } else if let Some(url) = page.filter(|_| open.is_none()) {
             self.observe_page(call, ok, url, owner);
         } else if ok {
@@ -413,7 +439,7 @@ impl TabState {
             (!tabs.iter().any(|t| t.ambiguous_url) && !tab.url.is_empty())
                 .then(|| tab.url.to_owned())
         } else {
-            previous_page.filter(|_| !no_tabs && !switches)
+            previous_page.filter(|_| !no_tabs && !switches && !uncertain_new)
         };
         (page, live.is_some())
     }
@@ -443,13 +469,12 @@ impl TabState {
             } else if ok
                 && matches!(call, Call::Navigate)
                 && let [tab] = tabs.as_mut_slice()
-                && tab.url == BLANK
-                && tab.owner.is_none()
+                && tab.claimable_blank()
             {
                 self.current_index = Some(0);
                 *tab = tracked(url, owner);
             } else if let Some(tab) = self.current_index.and_then(|i| tabs.get_mut(i)) {
-                tab.url = url.to_owned();
+                tab.set_url(url);
             } else {
                 let mut matching = tabs.iter().enumerate().filter(|(_, tab)| tab.url == url);
                 if let (Some((index, _)), None) = (matching.next(), matching.next()) {
@@ -472,9 +497,11 @@ impl TabState {
             _ => None,
         };
         let tabs = match call {
-            // A failed new call can report the existing group even if it never created a tab.
-            Call::New
-                if !live.is_empty() && (ok || self.tabs.is_some() && live.len() > prev.len()) =>
+            // A failed new call or its probe can report the group without having created a tab.
+            Call::New | Call::FailedNewProbe
+                if !live.is_empty()
+                    && (matches!(call, Call::New) && ok
+                        || self.has_known_tabs() && live.len() > prev.len()) =>
             {
                 let index = current.unwrap_or(live.len() - 1);
                 let mut others = live.to_vec();
@@ -492,7 +519,11 @@ impl TabState {
                         .enumerate()
                         .filter(|&(i, _)| i != index)
                         .zip(live)
-                        .map(|((_, old), live)| tracked(live.url, old.owner.as_deref()))
+                        .map(|((_, old), live)| {
+                            let mut tab = old.clone();
+                            tab.set_url(live.url);
+                            tab
+                        })
                         .collect()
                 } else {
                     reconcile(prev, live, None)
@@ -510,13 +541,13 @@ impl TabState {
                                             .iter()
                                             .all(|tab| owned_by(tab, owner) && tab.url != BLANK))
                         }
-                        Call::Navigate => {
-                            matches!(prev, [tab] if tab.url == BLANK && tab.owner.is_none())
-                        }
+                        Call::Navigate => matches!(prev, [tab] if tab.claimable_blank()),
                         _ => false,
                     };
                 if opened {
-                    vec![tracked(live[0].url, owner)]
+                    let mut tab = tracked(live[0].url, owner);
+                    tab.list_blank = matches!(call, Call::List) && tab.url == BLANK;
+                    vec![tab]
                 } else {
                     reconcile(prev, live, active)
                 }
@@ -527,14 +558,17 @@ impl TabState {
         self.current_index = current;
     }
 
+    /// Whether this connection has observed a tab group, including a known empty group.
+    pub(crate) fn has_known_tabs(&self) -> bool {
+        self.tabs.is_some()
+    }
+
     /// Whether opening a new tab could leave a lone startup tab behind.
     pub(crate) fn can_prune_startup_blank(&self, owner: Option<&str>) -> bool {
         owner.is_some()
             && match self.tabs.as_deref() {
                 None => true,
-                Some([tab]) => {
-                    tab.url == BLANK && (tab.owner.is_none() || tab.owner.as_deref() == owner)
-                }
+                Some([tab]) => tab.available_startup_blank(owner),
                 _ => false,
             }
     }
@@ -545,8 +579,7 @@ impl TabState {
             Some([first, second])
                 if owner.is_some()
                     && self.current_index == Some(1)
-                    && first.url == BLANK
-                    && (first.owner.is_none() || first.owner.as_deref() == owner)
+                    && first.available_startup_blank(owner)
                     && second.owner.as_deref() == owner =>
             {
                 Some(0)
@@ -566,6 +599,15 @@ impl TabState {
     /// Whether the connection has any tabs belonging to the cleanup target.
     pub(crate) fn has_owned(&self, target: Option<&str>) -> bool {
         self.tabs.iter().flatten().any(|tab| owned_by(tab, target))
+    }
+
+    /// Moves ownership of the source tape's tabs to its follow-up tape.
+    pub(crate) fn transfer(&mut self, from: &str, to: &str) {
+        for tab in self.tabs.iter_mut().flatten() {
+            if owned_by(tab, Some(from)) {
+                tab.owner = Some(to.to_owned());
+            }
+        }
     }
 
     /// Drops ownership after a failed cleanup, preserving the other tapes' tabs.
@@ -597,12 +639,18 @@ struct RunState {
     pending_approvals: HashMap<String, usize>,
 }
 
+impl RunState {
+    fn idle(&self, tape: &str) -> bool {
+        !self.active_runs.contains_key(tape) && !self.pending_approvals.contains_key(tape)
+    }
+}
+
 impl Runs {
     /// Marks the beginning of a run on this tape.
     pub(crate) fn start(&self, run: &RunContext) {
         self.0
             .lock()
-            .unwrap()
+            .unwrap_or_else(PoisonError::into_inner)
             .active_runs
             .insert(run.tape.name().into(), run.run_id.clone());
     }
@@ -610,16 +658,26 @@ impl Runs {
     /// Ends the matching run and reports whether its tape can be cleaned up.
     pub(crate) fn finish(&self, run: &RunContext) -> bool {
         let tape = run.tape.name();
-        let mut state = self.0.lock().unwrap();
+        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if state.active_runs.get(tape) == Some(&run.run_id) {
             state.active_runs.remove(tape);
         }
-        !state.active_runs.contains_key(tape) && !state.pending_approvals.contains_key(tape)
+        state.idle(tape)
     }
 
     fn idle(&self, tape: &str) -> bool {
-        let state = self.0.lock().unwrap();
-        !state.active_runs.contains_key(tape) && !state.pending_approvals.contains_key(tape)
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .idle(tape)
+    }
+
+    /// Runs a synchronous ownership update only while the tape has no run or approval.
+    pub(crate) fn if_idle(&self, tape: &str, action: impl FnOnce()) {
+        let state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.idle(tape) {
+            action();
+        }
     }
 }
 
@@ -636,7 +694,7 @@ impl PendingApproval {
             .tab_runs
             .0
             .lock()
-            .unwrap()
+            .unwrap_or_else(PoisonError::into_inner)
             .pending_approvals
             .entry(tape.into())
             .or_default() += 1;
@@ -649,7 +707,12 @@ impl PendingApproval {
 
 impl Drop for PendingApproval {
     fn drop(&mut self) {
-        let mut state = self.inner.tab_runs.0.lock().unwrap();
+        let mut state = self
+            .inner
+            .tab_runs
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if let Some(count) = state.pending_approvals.get_mut(&self.tape) {
             *count -= 1;
             if *count == 0 {
@@ -665,13 +728,35 @@ pub(crate) async fn cleanup_tape(inner: &Inner, tape: &str) {
         return;
     }
     for server in &inner.servers {
-        cleanup(inner, server, Some(tape), CLEANUP_TIMEOUT).await;
+        cleanup(inner, server, Cleanup::Tape(tape), CLEANUP_TIMEOUT).await;
     }
+}
+
+/// Attempts to close all owned tabs before reaping an idle browser connection.
+pub(crate) async fn cleanup_idle(inner: &Inner, server: &Server, timeout: Duration) {
+    cleanup(inner, server, Cleanup::Idle, timeout).await;
 }
 
 /// Attempts to close all owned tabs on a connection before shutting it down.
 pub(crate) async fn cleanup_all(inner: &Inner, server: &Server, timeout: Duration) {
-    cleanup(inner, server, None, timeout).await;
+    cleanup(inner, server, Cleanup::Shutdown, timeout).await;
+}
+
+#[derive(Clone, Copy)]
+enum Cleanup<'a> {
+    Tape(&'a str),
+    Idle,
+    Shutdown,
+}
+
+impl Cleanup<'_> {
+    fn due(self, inner: &Inner, server: &Server) -> bool {
+        match self {
+            Self::Tape(tape) => inner.tab_runs.idle(tape),
+            Self::Idle => server.is_idle_due(time::Instant::now()),
+            Self::Shutdown => true,
+        }
+    }
 }
 
 fn visible(inner: &Inner, server: &Server) -> bool {
@@ -693,8 +778,12 @@ fn spawned_blank(prev: &[TrackedTab], live: &[TrackedTab], target: Option<&str>)
             .all(|tab| tab.owner.is_some() && tab.url != BLANK)
 }
 
-async fn cleanup(inner: &Inner, server: &Server, target: Option<&str>, timeout: Duration) {
-    if !server.has_owned_tabs(target) || !visible(inner, server) {
+async fn cleanup(inner: &Inner, server: &Server, mode: Cleanup<'_>, timeout: Duration) {
+    let target = match mode {
+        Cleanup::Tape(tape) => Some(tape),
+        _ => None,
+    };
+    if !mode.due(inner, server) || !server.has_owned_tabs(target) || !visible(inner, server) {
         return;
     }
 
@@ -703,7 +792,7 @@ async fn cleanup(inner: &Inner, server: &Server, target: Option<&str>, timeout: 
         tracing::warn!(server = %server.config.name, ?target, "timed out waiting to clean up browser tabs");
         return;
     };
-    if target.is_some_and(|tape| !inner.tab_runs.idle(tape)) || !visible(inner, server) {
+    if !mode.due(inner, server) || !visible(inner, server) {
         return;
     }
     let Ok(Some(conn)) = time::timeout_at(deadline, server.ready_with_owned_tabs(target)).await

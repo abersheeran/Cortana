@@ -239,6 +239,9 @@ pub(crate) fn start_reaper(inner: &Arc<Inner>) {
                 return;
             };
             for server in &inner.servers {
+                if server.is_idle_due(Instant::now()) {
+                    tabs::cleanup_idle(&inner, server, tabs::CLEANUP_TIMEOUT).await;
+                }
                 server.reap(Instant::now()).await;
             }
         }
@@ -577,6 +580,24 @@ impl Mcp {
         self.0.approvals.revoke(key).await
     }
 
+    /// Closes tabs owned by a tape once it has no active run or deferred approval.
+    /// Only ready browser connections are used.
+    pub async fn cleanup_tabs(&self, tape: &str) {
+        tabs::cleanup_tape(&self.0, tape).await;
+    }
+
+    /// Gives a follow-up tape ownership of the source tape's tabs on ready browser connections.
+    /// The source must have no active run or deferred approval, and the tapes must differ.
+    pub fn transfer_tabs(&self, from_tape: &str, to_tape: &str) {
+        if from_tape != to_tape {
+            self.0.tab_runs.if_idle(from_tape, || {
+                for server in &self.0.servers {
+                    server.transfer_tabs(from_tape, to_tape);
+                }
+            });
+        }
+    }
+
     /// Stops the idle reaper, attempts to close owned browser tabs, and gives each
     /// connection 2 s to exit cleanly. A later call reconnects.
     pub async fn shutdown(&self) {
@@ -635,6 +656,17 @@ impl Hook for CatalogHook {
             tabs::cleanup_tape(&self.0, run.tape.name()).await;
         }
         Ok(())
+    }
+
+    fn on_run_cancel(&self, run: &RunContext) {
+        mount::finish(&self.0, run);
+        if self.0.tab_runs.finish(run)
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            let inner = self.0.clone();
+            let tape = run.tape.name().to_owned();
+            runtime.spawn(async move { tabs::cleanup_tape(&inner, &tape).await });
+        }
     }
 }
 

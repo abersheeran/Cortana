@@ -1230,6 +1230,18 @@ done
     )
     .await;
     let site = gui.event("prompt").await;
+    let site_html = site["html"].as_str().unwrap();
+    assert!(
+        site_html.starts_with("<b>网站访问请求</b>\n网站：example.test\n"),
+        "{site_html}"
+    );
+    assert!(
+        site_html.contains("目标地址：https://example.test/profile"),
+        "{site_html}"
+    );
+    assert!(!site_html.contains("MCP 工具请求"), "{site_html}");
+    assert!(!site_html.contains("工具："), "{site_html}");
+    assert!(!site_html.contains("参数："), "{site_html}");
     assert_eq!(
         site["buttons"][0][0],
         json!({"label":"允许","data":"session"})
@@ -1249,6 +1261,13 @@ done
     }
     let save = gui.event("prompt").await;
     let html = save["html"].as_str().unwrap();
+    assert!(
+        html.starts_with("<b>网站敏感操作确认</b>\n网站：example.test\n"),
+        "{html}"
+    );
+    assert!(!html.contains("MCP 工具请求"), "{html}");
+    assert!(!html.contains("工具："), "{html}");
+    assert!(!html.contains('⚠'), "{html}");
     assert!(html.contains("原因：此操作会保存个人资料"), "{html}");
     assert!(
         html.contains("当前页面：https://example.test/profile"),
@@ -1467,4 +1486,196 @@ async fn terminal_mcp_topic_site_choice_records_an_in_memory_grant() {
     app.approvals.cancel_conversation("cli");
     assert!(!owners.is_site_allowed(&run, "edge", "sub.example.test:8443"));
     gui.close().await;
+}
+
+#[tokio::test]
+async fn desktop_background_task_deferred_approval_cleans_up_tabs_on_follow_up_and_drop() {
+    #[derive(Clone, Copy, Debug)]
+    enum Scenario {
+        FollowUp,
+        DropBeforeDelivery,
+        AbortFollowUp,
+    }
+
+    for scenario in [
+        Scenario::FollowUp,
+        Scenario::DropBeforeDelivery,
+        Scenario::AbortFollowUp,
+    ] {
+        let temp = Temp::new();
+        add_background_task(&temp);
+        let server = temp.0.join("tabs-fixture.sh");
+        let calls_log = temp.0.join("calls.log");
+        let state_file = temp.0.join("tab-url.txt");
+        let release_file = temp.0.join("release-navigate");
+        if !matches!(scenario, Scenario::DropBeforeDelivery) {
+            fs::write(&release_file, "").unwrap();
+        }
+        fs::write(
+            &server,
+            format!(
+                r####"
+log={log}
+state={state}
+release={release}
+reply() {{ printf '{{"jsonrpc":"2.0","id":%s,%s}}\n' "$id" "$1"; }}
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"server/discover"'*)
+      reply '"error":{{"code":-32601,"message":"Method not found"}}' ;;
+    *'"method":"initialize"'*)
+      reply '"result":{{"protocolVersion":"2025-11-25","capabilities":{{"tools":{{}}}},"serverInfo":{{"name":"tabs-fixture","version":"1"}}}}' ;;
+    *'"method":"tools/list"'*)
+      reply '"result":{{"tools":[{{"name":"browser_tabs","inputSchema":{{"type":"object"}}}},{{"name":"browser_navigate","inputSchema":{{"type":"object"}}}}]}}' ;;
+    *'"method":"tools/call"'*)
+      case "$line" in
+        *'"action":"new"'*)
+          printf 'new\n' >> "$log"
+          printf 'about:blank' > "$state"
+          output='### Open tabs\n- 0: [Owner](https://owner.test/)\n- 1: (current) [New](about:blank)' ;;
+        *'"name":"browser_navigate"'*)
+          printf 'navigate\n' >> "$log"
+          while [ ! -f "$release" ]; do sleep 0.01; done
+          printf 'https://example.test/task' > "$state"
+          output='### Open tabs\n- 0: [Owner](https://owner.test/)\n- 1: (current) [Task](https://example.test/task)' ;;
+        *'"action":"list"'*)
+          printf 'list\n' >> "$log"
+          if [ -f "$state" ]; then
+            url=$(cat "$state")
+            output="### Result\n- 0: [Owner](https://owner.test/)\n- 1: (current) [Task]($url)"
+          else
+            output='### Result\n- 0: (current) [Owner](https://owner.test/)'
+          fi ;;
+        *'"action":"close"'*'"index":1'*)
+          printf 'close:1\n' >> "$log"
+          rm -f "$state"
+          output='### Result\n- 0: (current) [Owner](https://owner.test/)' ;;
+        *'"action":"close"'*)
+          printf 'close:other\n' >> "$log"
+          output='### Result\n- 0: (current) [Owner](https://owner.test/)' ;;
+      esac
+      reply "\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"$output\"}}]}}" ;;
+  esac
+done
+"####,
+                log = json!(calls_log),
+                state = json!(state_file),
+                release = json!(release_file),
+            ),
+        )
+        .unwrap();
+        fs::write(
+            temp.0.join("config.toml"),
+            format!(
+                "[model]\nname = 'scripted'\n[sleep]\nidle_minutes = 0\n[mcp.servers.edge]\ncommand = '/bin/sh'\nargs = [{}]\nsites = true\n",
+                json!(server),
+            ),
+        )
+        .unwrap();
+
+        let action = |id: &str, name: &str, args: Value| ToolCall {
+            id: id.into(),
+            ..call(
+                "mcp_call",
+                json!({"name":format!("edge__{name}"),"arguments":args}),
+            )
+        };
+        let mut steps = vec![
+            Step::Calls(vec![action(
+                "open-tab",
+                "browser_tabs",
+                json!({"action":"new"}),
+            )]),
+            Step::Calls(vec![action(
+                "visit",
+                "browser_navigate",
+                json!({"url":"https://example.test/task"}),
+            )]),
+            Step::Reply("Task finished waiting for approval."),
+        ];
+        match scenario {
+            Scenario::FollowUp => steps.push(Step::Reply("Follow-up completed.")),
+            Scenario::DropBeforeDelivery => (),
+            Scenario::AbortFollowUp => {
+                steps.push(Step::Stream(Arc::new(Notify::new()), "Working..."));
+            }
+        }
+        let expected_steps = steps.len();
+        let script = Script::new(steps);
+        let (mut gui, _) = Gui::start(&temp, script.clone(), false).await;
+        let app = gui.server.app.clone();
+
+        let prompt = gui.event("prompt").await;
+        assert_eq!(prompt["source"], json!({"task":1}));
+        assert_eq!(
+            gui.event("message").await["text"],
+            "[Task #1] Task finished waiting for approval."
+        );
+        // The task ended with a pending approval, so its tab stays open for now.
+        let before = fs::read_to_string(&calls_log).unwrap_or_default();
+        assert!(before.lines().any(|line| line == "new"), "{before}");
+        assert!(!before.contains("close:"), "{before}");
+
+        let wait_for_call = |call: &'static str| {
+            let calls_log = &calls_log;
+            async move {
+                time::timeout(Duration::from_secs(3), async {
+                    while !fs::read_to_string(calls_log)
+                        .unwrap_or_default()
+                        .lines()
+                        .any(|line| line == call)
+                    {
+                        time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "{scenario:?}: missing {call}, log={:?}",
+                        fs::read_to_string(calls_log).unwrap_or_default()
+                    )
+                });
+            }
+        };
+        answer(&mut gui, &prompt, "session").await;
+        match scenario {
+            Scenario::FollowUp => {
+                let finished = gui.event("turn_finished").await;
+                assert!(finished["turn"].as_str().unwrap().starts_with("approval-"));
+                assert_eq!(finished["text"], "Follow-up completed.");
+            }
+            Scenario::DropBeforeDelivery => {
+                // Remove the approval while its tool call is waiting to reply.
+                wait_for_call("navigate").await;
+                app.hub.cancel_conversation(&app, DESKTOP_TAPE).await;
+                fs::write(&release_file, "").unwrap();
+            }
+            Scenario::AbortFollowUp => {
+                let delta = gui
+                    .find(|frame| frame["event"] == "text" && frame["delta"] == "Working...")
+                    .await;
+                assert!(delta["turn"].as_str().unwrap().starts_with("approval-"));
+                let before_abort = fs::read_to_string(&calls_log).unwrap();
+                assert!(!before_abort.contains("close:"), "{before_abort}");
+                app.hub.cancel_conversation(&app, DESKTOP_TAPE).await;
+                let finished = gui.event("turn_finished").await;
+                assert_eq!(finished["turn"], delta["turn"]);
+                assert_eq!(finished["cancelled"], true);
+            }
+        }
+
+        wait_for_call("close:1").await;
+        gui.close().await;
+        let log = fs::read_to_string(&calls_log).unwrap();
+        assert!(log.lines().any(|line| line == "navigate"), "{log}");
+        assert_eq!(
+            log.lines()
+                .filter(|line| line.starts_with("close:"))
+                .collect::<Vec<_>>(),
+            ["close:1"],
+            "{scenario:?}: {log}"
+        );
+        assert_eq!(script.requests.lock().unwrap().len(), expected_steps);
+    }
 }

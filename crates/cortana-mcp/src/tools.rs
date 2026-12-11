@@ -12,7 +12,7 @@ use cortana_core::{BoxError, Tool, ToolContext, tool};
 use rmcp::model::{CallToolResponse, ErrorCode, InputRequest, InputRequiredResult};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use tokio::{sync::MutexGuard, task::JoinSet, time::Instant};
+use tokio::{task::JoinSet, time::Instant};
 
 use crate::{
     catalog::ServerEntry,
@@ -27,7 +27,7 @@ use crate::{
     },
     render::{self, clip, one_line},
     resources,
-    server::{Guard, Server},
+    server::{Guard, Server, SiteCall},
     sites, tabs,
 };
 
@@ -786,7 +786,7 @@ async fn run(
     let tool = resolve(inner, server, id, via).await?;
     let config = &server.config;
     // Decide on the page and dispatch before another call on this server can change it.
-    let serial = server.serialize_call().await;
+    let serial = server.serialize_tool_call().await;
     let mut place = locate(server, &tool.name, &arguments).await;
     let tape = ctx.run.tape.name();
     let mut safe_tab_call = server.is_safe_tab_call(&tool.name, &arguments, tape);
@@ -826,7 +826,7 @@ async fn run(
                 .await
             {
                 SiteActionReview::Allow => {
-                    let serial = server.serialize_call().await;
+                    let serial = server.serialize_tool_call().await;
                     let now = locate(server, &tool.name, &arguments).await;
                     let (rechecked_basis, error) =
                         if !from_argument && now.page() != observed_page.as_deref() {
@@ -1043,7 +1043,7 @@ impl Invocation {
                 return DeferredResult::denied(note, "call");
             }
         };
-        let serial = server.serialize_call().await;
+        let serial = server.serialize_tool_call().await;
         let place = if let Some(page) = snapshot.page.as_deref() {
             // The owner approved a call on the page shown. Another page requires a new call.
             let now = locate(server, &self.tool.name, &self.arguments).await;
@@ -1083,7 +1083,7 @@ impl Invocation {
         server: &Server,
         place: Place,
         (approval, approval_id): (&str, Option<&str>),
-        serial: Option<MutexGuard<'_, ()>>,
+        serial: Option<SiteCall<'_>>,
     ) -> Result<String, String> {
         let Self {
             tool,

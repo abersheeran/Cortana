@@ -17,7 +17,10 @@ use cortana_core::{
     RunOutput, TapeEntry, TapeStore, Tool, ToolCall, ToolDecision, ToolError, ToolResult,
     ToolSource, Usage, tool,
 };
-use futures::channel::oneshot;
+use futures::{
+    channel::oneshot,
+    future::{AbortHandle, Abortable},
+};
 use serde_json::{Map, Value, json};
 
 struct Reply {
@@ -753,7 +756,18 @@ async fn a_model_hook_can_finish_the_call_without_contacting_the_model() {
         EntryKind::Message(Message::Assistant(message)) if message.content == "Short-circuited"));
 }
 
-struct FailStart;
+struct ObserveRunCancel<F>(F);
+
+impl<F: Fn(&RunContext) + Send + Sync> Hook for ObserveRunCancel<F> {
+    fn on_run_cancel(&self, run: &RunContext) {
+        (self.0)(run);
+    }
+}
+
+#[derive(Default)]
+struct FailStart {
+    cancelled: AtomicBool,
+}
 
 #[async_trait]
 impl Hook for FailStart {
@@ -770,12 +784,23 @@ impl Hook for FailStart {
     ) -> Result<(), BoxError> {
         panic!("run end called after failed start");
     }
+
+    fn on_run_cancel(&self, _: &RunContext) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
 }
 
 #[tokio::test]
-async fn a_start_hook_failure_leaves_the_tape_empty() {
+async fn a_start_hook_failure_cancels_started_hooks_and_leaves_the_tape_empty() {
+    let steps = Arc::new(Mutex::new(Vec::new()));
+    let earlier = {
+        let steps = steps.clone();
+        ObserveRunCancel(move |run: &RunContext| steps.lock().unwrap().push(run.step))
+    };
+    let failing = Arc::new(FailStart::default());
     let agent = Agent::builder(ScriptedModel::new([]))
-        .hook(Arc::new(FailStart))
+        .hook(Arc::new(earlier))
+        .hook(failing.clone())
         .build();
     let tape = agent.tape("blocked");
     let error = agent
@@ -790,11 +815,13 @@ async fn a_start_hook_failure_leaves_the_tape_empty() {
         }
     ));
     assert!(tape.entries().await.unwrap().is_empty());
+    assert_eq!(*steps.lock().unwrap(), [0]);
+    assert!(!failing.cancelled.load(Ordering::Relaxed));
 }
 
 #[tokio::test]
 async fn a_failed_prompt_append_stops_before_finalization() {
-    struct EndCheck;
+    struct EndCheck(AtomicBool);
 
     #[async_trait]
     impl Hook for EndCheck {
@@ -805,10 +832,15 @@ async fn a_failed_prompt_append_stops_before_finalization() {
         ) -> Result<(), BoxError> {
             panic!("run end called before the prompt was recorded");
         }
+
+        fn on_run_cancel(&self, _: &RunContext) {
+            self.0.store(true, Ordering::Relaxed);
+        }
     }
 
+    let hook = Arc::new(EndCheck(AtomicBool::new(false)));
     let agent = Agent::builder(ScriptedModel::new([]))
-        .hook(Arc::new(EndCheck))
+        .hook(hook.clone())
         .build();
     let error = agent
         .run(&agent.tape(""), "Prompt", RunOptions::default())
@@ -816,10 +848,13 @@ async fn a_failed_prompt_append_stops_before_finalization() {
         .unwrap_err();
     assert!(matches!(error, Error::Store(_)));
     assert_eq!(error.source().unwrap().to_string(), "empty tape name");
+    assert!(hook.0.load(Ordering::Relaxed));
 }
 
+#[derive(Default)]
 struct FailAfterModel {
     saw_end: AtomicBool,
+    saw_cancel: AtomicBool,
 }
 
 #[async_trait]
@@ -859,15 +894,23 @@ impl Hook for FailAfterModel {
         self.saw_end.store(true, Ordering::Relaxed);
         Err("secondary hook failure".into())
     }
+
+    fn on_run_cancel(&self, _: &RunContext) {
+        self.saw_cancel.store(true, Ordering::Relaxed);
+    }
 }
 
 #[tokio::test]
 async fn hook_failure_aborts_and_run_end_observes_the_original_error() {
-    let hook = Arc::new(FailAfterModel {
-        saw_end: AtomicBool::new(false),
-    });
+    let hook = Arc::new(FailAfterModel::default());
+    let later_cancelled = Arc::new(AtomicBool::new(false));
+    let later = {
+        let later_cancelled = later_cancelled.clone();
+        ObserveRunCancel(move |_: &RunContext| later_cancelled.store(true, Ordering::Relaxed))
+    };
     let agent = Agent::builder(ScriptedModel::new([reply("unused", vec![])]))
         .hook(hook.clone())
+        .hook(Arc::new(later))
         .build();
     let tape = agent.tape("hook-error");
     let error = agent
@@ -876,6 +919,8 @@ async fn hook_failure_aborts_and_run_end_observes_the_original_error() {
         .unwrap_err();
     assert_eq!(error.source().unwrap().to_string(), "primary hook failure");
     assert!(hook.saw_end.load(Ordering::Relaxed));
+    assert!(!hook.saw_cancel.load(Ordering::Relaxed));
+    assert!(later_cancelled.load(Ordering::Relaxed));
     assert_eq!(tape.entries().await.unwrap().len(), 2);
 }
 
@@ -1247,13 +1292,24 @@ impl Drop for MarkDrop {
 }
 
 #[tokio::test]
-async fn dropping_a_run_stops_pending_tools_and_the_next_run_repairs_context() {
+async fn aborting_a_run_drops_pending_tools_before_cancelling_and_repairs_context() {
     let interrupted = call("stop", "wait", json!({}));
     let model = ScriptedModel::new([
         reply("", vec![interrupted.clone()]),
         reply("Resumed", vec![]),
     ]);
     let dropped = Arc::new(AtomicBool::new(false));
+    let cancellations = Arc::new(Mutex::new(Vec::new()));
+    let hook = {
+        let cancellations = cancellations.clone();
+        let dropped = dropped.clone();
+        ObserveRunCancel(move |run: &RunContext| {
+            cancellations
+                .lock()
+                .unwrap()
+                .push((run.step, dropped.load(Ordering::Relaxed)));
+        })
+    };
     let wait = {
         let dropped = dropped.clone();
         tool("wait", "Wait indefinitely", json!({}), move |_, _| {
@@ -1264,16 +1320,24 @@ async fn dropping_a_run_stops_pending_tools_and_the_next_run_repairs_context() {
             }
         })
     };
-    let agent = Agent::builder(model.clone()).tool(wait).build();
+    let agent = Agent::builder(model.clone())
+        .tool(wait)
+        .hook(Arc::new(hook))
+        .build();
     let tape = agent.tape("cancelled");
-    let mut run = Box::pin(agent.run(&tape, "Start", RunOptions::default()));
+    let (abort, registration) = AbortHandle::new_pair();
+    let mut run = Box::pin(Abortable::new(
+        agent.run(&tape, "Start", RunOptions::default()),
+        registration,
+    ));
     assert!(
         poll_fn(|cx| Poll::Ready(run.as_mut().poll(cx)))
             .await
             .is_pending()
     );
-    drop(run);
-    assert!(dropped.load(Ordering::Relaxed));
+    abort.abort();
+    assert!(run.await.is_err());
+    assert_eq!(*cancellations.lock().unwrap(), [(1, true)]);
     assert_eq!(tape.entries().await.unwrap().len(), 2);
 
     assert_eq!(
@@ -1284,6 +1348,7 @@ async fn dropping_a_run_stops_pending_tools_and_the_next_run_repairs_context() {
             .text,
         "Resumed"
     );
+    assert_eq!(*cancellations.lock().unwrap(), [(1, true)]);
     let requests = model.requests.lock().unwrap();
     assert_eq!(
         requests[1].messages[2..],

@@ -8,6 +8,7 @@ use cortana_mcp::{
     Approval, ApprovalRequest, DeferredApproval, Owner, ResourceTarget, SiteActionReview, Target,
     Warning,
 };
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::{
@@ -250,6 +251,9 @@ fn card(format: Format, request: &ApprovalRequest<'_>, topic_scope: Option<&Topi
     if let Some(resource) = &request.target.resource {
         return resource_card(format, request, resource);
     }
+    if request.sites {
+        return site_card(format, request, topic_scope);
+    }
     let mut body = Body::start(format, "MCP 工具请求");
     body.line(&server_line(request), 400);
     approval_reason(&mut body, request);
@@ -279,12 +283,88 @@ fn card(format: Format, request: &ApprovalRequest<'_>, topic_scope: Option<&Topi
             100,
         );
     }
+    arguments_block(&mut body, target);
+    body.text
+}
+
+fn site_card(
+    format: Format,
+    request: &ApprovalRequest<'_>,
+    topic_scope: Option<&TopicScope>,
+) -> String {
+    let target = &request.target;
+    let website_access = request.can_remember && target.site.is_some();
+    let heading = match (request.can_remember, target.site) {
+        (true, Some(_)) => "网站访问请求",
+        (false, Some(_)) => "网站敏感操作确认",
+        (_, None) => "浏览器操作确认",
+    };
+    let mut body = Body::start(format, heading);
+    if website_access || !request.can_remember {
+        if let Some(site) = target.site {
+            body.line(&format!("网站：{site}"), 400);
+        }
+        if let Some(page) = target.page {
+            body.line(&format!("当前页面：{page}"), 500);
+        } else if let Some(url) = target_url(target) {
+            body.line(&format!("目标地址：{url}"), 500);
+        }
+    }
+    if request.can_remember {
+        body.line(&server_line(request), 400);
+        approval_reason(&mut body, request);
+        if website_access && let Some(TopicScope::McpSite(scope)) = topic_scope {
+            body.line(&scope.description(), 500);
+        }
+    } else {
+        let fallback = if matches!(target.name, "browser_file_upload" | "browser_drop") {
+            "向网页上传本地文件"
+        } else {
+            "规则要求每次询问"
+        };
+        reason_line(&mut body, request.reason, Some(fallback));
+        body.line(&server_line(request), 400);
+    }
+    if !website_access || !is_pure_url_visit(target) {
+        arguments_block(&mut body, target);
+    }
+    body.text
+}
+
+fn target_url<'a>(target: &Target<'a>) -> Option<&'a str> {
+    target
+        .arguments
+        .get("url")?
+        .as_str()
+        .filter(|url| !url.is_empty())
+}
+
+fn is_pure_url_visit(target: &Target<'_>) -> bool {
+    let url_visit = target.name == "browser_navigate"
+        || target.name == "browser_tabs"
+            && target.arguments.get("action").and_then(Value::as_str) == Some("new");
+    url_visit
+        && target_url(target).is_some()
+        && target.arguments.as_object().is_some_and(|args| {
+            args.iter().all(|(key, value)| {
+                matches!(key.as_str(), "url" | "action")
+                    || match value {
+                        Value::Null => true,
+                        Value::String(value) => value.is_empty(),
+                        Value::Array(value) => value.is_empty(),
+                        Value::Object(value) => value.is_empty(),
+                        _ => false,
+                    }
+            })
+        })
+}
+
+fn arguments_block(body: &mut Body, target: &Target<'_>) {
     body.line("参数：", 20);
     body.code(
         &clip(&target.arguments.to_string(), ARGUMENT_CHARS),
         BODY_LIMIT,
     );
-    body.text
 }
 
 /// The card for a resource read: the URI, the template that keys "always allow", and the
@@ -311,18 +391,22 @@ fn resource_card(
 }
 
 fn approval_reason(body: &mut Body, request: &ApprovalRequest<'_>) {
-    if let Some(reason) = request
-        .reason
-        .map(one_line)
-        .filter(|reason| !reason.is_empty())
-    {
+    reason_line(
+        body,
+        request.reason,
+        (!request.can_remember).then_some("规则要求每次询问"),
+    );
+}
+
+fn reason_line(body: &mut Body, reason: Option<&str>, fallback: Option<&str>) {
+    if let Some(reason) = reason.map(one_line).filter(|reason| !reason.is_empty()) {
         const REASON_CHARS: usize = 240;
         body.line(
             &clip(&format!("原因：{reason}"), REASON_CHARS),
             REASON_CHARS * 4,
         );
-    } else if !request.can_remember {
-        body.line("原因：规则要求每次询问", 100);
+    } else if let Some(fallback) = fallback {
+        body.line(&format!("原因：{fallback}"), 100);
     }
 }
 

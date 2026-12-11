@@ -1600,6 +1600,7 @@ impl Hub {
         app: &Arc<App>,
         channel: &str,
         thread_tape: &str,
+        source_tape: &str,
         reply_to: Option<i64>,
         take_update: impl FnOnce() -> Option<ApprovalUpdate>,
     ) {
@@ -1668,6 +1669,9 @@ impl Hub {
             }
             // Take the batch under the topic lock so a concurrent stop can drop it.
             let Some(update) = take_update() else { return };
+            if let Some(mcp) = &app.mcp {
+                mcp.transfer_tabs(source_tape, &topic.tape);
+            }
             let topic_id = topic.id;
             let slot = topics.entry(topic_id).or_default();
             let mut update =
@@ -1905,7 +1909,11 @@ impl Hub {
             let (work, active, registered, dropped_unauthorized) = match started_turn {
                 Ok(started) => started,
                 Err(Some(dropped)) => {
-                    clear_reactions(&[dropped]).await;
+                    drop(turn);
+                    drop(permit);
+                    let jobs = [dropped];
+                    cleanup_discarded_approval_tabs(&app, &jobs).await;
+                    clear_reactions(&jobs).await;
                     continue;
                 }
                 Err(None) => {
@@ -1965,6 +1973,13 @@ impl Hub {
                     .finished(message, None, &delivery::Stream::default());
             }
             registered.finish(outcome.is_some());
+            if outcome.is_none()
+                && let Some(mcp) = app.mcp.clone()
+            {
+                // A follow-up can receive tabs before its run starts.
+                let tape = active.tape.name().to_owned();
+                tokio::spawn(async move { mcp.cleanup_tabs(&tape).await });
+            }
             drop(permit);
             if display_topic.created_at != 0
                 && let Err(error) = app
@@ -2338,6 +2353,7 @@ impl Hub {
             });
         })
         .await;
+        cleanup_discarded_approval_tabs(app, &cancelled.queued).await;
     }
 
     pub(super) async fn cancel_conversation(&self, app: &App, channel: &str) {
@@ -3146,6 +3162,18 @@ struct Cancelled {
     queued: Vec<Arc<QueuedTurn>>,
     running: Vec<watch::Receiver<()>>,
     checkpoints: Vec<ShutdownWork>,
+}
+
+async fn cleanup_discarded_approval_tabs(app: &App, jobs: &[Arc<QueuedTurn>]) {
+    let Some(mcp) = &app.mcp else { return };
+    let tapes: HashSet<_> = jobs
+        .iter()
+        .filter(|job| job.internal_approval.is_some())
+        .map(|job| job.topic.tape.as_str())
+        .collect();
+    for tape in tapes {
+        mcp.cleanup_tabs(tape).await;
+    }
 }
 
 async fn clear_reactions(jobs: &[Arc<QueuedTurn>]) {

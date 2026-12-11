@@ -96,4 +96,10 @@ pub trait Hook: Send + Sync {
     ) -> Result<(), BoxError> {
         Ok(())
     }
+
+    /// Observe a run that ended without completing [`Self::on_run_end`], such as task
+    /// cancellation or a failure before finalization after [`Self::on_run_start`] succeeded.
+    ///
+    /// Called synchronously during drop; implementations must not block.
+    fn on_run_cancel(&self, _run: &RunContext) {}
 }

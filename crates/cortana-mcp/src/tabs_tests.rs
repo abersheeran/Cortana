@@ -387,7 +387,7 @@ fn an_error_can_report_a_new_tab_before_navigation_failed() {
             BROWSER_TABS,
             json!({"action":"new","url":A}),
             true,
-            "### Error\nFailed to navigate\n### Page\n- Page URL: about:blank",
+            "### Error\nFailed to navigate\n### Open tabs\n- 0: (current) [New](about:blank)",
         );
         assert_eq!(owners(&state), [expected]);
         assert_eq!(state.current_index, Some(0));
@@ -523,6 +523,39 @@ fn navigation_claims_a_lone_unowned_blank_in_either_response_format() {
         "### Page\n- Page URL: about:blank",
     );
     assert_eq!(owners(&state), [None]);
+}
+
+#[test]
+fn a_list_spawned_blank_stops_being_prunable_after_leaving_about_blank() {
+    let blank_list = "### Result\n- 0: (current) [tab](about:blank)";
+    for (section, prefix) in [
+        ("Open tabs", "- 0: (current) [tab]("),
+        ("Page", "- Page URL: "),
+    ] {
+        let mut state = TabState::default();
+        for _ in 0..2 {
+            observed(
+                &mut state,
+                BROWSER_TABS,
+                json!({"action":"list"}),
+                false,
+                blank_list,
+            );
+            assert!(state.can_prune_startup_blank(Some("other")));
+        }
+        for url in [A, BLANK] {
+            let close = if section == "Open tabs" { ")" } else { "" };
+            observed(
+                &mut state,
+                "browser_click",
+                json!({}),
+                false,
+                &format!("### {section}\n{prefix}{url}{close}"),
+            );
+            assert_eq!(owners(&state), [Some("tape")]);
+            assert!(!state.can_prune_startup_blank(Some("other")));
+        }
+    }
 }
 
 fn live(urls: &[&'static str]) -> Vec<TabInfo<'static>> {

@@ -427,6 +427,9 @@ fn site_and_explicit_ask_cards_offer_only_the_applicable_choices() {
             choices
         );
         let text = card(Format::Html, &request);
+        if site {
+            assert_browser_card(&text);
+        }
         assert!(!text.contains("话题"));
         assert!(!text.contains("本次会话"));
         assert_eq!(text.contains("原因：规则要求每次询问"), !can_remember);
@@ -457,6 +460,162 @@ fn site_and_explicit_ask_cards_offer_only_the_applicable_choices() {
             .reply(Reply::Button("always".into()))
             .is_none()
     );
+}
+
+fn assert_browser_card(html: &str) {
+    for generic in ["MCP 工具请求", "工具：", "⚠"] {
+        assert!(!html.contains(generic), "{html}");
+    }
+    assert!(html.len() <= BODY_LIMIT, "{}", html.len());
+}
+
+#[test]
+fn website_access_cards_show_the_destination_and_only_nontrivial_arguments() {
+    let url = "https://example.test/?a=<value>&b=2";
+    for (tool, arguments, pure) in [
+        ("browser_navigate", json!({"url":url}), true),
+        ("browser_tabs", json!({"action":"new", "url":url}), true),
+        (
+            "browser_tabs",
+            json!({"action":"new", "url":url, "unused":null}),
+            true,
+        ),
+        (
+            "browser_tabs",
+            json!({"action":"new", "url":url, "ref":"target"}),
+            false,
+        ),
+        ("browser_navigate", json!({"url":url, "flag":false}), false),
+        ("browser_tabs", json!({"action":"select", "url":url}), false),
+    ] {
+        let mut request = request(
+            Some("Browser <profile>"),
+            target(tool, "description", &arguments),
+        );
+        request.sites = true;
+        request.reason = Some("访问 <新网站>");
+        request.target.site = Some("example.test");
+        let html = card(Format::Html, &request);
+        assert_browser_card(&html);
+        assert!(
+            html.starts_with(concat!(
+                "<b>网站访问请求</b>\n网站：example.test\n",
+                "目标地址：https://example.test/?a=&lt;value&gt;&amp;b=2\n",
+                "服务器：github（Browser &lt;profile&gt;）\n原因：访问 &lt;新网站&gt;\n允许："
+            )),
+            "{html}"
+        );
+        assert_eq!(html.contains("参数：\n<pre>"), !pure, "{html}");
+        assert_eq!(html.ends_with("</pre>"), !pure);
+    }
+
+    let arguments = json!({"function":"() => document.querySelector('<table>')", "url":url});
+    let mut request = request(
+        None,
+        target("browser_evaluate", "Evaluate JavaScript", &arguments),
+    );
+    request.sites = true;
+    request.target.site = Some("example.test");
+    request.target.page = Some("https://example.test/home?x=1&y=2");
+    let html = card(Format::Html, &request);
+    assert_browser_card(&html);
+    assert!(html.contains("当前页面：https://example.test/home?x=1&amp;y=2"));
+    assert!(!html.contains("目标地址："));
+    assert!(html.contains("参数：\n<pre>") && html.contains("&lt;table&gt;"));
+}
+
+#[test]
+fn browser_confirmation_cards_explain_the_specific_risk_or_ask_rule() {
+    let arguments = json!({"element":"<submit>&"});
+    for (tool, reason, expected) in [
+        (
+            "browser_evaluate",
+            Some("  将保存\n <资料>  "),
+            "将保存 &lt;资料&gt;",
+        ),
+        ("browser_file_upload", None, "向网页上传本地文件"),
+        ("browser_drop", Some(" \n\t "), "向网页上传本地文件"),
+        ("browser_click", None, "规则要求每次询问"),
+    ] {
+        let mut request = request(None, target(tool, "Description", &arguments));
+        request.sites = true;
+        request.can_remember = false;
+        request.reason = reason;
+        request.target.site = Some("example.test");
+        request.target.page = Some("https://example.test/account");
+        let html = card(Format::Html, &request);
+        assert_browser_card(&html);
+        assert_eq!(
+            html,
+            format!(
+                "<b>网站敏感操作确认</b>\n网站：example.test\n当前页面：https://example.test/account\n原因：{expected}\n服务器：github\n参数：\n<pre>{{&quot;element&quot;:&quot;&lt;submit&gt;&amp;&quot;}}</pre>"
+            )
+        );
+    }
+
+    let arguments = json!({"url":"chrome://settings/?x=<local>"});
+    let mut request = request(None, target("browser_navigate", "Description", &arguments));
+    request.sites = true;
+    request.reason = Some("无法识别网站");
+    let html = card(Format::Html, &request);
+    assert_browser_card(&html);
+    assert!(
+        html.starts_with(
+            "<b>浏览器操作确认</b>\n服务器：github\n原因：无法识别网站\n参数：\n<pre>"
+        )
+    );
+    assert!(html.contains("&lt;local&gt;"));
+
+    request.can_remember = false;
+    request.reason = None;
+    let html = card(Format::Html, &request);
+    assert_browser_card(&html);
+    assert!(
+        html.starts_with(concat!(
+            "<b>浏览器操作确认</b>\n目标地址：chrome://settings/?x=&lt;local&gt;\n",
+            "原因：规则要求每次询问\n服务器：github\n参数：\n<pre>"
+        )),
+        "{html}"
+    );
+}
+
+#[test]
+fn browser_cards_clip_escaped_fields_and_keep_the_argument_block() {
+    let huge = "<&\"🙂".repeat(5_000);
+    let arguments = json!({"function": huge});
+    let request = ApprovalRequest {
+        server: &huge,
+        server_description: Some(&huge),
+        sites: true,
+        can_remember: false,
+        reason: Some(&huge),
+        target: Target {
+            site: Some(&huge),
+            page: Some(&huge),
+            ..target("browser_evaluate", &huge, &arguments)
+        },
+    };
+    let html = card(Format::Html, &request);
+    assert_browser_card(&html);
+    let tags = html
+        .match_indices('<')
+        .map(|(index, _)| &html[index..html[index..].find('>').unwrap() + index + 1])
+        .collect::<Vec<_>>();
+    assert_eq!(tags, ["<b>", "</b>", "<pre>", "</pre>"]);
+    for line in ["网站：", "当前页面：", "原因：", "服务器："] {
+        assert!(html.contains(&format!("\n{line}&lt;&amp;&quot;")), "{html}");
+    }
+    let plain = card(Format::Plain, &request);
+    assert_eq!(
+        plain
+            .lines()
+            .find(|line| line.starts_with("原因："))
+            .unwrap()
+            .chars()
+            .count(),
+        240
+    );
+    assert!(html.ends_with("…</pre>"));
 }
 
 #[test]

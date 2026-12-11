@@ -82,6 +82,21 @@ struct RegisteredTool {
     tool: Arc<dyn Tool>,
 }
 
+struct CancelGuard<'a> {
+    run: RunContext,
+    hooks: &'a [Arc<dyn Hook>],
+    started: usize,
+    ended: usize,
+}
+
+impl Drop for CancelGuard<'_> {
+    fn drop(&mut self) {
+        for hook in &self.hooks[self.ended..self.started] {
+            hook.on_run_cancel(&self.run);
+        }
+    }
+}
+
 /// Assembles an [Agent] from a model and optional components.
 #[must_use]
 pub struct AgentBuilder {
@@ -212,21 +227,28 @@ impl Agent {
         input: Option<(&str, Map<String, Value>)>,
         mut options: RunOptions<'_>,
     ) -> Result<RunOutput, Error> {
-        let mut run = RunContext {
-            run_id: new_run_id(),
-            tape: tape.clone(),
-            state: Arc::clone(&options.state),
-            step: 0,
+        // Pending step and hook futures drop before this guard.
+        let mut guard = CancelGuard {
+            run: RunContext {
+                run_id: new_run_id(),
+                tape: tape.clone(),
+                state: Arc::clone(&options.state),
+                step: 0,
+            },
+            hooks: &self.hooks,
+            started: 0,
+            ended: 0,
         };
         let prompt = input.as_ref().map_or("", |(prompt, _)| *prompt);
         for hook in &self.hooks {
-            hook.on_run_start(&run, prompt)
+            hook.on_run_start(&guard.run, prompt)
                 .await
                 .map_err(hook_error("on_run_start"))?;
+            guard.started += 1;
         }
 
         if let Some((prompt, mut input_meta)) = input {
-            input_meta.insert("run_id".into(), json!(run.run_id));
+            input_meta.insert("run_id".into(), json!(guard.run.run_id));
             tape.append(
                 EntryKind::Message(Message::User(prompt.to_owned())),
                 Value::Object(input_meta),
@@ -237,19 +259,24 @@ impl Agent {
         let mut usage = Usage::default();
         let mut last_input_tokens = None;
         let outcome = self
-            .run_steps(&mut run, &mut usage, &mut last_input_tokens, &mut options)
+            .run_steps(
+                &mut guard.run,
+                &mut usage,
+                &mut last_input_tokens,
+                &mut options,
+            )
             .await
             .map(|text| RunOutput {
-                run_id: run.run_id.clone(),
+                run_id: guard.run.run_id.clone(),
                 text,
-                steps: run.step,
+                steps: guard.run.step,
                 usage,
             });
 
         let mut data = json!({
-            "run_id": run.run_id,
+            "run_id": guard.run.run_id,
             "status": if outcome.is_ok() { "ok" } else { "error" },
-            "steps": run.step,
+            "steps": guard.run.step,
             "usage": usage,
         });
         if let Some(tokens) = last_input_tokens {
@@ -268,10 +295,12 @@ impl Agent {
             name: "run".into(),
             data,
         };
-        let _ = record(&run, event).await;
+        let _ = record(&guard.run, event).await;
 
         for hook in &self.hooks {
-            if let Err(error) = hook.on_run_end(&run, outcome.as_ref()).await {
+            let result = hook.on_run_end(&guard.run, outcome.as_ref()).await;
+            guard.ended += 1;
+            if let Err(error) = result {
                 return outcome.and(Err(hook_error("on_run_end")(error)));
             }
         }

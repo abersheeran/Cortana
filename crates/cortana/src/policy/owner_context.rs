@@ -13,8 +13,8 @@ const INTERJECTION_FRAME: &str = "[Sent while you were working on this topic. An
 const LEGACY_INTERJECTION_FRAME: &str = "[Sent while you were working. Answer with reply now if it should reach the owner before your final reply. Start independent new work as a background task. Carry on unless this changes or stops your work.]\n";
 const ARG_CHARS: usize = 240;
 const GROUP_CHARS: usize = 2_400;
-const BROWSER_STRING_CHARS: usize = 4_000;
-const BROWSER_ARGUMENT_CHARS: usize = 8_000;
+const BROWSER_STRING_CHARS: usize = 12_000;
+const BROWSER_ARGUMENT_CHARS: usize = 16_000;
 
 /// Owner instructions and recent tool calls without assistant text or tool results.
 #[derive(Default, Serialize)]

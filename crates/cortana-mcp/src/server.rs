@@ -49,12 +49,23 @@ struct Ready {
 
 impl Ready {
     fn guard(&self) -> Guard {
+        self.hold(false)
+    }
+
+    fn housekeeping_guard(&self) -> Guard {
+        self.hold(true)
+    }
+
+    fn hold(&self, preserve_idle: bool) -> Guard {
         let mut usage = self.usage.lock().unwrap();
         usage.in_flight += 1;
-        usage.last_used = Instant::now();
+        if !preserve_idle {
+            usage.last_used = Instant::now();
+        }
         Guard {
             conn: self.conn.clone(),
             usage: self.usage.clone(),
+            preserve_idle,
         }
     }
 }
@@ -86,10 +97,17 @@ impl Usage {
     }
 }
 
-/// A connection in use. Dropping it marks the use finished, which restarts the idle timer.
+/// Pins a connection in use. Only regular requests restart the idle timer.
 pub(crate) struct Guard {
     conn: Arc<dyn Connection>,
     usage: Arc<StdMutex<Usage>>,
+    preserve_idle: bool,
+}
+
+/// Serializes page-sensitive calls and pins a ready connection from the time a call arrives.
+pub(crate) struct SiteCall<'a> {
+    _serial: MutexGuard<'a, ()>,
+    _activity: Option<Guard>,
 }
 
 impl Guard {
@@ -136,7 +154,9 @@ impl Drop for Guard {
     fn drop(&mut self) {
         let mut usage = self.usage.lock().unwrap();
         usage.in_flight -= 1;
-        usage.last_used = Instant::now();
+        if !self.preserve_idle {
+            usage.last_used = Instant::now();
+        }
     }
 }
 
@@ -405,12 +425,25 @@ impl Server {
         }
     }
 
-    /// Serializes tool calls on a server with `sites`; `None` for other servers.
+    /// Acquires the site-call lock for housekeeping without recording activity.
     pub(crate) async fn serialize_call(&self) -> Option<MutexGuard<'_, ()>> {
         match &self.site_calls {
             Some(calls) => Some(calls.lock().await),
             None => None,
         }
+    }
+
+    /// Serializes a real site tool call, counting its wait for the lock as activity.
+    pub(crate) async fn serialize_tool_call(&self) -> Option<SiteCall<'_>> {
+        let calls = self.site_calls.as_ref()?;
+        let activity = match &*self.state.lock().await {
+            State::Ready(ready) => Some(ready.guard()),
+            _ => None,
+        };
+        Some(SiteCall {
+            _serial: calls.lock().await,
+            _activity: activity,
+        })
     }
 
     /// Checks whether this is routine tab housekeeping for the tape. Call under the site lock.
@@ -448,14 +481,27 @@ impl Server {
                 .is_some_and(|usage| usage.lock().unwrap().tabs.has_owned(target))
     }
 
-    /// Pins a ready connection with matching tabs without opening a new one.
+    /// Pins a ready connection with matching tabs without restarting its idle timer.
     pub(crate) async fn ready_with_owned_tabs(&self, target: Option<&str>) -> Option<Guard> {
         let state = self.state.lock().await;
         let State::Ready(ready) = &*state else {
             return None;
         };
         let owned = ready.usage.lock().unwrap().tabs.has_owned(target);
-        owned.then(|| ready.guard())
+        owned.then(|| ready.housekeeping_guard())
+    }
+
+    /// Reattributes tabs on a ready site-enabled connection without waiting for a call or connect.
+    pub(crate) fn transfer_tabs(&self, from: &str, to: &str) {
+        if !self.config.sites {
+            return;
+        }
+        let status = self.status.lock().unwrap();
+        if status.state == "ready"
+            && let Some(usage) = &status.usage
+        {
+            usage.lock().unwrap().tabs.transfer(from, to);
+        }
     }
 
     /// The reported page and a guard on the connection that reported it, if still open.
@@ -499,17 +545,31 @@ impl Server {
         // A cancelled call may have run. Keep the old page only once the server answers.
         let browser = self.config.sites.then(|| {
             let call = Call::new(name, &arguments);
-            let prune_blank =
-                matches!(call, Call::New) && conn.tabs().can_prune_startup_blank(owner_tape);
-            (call, prune_blank, conn.take_page())
+            let (had_known_tabs, prune_blank) = if matches!(call, Call::New) {
+                let tabs = conn.tabs();
+                (
+                    tabs.has_known_tabs(),
+                    tabs.can_prune_startup_blank(owner_tape),
+                )
+            } else {
+                (false, false)
+            };
+            (call, had_known_tabs, prune_blank, conn.take_page())
         });
         let request = conn.call_tool(name, arguments);
         let mut response = self.bounded(&conn, Request::Call(name), request).await;
-        if let Some((call, prune_blank, previous)) = browser {
+        if let Some((call, had_known_tabs, prune_blank, previous)) = browser {
             match &mut response {
                 Ok(CallToolResponse::Complete(result)) => {
                     let reported_tabs = conn.observe_tabs(name, call, result, owner_tape, previous);
-                    if prune_blank
+                    if matches!(call, Call::New)
+                        && result.is_error == Some(true)
+                        && !reported_tabs
+                        && had_known_tabs
+                        && let Some(owner) = owner_tape
+                    {
+                        self.probe_failed_new(&conn, owner).await;
+                    } else if prune_blank
                         && reported_tabs
                         && result.is_error != Some(true)
                         && let Some(index) = conn.tabs().startup_blank_to_close(owner_tape)
@@ -525,6 +585,26 @@ impl Server {
             }
         }
         response
+    }
+
+    async fn probe_failed_new(&self, conn: &Guard, owner: &str) {
+        // Playwright creates the tab before navigating, so a navigation error can omit it.
+        let arguments = Map::from_iter([("action".into(), Value::from("list"))]);
+        if let Ok(Ok(CallToolResponse::Complete(result))) = time::timeout(
+            tabs::CLEANUP_TIMEOUT.min(self.config.call_timeout),
+            conn.call_tool(tabs::BROWSER_TABS, arguments),
+        )
+        .await
+            && result.is_error != Some(true)
+        {
+            conn.observe_tabs(
+                tabs::BROWSER_TABS,
+                Call::FailedNewProbe,
+                &result,
+                Some(owner),
+                None,
+            );
+        }
     }
 
     async fn prune_startup_blank(&self, conn: &Guard, index: usize, result: &mut CallToolResult) {
@@ -723,27 +803,39 @@ impl Server {
         }
     }
 
+    /// Checks whether a ready connection has passed its idle timeout without waiting for it.
+    pub(crate) fn is_idle_due(&self, now: Instant) -> bool {
+        self.state
+            .try_lock()
+            .is_ok_and(|state| self.idle_due(&state, now))
+    }
+
+    fn idle_due(&self, state: &State, now: Instant) -> bool {
+        let (Some(limit), State::Ready(ready)) = (self.config.idle_timeout, state) else {
+            return false;
+        };
+        ready
+            .usage
+            .lock()
+            .unwrap()
+            .idle(now)
+            .is_some_and(|idle| idle > limit)
+    }
+
     /// Closes the connection if nothing is in flight and it has been unused for longer than
     /// `idle_timeout` at `now`. Returns whether it closed. Skips a server that is connecting.
     pub(crate) async fn reap(&self, now: Instant) -> bool {
-        let Some(limit) = self.config.idle_timeout else {
-            return false;
-        };
         let Ok(mut state) = self.state.try_lock() else {
             return false;
         };
-        let idle = match &*state {
-            State::Ready(ready) => ready.usage.lock().unwrap().idle(now),
-            State::Idle | State::Failed(_) => None,
-        };
-        if idle.is_none_or(|idle| idle <= limit) {
+        if !self.idle_due(&state, now) {
             return false;
         }
         let Some(ready) = take_ready(&mut state) else {
             return false;
         };
-        drop(state);
         self.show_idle();
+        drop(state);
         tracing::debug!(server = %self.config.name, "closing idle MCP connection");
         ready.conn.terminate(CLOSE_GRACE).await;
         true

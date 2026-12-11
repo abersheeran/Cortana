@@ -3371,10 +3371,17 @@ async fn migrated_legacy_tape_deferred_approval_blocks_after_revoke_and_never_wr
     h.server
         .app
         .hub
-        .deliver_approval(&h.server.app, &tg_channel, &tg_channel, None, move || {
-            taken_flag.store(true, Ordering::SeqCst);
-            None
-        })
+        .deliver_approval(
+            &h.server.app,
+            &tg_channel,
+            &tg_channel,
+            &tg_channel,
+            None,
+            move || {
+                taken_flag.store(true, Ordering::SeqCst);
+                None
+            },
+        )
         .await;
     assert!(
         !taken.load(Ordering::SeqCst),

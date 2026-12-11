@@ -200,6 +200,8 @@ pub(crate) struct FakeLink {
     terminated: AtomicBool,
     /// Every call's tool name and arguments, in order.
     calls: Mutex<Vec<(String, Map<String, Value>)>>,
+    /// Pauses the next scripted response until the test releases it.
+    held_call: Mutex<Option<Arc<Notify>>>,
     /// Every URI read, in order.
     reads: Mutex<Vec<String>>,
     /// Every prompt got, with its arguments, in order.
@@ -223,6 +225,18 @@ impl FakeLink {
 
     pub(crate) fn calls(&self) -> Vec<(String, Map<String, Value>)> {
         self.calls.lock().unwrap().clone()
+    }
+
+    pub(crate) fn hold_next_call(&self) -> Arc<Notify> {
+        let release = Arc::new(Notify::new());
+        assert!(
+            self.held_call
+                .lock()
+                .unwrap()
+                .replace(release.clone())
+                .is_none()
+        );
+        release
     }
 
     pub(crate) fn reads(&self) -> Vec<String> {
@@ -297,6 +311,10 @@ impl Connection for FakeConnection {
         let scripted = self.offer.lock().unwrap().scripted_calls.pop_front();
         if let Some((tool, args, result)) = scripted {
             assert_eq!((name, Value::Object(arguments)), (tool.as_str(), args));
+            let held = self.link.held_call.lock().unwrap().take();
+            if let Some(release) = held {
+                release.notified().await;
+            }
             return Ok(result.into());
         }
         if let Some(result) = self.offer.lock().unwrap().results.get(name).cloned() {
