@@ -362,7 +362,7 @@ Cortana can drive the Edge you already use, with your profile and signed-in sess
 ```toml
 [mcp.servers.edge]
 command = "npx"
-args = ["-y", "@playwright/mcp@0.0.86", "--extension", "--browser", "msedge", "--background", "--session-name", "Cortana", "--executable-path", "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"]
+args = ["-y", "@playwright/mcp@0.0.87", "--extension", "--browser", "msedge", "--background", "--session-name", "Cortana", "--resume-session", "--executable-path", "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"]
 env = { PLAYWRIGHT_MCP_EXTENSION_TOKEN = "${EDGE_EXTENSION_TOKEN}" }
 description = "My running Edge and its signed-in sessions"
 sites = true
@@ -381,7 +381,7 @@ When asked to open a URL, Cortana reuses an already-open tab at the same address
 
 Cortana uses `browser_tabs` to close individual tabs and automatically closes tabs a run opened when it finishes. Tabs you drag into the group and tabs tracked for other concurrent runs stay open. A pending approval keeps the run's tabs open until the follow-up can finish.
 
-`--background` keeps Edge from taking focus. The executable path lets Playwright hand the connection to the running Edge directly. macOS can block Playwright's fallback extension lookup in Edge's profile folder.
+`--background` keeps Edge from taking focus, and `--resume-session` reattaches to an existing free `Cortana` tab group on reconnect instead of leaving an orphaned group behind. The executable path lets Playwright hand the connection to the running Edge directly. macOS can block Playwright's fallback extension lookup in Edge's profile folder.
 
 ### Your Mac desktop (Computer Use)
 
