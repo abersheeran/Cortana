@@ -1,6 +1,5 @@
 import { shortcut, ariaShortcut } from './platform';
-import { useEffect, useLayoutEffect, useMemo, useRef, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, type RefObject } from 'react';
-import type { Status } from '../shared/protocol.js';
+import { useEffect, useLayoutEffect, useMemo, useRef, type KeyboardEvent as ReactKeyboardEvent, type RefObject } from 'react';
 import { Icon, PresenceMark, type IconName } from './components';
 import { recentResults, type Conversation } from './conversation';
 import { localTime } from './format';
@@ -38,10 +37,15 @@ function ViewLink({ page, links, shortcuts = false }: { page: View; links: Navig
   const badge = page === 'chat' ? { count: pending, tone: 'warning', label: '项待确认' }
     : page === 'tasks' ? { count: runningTasks, tone: 'accent', label: '项任务运行中' }
     : page === 'channels' ? { count: channelAlerts, tone: 'danger', label: '个通道异常' } : null;
-  const keys = page === 'settings' ? shortcut(',') + ' / ' + shortcut('8') : shortcut(String(index + 1));
+  const baseKey = String(index + 1);
+  const keys = page === 'settings' ? shortcut(',') + ' / ' + shortcut('8')
+    : page === 'records' ? shortcut('F') + ' / ' + shortcut(baseKey)
+    : shortcut(baseKey);
+  const ariaKeys = ariaShortcut(baseKey)
+    + (page === 'settings' ? ' ' + ariaShortcut(',') : page === 'records' ? ' ' + ariaShortcut('F') : '');
   return <button type="button" className="menu-item" aria-current={view === page ? 'page' : undefined}
     aria-label={label} aria-description={badge?.count ? `${badge.count} ${badge.label}` : undefined}
-    aria-keyshortcuts={ariaShortcut(String(index + 1)) + (page === 'settings' ? ' ' + ariaShortcut(',') : '')}
+    aria-keyshortcuts={ariaKeys}
     title={`${label} · ${keys}`} onClick={() => navigate(page)}>
     <Icon name={icon} /><span>{label}</span>
     {!!badge?.count && <span className={`nav-badge ${badge.tone}`} aria-hidden="true">{badge.count}</span>}
@@ -49,45 +53,12 @@ function ViewLink({ page, links, shortcuts = false }: { page: View; links: Navig
   </button>;
 }
 
-/** Wide layouts keep the current destinations and recent desktop results within reach. */
-export function Sidebar({ controls, chat, timezone, onJump, features, ...links }: Navigation & {
-  features?: Status['features'];
-  controls: ReactNode; chat: Conversation; timezone: string; onJump: (key: string) => void;
-}) {
-  const results = useMemo(() => recentResults(chat), [chat]);
-  const tools: View[] = [];
-  if (features?.claude_code || links.view === 'claude') tools.push('claude');
-  if (features?.mcp || links.view === 'mcp') tools.push('mcp');
-  tools.push('channels');
-  return <nav className="sidebar" aria-label="侧栏导航">
-    <header className="sidebar-bar">{controls}</header>
-    <div className="sidebar-body">
-      {(['chat', 'tasks', 'memory', 'records'] as const).map((page) => <ViewLink key={page} page={page} links={links} />)}
-      {tools.length > 1 && <h2 className="nav-group-label">工具与连接</h2>}
-      {tools.map((page) => <ViewLink key={page} page={page} links={links} />)}
-      {results.length > 0 && <section className="recent-results" aria-label="最近任务结果">
-        <h2 className="nav-group-label">最近任务结果</h2>
-        {results.map(({ key, at, body, taskId }) => {
-          const { day, time } = localTime(at, timezone);
-          const shortDay = day.split('年').at(-1)?.replace('月', '/').replace('日', '');
-          const title = body.trim().split(/\r?\n/, 1)[0].replace(/^#+\s*/, '').replace(/\*\*|`/g, '').slice(0, 120) || '任务结果';
-          return <button key={key} type="button" className="result-link" onClick={() => onJump(key)}
-            title={`${day} ${time} · ${title}`}>
-            <Icon name="result" />
-            <span className="result-title">{title}</span>
-            <span className="result-meta">{taskId != null && `#${taskId} · `}{shortDay} {time}</span>
-          </button>;
-        })}
-      </section>}
-    </div>
-    <footer><ViewLink page="settings" links={links} /></footer>
-  </nav>;
-}
-
-export function FeatureMenu({ id, presence, trigger, onClose, ...links }: Navigation & {
+export function FeatureMenu({ id, presence, trigger, onClose, chat, timezone = '+00:00', onJump, ...links }: Navigation & {
   id: string; presence: Presence; trigger: RefObject<HTMLButtonElement | null>; onClose: () => void;
+  chat?: Conversation; timezone?: string; onJump?: (key: string) => void;
 }) {
   const menu = useRef<HTMLDivElement>(null);
+  const results = useMemo(() => chat ? recentResults(chat) : [], [chat]);
   const select = (page: View) => {
     if (page === links.view) trigger.current?.focus();
     links.navigate(page);
@@ -110,9 +81,10 @@ export function FeatureMenu({ id, presence, trigger, onClose, ...links }: Naviga
     };
   }, [trigger, onClose]);
 
-  const moveFocus = (event: ReactKeyboardEvent<HTMLElement>) => {
+  const moveGroupFocus = (selector: string) => (event: ReactKeyboardEvent<HTMLElement>) => {
     if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
-    const buttons = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('.menu-item'));
+    const buttons = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>(selector));
+    if (buttons.length === 0) return;
     const current = buttons.indexOf(document.activeElement as HTMLButtonElement);
     const last = buttons.length - 1;
     const next = event.key === 'Home' ? 0 : event.key === 'End' ? last
@@ -129,8 +101,24 @@ export function FeatureMenu({ id, presence, trigger, onClose, ...links }: Naviga
       <PresenceMark small state={presence} /><strong>Cortana</strong>
       <span className="presence-status" role="status" data-presence={presence}>{presenceLabels[presence]}</span>
     </header>
-    <nav className="menu-nav" aria-label="功能导航" onKeyDown={moveFocus}>
+    <nav className="menu-nav" aria-label="功能导航" onKeyDown={moveGroupFocus('.menu-item')}>
       {views.map(({ key }) => <ViewLink key={key} page={key} links={{ ...links, navigate: select }} shortcuts />)}
     </nav>
+    {results.length > 0 && onJump && <section className="recent-results" aria-label="最近任务结果" onKeyDown={moveGroupFocus('.result-link')}>
+      <h2 className="nav-group-label">最近任务结果</h2>
+      {results.map(({ key, at, body, taskId }) => {
+        const { day, time } = localTime(at, timezone);
+        const shortDay = day.split('年').at(-1)?.replace('月', '/').replace('日', '');
+        const title = body.trim().split(/\r?\n/, 1)[0].replace(/^#+\s*/, '').replace(/\*\*|`/g, '').slice(0, 120) || '任务结果';
+        return <button key={key} type="button" className="result-link" onClick={() => {
+          onClose();
+          onJump(key);
+        }} title={`${day} ${time} · ${title}`}>
+          <Icon name="result" />
+          <span className="result-title">{title}</span>
+          <span className="result-meta">{taskId != null && `#${taskId} · `}{shortDay} {time}</span>
+        </button>;
+      })}
+    </section>}
   </div>;
 }

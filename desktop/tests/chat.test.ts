@@ -11,6 +11,8 @@ import { conversationReducer, initialConversation, type Conversation } from '../
 import { ChatScreen } from '../src/renderer/screens/chat';
 import { FileViewer, useFileViewer } from '../src/renderer/file-viewer';
 import { McpScreen } from '../src/renderer/screens/mcp';
+import { FeatureMenu } from '../src/renderer/navigation';
+import { TurnProgress } from '../src/renderer/screens/progress';
 import { RecordsScreen } from '../src/renderer/screens/records';
 import { TasksScreen } from '../src/renderer/screens/work';
 import { useDesktop, useMessageDraft } from '../src/renderer/use-desktop';
@@ -823,7 +825,7 @@ it('waits for the target transcript page before scrolling a search hit into view
   try {
     bridge.request.mockImplementation(async (method: string, params?: Record<string, unknown>) => {
       if (method === 'tapes') return { tapes: [{ name: 'desktop', entries: 4, first_at: at, last_at: at }] };
-      if (method === 'transcript_read' && params?.from === 4) {
+      if (method === 'transcript_read' && (params?.around === 4 || params?.from === 4)) {
         return new Promise((resolve) => { resolveJump = resolve; });
       }
       if (method === 'transcript_read') {
@@ -1026,4 +1028,169 @@ it('opens images as img, toggles actual size and offers explicit actions for uns
   await viewerClick('[aria-label="刷新"]');
   expect(container.querySelector('.file-source pre')?.textContent).toBe('<script>hello()</script>');
   expect(container.querySelector('script')).toBeNull();
+});
+
+it('shows request attribution only on interleaved replies and omits non-chat topbar shortcuts', async () => {
+  vi.stubGlobal('innerWidth', 1280);
+  bridge.request.mockImplementation(async (method: string) => {
+    switch (method) {
+      case 'state': return initialConversation.activity;
+      case 'prompts': return { prompts: [] };
+      case 'tasks': return { tasks: [] };
+      case 'mcp_status': return { enabled: false };
+      case 'history':
+        return {
+          more: false,
+          items: [
+            { id: 1, at, role: 'owner', text: '并行核对部署配置' },
+            { id: 2, at: at + 1, role: 'owner', text: '并行检查备份日志' },
+            { id: 3, at: at + 2, role: 'cortana', text: '备份日志无异常。' },
+            {
+              id: 4, at: at + 3, role: 'cortana', text: '部署配置核对通过。',
+              in_reply_to: { id: 1, role: 'owner', text: '并行核对部署配置' },
+            },
+            { id: 5, at: at + 4, role: 'cortana', source: 'task', task: 9, text: '后台巡检完成。' },
+          ] satisfies HistoryItem[],
+        };
+      default: return {};
+    }
+  });
+  await act(async () => root.render(createElement(DesktopChat)));
+  expect(container.querySelector('.chat-tools')).toBeNull();
+  expect(container.querySelector('.tasks-shortcut')).toBeNull();
+  const origins = [...container.querySelectorAll<HTMLButtonElement>('.reply-origin')];
+  expect(origins).toHaveLength(1);
+  expect(origins[0].textContent).toContain('并行核对部署配置');
+});
+
+it('folds paired tool entries into trajectory step cards and renders the detail inspector', async () => {
+  vi.stubGlobal('innerWidth', 1280);
+  const onLocalFile = vi.fn();
+  bridge.request.mockImplementation(async (method: string) => {
+    if (method === 'tapes') return { tapes: [{ name: 'desktop', entries: 3, first_at: at, last_at: at }] };
+    if (method === 'transcript_read') {
+      return {
+        more_before: false, more_after: false,
+        entries: [
+          { id: 10, at, kind: 'message', role: 'user', name: null, text: '[请检查] 备份摘要', is_error: false, interjected: true },
+          {
+            id: 11, at: at + 100, kind: 'message', role: 'assistant', name: null, text: '已生成 `/tmp/backup.md`。',
+            is_error: false, result_ids: [12],
+            calls: [{
+              call_id: 'call-1', name: 'memory_search', summary: '备份',
+              arguments: '{"query":"备份"}', output: '/memories/备份.md\n  1. 已核对',
+              status: 'done', is_error: false, result_id: 12, duration_ms: 140,
+            }],
+          },
+          { id: 12, at: at + 240, kind: 'message', role: 'tool', name: 'memory_search', text: '/memories/备份.md', is_error: false, paired_with: 11 },
+        ],
+      };
+    }
+    return {};
+  });
+  await act(async () => root.render(createElement(RecordsScreen, { timezone: '+00:00', actions: null, onLocalFile })));
+  const cards = container.querySelectorAll('.record-entry');
+  expect(cards).toHaveLength(2);
+  expect(cards[0].textContent).toContain('[请检查] 备份摘要');
+  expect(cards[0].textContent).toContain('插话');
+  expect(cards[1].textContent).toContain('命中 1 条记忆');
+  expect(cards[1].textContent).toContain('1 次工具调用');
+  const inspector = container.querySelector('[aria-label="轨迹详情"]');
+  expect(inspector).not.toBeNull();
+  expect(inspector?.querySelector('pre[aria-label="参数"]')?.textContent).toBe('{\n  "query": "备份"\n}');
+});
+
+it('shows clean per-segment search hits, honest batch timing, de-duplicated progress toolbar, and shortcut hints', async () => {
+  vi.stubGlobal('innerWidth', 1280);
+  bridge.request.mockImplementation(async (method: string) => {
+    if (method === 'tapes') return { tapes: [{ name: 'desktop', entries: 2, first_at: at, last_at: at }] };
+    if (method === 'transcript_read') {
+      return {
+        more_before: false, more_after: false,
+        entries: [{
+          id: 21, at, kind: 'message', role: 'assistant', name: 'memory_search',
+          text: '备份 **已完成**，全部文件均已同步。', is_error: false, duration_ms: 340,
+          calls: [
+            {
+              call_id: 'call-mem', name: 'memory_search', summary: '备份 校验',
+              arguments: '{"query":"备份 校验"}', output: '/memories/备份.md',
+              status: 'done', is_error: false, duration_ms: 180,
+            },
+            {
+              call_id: 'call-chk', name: 'backup_verify', summary: 'weekly-archive',
+              arguments: '{"scope":"weekly-archive"}', output: '[12/12] sha256:9f84c2 · synced',
+              status: 'done', is_error: false, duration_ms: 340,
+            },
+          ],
+        }],
+      };
+    }
+    if (method === 'transcript_search') {
+      return {
+        hits: [{
+          tape: 'desktop', id: 21, at, role: 'tool', name: 'backup_verify',
+          section: 'tool_result', call_id: 'call-chk',
+          text: '[12/12] sha256:9f84c2 · synced',
+        }],
+      };
+    }
+    return {};
+  });
+
+  await act(async () => root.render(createElement(RecordsScreen, { timezone: '+00:00', actions: null })));
+  const cardHead = container.querySelector('.record-entry-head')!;
+  expect(cardHead.textContent).toContain('共 340ms');
+  expect(cardHead.textContent).not.toContain('520ms');
+
+  const searchInput = container.querySelector<HTMLInputElement>('input[aria-label="搜索记录"]')!;
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(searchInput, 'sha256:9f84c2');
+    searchInput.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  await act(async () => {
+    searchInput.form!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+  });
+  const hit = container.querySelector<HTMLButtonElement>('.hit')!;
+  expect(hit.querySelector('.hit-source')?.textContent).toBe('桌面');
+  expect(hit.querySelector('.badge')?.textContent).toBe('工具结果');
+  expect(hit.querySelector('code')?.textContent).toBe('backup_verify');
+  expect(hit.querySelector('.hit-snippet')?.textContent).toBe('[12/12] sha256:9f84c2 · synced');
+  expect(hit.textContent).not.toContain('memory_search');
+  await act(async () => { hit.click(); });
+  expect(container.querySelector('.inspector-call[data-focused-call="true"]')?.getAttribute('data-call-id')).toBe('call-chk');
+
+  // TurnProgress toolbar de-duplicates step count, tool count, and total duration already in row 1.
+  const multiStepHtml = renderToStaticMarkup(createElement(TurnProgress, {
+    defaultOpen: true,
+    timezone: '+00:00',
+    trace: {
+      status: 'ok', duration_ms: 1400, usage: { input_tokens: 1240, output_tokens: 185 },
+      steps: [
+        { step: 1, status: 'done', duration_ms: 800, tools: [{ call_id: 't1', name: 'shell', status: 'done' }] },
+        { step: 2, status: 'done', duration_ms: 600, compacted: true, tools: [] },
+      ],
+    },
+  }));
+  expect(multiStepHtml).toContain('输入 1,240 · 输出 185');
+  expect(multiStepHtml).toContain('已压缩上下文');
+  expect(multiStepHtml).toContain('展开全部');
+  expect(multiStepHtml).not.toContain('总耗时');
+
+  const singleStepHtml = renderToStaticMarkup(createElement(TurnProgress, {
+    defaultOpen: true,
+    timezone: '+00:00',
+    trace: {
+      status: 'ok', duration_ms: 300,
+      steps: [{ step: 1, status: 'done', duration_ms: 300, reasoning: '简短确认', tools: [] }],
+    },
+  }));
+  expect(singleStepHtml).not.toContain('progress-toolbar');
+
+  // FeatureMenu surfaces both ⌘F and ⌘5 on Records, and ⌘, and ⌘8 on Settings.
+  const menuHtml = renderToStaticMarkup(createElement(FeatureMenu, {
+    id: 'test-menu', presence: 'idle', trigger: { current: null }, onClose: vi.fn(),
+    view: 'chat', pending: 0, runningTasks: 0, channelAlerts: 0, navigate: vi.fn(),
+  }));
+  expect(menuHtml).toMatch(/记录.*?(?:⌘F \/ ⌘5|Ctrl\+F \/ Ctrl\+5)/);
+  expect(menuHtml).toMatch(/设置.*?(?:⌘, \/ ⌘8|Ctrl\+, \/ Ctrl\+8)/);
 });

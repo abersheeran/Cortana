@@ -2,6 +2,7 @@
 
 mod history;
 mod prompts;
+mod records;
 mod stdio;
 
 #[cfg(test)]
@@ -637,11 +638,12 @@ impl Server {
                 };
                 let mut hits = self
                     .store
-                    .search_transcripts_for_tapes(
+                    .search_records_for_tapes(
                         &request.query,
                         tapes.as_deref(),
                         Some(LEDGER_SUFFIX),
                         limit,
+                        records::search_record_hits,
                     )
                     .await?;
                 for hit in &mut hits {
@@ -656,16 +658,18 @@ impl Server {
                 let request = decode::<ReadParams>(params)?;
                 let limit = page_limit(request.limit)?;
                 let tapes = self.conversation_tapes(&request.tape).await?;
-                let page = self
+                let window = self
                     .store
-                    .transcript_page_for_tapes(
+                    .record_window_for_tapes(
                         &tapes,
                         request.from.map(NonZeroU64::get),
                         request.before.map(NonZeroU64::get),
+                        request.around.map(NonZeroU64::get),
                         limit,
+                        records::RECORD_LOOKAHEAD,
                     )
                     .await?;
-                Ok(json!(page))
+                Ok(records::project_window(window))
             }
             _ => Err(format!("Unknown method: {method}").into()),
         }
@@ -1032,6 +1036,7 @@ struct ReadParams {
     tape: String,
     from: Option<NonZeroU64>,
     before: Option<NonZeroU64>,
+    around: Option<NonZeroU64>,
     limit: Option<usize>,
 }
 

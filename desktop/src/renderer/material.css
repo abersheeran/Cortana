@@ -1,5 +1,5 @@
-/* The AppKit backing is visible in the frame and sidebar. Reading surfaces
-   are opaque. Only the floating controls sample the document beneath them. */
+/* The AppKit backing is visible in the top frame. Reading surfaces are opaque.
+   Only the floating controls sample the document beneath them. */
 body {
   --canvas: light-dark(#fbfaf7, #131716);
   --surface: light-dark(#ffffff, #1a201f);
@@ -58,12 +58,7 @@ body {
 .glass-filters { position: absolute; pointer-events: none; }
 
 .workspace {
-  background: linear-gradient(var(--frame), var(--canvas) 92px) right top /
-    calc(100% - var(--sidebar-width, 0px)) 100% no-repeat;
-}
-.sidebar {
-  background: var(--rail);
-  box-shadow: inset -1px 0 var(--line);
+  background: linear-gradient(var(--frame), var(--canvas) 92px);
 }
 .welcome {
   background: radial-gradient(ellipse closest-side at 50% 44%, var(--ambient), transparent)
@@ -72,7 +67,7 @@ body {
 .chat-topbar:has(+ .chat-scroll[data-scrolled]), .has-rail .activity-header:has(+ .activity-body[data-scrolled]),
 .view-header:has(+ .pane-scroll[data-scrolled]), .pane-scroll[data-scrolled] .work-toolbar,
 .file-viewer[data-scrolled] .file-toolbar,
-.reader-title, .pager, .search-results .row-heading {
+.reader-title, .inspector-header, .pager, .search-results .row-heading {
   background: var(--bar);
   backdrop-filter: var(--frost);
   box-shadow: 0 .5px var(--outline);
@@ -92,7 +87,7 @@ body {
 }
 .has-overlay .activity-header:has(+ .activity-body[data-scrolled]) { border-bottom-color: var(--line); }
 .has-overlay .activity-body { mask-image: linear-gradient(#000 calc(100% - 14px), transparent); }
-:is(.toolbar-group, .chat-tools, .composer-field, .file-modes, .task-filters),
+:is(.toolbar-group, .composer-field, .file-modes, .task-filters),
 :is(.view-header, .activity-header, .file-toolbar) > .button.quiet, .header-actions .button:not(.primary),
 .task-starters .button, .search-input input:not([type="checkbox"]), .button.activity-pill {
   background: var(--glaze), var(--glass);
@@ -110,15 +105,15 @@ body {
 .composer-field:focus-within { background-color: var(--raised); }
 .composer-field:has(.composer-attachments, .reply-draft) { backdrop-filter: var(--popover-lens); }
 .button.activity-pill.warning { background-color: var(--warn-wash); }
-:is(.toolbar-group, .chat-tools, .composer-field):has(button:active:not(:disabled)) {
+:is(.toolbar-group, .composer-field):has(button:active:not(:disabled)) {
   background-color: color-mix(in srgb, var(--glass) 82%, var(--reflex));
 }
 :is(.view-header, .chat-topbar, .file-toolbar) .button:not(.primary):hover:not(:disabled) {
   background-color: color-mix(in srgb, var(--text) 9%, var(--glass));
 }
-:where(.toolbar-group, .composer-actions, .chat-tools) > button { position: relative; flex: none; }
-:where(.toolbar-group, .composer-actions, .chat-tools) > button:not(:disabled):hover { background-color: var(--wash); }
-:where(.toolbar-group, .chat-tools) > button + button::before {
+:where(.toolbar-group, .composer-actions) > button { position: relative; flex: none; }
+:where(.toolbar-group, .composer-actions) > button:not(:disabled):hover { background-color: var(--wash); }
+:where(.toolbar-group) > button + button::before {
   content: "";
   position: absolute;
   inset-inline-start: 0;
@@ -128,11 +123,11 @@ body {
   background: var(--outline);
   pointer-events: none;
 }
-:is(.view-header, .activity-header, .file-toolbar, .sidebar-bar, .chat-topbar, .composer, .task-starters, .task-filters) button,
+:is(.view-header, .activity-header, .file-toolbar, .chat-topbar, .composer, .task-starters, .task-filters) button,
 .confirm {
   transition: transform var(--spring), background-color .16s, box-shadow .16s, color .16s;
 }
-:is(.view-header, .activity-header, .file-toolbar, .sidebar-bar, .chat-topbar, .composer, .task-starters, .task-filters) button:not(:disabled):active {
+:is(.view-header, .activity-header, .file-toolbar, .chat-topbar, .composer, .task-starters, .task-filters) button:not(:disabled):active {
   transform: var(--press);
   transition-duration: .08s;
 }

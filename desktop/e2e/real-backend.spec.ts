@@ -377,10 +377,8 @@ test('uses the real release backend from conversation through restart', async ({
   await expect(inline(page).getByText(turns.queuedReply, { exact: true })).toBeVisible();
   await expect(stop).toHaveCount(0);
 
-  const navigation = page.getByRole('navigation', { name: '侧栏导航' });
-  await expect(navigation).toBeVisible();
-  await expect(navigation.getByRole('button', { name: 'Claude Code', exact: true })).toHaveCount(0);
-  await expect(navigation.getByRole('button', { name: 'MCP', exact: true })).toHaveCount(0);
+  await expect(page.getByRole('navigation', { name: '侧栏导航' })).toHaveCount(0);
+  await expect(page.locator('.chat-tools')).toHaveCount(0);
 
   // Verify reply-tool progress messages never show a progress bar live or after restart,
   // while the final reply carries the full multi-step trace and closes step 1 right after its tools.
@@ -415,6 +413,14 @@ test('uses the real release backend from conversation through restart', async ({
   await expect(replyProgress(page, turns.replyEarly)).toHaveCount(0);
   const liveReplyFinal = replyProgress(page, turns.replyFinal);
   await expect(liveReplyFinal.locator('.progress-toggle')).toContainText('2 步 · 2 次工具调用');
+  const replyVerticalOrder = await page.evaluate(([early, final]) => {
+    const items = [...document.querySelectorAll('.chat-scroll .message.assistant')];
+    const earlyIdx = items.findIndex((el) => el.textContent?.includes(early));
+    const finalIdx = items.findIndex((el) => el.textContent?.includes(final));
+    return [earlyIdx, finalIdx];
+  }, [turns.replyEarly, turns.replyFinal]);
+  expect(replyVerticalOrder[0]).toBeGreaterThanOrEqual(0);
+  expect(replyVerticalOrder[0]).toBeLessThan(replyVerticalOrder[1]);
 
   const views = [
     ['chat', '对话', turns.queuedReply],

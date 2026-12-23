@@ -239,3 +239,41 @@ it('links recent desktop task deliveries once using their visible keys and persi
     { key: 'history:1', at, body: '旧结果', taskId: 1 },
   ]);
 });
+
+it('orders mid-turn replies before running turns and holds pre-interjection tool steps until post-interjection step starts', () => {
+  const inFlight = reduce(
+    enqueue('m1'),
+    started('m1'),
+    event({ event: 'step_started', turn: 'm1', step: 1, at }, 2),
+    event({ event: 'tool_started', turn: 'm1', step: 1, call_id: 'c1', name: 'memory_search', arguments: '{"query":"a"}', at }, 3),
+    enqueue('m2'),
+    enqueue('other'),
+    started('other'),
+    event({ event: 'interjected', turn: 'm1', message_id: 'm2' }, 4),
+  );
+  // While step 1 tools are still running, Turn(m1) stays above interjected Owner(m2).
+  expect(inFlight.items.map((item) => item.key)).toEqual([
+    'owner:m1', 'turn:m1', 'owner:m2', 'owner:other', 'turn:other',
+  ]);
+
+  // Mid-turn desktop_reply inserts immediately before running Turn(m1).
+  const withStageReply = conversationReducer(
+    inFlight,
+    event({ event: 'message', kind: 'reply', turn: 'm1', text: '阶段回复', at: at + 10 }, 5),
+  );
+  expect(withStageReply.items.map((item) => item.key)).toEqual([
+    'owner:m1', 'event:5', 'turn:m1', 'owner:m2', 'owner:other', 'turn:other',
+  ]);
+
+  // Once step 2 starts after interjection, Turn(m1) moves right below Owner(m2) without crossing Turn(other).
+  const postInterject = [
+    event({ event: 'tool_finished', turn: 'm1', step: 1, call_id: 'c1', name: 'memory_search', is_error: false, output: 'ok', at: at + 20 }, 6),
+    event({ event: 'step_finished', turn: 'm1', step: 1, status: 'done', at: at + 20, duration_ms: 20 }, 7),
+    event({ event: 'step_started', turn: 'm1', step: 2, at: at + 30 }, 8),
+    event({ event: 'turn_finished', turn: 'm1', text: '最终结论', cancelled: false, error: null }, 9, at + 50),
+  ].reduce(conversationReducer, withStageReply);
+
+  expect(postInterject.items.map((item) => item.key)).toEqual([
+    'owner:m1', 'event:5', 'owner:m2', 'turn:m1', 'owner:other', 'turn:other',
+  ]);
+});

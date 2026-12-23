@@ -4,11 +4,11 @@ import { createRoot } from 'react-dom/client';
 import { api } from './api';
 import { channelNeedsAttention } from './channels';
 import type { SettingsTarget } from './configuration';
-import { Badge, ErrorLine, Icon, LocalFileContext, PresenceMark, useClock, useMinWidth, type Notify } from './components';
+import { Badge, ErrorLine, Icon, LocalFileContext, PresenceMark, useClock, type Notify } from './components';
 import { promptKey } from './conversation';
 import { FileViewer, useFileViewer } from './file-viewer';
 import { GlassFilters } from './glass';
-import { FeatureMenu, Sidebar, presenceLabels, views, type Presence, type View } from './navigation';
+import { FeatureMenu, presenceLabels, views, type Presence, type View } from './navigation';
 import { errorText, secondsUntil } from './format';
 import { ChannelsScreen } from './screens/channels';
 import { ChatScreen } from './screens/chat';
@@ -37,8 +37,6 @@ function App() {
   const settingsGuard = useRef<LeaveSettings | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
   const [taskFocus, setTaskFocus] = useState<number>();
-  const [collapsed, setCollapsed] = useState(false);
-  const wide = useMinWidth(1080);
   const recordSearch = useRef<HTMLInputElement>(null);
   const menuId = useId();
   const menuTrigger = useRef<HTMLButtonElement>(null);
@@ -76,9 +74,6 @@ function App() {
   const viewerOpen = !!viewer.state;
   const canDock = viewer.wide && ready && view === 'chat';
   const fileViewerDocked = viewerOpen && canDock && !viewer.state?.expanded;
-
-  const sidebarAvailable = wide && !fileViewerDocked && ready;
-  const sidebar = sidebarAvailable && !collapsed;
 
   const notify: Notify = useCallback((text, error = false) => {
     window.clearTimeout(toastTimer.current);
@@ -176,10 +171,6 @@ function App() {
       if (event.key.toLowerCase() === 'f' && ready && !viewerOpen && (view === 'chat' || view === 'records')) {
         event.preventDefault();
         searchRecords();
-      } else if (event.key === '\\' && sidebarAvailable && !viewerOpen) {
-        event.preventDefault();
-        closeMenu();
-        setCollapsed((value) => !value);
       } else if (event.key.toLowerCase() === 'k') {
         event.preventDefault();
         if (menuOpen) closeMenu(true);
@@ -194,7 +185,7 @@ function App() {
     };
     window.addEventListener('keydown', key);
     return () => window.removeEventListener('keydown', key);
-  }, [canStop, closeMenu, closeViewer, fileViewerDocked, menuOpen, navigate, requestStop, view, viewerOpen, ready, searchRecords, sidebarAvailable]);
+  }, [canStop, closeMenu, closeViewer, fileViewerDocked, menuOpen, navigate, requestStop, view, viewerOpen, ready, searchRecords]);
 
   const composeTask = (text: string) => {
     const { draft } = desktop;
@@ -214,32 +205,24 @@ function App() {
   const openConfig = () => void api.openConfig().catch((error) => notify(errorText(error), true));
 
   const links = { view, pending, runningTasks, channelAlerts, navigate };
-  const controls = <>
-    <button type="button" className="button quiet icon-button menu-trigger" ref={menuTrigger}
-      aria-label="功能菜单" aria-haspopup="true" aria-expanded={menuOpen} aria-controls={menuOpen ? menuId : undefined}
-      aria-keyshortcuts={ariaShortcut('K')} aria-description={channelAlerts ? `${channelAlerts} 个通道异常` : undefined}
-      title={'功能菜单 · ' + shortcut('K')} onClick={() => setMenuOpen(!menuOpen)}>
-      <Icon name="menu" />{channelAlerts > 0 && <span className="menu-alert" aria-hidden="true" />}
-    </button>
-    {sidebarAvailable && <button className="button quiet icon-button sidebar-toggle" aria-expanded={sidebar}
-      title={(sidebar ? '收起侧栏 · ' : '展开侧栏 · ') + shortcut('\\')} aria-label={sidebar ? '收起侧栏' : '展开侧栏'}
-      aria-keyshortcuts={ariaShortcut('Backslash')} onClick={() => setCollapsed(!collapsed)}><Icon name="panelLeft" /></button>}
-  </>;
+  const controls = <button type="button" className="button quiet icon-button menu-trigger" ref={menuTrigger}
+    aria-label="功能菜单" aria-haspopup="true" aria-expanded={menuOpen} aria-controls={menuOpen ? menuId : undefined}
+    aria-keyshortcuts={ariaShortcut('K')} aria-description={channelAlerts ? `${channelAlerts} 个通道异常` : undefined}
+    title={'功能菜单 · ' + shortcut('K')} onClick={() => setMenuOpen(!menuOpen)}>
+    <Icon name="menu" />{channelAlerts > 0 && <span className="menu-alert" aria-hidden="true" />}
+  </button>;
   const menuGroup = <div className="toolbar-group">{controls}</div>;
-  const menuButton = sidebar ? null : menuGroup;
 
-  return <main className={'workspace' + (fileViewerDocked ? ' has-docked-viewer' : viewerOpen ? ' has-viewer' : '') + (sidebar ? ' has-sidebar' : '')}
+  return <main className={'workspace' + (fileViewerDocked ? ' has-docked-viewer' : viewerOpen ? ' has-viewer' : '')}
     onScrollCapture={(event) => {
       const node = event.target;
       if (node instanceof HTMLElement && node.matches('.pane-scroll, .chat-scroll, .activity-body, .file-viewer')) {
         node.toggleAttribute('data-scrolled', node.scrollTop > 0);
       }
     }}>
-    {sidebar && <Sidebar {...links} controls={menuGroup} chat={chat} timezone={timezone} features={backend.status?.features}
-      onJump={(key) => desktop.setTarget({ key })} />}
-    {phase === 'stopping' ? null : connecting ? <header className="chat-topbar">{menuButton}</header> : view !== 'chat' && <header className="view-header">
+    {phase === 'stopping' ? null : connecting ? <header className="chat-topbar">{menuGroup}</header> : view !== 'chat' && <header className="view-header">
       <div className="toolbar-group">
-        {!sidebar && controls}
+        {controls}
         <button type="button" className="button quiet back-button" aria-label="返回对话" title={'返回对话 · ' + shortcut('1')} aria-keyshortcuts={ariaShortcut('1')}
           aria-description={pending ? `${pending} 项待确认` : undefined} onClick={() => navigate('chat')}>
           <Icon name="back" />{pending > 0 && <Badge tone="warning">{pending}</Badge>}
@@ -272,8 +255,8 @@ function App() {
               </button>
             </div>
           </>}
-        </section> : view === 'chat' ? <ChatScreen {...desktop} timezone={timezone} menuButton={menuButton} peekaboo={peekaboo}
-          presence={presence} presenceLabel={presenceLabels[presence]} onSearch={searchRecords}
+        </section> : view === 'chat' ? <ChatScreen {...desktop} timezone={timezone} menuButton={menuGroup} peekaboo={peekaboo}
+          presence={presence} presenceLabel={presenceLabels[presence]}
           onLocalFile={viewer.open} fileViewerDocked={fileViewerDocked}
           featureMenuOpen={menuOpen} sleepPending={sleep.pending} canStop={canStop} stopping={stopping}
           onStopAll={() => void requestStop()} onStopTurn={(turn) => void stop({ turn }).catch((error) => notify(errorText(error), true))}
@@ -293,7 +276,8 @@ function App() {
                     : <ChannelsScreen channels={channels} error={channelError} proxyConfigured={!!backend?.proxyConfigured}
                       timezone={timezone} refresh={refreshChannels} actions={headerActions} focusField={settingsEntry.field} />}
     {viewerOpen && <FileViewer viewer={viewer} canDock={canDock} notify={notify} />}
-    {menuOpen && <FeatureMenu {...links} id={menuId} presence={presence} trigger={menuTrigger} onClose={closeMenu} />}
+    {menuOpen && <FeatureMenu {...links} id={menuId} presence={presence} trigger={menuTrigger} onClose={closeMenu}
+      chat={chat} timezone={timezone} onJump={(key) => desktop.setTarget({ key })} />}
     {toast && <p className={'toast' + (toast.error ? ' error' : '')} role={toast.error ? 'alert' : 'status'}>{toast.text}</p>}
   </main>;
 }

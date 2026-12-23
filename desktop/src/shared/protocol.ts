@@ -175,6 +175,7 @@ export interface HistoryItem {
   role: 'owner' | 'cortana';
   text: string;
   reply_to?: ReplyReference;
+  in_reply_to?: ReplyReference;
   replyable?: boolean;
   attachments?: PublicAttachment[];
   tools?: { name: string; is_error: boolean }[];
@@ -460,6 +461,8 @@ export interface Tape {
   last_at: number;
 }
 
+export type TranscriptHitSection = 'user' | 'reply' | 'tool_call' | 'tool_result' | 'anchor' | 'event';
+
 export interface TranscriptHit {
   tape: string;
   id: number;
@@ -467,6 +470,22 @@ export interface TranscriptHit {
   role: string | null;
   name: string | null;
   text: string;
+  section?: TranscriptHitSection;
+  call_id?: string;
+  is_error?: boolean;
+}
+
+export interface RecordToolCall {
+  call_id: string;
+  name: string;
+  summary?: string;
+  arguments?: string;
+  output?: string;
+  status: 'done' | 'error' | 'pending';
+  is_error: boolean;
+  result_id?: number;
+  finished_at?: number;
+  duration_ms?: number;
 }
 
 export interface TranscriptEntry {
@@ -477,6 +496,16 @@ export interface TranscriptEntry {
   name: string | null;
   text: string;
   is_error: boolean;
+  call_id?: string;
+  paired_with?: number;
+  result_ids?: number[];
+  duration_ms?: number;
+  calls?: RecordToolCall[];
+  interjected?: boolean;
+  source?: 'approval' | 'resume' | 'task';
+  task?: number;
+  attachments?: PublicAttachment[];
+  reply_to?: ReplyReference;
 }
 
 export interface TranscriptPage {
@@ -506,7 +535,7 @@ type Methods = {
   mcp_prompts: [{ server?: string }, { prompts: McpPrompt[] }];
   tapes: [undefined, { tapes: Tape[] }];
   transcript_search: [{ query: string; tape?: string; limit?: number }, { hits: TranscriptHit[] }];
-  transcript_read: [{ tape: string; from?: number; before?: number; limit?: number }, TranscriptPage];
+  transcript_read: [{ tape: string; from?: number; before?: number; around?: number; limit?: number }, TranscriptPage];
 };
 
 export type Method = keyof Methods;

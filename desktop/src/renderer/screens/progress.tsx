@@ -301,6 +301,9 @@ export function TurnProgress({
       : recall.state === 'interrupted' ? '回忆中断' : '已回忆'
   ) : undefined;
   const hasTrailing = Boolean(duration) || steps.length > 0;
+  const showLiveTools = running && toolCount > 0;
+  const showCompacted = steps.some(({ compacted }) => compacted) && summary !== '已压缩上下文';
+  const hasToolbar = showLiveTools || Boolean(usage) || resumed || showCompacted || steps.length > 1;
 
   return <section className="progress" data-open={open} data-status={status}
     data-compact={compact ? 'true' : undefined}
@@ -326,18 +329,16 @@ export function TurnProgress({
       detail={turnLiveDetail(activeStep, replying, delivering)}
       completed={steps.length > 1 ? steps.filter(({ status }) => status === 'done').length : 0} />}
     {open && <>
-      <div className="progress-toolbar">
-        <span>{steps.length} 步</span>
-        {toolCount > 0 && <span>{toolCount} 次工具调用</span>}
-        {duration && <span>总耗时 {duration}</span>}
+      {hasToolbar && <div className="progress-toolbar">
+        {showLiveTools && <span>{toolCount} 次工具调用</span>}
         {usage && <span>{formatTokens(usage)}</span>}
         {resumed && <span className="progress-compact">中断后继续</span>}
-        {steps.some(({ compacted }) => compacted) && <span className="progress-compact">已压缩上下文</span>}
+        {showCompacted && <span className="progress-compact">已压缩上下文</span>}
         {steps.length > 1 && <button className="button quiet" type="button" aria-expanded={allExpanded} onClick={() =>
           setExpanded(new Set(allExpanded ? [] : steps.map(({ step }) => step)))}>
           {allExpanded ? '收起全部' : '展开全部'}
         </button>}
-      </div>
+      </div>}
       {steps.map((step) => {
         const { tools } = step;
         const reasoningLength = Array.from(step.reasoning?.trim() ?? '').length;

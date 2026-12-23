@@ -3,7 +3,7 @@ import type { Activity, HistoryItem, OwnerMessage, Prompt, ProtocolEvent, Public
 
 export type ChatItem =
   | { type: 'owner'; key: string; id: string; at: number; text: string; attachments?: PublicAttachment[];
-    historyId?: number; replyTo?: ReplyReference;
+    historyId?: number; replyTo?: ReplyReference; interjectedTurn?: string;
     state: 'queued' | 'started' | 'interjected' | 'cancelled' | 'failed'; error?: string }
   | { type: 'turn'; key: string; id: string; at: number; text: string; textStep?: number; steps: StepTrace[];
       historyId?: number;
@@ -230,9 +230,9 @@ function handleEvent(state: Conversation, event: ProtocolEvent, sequence: number
       return { ...state, items, activity: { ...state.activity, busy: true, turns }, lastActivity: sequence };
     }
     case 'interjected':
-      return { ...state, items: withOwner(state.items, event.message_id, { state: 'interjected' }) };
-    case 'step_started':
-      return withActiveTurn(state, event.turn, at, (turn) => {
+      return { ...state, items: withOwner(state.items, event.message_id, { state: 'interjected', interjectedTurn: event.turn }) };
+    case 'step_started': {
+      const next = withActiveTurn(state, event.turn, at, (turn) => {
         const closed: Turn = {
           ...turn,
           steps: turn.steps.map((step) => step.step < event.step && step.status === 'running'
@@ -243,6 +243,16 @@ function handleEvent(state: Conversation, event: ProtocolEvent, sequence: number
         return withStep(closed, event.step, event.at, (step) =>
           ({ ...step, started_at: event.at, compacted: event.compacted }));
       });
+      const turnIndex = next.items.findIndex((item) => item.key === turnKey(event.turn) && item.type === 'turn' && item.state === 'running');
+      const lastInterjectedIndex = next.items.findLastIndex((item) => item.type === 'owner' && item.interjectedTurn === event.turn);
+      if (turnIndex >= 0 && lastInterjectedIndex > turnIndex) {
+        const items = next.items.slice();
+        const [moved] = items.splice(turnIndex, 1);
+        items.splice(lastInterjectedIndex, 0, moved);
+        return { ...next, items };
+      }
+      return next;
+    }
     case 'step_updated':
       return withActiveTurn(state, event.turn, at, (turn) => withStep(turn, event.step, undefined, (step) => ({
         ...step, llm_duration_ms: event.llm_duration_ms ?? step.llm_duration_ms, usage: event.usage ?? step.usage,
@@ -323,8 +333,18 @@ function handleEvent(state: Conversation, event: ProtocolEvent, sequence: number
       const turns = state.activity.turns.filter((turn) => turn !== event.turn);
       return { ...state, items, activity: { ...state.activity, busy: turns.length > 0, turns }, lastActivity: sequence };
     }
-    case 'message':
-      return { ...state, items: [...state.items, { type: 'message', key: 'event:' + sequence, at: event.at, message: event }] };
+    case 'message': {
+      const entry: ChatItem = { type: 'message', key: 'event:' + sequence, at: event.at, message: event };
+      if (event.kind === 'reply' && event.turn) {
+        const turnIndex = state.items.findIndex((item) => item.key === turnKey(event.turn!) && item.type === 'turn' && item.state === 'running');
+        if (turnIndex >= 0) {
+          const items = state.items.slice();
+          items.splice(turnIndex, 0, entry);
+          return { ...state, items };
+        }
+      }
+      return { ...state, items: [...state.items, entry] };
+    }
     case 'prompt':
       return withPrompt(state, { ...event, open: true }, at);
     case 'prompt_updated':

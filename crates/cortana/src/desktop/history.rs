@@ -93,17 +93,17 @@ struct Tool<'a> {
 }
 
 #[derive(Default, Serialize)]
-struct Timing {
+pub(super) struct Timing {
     #[serde(skip_serializing_if = "Option::is_none")]
-    started_at: Option<u64>,
+    pub(super) started_at: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    finished_at: Option<u64>,
+    pub(super) finished_at: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    duration_ms: Option<u64>,
+    pub(super) duration_ms: Option<u64>,
 }
 
 impl Timing {
-    fn between(start: u64, end: u64) -> Self {
+    pub(super) fn between(start: u64, end: u64) -> Self {
         let started_at = (start > 0).then_some(start);
         let finished_at = (end > 0 && end >= start).then_some(end);
         Self {
@@ -437,6 +437,9 @@ pub(super) fn history(entries: &[SequencedEntry], before: Option<u64>, limit: us
     history_for_channel(entries, None, &TaskDeliveries::default(), before, limit)
 }
 
+type OwnerTarget = (u64, String);
+type HistoryRow = (u64, Value, Option<OwnerTarget>);
+
 pub(super) fn history_for_channel(
     entries: &[SequencedEntry],
     target_channel: Option<&str>,
@@ -448,10 +451,14 @@ pub(super) fn history_for_channel(
     for entry in entries {
         tapes.entry(entry.tape.as_str()).or_default().push(entry);
     }
-    let mut items = Vec::new();
+    let mut items: Vec<HistoryRow> = Vec::new();
     for (tape, entries) in tapes {
         if tape.ends_with(LEDGER_SUFFIX) {
-            items.extend(ledger_history(&entries, target_channel, before, limit));
+            items.extend(
+                ledger_history(&entries, target_channel, before, limit)
+                    .into_iter()
+                    .map(|(seq, item)| (seq, item, None)),
+            );
         } else {
             items.extend(tape_history(
                 tape,
@@ -463,10 +470,31 @@ pub(super) fn history_for_channel(
             ));
         }
     }
-    items.sort_unstable_by_key(|(seq, _)| *seq);
+    items.sort_unstable_by_key(|(seq, _, _)| *seq);
+    let mut active_owner: Option<u64> = None;
+    for (seq, item, owner_target) in &mut items {
+        if item["role"] == "owner" {
+            active_owner = Some(*seq);
+        } else if let Some((target_id, target_text)) = owner_target {
+            if active_owner != Some(*target_id) {
+                item["in_reply_to"] = json!({
+                    "id": target_id,
+                    "role": "owner",
+                    "text": target_text,
+                });
+            }
+            active_owner = Some(*target_id);
+        } else {
+            active_owner = None;
+        }
+    }
     let more = items.len() > limit;
     let skip = items.len().saturating_sub(limit);
-    let items: Vec<_> = items.into_iter().skip(skip).map(|(_, item)| item).collect();
+    let items: Vec<_> = items
+        .into_iter()
+        .skip(skip)
+        .map(|(_, item, _)| item)
+        .collect();
     json!({"items": items, "more": more})
 }
 
@@ -599,6 +627,21 @@ fn ledger_history(
     items
 }
 
+fn owner_preview(item: &Value) -> Option<String> {
+    let mut text = item["text"].as_str().unwrap_or_default().to_owned();
+    if let Some(files) = item["attachments"].as_array() {
+        for file in files {
+            if let Some(name) = file["name"].as_str() {
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(&format!("[附件] {name}"));
+            }
+        }
+    }
+    (!text.trim().is_empty()).then(|| clip(&text, 200))
+}
+
 fn tape_history(
     tape: &str,
     entries: &[&SequencedEntry],
@@ -606,11 +649,13 @@ fn tape_history(
     deliveries: &TaskDeliveries,
     before: Option<u64>,
     limit: usize,
-) -> VecDeque<(u64, Value)> {
+) -> VecDeque<HistoryRow> {
     let mut items = VecDeque::new();
     let mut progress = Progress::default();
     let default_channel = default_channel_for_tape(tape);
     let mut active_channel = default_channel;
+    let mut current_owner: Option<OwnerTarget> = None;
+    let mut owner_answered = false;
     // Attachment events may follow the last visible page item.
     let attachments: HashMap<_, _> = entries
         .iter()
@@ -651,6 +696,7 @@ fn tape_history(
             }
             item
         };
+        let mut visible_target: Option<(u64, String)> = None;
         let visible = match &entry.kind {
             EntryKind::Message(Message::User(text)) if text == MOVE_IGNORE_FRAME => None,
             EntryKind::Message(Message::User(_)) if internal_user(entry) => {
@@ -659,6 +705,10 @@ fn tape_history(
                 } else if !same_run || progress.started_at == 0 {
                     active_channel = default_channel;
                 }
+                if !matches_target(active_channel, target_channel) {
+                    current_owner = None;
+                }
+                owner_answered = false;
                 if !same_run {
                     progress = Progress {
                         run: entry_run,
@@ -698,31 +748,38 @@ fn tape_history(
                     text
                 };
                 if !matches_target(channel, target_channel) {
+                    current_owner = None;
+                    owner_answered = false;
                     None
-                } else if let Some(display) = entry.meta["display_text"].as_str() {
-                    let mut visible = item("owner", display);
-                    if let Some(files) = entry.meta["display_attachments"].as_array() {
-                        if !files.is_empty() {
-                            visible["attachments"] = Value::Array(files.clone());
-                        }
-                    } else if let Some(data) = attachments.get(&entry.id) {
-                        let files = public_items(data);
-                        if !files.is_empty() {
-                            visible["attachments"] = json!(files);
-                        }
-                    }
-                    Some(visible)
                 } else {
-                    let mut visible = item("owner", text);
-                    if let Some(data) = attachments.get(&entry.id)
-                        && let Some(caption) = data["caption"].as_str()
-                    {
-                        let files = public_items(data);
-                        if !files.is_empty() {
-                            visible["text"] = json!(caption);
-                            visible["attachments"] = json!(files);
+                    let visible = if let Some(display) = entry.meta["display_text"].as_str() {
+                        let mut visible = item("owner", display);
+                        if let Some(files) = entry.meta["display_attachments"].as_array() {
+                            if !files.is_empty() {
+                                visible["attachments"] = Value::Array(files.clone());
+                            }
+                        } else if let Some(data) = attachments.get(&entry.id) {
+                            let files = public_items(data);
+                            if !files.is_empty() {
+                                visible["attachments"] = json!(files);
+                            }
                         }
-                    }
+                        visible
+                    } else {
+                        let mut visible = item("owner", text);
+                        if let Some(data) = attachments.get(&entry.id)
+                            && let Some(caption) = data["caption"].as_str()
+                        {
+                            let files = public_items(data);
+                            if !files.is_empty() {
+                                visible["text"] = json!(caption);
+                                visible["attachments"] = json!(files);
+                            }
+                        }
+                        visible
+                    };
+                    current_owner = owner_preview(&visible).map(|preview| (row.seq, preview));
+                    owner_answered = false;
                     Some(visible)
                 }
             }
@@ -761,6 +818,14 @@ fn tape_history(
                     }
                 }
                 if !matches_target(active_channel, target_channel) {
+                    let tail = &entries[index + 1..];
+                    let following = after_step(tail, progress.run);
+                    let has_tools = !message.tool_calls.is_empty();
+                    let terminal = !message.content.trim().is_empty()
+                        && !(has_tools && matches!(following, Following::Step));
+                    if terminal {
+                        owner_answered = true;
+                    }
                     None
                 } else {
                     // The page cursor applies to visible messages, not their supporting records.
@@ -786,6 +851,8 @@ fn tape_history(
                         }));
                     }
                     let visible = terminal.then(|| {
+                        visible_target = current_owner.clone().filter(|_| !owner_answered);
+                        owner_answered = true;
                         let mut visible = assistant(&message.content, &progress.tools);
                         if let Some(trace) = progress.take_trace(following, has_tools) {
                             visible["trace"] = json!(trace);
@@ -805,6 +872,7 @@ fn tape_history(
                     None
                 } else {
                     data.as_str().map(|text| {
+                        visible_target = current_owner.clone().filter(|_| !owner_answered);
                         let mut visible = item("cortana", &conversation_reply_text(text));
                         visible["source"] = json!("reply");
                         visible
@@ -824,6 +892,8 @@ fn tape_history(
             EntryKind::Anchor { .. } if !same_run => {
                 progress = Progress::default();
                 active_channel = default_channel;
+                current_owner = None;
+                owner_answered = false;
                 None
             }
             _ => None,
@@ -839,18 +909,18 @@ fn tape_history(
             if items.len() > limit {
                 items.pop_front();
             }
-            items.push_back((row.seq, item));
+            items.push_back((row.seq, item, visible_target));
         }
     }
     items
 }
 
-fn is_task(entry: &TapeEntry, message: &AssistantMessage) -> bool {
+pub(super) fn is_task(entry: &TapeEntry, message: &AssistantMessage) -> bool {
     entry.meta["source"] == "task"
         || (entry.meta.is_null() && task_reply_id(&message.content).is_some())
 }
 
-fn internal_user(entry: &TapeEntry) -> bool {
+pub(super) fn internal_user(entry: &TapeEntry) -> bool {
     matches!(
         entry.meta["source"].as_str(),
         Some(crate::approvals::SOURCE | RESUME_SOURCE)
@@ -2330,5 +2400,204 @@ mod tests {
         let int_trace = task_trace(&resumed_interrupted, None, false);
         assert_eq!(int_trace["trace"]["status"], "interrupted");
         assert_eq!(int_trace["trace"]["resumed"], true);
+    }
+
+    #[test]
+    fn history_attributes_interleaved_and_resumed_replies_by_id_across_pages_without_topic_leaks() {
+        let mut tape_ids: HashMap<&str, u64> = HashMap::new();
+        let mut push_seq = 0_u64;
+        let mut entry = |tape: &'static str, at: u64, kind: EntryKind, meta: Value| {
+            push_seq += 1;
+            let local_id = tape_ids.entry(tape).and_modify(|id| *id += 1).or_insert(1);
+            SequencedEntry {
+                seq: push_seq,
+                tape: tape.into(),
+                entry: TapeEntry {
+                    id: *local_id,
+                    at,
+                    kind,
+                    meta,
+                },
+            }
+        };
+
+        let entries = vec![
+            // seq 1: Topic 1 owner message ("检查状态")
+            entry(
+                "owner~t1",
+                100,
+                EntryKind::Message(Message::User("检查状态".into())),
+                json!({"run_id": "r1", "channel": "desktop"}),
+            ),
+            // seq 2: Topic 2 owner message with IDENTICAL text ("检查状态")
+            entry(
+                "owner~t2",
+                110,
+                EntryKind::Message(Message::User("检查状态".into())),
+                json!({"run_id": "r2", "channel": "desktop"}),
+            ),
+            // seq 3: Topic 2 finishes first (adjacent to seq 2 -> no in_reply_to)
+            entry(
+                "owner~t2",
+                120,
+                assistant("第二个请求已完成", None, Vec::new()),
+                json!({"run_id": "r2", "channel": "desktop"}),
+            ),
+            // seq 4: Topic 1 emits a mid-turn reply (separated from seq 1 -> in_reply_to = 1)
+            entry(
+                "owner~t1",
+                130,
+                EntryKind::Event {
+                    name: REPLY_EVENT.into(),
+                    data: json!("第一个请求正在核对日志"),
+                },
+                json!({"run_id": "r1", "channel": "desktop"}),
+            ),
+            // seq 5: Background task delivers on Topic 1 (must NOT have in_reply_to, breaks adjacency)
+            entry(
+                "owner~t1",
+                140,
+                assistant("定时巡检通过", None, Vec::new()),
+                json!({"source": "task", "task_id": 7, "channel": "desktop"}),
+            ),
+            // seq 6: Topic 1 interrupted then resumed via approval, finally replies (still -> seq 1)
+            entry(
+                "owner~t1",
+                145,
+                EntryKind::Event {
+                    name: "run".into(),
+                    data: json!({"run_id": "r1", "status": "interrupted"}),
+                },
+                json!({"run_id": "r1"}),
+            ),
+            // seq 7: Approval continuation note on Topic 1
+            entry(
+                "owner~t1",
+                150,
+                EntryKind::Message(Message::User("[Owner approval] allow".into())),
+                json!({"run_id": "r1_cont", "source": "approval", "channel": "desktop"}),
+            ),
+            // seq 8: Topic 1 final reply after task & approval continuation (in_reply_to = 1)
+            entry(
+                "owner~t1",
+                160,
+                assistant("第一个请求全部完成", None, Vec::new()),
+                json!({"run_id": "r1_cont", "channel": "desktop"}),
+            ),
+            // seq 9: Interrupted owner message on Topic 3 that never finishes, followed by task + telegram turn
+            entry(
+                "owner~t3",
+                170,
+                EntryKind::Message(Message::User("半途取消的请求".into())),
+                json!({"run_id": "r3", "channel": "desktop"}),
+            ),
+            // seq 10: Interrupted run on Topic 3
+            entry(
+                "owner~t3",
+                175,
+                EntryKind::Event {
+                    name: "run".into(),
+                    data: json!({"run_id": "r3", "status": "interrupted"}),
+                },
+                json!({"run_id": "r3"}),
+            ),
+            // seq 11: Task message on Topic 3 must NOT attach to seq 9
+            entry(
+                "owner~t3",
+                180,
+                assistant("独立后台通知", None, Vec::new()),
+                json!({"source": "task", "task_id": 8, "channel": "desktop"}),
+            ),
+            // seq 12: Cross-channel Telegram turn on Topic 3 clears Desktop current_owner
+            entry(
+                "owner~t3",
+                185,
+                EntryKind::Message(Message::User("Telegram input".into())),
+                json!({"run_id": "r3_tg", "channel": "telegram:1"}),
+            ),
+            entry(
+                "owner~t3",
+                190,
+                assistant("Telegram reply", None, Vec::new()),
+                json!({"run_id": "r3_tg", "channel": "telegram:1"}),
+            ),
+        ];
+
+        let full = history_for_channel(
+            &entries,
+            Some(DESKTOP_TAPE),
+            &TaskDeliveries::default(),
+            None,
+            50,
+        );
+        let serialized = full.to_string();
+        for hidden in [
+            "~t",
+            "\"topic\"",
+            "\"topic_title\"",
+            "\"run_id\"",
+            "话题",
+            "〔",
+        ] {
+            assert!(
+                !serialized.contains(hidden),
+                "leaked {hidden} in {serialized}"
+            );
+        }
+        let items = full["items"].as_array().unwrap();
+        let ids: Vec<_> = items
+            .iter()
+            .map(|item| item["id"].as_u64().unwrap())
+            .collect();
+        assert_eq!(ids, vec![1, 2, 3, 4, 5, 8, 9, 11]);
+        assert!(items[0].get("in_reply_to").is_none());
+        assert!(items[1].get("in_reply_to").is_none());
+        // seq 3 immediately follows its own owner message seq 2 -> omitted
+        assert!(items[2].get("in_reply_to").is_none());
+        // seq 4 is Topic 1's mid-turn reply after Topic 2 -> attributes to seq 1 (not identical-text seq 2!)
+        assert_eq!(
+            items[3]["in_reply_to"],
+            json!({"id": 1, "role": "owner", "text": "检查状态"})
+        );
+        // seq 5 is a task -> never attributed to an owner message
+        assert!(items[4].get("in_reply_to").is_none());
+        // seq 8 is Topic 1's resumed final reply after task -> attributes to seq 1
+        assert_eq!(
+            items[5]["in_reply_to"],
+            json!({"id": 1, "role": "owner", "text": "检查状态"})
+        );
+        // seq 11 is a task after interrupted seq 9 -> never attributed to seq 9
+        assert!(items[7].get("in_reply_to").is_none());
+
+        // Verify pagination invariance across every single-item and two-item page boundary!
+        for page_size in [1_usize, 2, 3] {
+            let mut cursor = None;
+            let mut paged = Vec::new();
+            loop {
+                let page = history_for_channel(
+                    &entries,
+                    Some(DESKTOP_TAPE),
+                    &TaskDeliveries::default(),
+                    cursor,
+                    page_size,
+                );
+                let chunk = page["items"].as_array().unwrap();
+                if chunk.is_empty() {
+                    break;
+                }
+                cursor = chunk[0]["id"].as_u64();
+                let mut reversed = chunk.clone();
+                reversed.reverse();
+                paged.extend(reversed);
+                if page["more"] != true {
+                    break;
+                }
+            }
+            paged.reverse();
+            assert_eq!(
+                &paged, items,
+                "pagination mismatch for page_size={page_size}"
+            );
+        }
     }
 }

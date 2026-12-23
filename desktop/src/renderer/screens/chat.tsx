@@ -1,4 +1,4 @@
-import { shortcut, ariaShortcut, revealLabel } from '../platform';
+import { revealLabel } from '../platform';
 import {
   Fragment, createContext, memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState,
   type DragEvent, type FormEvent, type KeyboardEvent, type ReactNode, type RefObject,
@@ -26,9 +26,16 @@ const commands = [
 
 type MessageDraft = ReturnType<typeof useMessageDraft>;
 
+interface ReplyOrigin {
+  id?: number;
+  key?: string;
+  text: string;
+}
+
 const ReplyActions = createContext<{
   select?: (target: ReplyReference) => void;
   locate: (id: number) => void;
+  locateOrigin: (origin: ReplyOrigin) => void;
   selectedId?: number;
   peekaboo?: string;
 } | null>(null);
@@ -36,6 +43,11 @@ const ReplyActions = createContext<{
 function replyPreview(text: string) {
   const chars = Array.from(text.slice(0, 401));
   return chars.length > 200 ? chars.slice(0, 200).join('') + '…' : text;
+}
+
+function ownerOriginPreview(owner: Owner) {
+  const preview = [owner.text, ...(owner.attachments ?? []).map((file) => '[附件] ' + file.name)].filter(Boolean).join('\n');
+  return replyPreview(preview);
 }
 
 function ReplyButton({ id, role, text, attachments }: {
@@ -304,9 +316,9 @@ function OwnerMessage({ text, at, timezone, id, status, error, attachments, hist
   </article>;
 }
 
-function Reply({ id, at, timezone, text, task, taskReplyId, taskResult = false, children, historyId, trace }: {
+function Reply({ id, at, timezone, text, task, taskReplyId, taskResult = false, children, historyId, trace, inReplyTo }: {
   id: string; at: number; timezone: string; text: string; task?: number | null; taskReplyId?: number | null;
-  taskResult?: boolean; children?: ReactNode; historyId?: number; trace?: TurnTrace;
+  taskResult?: boolean; children?: ReactNode; historyId?: number; trace?: TurnTrace; inReplyTo?: ReplyOrigin;
 }) {
   const onLocalFile = useContext(LocalFileContext);
   const actions = useContext(ReplyActions);
@@ -314,6 +326,12 @@ function Reply({ id, at, timezone, text, task, taskReplyId, taskResult = false, 
   return <article className="message assistant" id={id} data-history-id={historyId} aria-label={taskResult ? '后台任务结果' : 'Cortana 回复'}>
     {taskResult && <header className="task-origin"><Icon name="result" />
       {taskId == null ? '后台任务' : '后台任务 · #' + taskId}</header>}
+    {!taskResult && inReplyTo && <button type="button" className="reply-origin"
+      title={'定位原请求 · ' + inReplyTo.text}
+      aria-label={'回应原请求 · ' + inReplyTo.text}
+      onClick={() => actions?.locateOrigin(inReplyTo)}>
+      <Icon name="reply" /><strong>回应</strong><span dir="auto">{inReplyTo.text}</span>
+    </button>}
     {children}
     {taskResult && taskId != null && <TaskTraceLoader taskId={taskId} replyId={taskReplyId}
       onlyIfSingle={taskReplyId == null} timezone={timezone} />}
@@ -330,8 +348,9 @@ function Reply({ id, at, timezone, text, task, taskReplyId, taskResult = false, 
   </article>;
 }
 
-const Message = memo(function Message({ item, timezone, prompt, hasPendingPrompt, onOpenPrompts }: {
+const Message = memo(function Message({ item, timezone, prompt, hasPendingPrompt, onOpenPrompts, inReplyTo }: {
   item: ChatItem; timezone: string; prompt?: PromptCard; hasPendingPrompt: boolean; onOpenPrompts: (id: string) => void;
+  inReplyTo?: ReplyOrigin;
 }) {
   const onLocalFile = useContext(LocalFileContext);
   switch (item.type) {
@@ -347,7 +366,7 @@ const Message = memo(function Message({ item, timezone, prompt, hasPendingPrompt
       const trace: TurnTrace = { status: status[item.state], steps: item.steps,
         started_at: startedAt, finished_at: item.finishedAt,
         duration_ms: item.finishedAt === undefined ? undefined : Math.max(0, item.finishedAt - startedAt) };
-      return <Reply id={item.key} at={item.at} timezone={timezone} text={item.text} trace={trace}
+      return <Reply id={item.key} at={item.at} timezone={timezone} text={item.text} trace={trace} inReplyTo={inReplyTo}
         historyId={item.state === 'done' ? item.historyId : undefined}>
         <TurnProgress trace={trace} timezone={timezone} waiting={hasPendingPrompt} replying={!!item.text}
           stopped={item.state === 'cancelled'} />
@@ -359,7 +378,7 @@ const Message = memo(function Message({ item, timezone, prompt, hasPendingPrompt
         return <aside className="chat-notice" role="status" id={item.key}><Markdown text={item.message.text} onLocalFile={onLocalFile} /></aside>;
       }
       return <Reply id={item.key} at={item.at} timezone={timezone} text={item.message.text} historyId={item.message.history_id}
-        task={item.message.task} taskReplyId={item.message.task_reply_id} taskResult={item.message.kind === 'task'} />;
+        inReplyTo={inReplyTo} task={item.message.task} taskReplyId={item.message.task_reply_id} taskResult={item.message.kind === 'task'} />;
     case 'prompt':
       if (!prompt) return null;
       if (prompt.open) return <button type="button" className="button quiet inline-prompt waiting" id={item.key}
@@ -379,7 +398,8 @@ const HistoryMessage = memo(function HistoryMessage({ item, timezone }: { item: 
       tools: item.tools.map((tool, index) => ({ ...tool, call_id: String(index), status: tool.is_error ? 'error' : 'done' })),
     }] } : undefined;
   const trace = item.trace ?? legacy;
-  return <Reply {...props} trace={trace} task={item.task} taskReplyId={item.task_reply_id} taskResult={item.source === 'task'}>
+  const origin = item.in_reply_to ? { id: item.in_reply_to.id, text: item.in_reply_to.text } : undefined;
+  return <Reply {...props} trace={trace} inReplyTo={origin} task={item.task} taskReplyId={item.task_reply_id} taskResult={item.source === 'task'}>
     {trace && <TurnProgress trace={trace} timezone={timezone} />}
   </Reply>;
 });
@@ -390,7 +410,7 @@ function dated(days: Set<string>, day: string, key: string, content: ReactNode) 
   return <Fragment key={key}>{divider && <p className="day-divider"><span>{day}</span></p>}{content}</Fragment>;
 }
 
-export function ChatScreen({ chat, draft, presence, presenceLabel, onSearch, timezone, history, historyError, restoreError, loadOlder, loadHistory,
+export function ChatScreen({ chat, draft, presence, presenceLabel, timezone, history, historyError, restoreError, loadOlder, loadHistory,
   send, answer, answering, target, clearTarget, readingPosition, menuButton, featureMenuOpen, sleepPending,
   canStop, stopping, onStopAll, onStopTurn, onTasks, onMemory, tasksState, tasksError, refreshTasks,
   onLocalFile, fileViewerDocked = false, canReply = false, peekaboo }: {
@@ -610,6 +630,21 @@ export function ChatScreen({ chat, draft, presence, presenceLabel, onSearch, tim
       if (overlay) closeRail(false);
       setLocating(id);
     },
+    locateOrigin: (origin: ReplyOrigin) => {
+      if (overlay) closeRail(false);
+      if (origin.key) {
+        const live = document.getElementById(origin.key);
+        if (live && scroll.current?.contains(live)) {
+          sticky.current = false;
+          live.scrollIntoView({ block: 'center' });
+          syncMetrics(scroll.current);
+          live.classList.add('notification-target');
+          window.setTimeout(() => live.classList.remove('notification-target'), 2000);
+          return;
+        }
+      }
+      if (origin.id != null) setLocating(origin.id);
+    },
   }), [canReply, sending, replyTo?.id, setReplyTo, setError, overlay, closeRail, peekaboo]);
 
   useEffect(() => {
@@ -675,10 +710,40 @@ export function ChatScreen({ chat, draft, presence, presenceLabel, onSearch, tim
   }, [saved, timezone]);
   const liveRows = useMemo(() => {
     const days = new Set(earlierRows.days);
-    return chat.items.map((item) => dated(days, localTime(item.at, timezone).day, item.key,
-      <Message item={item} timezone={timezone} prompt={item.type === 'prompt' ? chat.prompts[item.id] : undefined}
-        hasPendingPrompt={item.type === 'turn' && waitingTurns.has(item.id)} onOpenPrompts={openPrompts} />));
-  }, [earlierRows, chat.items, chat.prompts, timezone, waitingTurns, openPrompts]);
+    let activeOwnerKey: string | null = null;
+    for (const item of saved) {
+      if (item.role === 'owner') activeOwnerKey = 'history:' + item.id;
+      else if (item.source === 'task') activeOwnerKey = null;
+    }
+    const turnOwners = new Map<string, Owner>();
+    return chat.items.map((item) => {
+      let origin: ReplyOrigin | undefined;
+      if (item.type === 'owner') {
+        if (item.state === 'interjected' && item.interjectedTurn) turnOwners.set(item.interjectedTurn, item);
+        else turnOwners.set(item.id, item);
+        activeOwnerKey = item.key;
+      } else if (item.type === 'message') {
+        if (item.message.kind === 'task') activeOwnerKey = null;
+        else if (item.message.kind === 'reply' && item.message.turn) {
+          const owner = turnOwners.get(item.message.turn);
+          const preview = owner ? ownerOriginPreview(owner) : '';
+          if (owner && preview.trim() && activeOwnerKey !== owner.key) {
+            origin = { id: owner.historyId, key: owner.key, text: preview };
+          }
+        }
+      } else if (item.type === 'turn') {
+        const owner = turnOwners.get(item.id);
+        const preview = owner ? ownerOriginPreview(owner) : '';
+        if (owner && preview.trim() && activeOwnerKey !== owner.key) {
+          origin = { id: owner.historyId, key: owner.key, text: preview };
+        }
+      }
+      return dated(days, localTime(item.at, timezone).day, item.key,
+        <Message item={item} timezone={timezone} inReplyTo={origin}
+          prompt={item.type === 'prompt' ? chat.prompts[item.id] : undefined}
+          hasPendingPrompt={item.type === 'turn' && waitingTurns.has(item.id)} onOpenPrompts={openPrompts} />);
+    });
+  }, [earlierRows, saved, chat.items, chat.prompts, timezone, waitingTurns, openPrompts]);
 
   const dragFiles = (event: DragEvent) => event.dataTransfer.types.includes('Files');
   const activityLabel = pending.length > 0 ? `等你确认 ${pending.length}`
@@ -716,12 +781,6 @@ export function ChatScreen({ chat, draft, presence, presenceLabel, onSearch, tim
       <div className="chat-title">
         <PresenceMark small state={presence} /><strong>Cortana</strong>
         {presenceLabel && <span className="presence-status" data-presence={presence}>{presenceLabel}</span>}
-      </div>
-      <div className="chat-tools">
-        {onSearch && <button className="button quiet icon-button" type="button" aria-label="搜索记录"
-          title={'搜索记录 · ' + shortcut('F')} aria-keyshortcuts={ariaShortcut('F')} onClick={onSearch}><Icon name="search" /></button>}
-        {menuButton && <button className="button quiet tasks-shortcut" type="button" title={'任务 · ' + shortcut('2')}
-          aria-label="查看任务列表" onClick={() => onTasks()}><Icon name="tasks" /><span>任务</span></button>}
       </div>
       {hasActivity && !railOpen && <div className="chat-topbar-activity">
         <button type="button" className={'button activity-pill' + (pending.length ? ' warning' : '')}

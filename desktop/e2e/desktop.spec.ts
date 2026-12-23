@@ -368,6 +368,20 @@ test('streams turns with IME-safe sending and opens progress on demand', async (
   await expect(page.getByText('已插话', { exact: true })).toBeVisible();
   await expect(page.getByText('已查到备份', { exact: true })).toBeVisible();
   await expect(page.getByText('一切正常', { exact: true })).toBeVisible();
+  const stageAndInterjectOrder = await page.evaluate(() => {
+    const messages = [...document.querySelectorAll('.chat-scroll .message')];
+    const indexOf = (needle: string) => messages.findIndex((node) => node.textContent?.includes(needle));
+    return [
+      indexOf('中文输入测试'),
+      indexOf('我找到了相关记录。'),
+      indexOf('也看一下昨天'),
+      indexOf('一切正常'),
+    ];
+  });
+  expect(stageAndInterjectOrder[0]).toBeGreaterThanOrEqual(0);
+  expect(stageAndInterjectOrder[0]).toBeLessThan(stageAndInterjectOrder[1]);
+  expect(stageAndInterjectOrder[1]).toBeLessThan(stageAndInterjectOrder[2]);
+  expect(stageAndInterjectOrder[2]).toBeLessThan(stageAndInterjectOrder[3]);
   const live = page.getByRole('article', { name: 'Cortana 回复' })
     .filter({ has: page.getByText('一切正常', { exact: true }) }).locator('.progress');
   const progress = live.locator('.progress-toggle');
@@ -652,11 +666,7 @@ test('fits all eight views with wide navigation and compact chat in both themes'
           await expect(page.getByLabel('选择记录来源')).toContainText(example);
         } else await expect(page.getByText(example, { exact: true }).first()).toBeVisible();
         const sidebar = page.getByRole('navigation', { name: '侧栏导航' });
-        await expect(sidebar).toHaveCount(width >= 1080 ? 1 : 0);
-        if (width >= 1080) {
-          await expect(sidebar.getByRole('button', { name: label, exact: true })).toHaveAttribute('aria-current', 'page');
-          expect((await sidebar.boundingBox())?.x).toBe(0);
-        }
+        await expect(sidebar).toHaveCount(0);
         const geometry = await workspaceGeometry(page);
         expect(geometry.header.height).toBe(48);
         expect(geometry.header.border).toBe(id === 'chat' ? '0px' : '1px');
@@ -673,11 +683,11 @@ test('fits all eight views with wide navigation and compact chat in both themes'
         if (id === 'chat') {
           await expect(rail(page)).toHaveCount(0);
           await expect(page.locator('.chat-topbar-activity')).toHaveCount(0);
+          await expect(page.locator('.chat-tools')).toHaveCount(0);
           await expect(page.getByRole('heading', { name: '对话', exact: true })).toHaveCount(0);
-          const sideWidth = width >= 1080 ? (await sidebar.boundingBox())!.width : 0;
           const timeline = (await page.locator('.chat-scroll').boundingBox())!;
-          expect(Math.abs(timeline.x - sideWidth)).toBeLessThanOrEqual(0.5);
-          expect(Math.abs(timeline.width + sideWidth - width)).toBeLessThanOrEqual(0.5);
+          expect(Math.abs(timeline.x)).toBeLessThanOrEqual(0.5);
+          expect(Math.abs(timeline.width - width)).toBeLessThanOrEqual(0.5);
           await screenshot('chat-idle');
           await openMenu(page);
           await expect(featureNav(page).getByRole('button')).toHaveCount(8);
@@ -948,7 +958,7 @@ test('opens the feature menu with click or Command+K and navigates with focus, s
 });
 
 test('performs task, memory, transcript, and MCP actions', async ({ launch }) => {
-  const { page } = await launch();
+  const { app, page } = await launch();
   await expect(composer(page)).toBeEnabled();
   await page.keyboard.press('ControlOrMeta+2');
   await expect(page.getByRole('heading', { name: '任务', exact: true })).toBeVisible();
@@ -975,9 +985,14 @@ test('performs task, memory, transcript, and MCP actions', async ({ launch }) =>
 
   await openView(page, '记录');
   await expect(page.getByText('上下文分隔', { exact: true })).toBeAttached();
+  await expect(page.getByText('命中 1 条记忆', { exact: true }).first()).toBeVisible();
+  await expect(page.getByText('2 次工具调用', { exact: true })).toBeVisible();
+  const inspector = page.getByRole('complementary', { name: '轨迹详情' });
+  await expect(inspector).toBeVisible();
+  await expect(inspector.locator('pre[aria-label="参数"]').first()).toContainText('备份 校验 归档');
   await expect(page.getByText('{"status":"ok","steps":2}')).toHaveCount(0);
   await page.getByRole('checkbox', { name: '显示事件' }).check();
-  await expect(page.getByText('{"status":"ok","steps":2}')).toBeAttached();
+  await expect(page.getByText('"status": "ok"').first()).toBeAttached();
   await page.getByRole('button', { name: '更早', exact: true }).click();
   await expect(page.getByText('历史记录 1', { exact: true })).toBeAttached();
   await page.getByRole('button', { name: '较新', exact: true }).click();
@@ -1003,6 +1018,58 @@ test('performs task, memory, transcript, and MCP actions', async ({ launch }) =>
   expect(jumpLayout.bottom).toBeLessThanOrEqual(jumpLayout.pagerTop + 1);
   await expect(page.getByText('上下文整理', { exact: true })).toBeAttached();
   await expect(page.getByRole('complementary', { name: '记录来源' }).getByRole('button', { name: /^桌面 / })).toHaveCount(1);
+
+  // Verify honest batch timing, clean per-segment search hits, and deep scroll-to-highlight in both wide and narrow layouts.
+  await expect(page.locator('.record-entry-head').filter({ hasText: '2 次工具调用' })).toContainText('共 340ms');
+  await expect(page.locator('.record-entry-head').filter({ hasText: '2 次工具调用' })).not.toContainText('520ms');
+  await page.getByRole('textbox', { name: '搜索记录' }).fill('sha256:9f84c2');
+  await page.getByRole('button', { name: '搜索', exact: true }).click();
+  const deepHit = page.locator('.hit').first();
+  await expect(deepHit.locator('.hit-source')).toHaveText('桌面');
+  await expect(deepHit.locator('.badge')).toHaveText('工具结果');
+  await expect(deepHit.locator('code')).toHaveText('backup_verify');
+  await expect(deepHit).not.toContainText('memory_search');
+  await expect(deepHit).not.toContainText('**');
+  await deepHit.click();
+  await expect(inspector.locator('.inspector-call[data-call-id="call-chk-1"] pre[aria-label="结果"] mark')).toHaveText('sha256:9f84c2');
+  const wideDeep = await page.evaluate(() => {
+    const ins = document.querySelector<HTMLElement>('aside.record-inspector')!;
+    const header = ins.querySelector<HTMLElement>('.inspector-header')!.getBoundingClientRect();
+    const insRect = ins.getBoundingClientRect();
+    const call = ins.querySelector<HTMLElement>('.inspector-call[data-call-id="call-chk-1"]')!;
+    const pre = call.querySelector<HTMLElement>('pre[aria-label="结果"]')!;
+    const mark = pre.querySelector<HTMLElement>('mark')!;
+    const preRect = pre.getBoundingClientRect();
+    const markRect = mark.getBoundingClientRect();
+    return {
+      preScrolled: pre.scrollTop > 0,
+      markText: mark.textContent,
+      inPre: markRect.top >= preRect.top - 1 && markRect.bottom <= preRect.bottom + 1,
+      inInspector: markRect.top >= header.bottom - 1 && markRect.bottom <= insRect.bottom + 1,
+    };
+  });
+  expect(wideDeep).toEqual({ preScrolled: true, markText: 'sha256:9f84c2', inPre: true, inInspector: true });
+
+  await resize(app, page, 492, 680);
+  await deepHit.click();
+  await expect(page.locator('.record-reader .inspector-call[data-call-id="call-chk-1"] pre[aria-label="结果"] mark')).toHaveText('sha256:9f84c2');
+  const narrowDeep = await page.evaluate(() => {
+    const reader = document.querySelector<HTMLElement>('.record-reader')!;
+    const title = reader.querySelector<HTMLElement>('.reader-title')!.getBoundingClientRect();
+    const pager = reader.querySelector<HTMLElement>('.pager')!.getBoundingClientRect();
+    const call = reader.querySelector<HTMLElement>('.inspector-call[data-call-id="call-chk-1"]')!;
+    const pre = call.querySelector<HTMLElement>('pre[aria-label="结果"]')!;
+    const mark = pre.querySelector<HTMLElement>('mark')!;
+    const preRect = pre.getBoundingClientRect();
+    const markRect = mark.getBoundingClientRect();
+    return {
+      preScrolled: pre.scrollTop > 0,
+      inPre: markRect.top >= preRect.top - 1 && markRect.bottom <= preRect.bottom + 1,
+      inReader: markRect.top >= title.bottom - 1 && markRect.bottom <= pager.top + 1,
+    };
+  });
+  expect(narrowDeep).toEqual({ preScrolled: true, inPre: true, inReader: true });
+  await resize(app, page, 1200, 780);
 
   await openView(page, 'MCP');
   await expect(page.getByText('notes__find_note')).toBeVisible();
@@ -1384,15 +1451,12 @@ test('offers editable task starters on an empty timeline and switches navigation
   const { app, page } = await launch({ scene: 'empty' });
   await expect(composer(page)).toBeEnabled();
   const sidebar = page.getByRole('navigation', { name: '侧栏导航' });
-  await expect(sidebar).toBeVisible();
-  await expect(sidebar.locator('.result-link')).toHaveCount(0);
-  await page.getByRole('button', { name: '收起侧栏' }).click();
   await expect(sidebar).toHaveCount(0);
-  await page.keyboard.press('ControlOrMeta+Backslash');
-  await expect(sidebar).toBeVisible();
+  await expect(page.locator('.chat-tools')).toHaveCount(0);
   for (const [width, height] of [[1440, 900], [1080, 640], [1079, 640], [760, 540], [480, 540]]) {
     await resize(app, page, width, height);
-    await expect(sidebar).toHaveCount(width >= 1080 ? 1 : 0);
+    await expect(sidebar).toHaveCount(0);
+    await expect(menuTrigger(page)).toBeInViewport();
     await expect(page.getByRole('button', { name: '定时提醒' })).toBeInViewport();
     const mark = (await page.locator('.chat-empty .presence-mark').boundingBox())!;
     const field = (await page.locator('.composer-field').boundingBox())!;
@@ -1409,7 +1473,7 @@ test('offers editable task starters on an empty timeline and switches navigation
   await expect(composer(page)).toBeFocused();
   await expect(page.locator('.message')).toHaveCount(0);
   await composer(page).fill('');
-  await page.getByRole('button', { name: '查看任务列表' }).click();
+  await openView(page, '任务');
   await expect(page.locator('.work-empty')).toBeVisible();
   await page.getByRole('button', { name: '新任务' }).click();
   await page.getByRole('button', { name: '每日安排' }).click();
@@ -1485,8 +1549,8 @@ test('preserves drafts with ten attachments across search, navigation and compac
   for (const width of [1120, 900, 899, 760, 680, 679, 480]) {
     await resize(app, page, width, 540);
     await expectRailPlacement(page, width >= 900 ? 'docked' : 'overlay');
-    await expect(page.getByRole('button', { name: '搜索记录' })).toBeInViewport();
-    await page.getByRole('button', { name: '搜索记录' }).click({ trial: true });
+    await expect(menuTrigger(page)).toBeInViewport();
+    await menuTrigger(page).click({ trial: true });
     await expect(composer(page)).toHaveValue(draft);
     expect((await workspaceGeometry(page)).overflowing).toEqual([]);
   }
@@ -1523,6 +1587,7 @@ test('jumps between the matching active task, pending approval and delivered res
   await stopAll(page).click();
   await expect(rail(page).locator('.prompt-card')).toHaveCount(0);
   await page.keyboard.press('ControlOrMeta+4');
+  await openMenu(page);
   await page.getByRole('region', { name: '最近任务结果' }).getByRole('button').first().click();
   await expect(page.locator('.message.notification-target')).toContainText('已完成本周备份检查');
   await expect(page.locator('.message.notification-target')).toBeInViewport();
@@ -1531,7 +1596,9 @@ test('jumps between the matching active task, pending approval and delivered res
 test('paginates a long conversation and searches large task, session and source lists without clipping', async ({ launch }, info) => {
   const { app, page } = await launch({ scene: 'large' });
   await expect(composer(page)).toBeEnabled();
+  await openMenu(page);
   await expect(page.locator('.result-link')).toHaveCount(5);
+  await page.keyboard.press('Escape');
   await expect(page.locator('.activity-task')).toHaveCount(8);
   await expect(page.locator('.chat-scroll .message')).toHaveCount(50);
   await page.locator('.chat-scroll').evaluate((node) => { node.scrollTop = 0; });
@@ -1550,7 +1617,7 @@ test('paginates a long conversation and searches large task, session and source 
   await resize(app, page, 1120, 760);
   await page.getByRole('button', { name: '回到底部' }).click();
   await expect(page.locator('.assistant table')).toBeInViewport();
-  await page.getByRole('navigation', { name: '侧栏导航' }).getByRole('button', { name: '任务', exact: true }).click();
+  await openView(page, '任务');
   const cards = page.locator('.task-card');
   await expect(cards).toHaveCount(40);
   await expect(cards.first()).toContainText('待投递');
@@ -1643,6 +1710,22 @@ test('scrolls wide Markdown tables locally without moving the conversation or co
   await page.screenshot({ path: info.outputPath('wide-table.png'), scale: 'css' });
 });
 
+test('attributes interleaved concurrent replies after reload and locates the triggering request', async ({ launch }) => {
+  const { page } = await launch({ scene: 'small' });
+  await expect(composer(page)).toBeEnabled();
+  await send(page, '交错 慢速 部署清单');
+  await send(page, '交错 快速 备份状态');
+  await expect(page.getByText('已完成「备份状态」的核对结论。', { exact: true })).toBeVisible();
+  await expect(page.getByText('已完成「部署清单」的核对结论。', { exact: true })).toBeVisible();
+  await page.reload();
+  await expect(composer(page)).toBeEnabled();
+  const origins = page.locator('.reply-origin');
+  await expect(origins).toHaveCount(1);
+  await expect(origins.first()).toContainText('交错 慢速 部署清单');
+  await origins.first().click();
+  await expect(page.locator('.message.owner.notification-target')).toContainText('交错 慢速 部署清单');
+});
+
 // Chromium serializes color-mix as color(srgb …), even for fully opaque colors.
 const fillAlpha = (element: Locator, pseudo?: string) => element.evaluate((node, pseudo) => {
   const context = new OffscreenCanvas(1, 1).getContext('2d')!;
@@ -1672,8 +1755,7 @@ test('keeps the document opaque and separates the scrolled toolbar and floating 
     await expect(page.locator('.message.assistant > .prose').last()).toHaveCSS('backdrop-filter', 'none');
     for (const theme of ['light', 'dark']) {
       await page.evaluate((value) => { document.documentElement.dataset.theme = value; }, theme);
-      await expect(page.locator('.workspace')).toHaveCSS('background-image', /linear-gradient.*rgb\(/);
-      await expect(page.locator('.sidebar')).toHaveCSS('background-color', /rgba\(/);
+      await expect(page.locator('.workspace')).toHaveCSS('background-image', /linear-gradient.*rgba\(.*rgb\(/);
       // Keep the document itself free of gradients, filters and luminous outlines.
       await expect(bubble).toHaveCSS('background-image', 'none');
       await expect(bubble).toHaveCSS('box-shadow', 'none');

@@ -20,8 +20,8 @@ use tokio::{runtime::Handle, sync::Mutex};
 
 pub use import::ImportReport;
 pub use queries::{
-    MOVE_IGNORE_FRAME, SequencedEntry, TapeSummary, TranscriptEntry, TranscriptHit, TranscriptPage,
-    conversation_reply_text,
+    MOVE_IGNORE_FRAME, RecordWindow, SequencedEntry, TapeSummary, TranscriptEntry, TranscriptHit,
+    TranscriptPage, conversation_reply_text,
 };
 
 /// A SQLite store for named, append-only tapes on a local filesystem.

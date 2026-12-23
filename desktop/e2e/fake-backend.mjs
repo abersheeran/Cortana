@@ -200,7 +200,37 @@ async function run() {
   transcript.push(
     { id: 59, at: ago(20), kind: 'anchor', role: null, name: 'context', text: '{}', is_error: false },
     { id: 60, at: ago(12), kind: 'message', role: 'user', name: null, text: '我想核对本周的备份状态。', is_error: false },
-    { id: 61, at: ago(11), kind: 'message', role: 'assistant', name: null, text: '备份 **已完成**，全部文件均已同步。', is_error: false },
+    {
+      id: 61, at: ago(11), kind: 'message', role: 'assistant', name: 'memory_search',
+      text: '备份 **已完成**，全部文件均已同步。', is_error: false, duration_ms: 340,
+      calls: [
+        {
+          call_id: 'call-mem-1', name: 'memory_search', summary: '备份 校验 归档',
+          arguments: '{"query":"备份 校验 归档"}',
+          output: '/memories/主题/备份.md\n  1. 每日核对异地快照与本地索引一致性。',
+          status: 'done', is_error: false,
+        },
+        {
+          call_id: 'call-chk-1', name: 'backup_verify', summary: 'weekly-archive',
+          arguments: '{"scope":"weekly-archive","verify_checksum":true}',
+          output: [
+            '[01/12] weekly-archive/notes-2026-w51.md · ok',
+            '[02/12] weekly-archive/tasks-2026-w51.json · ok',
+            '[03/12] weekly-archive/reading-index.md · ok',
+            '[04/12] weekly-archive/calendar-snapshot.ics · ok',
+            '[05/12] weekly-archive/attachments-manifest.json · ok',
+            '[06/12] weekly-archive/channel-ledger.db · ok',
+            '[07/12] weekly-archive/memory-links.md · ok',
+            '[08/12] weekly-archive/config-redacted.toml · ok',
+            '[09/12] weekly-archive/session-summary.md · ok',
+            '[10/12] weekly-archive/audit-events.jsonl · ok',
+            '[11/12] weekly-archive/archive-bundle.tar.zst · ok',
+            '[12/12] weekly-archive/2026-w51-anchor.sig · sha256:9f84c2 · synced',
+          ].join('\n'),
+          status: 'done', is_error: false,
+        },
+      ],
+    },
     { id: 63, at: ago(9), kind: 'anchor', role: null, name: 'compact', text: '同步摘要', is_error: false },
     { id: 62, at: ago(10), kind: 'event', role: null, name: 'run', text: '{"status":"ok","steps":2}', is_error: false },
   );
@@ -246,12 +276,30 @@ async function run() {
     event('activity', activity());
   }
 
+  function currentActiveOwnerId() {
+    for (let i = history.length - 1; i >= 0; i--) {
+      const item = history[i];
+      if (item.role === 'owner') return item.id;
+      if (item.source === 'task') return null;
+    }
+    return null;
+  }
+
   function save(role, text, source, turn) {
     const at = Date.now();
     const id = ++nextEntry;
+    const activeOwner = role === 'cortana' && source !== 'task' ? currentActiveOwnerId() : null;
+    if (role === 'owner' && turn) {
+      turn.ownerHistoryId = id;
+      turn.ownerPreview = text.slice(0, 200);
+    }
+    const in_reply_to = role === 'cortana' && source !== 'task' && turn?.ownerHistoryId && activeOwner !== turn.ownerHistoryId
+      ? { id: turn.ownerHistoryId, role: 'owner', text: turn.ownerPreview }
+      : undefined;
     history.push({ id, at, role, text, ...(source ? { source } : {}),
+      ...(in_reply_to ? { in_reply_to } : {}),
       ...(role === 'owner' && turn?.reply_to ? { reply_to: turn.reply_to } : {}) });
-    if (turn) event('message_saved', { message_id: turn.id, role, history_id: id });
+    if (turn && source !== 'reply') event('message_saved', { message_id: turn.id, role, history_id: id });
     entries('desktop').push({ id, at, kind: 'message', role: role === 'owner' ? 'user' : 'assistant',
       name: null, text, is_error: false });
     return at;
@@ -344,6 +392,8 @@ async function run() {
     while ((index = queue.findIndex(({ context }) => context === turn.context)) !== -1 && !queue[index].command) {
       const [message] = queue.splice(index, 1);
       save('owner', message.text, undefined, message);
+      turn.ownerHistoryId = message.ownerHistoryId;
+      turn.ownerPreview = message.ownerPreview;
       event('interjected', { turn: turn.id, message_id: message.id });
     }
     announce();
@@ -423,9 +473,16 @@ async function run() {
       }, 80);
       return;
     }
+    if (turn.text.startsWith('交错 ')) {
+      const slow = turn.text.startsWith('交错 慢速');
+      const topic = turn.text.replace(/^交错 (?:慢速|快速)\s*/, '') || turn.text.slice(3);
+      event('text', { turn: turn.id, step: 1, delta: `正在整理${topic}…` });
+      later(() => finish(turn, `已完成「${topic}」的核对结论。`), slow ? 360 : 90);
+      return;
+    }
     event('text', { turn: turn.id, step: 1, delta: '我会先核对已有记录。' });
     const toolAt = Date.now();
-    const metrics = { llm_duration_ms: toolAt - turn.step.at, usage: { input_tokens: 800, output_tokens: 100 } };
+    const metrics = { llm_duration_ms: Math.max(120, toolAt - turn.step.at), usage: { input_tokens: 800, output_tokens: 100 } };
     event('step_updated', { turn: turn.id, step: 1, ...metrics });
     event('tool_started', { turn: turn.id, step: 1, at: toolAt, call_id: 'memory-1', name: 'memory_search', summary: '备份', arguments: '{"query":"备份"}' });
     event('tool_started', { turn: turn.id, step: 1, at: toolAt, call_id: 'backup-1', name: 'backup_status', arguments: '{"date":"today"}' });
@@ -436,11 +493,11 @@ async function run() {
       event('tool_finished', { turn: turn.id, ...timing, call_id: 'memory-1', name: 'memory_search', is_error: false, output: '找到一份备份笔记' });
       event('tool_finished', { turn: turn.id, ...timing, call_id: 'backup-1', name: 'backup_status', is_error: true,
         output: ('远端备份服务暂时不可用。\n' + 'backup-detail-'.repeat(600)).slice(0, 7999) + '…', output_truncated: true });
-      interject(turn);
       const text = '我找到了相关记录。';
-      const at = save('cortana', text, 'reply');
+      const at = save('cortana', text, 'reply', turn);
       event('message', { kind: 'reply', turn: turn.id, text, at, history_id: nextEntry });
       finishStep(turn, 'done', metrics);
+      interject(turn);
       startStep(turn, 2, true);
       event('reasoning', { turn: turn.id, step: 2, delta: '根据备份笔记总结。' });
       event('text', { turn: turn.id, step: 2, delta: '已查到备份' });
@@ -448,7 +505,7 @@ async function run() {
         if (active.get(turn.context) !== turn) return;
         const end = '状态：**一切正常**。\n\n下次可以用下面的关键词继续查找。\n\n```text\n备份状态\n```';
         event('text', { turn: turn.id, step: 2, delta: end });
-        finishStep(turn, 'done', { llm_duration_ms: Date.now() - turn.step.at, usage: { input_tokens: 440, output_tokens: 85 } });
+        finishStep(turn, 'done', { llm_duration_ms: Math.max(95, Date.now() - turn.step.at), usage: { input_tokens: 440, output_tokens: 85 } });
         finish(turn, '已查到备份' + end);
         const taskText = '[Task #4] 今天的工作记录已归档，明天需要跟进两项。';
         const taskAt = save('cortana', taskText, 'task');
@@ -474,7 +531,7 @@ async function run() {
       }
       const { message_id: id, text } = params;
       const command = /^\s*\/(?:start|dream|mcp|skill)(?:\s|$)/.test(text);
-      const context = text.startsWith('并行 ') ? id : 'desktop';
+      const context = text.startsWith('并行 ') || text.startsWith('交错 ') ? id : 'desktop';
       const target = history.find((item) => item.id === params.reply_to);
       if (params.reply_to != null && !target) throw new Error('原消息不可用。');
       const reply_to = target && { id: target.id, role: target.role, text: target.text.slice(0, 200) };
@@ -582,12 +639,114 @@ async function run() {
     tapes: () => ({ tapes: tapes() }),
     transcript_search({ query, tape, limit = 50 } = {}) {
       const words = query.toLowerCase().split(/\s+/).filter(Boolean);
-      const hits = (tape ? [tape] : names).flatMap((name) => entries(name)
-        .filter((entry) => words.every((word) => entry.text.toLowerCase().includes(word)))
-        .map(({ id, at, role, name: tool, text }) => ({ tape: name, id, at, role, name: tool, text: text.slice(0, 300) })));
+      const cleanMarkdown = (raw) => String(raw ?? '')
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter((line) => line && !line.startsWith('```') && !line.startsWith('~~~') && !/^[|\-:\s]+$/.test(line))
+        .map((line) => line.replace(/^>+\s*/, '').replace(/^#{1,6}\s+/, '').replace(/^[-*+]\s+/, ''))
+        .map((line) => line.startsWith('|') || line.endsWith('|')
+          ? line.replace(/^\||\|$/g, '').split('|').map((c) => c.trim()).filter(Boolean).join(' · ')
+          : line)
+        .join(' ')
+        .replace(/!?\[([^\]\n]+)\]\([^)]+\)/g, '$1')
+        .replace(/\*\*|__|~~|`/g, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+      const cleanJsonValue = (val) => {
+        if (val == null) return '';
+        if (typeof val !== 'object') return String(val).replace(/\s+/g, ' ').trim();
+        if (Array.isArray(val)) return val.map(cleanJsonValue).filter(Boolean).join(', ');
+        return Object.entries(val)
+          .map(([k, v]) => { const s = cleanJsonValue(v); return s ? `${k}: ${s}` : ''; })
+          .filter(Boolean)
+          .join(' · ');
+      };
+      const cleanToolText = (raw) => {
+        const trimmed = String(raw ?? '').trim();
+        if (!trimmed) return '';
+        if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+          try {
+            const formatted = cleanJsonValue(JSON.parse(trimmed));
+            if (formatted) return formatted;
+          } catch {}
+        }
+        return trimmed.split(/\r?\n/).map((l) => l.replace(/\s+/g, ' ').trim()).filter(Boolean).join(' · ');
+      };
+      const focusedExcerpt = (text, maxChars = 300) => {
+        const clean = String(text ?? '').replace(/\s+/g, ' ').trim();
+        if (clean.length <= maxChars) return clean;
+        const lower = clean.toLowerCase();
+        const positions = words.map((w) => lower.indexOf(w)).filter((idx) => idx >= 0);
+        const earliest = positions.length ? Math.min(...positions) : 0;
+        const start = Math.max(0, earliest - 48);
+        const body = (start > 0 ? '…' : '') + clean.slice(start);
+        return body.length > maxChars ? body.slice(0, maxChars - 1) + '…' : body;
+      };
+      const buildSegments = (entry) => {
+        if (entry.kind === 'anchor') {
+          const display = entry.name === 'compact' ? cleanToolText(entry.text) : '';
+          return display ? [{ role: null, name: entry.name, section: 'anchor', haystack: `${entry.name}\n${display}`, display }] : [];
+        }
+        if (entry.kind === 'event') {
+          const display = cleanToolText(entry.text) || entry.name || '';
+          return display ? [{ role: null, name: entry.name, section: 'event', haystack: `${entry.name ?? ''}\n${entry.text}\n${display}`, display }] : [];
+        }
+        if (entry.role === 'user') {
+          const display = cleanMarkdown(entry.text);
+          return display ? [{ role: 'user', name: null, section: 'user', haystack: `${entry.text}\n${display}`, display }] : [];
+        }
+        if (entry.role === 'tool') {
+          const display = cleanToolText(entry.text) || entry.name || '';
+          return [{ role: 'tool', name: entry.name, section: 'tool_result', call_id: entry.call_id, is_error: entry.is_error,
+            haystack: `${entry.name ?? ''}\n${entry.text}\n${display}`, display }];
+        }
+        const segs = [];
+        if (entry.text?.trim()) {
+          const display = cleanMarkdown(entry.text);
+          if (display) segs.push({ role: 'assistant', name: null, section: 'reply', haystack: `${entry.text}\n${display}`, display });
+        }
+        for (const call of entry.calls ?? []) {
+          const argsDisplay = cleanToolText(call.arguments) || call.summary || call.name;
+          segs.push({
+            role: 'assistant', name: call.name, section: 'tool_call', call_id: call.call_id, is_error: false,
+            haystack: [call.name, call.summary, call.arguments, argsDisplay].filter(Boolean).join('\n'),
+            display: argsDisplay,
+          });
+          if (call.output) {
+            const outDisplay = cleanToolText(call.output);
+            segs.push({
+              role: 'tool', name: call.name, section: 'tool_result', call_id: call.call_id, is_error: !!call.is_error,
+              haystack: [call.name, call.output, outDisplay].filter(Boolean).join('\n'),
+              display: outDisplay,
+            });
+          }
+        }
+        return segs;
+      };
+      const hits = (tape ? [tape] : names).flatMap((tapeName) => entries(tapeName).flatMap((entry) => {
+        const segs = buildSegments(entry);
+        const direct = segs
+          .filter((seg) => words.every((w) => seg.haystack.toLowerCase().includes(w)))
+          .map((seg) => ({
+            tape: tapeName, id: entry.id, at: entry.at, role: seg.role, name: seg.name,
+            section: seg.section, ...(seg.call_id ? { call_id: seg.call_id } : {}),
+            ...(seg.is_error ? { is_error: true } : {}),
+            text: focusedExcerpt(seg.display),
+          }));
+        if (direct.length || words.length <= 1 || segs.length <= 1) return direct;
+        const combined = segs.map((s) => s.haystack.toLowerCase()).join('\n');
+        if (!words.every((w) => combined.includes(w))) return [];
+        const contrib = segs.filter((s) => words.some((w) => s.haystack.toLowerCase().includes(w)));
+        const primary = contrib[0];
+        return [{
+          tape: tapeName, id: entry.id, at: entry.at, role: primary.role, name: primary.name,
+          section: primary.section, ...(primary.call_id ? { call_id: primary.call_id } : {}),
+          text: contrib.slice(0, 2).map((s) => focusedExcerpt(s.display, 72)).join(' · '),
+        }];
+      }));
       return { hits: hits.sort((a, b) => b.at - a.at || b.id - a.id).slice(0, limit) };
     },
-    transcript_read({ tape, from, before, limit = 50 } = {}) {
+    transcript_read({ tape, from, before, around, limit = 50 } = {}) {
       const all = entries(tape);
       if (before != null) {
         const older = all.filter((entry) => entry.id < before);
@@ -596,6 +755,15 @@ async function run() {
       if (from != null) {
         const newer = all.filter((entry) => entry.id >= from);
         return { entries: newer.slice(0, limit), more_before: newer.length < all.length, more_after: newer.length > limit };
+      }
+      if (around != null) {
+        const pivot = all.findIndex((entry) => entry.id >= around);
+        if (pivot < 0) return { entries: all.slice(-limit), more_before: all.length > limit, more_after: false };
+        const half = Math.floor(limit / 2);
+        let start = Math.max(0, pivot - half);
+        if (start + limit > all.length) start = Math.max(0, all.length - limit);
+        const slice = all.slice(start, start + limit);
+        return { entries: slice, more_before: start > 0, more_after: start + slice.length < all.length };
       }
       return { entries: all.slice(-limit), more_before: all.length > limit, more_after: false };
     },

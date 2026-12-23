@@ -36,6 +36,19 @@ pub struct SequencedEntry {
     pub entry: TapeEntry,
 }
 
+/// A bounded window of sequenced records with trailing lookahead entries for step pairing.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RecordWindow {
+    /// Records in ascending global sequence order.
+    pub entries: Vec<SequencedEntry>,
+    /// Records immediately following `entries` in the selected tapes, in ascending sequence order.
+    pub lookahead: Vec<SequencedEntry>,
+    /// Whether there are earlier records in the selected scope.
+    pub more_before: bool,
+    /// Whether there are later records after `entries` in the selected scope.
+    pub more_after: bool,
+}
+
 /// Activity on one tape.
 #[derive(Debug, Serialize)]
 pub struct TapeSummary {
@@ -94,6 +107,15 @@ pub struct TranscriptHit {
     pub name: Option<String>,
     /// Excerpt of at most 300 characters near the first match.
     pub text: String,
+    /// Matched segment kind (`user`, `reply`, `tool_call`, `tool_result`, `anchor`, or `event`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub section: Option<&'static str>,
+    /// Tool call identifier when a specific tool call or tool result matched.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<String>,
+    /// Whether the matched tool result failed.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub is_error: bool,
 }
 
 impl SqliteTapeStore {
@@ -328,6 +350,141 @@ impl SqliteTapeStore {
         .await
     }
 
+    /// Read a bounded window of sequenced records across `tapes`, plus trailing lookahead entries.
+    ///
+    /// Cursor precedence is `before` (strictly earlier), then `from` (inclusive forward), then
+    /// `around` (contextual window centered near the target sequence), otherwise the latest page.
+    pub async fn record_window_for_tapes(
+        &self,
+        tapes: &[String],
+        from: Option<u64>,
+        before: Option<u64>,
+        around: Option<u64>,
+        limit: usize,
+        lookahead: usize,
+    ) -> Result<RecordWindow, BoxError> {
+        let tapes = encode_tapes(tapes)?;
+        let before = before.map(i64::try_from).transpose()?;
+        let from = from.map(i64::try_from).transpose()?;
+        let around = around.map(i64::try_from).transpose()?;
+        self.with_connection(move |connection| {
+            let transaction = connection.transaction()?;
+            let scope = format!("tape IN (SELECT value FROM json_each(?2)) AND {RECORD_FILTER}");
+            if before.is_none()
+                && from.is_none()
+                && let Some(center) = around
+            {
+                let before_fetch = i64::try_from(limit.saturating_add(1))?;
+                let after_fetch = i64::try_from(limit.saturating_add(1).saturating_add(lookahead))?;
+                let avail_before = {
+                    let mut statement = transaction.prepare_cached(&format!(
+                        "SELECT id, at, kind, meta, payload, tape, seq FROM entries
+                         WHERE {scope} AND seq < ?3 ORDER BY seq DESC LIMIT ?4"
+                    ))?;
+                    let mut rows = statement.query(params![
+                        MOVE_IGNORE_FRAME,
+                        &tapes,
+                        center,
+                        before_fetch
+                    ])?;
+                    collect_sequenced(&mut rows)?
+                };
+                let avail_after = {
+                    let mut statement = transaction.prepare_cached(&format!(
+                        "SELECT id, at, kind, meta, payload, tape, seq FROM entries
+                         WHERE {scope} AND seq >= ?3 ORDER BY seq LIMIT ?4"
+                    ))?;
+                    let mut rows =
+                        statement.query(params![MOVE_IGNORE_FRAME, &tapes, center, after_fetch])?;
+                    collect_sequenced(&mut rows)?
+                };
+                let before_cap = limit / 3;
+                let mut take_before = before_cap.min(avail_before.len());
+                let take_after = (limit - take_before).min(avail_after.len());
+                if take_before + take_after < limit {
+                    take_before = (limit - take_after).min(avail_before.len());
+                }
+                let more_before = avail_before.len() > take_before;
+                let more_after = avail_after.len() > take_after;
+                let mut entries = Vec::with_capacity(take_before + take_after);
+                entries.extend(avail_before.into_iter().take(take_before).rev());
+                let mut after_iter = avail_after.into_iter();
+                entries.extend(after_iter.by_ref().take(take_after));
+                let lookahead_entries: Vec<_> = after_iter.take(lookahead).collect();
+                return Ok(RecordWindow {
+                    entries,
+                    lookahead: lookahead_entries,
+                    more_before,
+                    more_after,
+                });
+            }
+
+            let cursor = before.or(from);
+            let forward = before.is_none() && from.is_some();
+            let fetch = i64::try_from(limit.saturating_add(1))?;
+            let selection = match (cursor, forward) {
+                (Some(_), true) => "AND seq >= ?3 ORDER BY seq",
+                (Some(_), false) => "AND seq < ?3 ORDER BY seq DESC",
+                (None, _) => "ORDER BY seq DESC",
+            };
+            let mut entries = {
+                let mut statement = transaction.prepare_cached(&format!(
+                    "SELECT id, at, kind, meta, payload, tape, seq FROM entries
+                     WHERE {scope} {selection} LIMIT ?4"
+                ))?;
+                let mut rows =
+                    statement.query(params![MOVE_IGNORE_FRAME, &tapes, cursor, fetch])?;
+                collect_sequenced(&mut rows)?
+            };
+            let extra = entries.len() > limit;
+            entries.truncate(limit);
+            if !forward {
+                entries.reverse();
+            }
+            let other_side = if cursor.is_some() {
+                let range = if forward { "seq < ?3" } else { "seq >= ?3" };
+                transaction.query_row(
+                    &format!("SELECT EXISTS(SELECT 1 FROM entries WHERE {scope} AND {range})"),
+                    params![MOVE_IGNORE_FRAME, &tapes, cursor],
+                    |row| row.get::<_, bool>(0),
+                )?
+            } else {
+                false
+            };
+            let (more_before, more_after) = if forward {
+                (other_side, extra)
+            } else {
+                (extra, other_side)
+            };
+            let lookahead_entries = if let Some(last) = entries.last()
+                && lookahead > 0
+            {
+                let last_seq = i64::try_from(last.seq)?;
+                let lookahead_fetch = i64::try_from(lookahead)?;
+                let mut statement = transaction.prepare_cached(&format!(
+                    "SELECT id, at, kind, meta, payload, tape, seq FROM entries
+                     WHERE {scope} AND seq > ?3 ORDER BY seq LIMIT ?4"
+                ))?;
+                let mut rows = statement.query(params![
+                    MOVE_IGNORE_FRAME,
+                    &tapes,
+                    last_seq,
+                    lookahead_fetch
+                ])?;
+                collect_sequenced(&mut rows)?
+            } else {
+                Vec::new()
+            };
+            Ok(RecordWindow {
+                entries,
+                lookahead: lookahead_entries,
+                more_before,
+                more_after,
+            })
+        })
+        .await
+    }
+
     /// Search rendered entry text for every whitespace-separated term, ignoring case.
     ///
     /// An empty query matches every entry. Results are newest first, across all tapes
@@ -357,7 +514,7 @@ impl SqliteTapeStore {
                 None => statement.query([])?,
             };
             collect_hits(&mut rows, &terms, limit, |row| {
-                Ok(describe(decode_entry(row)?))
+                Ok(Some(describe(decode_entry(row)?)))
             })
         })
         .await
@@ -390,10 +547,75 @@ impl SqliteTapeStore {
                  ORDER BY at DESC, seq DESC"
             ))?;
             let mut rows = statement.query(params![MOVE_IGNORE_FRAME, tapes, exclude_suffix])?;
-            collect_hits(&mut rows, &terms, limit, describe_record)
+            collect_hits(&mut rows, &terms, limit, |row| {
+                Ok(Some(describe_record(row)?))
+            })
         })
         .await
     }
+
+    /// Search visible records across tapes using a caller-supplied hit extractor.
+    pub async fn search_records_for_tapes<F>(
+        &self,
+        query: &str,
+        tapes: Option<&[String]>,
+        exclude_suffix: Option<&str>,
+        limit: usize,
+        render: F,
+    ) -> Result<Vec<TranscriptHit>, BoxError>
+    where
+        F: Fn(SequencedEntry, &[&str]) -> Vec<TranscriptHit> + Send + 'static,
+    {
+        let tapes = tapes.map(encode_tapes).transpose()?;
+        let exclude_suffix = exclude_suffix
+            .filter(|suffix| !suffix.is_empty())
+            .map(str::to_owned);
+        let query = query.to_lowercase();
+        self.with_connection(move |connection| {
+            let terms = query.split_whitespace().collect::<Vec<_>>();
+            let mut statement = connection.prepare_cached(&format!(
+                "SELECT id, at, kind, meta, payload, tape, seq FROM entries
+                 WHERE (?2 IS NULL OR tape IN (SELECT value FROM json_each(?2)))
+                   AND (?3 IS NULL OR substr(tape, -length(?3)) <> ?3)
+                   AND {RECORD_FILTER}
+                 ORDER BY at DESC, seq DESC"
+            ))?;
+            let mut rows = statement.query(params![MOVE_IGNORE_FRAME, tapes, exclude_suffix])?;
+            let mut hits = Vec::new();
+            while hits.len() < limit
+                && let Some(row) = rows.next()?
+            {
+                if !raw_row_may_match(row, &terms)? {
+                    continue;
+                }
+                let sequenced = SequencedEntry {
+                    seq: row.get::<_, i64>(6)?.try_into()?,
+                    tape: row.get(5)?,
+                    entry: decode_entry(row)?,
+                };
+                for hit in render(sequenced, &terms) {
+                    hits.push(hit);
+                    if hits.len() >= limit {
+                        break;
+                    }
+                }
+            }
+            Ok(hits)
+        })
+        .await
+    }
+}
+
+fn collect_sequenced(rows: &mut Rows<'_>) -> Result<Vec<SequencedEntry>, BoxError> {
+    let mut entries = Vec::new();
+    while let Some(row) = rows.next()? {
+        entries.push(SequencedEntry {
+            seq: row.get::<_, i64>(6)?.try_into()?,
+            tape: row.get(5)?,
+            entry: decode_entry(row)?,
+        });
+    }
+    Ok(entries)
 }
 
 fn collect_tapes(rows: &mut Rows<'_>) -> Result<Vec<TapeSummary>, BoxError> {
@@ -420,13 +642,18 @@ fn collect_hits(
     rows: &mut Rows<'_>,
     terms: &[&str],
     limit: usize,
-    describe: impl Fn(&Row<'_>) -> Result<TranscriptEntry, BoxError>,
+    describe: impl Fn(&Row<'_>) -> Result<Option<TranscriptEntry>, BoxError>,
 ) -> Result<Vec<TranscriptHit>, BoxError> {
     let mut hits = Vec::new();
     while hits.len() < limit
         && let Some(row) = rows.next()?
     {
-        let entry = describe(row)?;
+        if !raw_row_may_match(row, terms)? {
+            continue;
+        }
+        let Some(entry) = describe(row)? else {
+            continue;
+        };
         if let Some(text) = excerpt(&entry.text, terms) {
             hits.push(TranscriptHit {
                 tape: row.get(5)?,
@@ -435,10 +662,45 @@ fn collect_hits(
                 role: entry.role,
                 name: entry.name,
                 text,
+                section: None,
+                call_id: None,
+                is_error: false,
             });
         }
     }
     Ok(hits)
+}
+
+fn raw_row_may_match(row: &Row<'_>, terms: &[&str]) -> Result<bool, BoxError> {
+    if terms.is_empty() || terms.iter().any(|term| term.contains(['"', '\\', '/'])) {
+        return Ok(true);
+    }
+    if let Some(meta) = row.get_ref(3)?.as_str_or_null()?
+        && (meta.contains("approval") || meta.contains("resume") || meta.contains("display_text"))
+    {
+        return Ok(true);
+    }
+    let payload = row.get_ref(4)?.as_str()?;
+    if payload.contains("\\u") || payload.contains("本话题已挂载：") {
+        return Ok(true);
+    }
+    if payload.is_ascii() {
+        return Ok(terms.iter().all(|term| {
+            term.is_ascii()
+                && payload
+                    .as_bytes()
+                    .windows(term.len())
+                    .any(|window| window.eq_ignore_ascii_case(term.as_bytes()))
+        }));
+    }
+    if terms.iter().all(|term| {
+        term.chars()
+            .all(|ch| ('\u{4e00}'..='\u{9fff}').contains(&ch))
+    }) {
+        return Ok(terms.iter().all(|term| payload.contains(term)));
+    }
+    let lower = payload.to_lowercase();
+    Ok(terms.iter().all(|term| lower.contains(term)))
 }
 
 fn describe_record(row: &Row<'_>) -> Result<TranscriptEntry, BoxError> {

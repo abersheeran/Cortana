@@ -881,3 +881,79 @@ async fn transcript_tapes_excludes_internal_frames_and_empty_tapes() {
         .unwrap();
     assert_eq!(page.entries.len() as u64, visible[0].entries);
 }
+
+#[tokio::test]
+async fn record_window_and_filtered_search_handle_around_lookahead_and_large_tables() {
+    let scratch = ScratchDir::new();
+    let store = scratch.store();
+    for index in 1..=2_500_u64 {
+        let tape = if index % 2 == 0 { "chat~t2" } else { "chat" };
+        let text = if index == 1_234 {
+            "特别备份校验 Élan marker".into()
+        } else {
+            format!("ordinary row {index}")
+        };
+        store.append(tape, user(&text), Value::Null).await.unwrap();
+    }
+
+    let tapes = vec!["chat".into(), "chat~t2".into()];
+    let centered = store
+        .record_window_for_tapes(&tapes, None, None, Some(1_234), 9, 4)
+        .await
+        .unwrap();
+    let seqs: Vec<_> = centered.entries.iter().map(|row| row.seq).collect();
+    assert_eq!(seqs, (1_231..=1_239).collect::<Vec<_>>());
+    assert_eq!(
+        centered
+            .lookahead
+            .iter()
+            .map(|row| row.seq)
+            .collect::<Vec<_>>(),
+        vec![1_240, 1_241, 1_242, 1_243]
+    );
+    assert!(centered.more_before);
+    assert!(centered.more_after);
+
+    let near_tail = store
+        .record_window_for_tapes(&tapes, None, None, Some(2_499), 6, 4)
+        .await
+        .unwrap();
+    assert_eq!(
+        near_tail
+            .entries
+            .iter()
+            .map(|row| row.seq)
+            .collect::<Vec<_>>(),
+        (2_495..=2_500).collect::<Vec<_>>()
+    );
+    assert!(near_tail.lookahead.is_empty());
+    assert!(near_tail.more_before);
+    assert!(!near_tail.more_after);
+
+    let hits = store
+        .search_records_for_tapes("备份 ÉLAN", Some(&tapes), None, 10, |row, terms| {
+            let EntryKind::Message(Message::User(text)) = row.entry.kind else {
+                return Vec::new();
+            };
+            let lower = text.to_lowercase();
+            if !terms.iter().all(|term| lower.contains(term)) {
+                return Vec::new();
+            }
+            vec![cortana_store_sqlite::TranscriptHit {
+                tape: row.tape,
+                id: row.seq,
+                at: row.entry.at,
+                role: Some("user"),
+                name: None,
+                text,
+                section: Some("user"),
+                call_id: None,
+                is_error: false,
+            }]
+        })
+        .await
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].id, 1_234);
+    assert!(hits[0].text.contains("特别备份校验"));
+}
