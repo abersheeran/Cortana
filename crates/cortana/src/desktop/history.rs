@@ -318,6 +318,7 @@ struct Progress<'a> {
     run: Option<&'a str>,
     started_at: u64,
     next_step_at: u64,
+    step_offset: usize,
     compacted: bool,
     steps: Vec<StepTrace<'a>>,
     tools: Vec<Tool<'a>>,
@@ -364,7 +365,7 @@ impl<'a> Progress<'a> {
             })
             .map_or_else(String::new, |text| clip(text, 16_000));
         let step = StepTrace {
-            step: self.steps.len() + 1,
+            step: self.step_offset + self.steps.len() + 1,
             status: if run_error {
                 "error"
             } else if interrupted || run_status == Some("interrupted") {
@@ -396,9 +397,46 @@ impl<'a> Progress<'a> {
         self.steps.push(step);
     }
 
+    fn take_segment(&mut self) -> Option<(Vec<Tool<'a>>, TurnTrace<'a>)> {
+        let steps = std::mem::take(&mut self.steps);
+        let tools = std::mem::take(&mut self.tools);
+        let last = steps.last()?;
+        let started_at = self.started_at;
+        self.step_offset += steps.len();
+        self.started_at = self.next_step_at;
+        let status = if steps.iter().any(|step| step.status == "error") {
+            "error"
+        } else if steps.iter().any(|step| step.status == "interrupted") {
+            "interrupted"
+        } else {
+            "ok"
+        };
+        let end = last.timing.finished_at.unwrap_or(0);
+        let visible = status != "ok"
+            || steps.len() > 1
+            || steps.iter().any(|step| {
+                step.step > 1
+                    || step.compacted
+                    || !step.reasoning.is_empty()
+                    || !step.note.is_empty()
+                    || !step.tools.is_empty()
+                    || step.error.is_some()
+            });
+        let trace = visible.then(|| TurnTrace {
+            status,
+            timing: Timing::between(started_at, end),
+            usage: None,
+            steps,
+        })?;
+        Some((tools, trace))
+    }
+
     fn take_trace(&mut self, following: Following<'a>, has_tools: bool) -> Option<TurnTrace<'a>> {
         let steps = std::mem::take(&mut self.steps);
         let last = steps.last()?;
+        let started_at = self.started_at;
+        self.step_offset += steps.len();
+        self.started_at = self.next_step_at;
         let (status, end, usage) = match following {
             Following::RunEnd { at, data } => {
                 let status = match data["status"].as_str() {
@@ -417,7 +455,8 @@ impl<'a> Progress<'a> {
         let visible = status != "ok"
             || steps.len() > 1
             || steps.iter().any(|step| {
-                step.compacted
+                step.step > 1
+                    || step.compacted
                     || !step.reasoning.is_empty()
                     || !step.note.is_empty()
                     || !step.tools.is_empty()
@@ -425,7 +464,7 @@ impl<'a> Progress<'a> {
             });
         visible.then(|| TurnTrace {
             status,
-            timing: Timing::between(self.started_at, end),
+            timing: Timing::between(started_at, end),
             usage,
             steps,
         })
@@ -725,18 +764,22 @@ fn tape_history(
                 let channel = entry_channel(entry, default_channel);
                 let switched = channel != active_channel;
                 active_channel = channel;
-                let text = if let Some(text) = strip_interjection_frame(text) {
+                let (text, interjected) = if let Some(text) = strip_interjection_frame(text) {
                     if switched {
                         progress = Progress {
                             run: entry_run,
                             started_at: entry.at,
                             next_step_at: entry.at,
+                            compacted: same_run && progress.compacted,
                             ..Default::default()
                         };
                     } else {
+                        if progress.steps.is_empty() {
+                            progress.started_at = entry.at;
+                        }
                         progress.next_step_at = entry.at;
                     }
-                    text
+                    (text, true)
                 } else {
                     progress = Progress {
                         run: entry_run,
@@ -745,14 +788,14 @@ fn tape_history(
                         compacted: same_run && progress.compacted,
                         ..Default::default()
                     };
-                    text
+                    (text.as_str(), false)
                 };
                 if !matches_target(channel, target_channel) {
                     current_owner = None;
                     owner_answered = false;
                     None
                 } else {
-                    let visible = if let Some(display) = entry.meta["display_text"].as_str() {
+                    let mut visible = if let Some(display) = entry.meta["display_text"].as_str() {
                         let mut visible = item("owner", display);
                         if let Some(files) = entry.meta["display_attachments"].as_array() {
                             if !files.is_empty() {
@@ -778,6 +821,9 @@ fn tape_history(
                         }
                         visible
                     };
+                    if interjected {
+                        visible["interjected"] = json!(true);
+                    }
                     current_owner = owner_preview(&visible).map(|preview| (row.seq, preview));
                     owner_answered = false;
                     Some(visible)
@@ -830,15 +876,27 @@ fn tape_history(
                 } else {
                     // The page cursor applies to visible messages, not their supporting records.
                     let tail = &entries[index + 1..];
-                    let following = after_step(tail, progress.run);
                     let has_tools = !message.tool_calls.is_empty();
+                    let before_interjection = (has_tools || message.content.trim().is_empty())
+                        && flushes_before_interjection(
+                            tail,
+                            progress.run,
+                            default_channel,
+                            target_channel,
+                        );
+                    let following = if before_interjection {
+                        Following::Step
+                    } else {
+                        after_step(tail, progress.run)
+                    };
                     let results = if has_tools {
                         batch_results(tail, progress.run)
                     } else {
                         HashMap::new()
                     };
                     progress.record_step(entry.at, message, &results, following);
-                    let terminal = !message.content.trim().is_empty()
+                    let terminal = !before_interjection
+                        && !message.content.trim().is_empty()
                         && !(has_tools && matches!(following, Following::Step));
                     if has_tools {
                         progress.tools.extend(message.tool_calls.iter().map(|call| {
@@ -850,20 +908,32 @@ fn tape_history(
                             }
                         }));
                     }
-                    let visible = terminal.then(|| {
+                    if terminal {
                         visible_target = current_owner.clone().filter(|_| !owner_answered);
                         owner_answered = true;
                         let mut visible = assistant(&message.content, &progress.tools);
                         if let Some(trace) = progress.take_trace(following, has_tools) {
                             visible["trace"] = json!(trace);
                         }
-                        visible
-                    });
-                    if !has_tools || terminal {
                         progress.tools.clear();
                         progress.steps.clear();
+                        Some(visible)
+                    } else if before_interjection {
+                        progress.take_segment().map(|(tools, trace)| {
+                            visible_target = current_owner.clone().filter(|_| !owner_answered);
+                            let mut visible = assistant("", &tools);
+                            visible["source"] = json!("progress");
+                            visible["replyable"] = json!(false);
+                            visible["trace"] = json!(trace);
+                            visible
+                        })
+                    } else {
+                        if !has_tools {
+                            progress.tools.clear();
+                            progress.steps.clear();
+                        }
+                        None
                     }
-                    visible
                 }
             }
             EntryKind::Event { name, data } if name == REPLY_EVENT => {
@@ -875,6 +945,12 @@ fn tape_history(
                         visible_target = current_owner.clone().filter(|_| !owner_answered);
                         let mut visible = item("cortana", &conversation_reply_text(text));
                         visible["source"] = json!("reply");
+                        if let Some((tools, trace)) = progress.take_segment() {
+                            if !tools.is_empty() {
+                                visible["tools"] = json!(tools);
+                            }
+                            visible["trace"] = json!(trace);
+                        }
                         visible
                     })
                 }
@@ -925,6 +1001,53 @@ pub(super) fn internal_user(entry: &TapeEntry) -> bool {
         entry.meta["source"].as_str(),
         Some(crate::approvals::SOURCE | RESUME_SOURCE)
     )
+}
+
+fn flushes_before_interjection(
+    entries: &[&SequencedEntry],
+    run: Option<&str>,
+    default_channel: &str,
+    target_channel: Option<&str>,
+) -> bool {
+    for row in entries {
+        let entry = &row.entry;
+        if entry.meta["source"] == "retopic" {
+            continue;
+        }
+        if matches!(&entry.kind, EntryKind::Message(Message::Assistant(message)) if !is_task(entry, message))
+        {
+            return false;
+        }
+        let entry_run = entry.meta["run_id"].as_str();
+        if entry_run.is_some() && entry_run != run {
+            return false;
+        }
+        match &entry.kind {
+            EntryKind::Event { name, data } if name == REPLY_EVENT => {
+                let channel = entry_channel(entry, default_channel);
+                if matches_target(channel, target_channel) && data.as_str().is_some() {
+                    return false;
+                }
+            }
+            EntryKind::Message(Message::User(text)) => {
+                if internal_user(entry) || text == MOVE_IGNORE_FRAME {
+                    continue;
+                }
+                if strip_interjection_frame(text).is_some() {
+                    let channel = entry_channel(entry, default_channel);
+                    if matches_target(channel, target_channel) {
+                        return true;
+                    }
+                } else {
+                    return false;
+                }
+            }
+            EntryKind::Event { name, .. } if name == "run" => return false,
+            EntryKind::Anchor { .. } if entry_run.is_none() => return false,
+            _ => (),
+        }
+    }
+    false
 }
 
 fn after_step<'a>(entries: &[&'a SequencedEntry], run: Option<&str>) -> Following<'a> {
@@ -1793,24 +1916,19 @@ mod tests {
             [1, 3, 7]
         );
         assert_eq!(items[1]["source"], "reply");
-        assert!(items[1].get("tools").is_none());
-        assert!(items[1].get("trace").is_none());
         assert_eq!(
-            items[2]["tools"],
+            items[1]["tools"],
             json!([
                 {"name":"tool_success","is_error":false}, {"name":"tool_failure","is_error":true},
             ])
         );
-        let trace = &items[2]["trace"];
-        assert_eq!(trace["started_at"], 1_000);
-        assert_eq!(trace["finished_at"], 2_400);
-        assert_eq!(trace["duration_ms"], 1_400);
-        assert_eq!(trace["status"], "ok");
-        assert_eq!(
-            trace["usage"],
-            json!({"input_tokens":1240,"output_tokens":185})
-        );
-        let first = &trace["steps"][0];
+        let stage_trace = &items[1]["trace"];
+        assert_eq!(stage_trace["started_at"], 1_000);
+        assert_eq!(stage_trace["finished_at"], 1_800);
+        assert_eq!(stage_trace["duration_ms"], 800);
+        assert_eq!(stage_trace["status"], "ok");
+        assert!(stage_trace.get("usage").is_none());
+        let first = &stage_trace["steps"][0];
         assert_eq!(first["step"], 1);
         assert_eq!(first["status"], "done");
         assert_eq!(first["started_at"], 1_000);
@@ -1843,12 +1961,22 @@ mod tests {
                 "started_at":1_380,"finished_at":1_800,"duration_ms":420,
             })
         );
+        assert!(items[2].get("tools").is_none());
+        let trace = &items[2]["trace"];
+        assert_eq!(trace["started_at"], 1_800);
+        assert_eq!(trace["finished_at"], 2_400);
+        assert_eq!(trace["duration_ms"], 600);
+        assert_eq!(trace["status"], "ok");
         assert_eq!(
-            trace["steps"][1],
-            json!({
+            trace["usage"],
+            json!({"input_tokens":1240,"output_tokens":185})
+        );
+        assert_eq!(
+            trace["steps"],
+            json!([{
                 "step":2,"status":"done","compacted":true,"reasoning":"The archive is present","tools":[],
                 "started_at":1_900,"finished_at":2_350,"duration_ms":450,"llm_duration_ms":450,
-            })
+            }])
         );
         assert_eq!(
             history(&entries, Some(7), 10)["items"]
@@ -1857,6 +1985,175 @@ mod tests {
                 .len(),
             2
         );
+    }
+
+    #[test]
+    fn segments_stage_replies_and_interjections_chronologically_across_pages() {
+        let meta = json!({"run_id":"seg-run"});
+        let interject_prefix = crate::app::INTERJECTION_FRAME;
+        let entries = rows([
+            (
+                1_000,
+                EntryKind::Message(Message::User("First request".into())),
+                meta.clone(),
+            ),
+            (
+                1_150,
+                assistant(
+                    "Checking two sources",
+                    None,
+                    vec![
+                        call("reply_a", json!({"text":"First update"})),
+                        call("reply_b", json!({"text":"Second update"})),
+                        call("slow", json!({})),
+                    ],
+                ),
+                meta.clone(),
+            ),
+            (
+                1_200,
+                EntryKind::Event {
+                    name: REPLY_EVENT.into(),
+                    data: json!("First update"),
+                },
+                meta.clone(),
+            ),
+            (
+                1_210,
+                EntryKind::Event {
+                    name: REPLY_EVENT.into(),
+                    data: json!("Second update"),
+                },
+                meta.clone(),
+            ),
+            (
+                1_300,
+                result("reply_a", "Sent.".into(), false),
+                meta.clone(),
+            ),
+            (
+                1_305,
+                result("reply_b", "Sent.".into(), false),
+                meta.clone(),
+            ),
+            (
+                1_450,
+                result("slow", "found data".into(), false),
+                meta.clone(),
+            ),
+            (
+                1_520,
+                assistant(
+                    "Running second check",
+                    None,
+                    vec![call("verify", json!({}))],
+                ),
+                meta.clone(),
+            ),
+            (
+                1_680,
+                result("verify", "verified".into(), false),
+                meta.clone(),
+            ),
+            (
+                1_720,
+                EntryKind::Message(Message::User(format!(
+                    "{interject_prefix}Also include yesterday"
+                ))),
+                meta.clone(),
+            ),
+            (
+                1_900,
+                assistant("All checks done", None, vec![]),
+                meta.clone(),
+            ),
+            (
+                1_910,
+                EntryKind::Event {
+                    name: "run".into(),
+                    data: json!({"run_id":"seg-run","status":"ok","usage":{"input_tokens":300,"output_tokens":45}}),
+                },
+                meta,
+            ),
+        ]);
+        let full = history_for_channel(
+            &entries,
+            Some(DESKTOP_TAPE),
+            &TaskDeliveries::default(),
+            None,
+            20,
+        );
+        let items = full["items"].as_array().unwrap();
+        assert_eq!(
+            items
+                .iter()
+                .map(|item| (
+                    item["id"].as_u64().unwrap(),
+                    item["role"].as_str().unwrap(),
+                    item["source"].as_str().unwrap_or(""),
+                    item["text"].as_str().unwrap(),
+                ))
+                .collect::<Vec<_>>(),
+            vec![
+                (1, "owner", "", "First request"),
+                (3, "cortana", "reply", "First update"),
+                (4, "cortana", "reply", "Second update"),
+                (8, "cortana", "progress", ""),
+                (10, "owner", "", "Also include yesterday"),
+                (11, "cortana", "", "All checks done"),
+            ]
+        );
+        // Step 1 belongs to the first stage reply only; the second stage reply in the same step is not double-counted.
+        assert_eq!(items[1]["trace"]["steps"][0]["step"], 1);
+        assert_eq!(
+            items[1]["trace"]["steps"][0]["tools"]
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
+        assert_eq!(items[1]["trace"]["duration_ms"], 450);
+        assert!(items[2].get("trace").is_none());
+        assert!(items[2].get("tools").is_none());
+        // Step 2 flushes as a standalone non-replyable progress item right before the interjection.
+        assert_eq!(items[3]["replyable"], false);
+        assert_eq!(items[3]["trace"]["steps"][0]["step"], 2);
+        assert_eq!(
+            items[3]["trace"]["steps"][0]["note"],
+            "Running second check"
+        );
+        assert_eq!(items[3]["trace"]["duration_ms"], 230);
+        assert!(reply_target(&entries, &TaskDeliveries::default(), &entries[7]).is_none());
+        assert!(reply_target(&entries, &TaskDeliveries::default(), &entries[2]).is_some());
+        // Interjection carries `interjected: true`, and Step 3 continues below it with continuous step numbering.
+        assert_eq!(items[4]["interjected"], true);
+        assert_eq!(items[5]["trace"]["steps"][0]["step"], 3);
+        assert_eq!(items[5]["trace"]["started_at"], 1_720);
+        assert_eq!(items[5]["trace"]["duration_ms"], 190);
+        assert!(items[5].get("tools").is_none());
+
+        // Paginate 2 items at a time with `before` and verify exact reconstruction without drops or duplicates.
+        let mut collected = Vec::new();
+        let mut cursor = None;
+        loop {
+            let page = history_for_channel(
+                &entries,
+                Some(DESKTOP_TAPE),
+                &TaskDeliveries::default(),
+                cursor,
+                2,
+            );
+            let batch = page["items"].as_array().unwrap();
+            assert!(!batch.is_empty());
+            cursor = batch.first().and_then(|item| item["id"].as_u64());
+            let mut next = batch.clone();
+            next.extend(collected);
+            collected = next;
+            if page["more"] != true {
+                break;
+            }
+        }
+        assert_eq!(collected, *items);
     }
 
     #[test]

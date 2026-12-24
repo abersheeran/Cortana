@@ -1,7 +1,7 @@
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { constants, existsSync } from 'node:fs';
-import { access, readFile, rename, writeFile } from 'node:fs/promises';
+import { access, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
@@ -377,11 +377,13 @@ test('uses the real release backend from conversation through restart', async ({
   await expect(inline(page).getByText(turns.queuedReply, { exact: true })).toBeVisible();
   await expect(stop).toHaveCount(0);
 
-  await expect(page.getByRole('navigation', { name: '侧栏导航' })).toHaveCount(0);
+  const navigation = page.getByRole('navigation', { name: '侧栏导航' });
+  await expect(navigation).toBeVisible();
+  await expect(navigation.getByRole('button', { name: 'Claude Code', exact: true })).toHaveCount(0);
+  await expect(navigation.getByRole('button', { name: 'MCP', exact: true })).toHaveCount(0);
   await expect(page.locator('.chat-tools')).toHaveCount(0);
 
-  // Verify reply-tool progress messages never show a progress bar live or after restart,
-  // while the final reply carries the full multi-step trace and closes step 1 right after its tools.
+  // Verify stage reply claims step 1 in place while final reply carries step 2, both live and after restart.
   const replyEvents = await page.evaluateHandle(() => {
     const events: string[] = [];
     const unsubscribe = window.cortana.subscribe((update) => {
@@ -410,9 +412,10 @@ test('uses the real release backend from conversation through restart', async ({
     'step_started:2:compact',
     'step_finished:2:done',
   ]);
-  await expect(replyProgress(page, turns.replyEarly)).toHaveCount(0);
+  const liveReplyEarly = replyProgress(page, turns.replyEarly);
+  await expect(liveReplyEarly.locator('.progress-toggle')).toContainText('1 步 · 2 次工具调用');
   const liveReplyFinal = replyProgress(page, turns.replyFinal);
-  await expect(liveReplyFinal.locator('.progress-toggle')).toContainText('2 步 · 2 次工具调用');
+  await expect(liveReplyFinal.locator('.progress-toggle')).toContainText('第 2 步 · 已压缩上下文');
   const replyVerticalOrder = await page.evaluate(([early, final]) => {
     const items = [...document.querySelectorAll('.chat-scroll .message.assistant')];
     const earlyIdx = items.findIndex((el) => el.textContent?.includes(early));
@@ -474,18 +477,26 @@ test('uses the real release backend from conversation through restart', async ({
 
   const savedEarly = saved.result.items.find(({ text }) => text === turns.replyEarly);
   expect(savedEarly?.source).toBe('reply');
-  expect(savedEarly?.tools).toBeUndefined();
-  expect(savedEarly?.trace).toBeUndefined();
+  expect(savedEarly?.tools).toEqual([
+    { name: 'reply', is_error: false },
+    { name: 'memory_search', is_error: false },
+  ]);
+  expect(savedEarly?.trace?.steps[0].step).toBe(1);
+  expect(savedEarly?.trace?.steps[0].reasoning).toBe('先同步进展再检索记忆。');
   await expect(inline(page).getByText(turns.replyEarly, { exact: true })).toBeVisible();
-  await expect(replyProgress(page, turns.replyEarly)).toHaveCount(0);
   await expect(inline(page)).not.toContainText('历史记录仅保存了调用状态');
+  const restoredReplyEarly = replyProgress(page, turns.replyEarly);
+  await expect(restoredReplyEarly.locator('.progress-toggle')).toHaveAttribute('aria-expanded', 'false');
+  await expect(restoredReplyEarly.locator('.progress-toggle')).toContainText('1 步 · 2 次工具调用');
+  await restoredReplyEarly.locator('.progress-toggle').click();
+  await expect(restoredReplyEarly.getByText('先同步进展再检索记忆。', { exact: true })).toBeVisible();
+  await expect(restoredReplyEarly.locator('.step-tool code').filter({ hasText: 'memory_search' })).toBeVisible();
   const restoredReplyFinal = replyProgress(page, turns.replyFinal);
   await expect(restoredReplyFinal.locator('.progress-toggle')).toHaveAttribute('aria-expanded', 'false');
-  await expect(restoredReplyFinal.locator('.progress-toggle')).toContainText('2 步 · 2 次工具调用');
+  await expect(restoredReplyFinal.locator('.progress-toggle')).toContainText('第 2 步 · 已压缩上下文');
   await restoredReplyFinal.locator('.progress-toggle').click();
-  await restoredReplyFinal.getByRole('button', { name: '展开全部' }).click();
-  await expect(restoredReplyFinal.getByText('先同步进展再检索记忆。', { exact: true })).toBeVisible();
-  await expect(restoredReplyFinal.locator('.step-tool code').filter({ hasText: 'memory_search' })).toBeVisible();
+  await expect(restoredReplyFinal.locator('.progress-toolbar')).toContainText('输入 110 · 输出 29');
+  await expect(restoredReplyFinal.locator('.step-tool')).toHaveCount(0);
 });
 
 test('manages Telegram polling, source-specific approvals, lease handoff and Bot API conflicts', async ({ launch }) => {
@@ -796,6 +807,201 @@ test('edits local settings, validates drafts and restarts with the saved model w
   await button('保存更改').click();
   await expect(button('重启后端')).toBeEnabled();
   expect(await readFile(fixture.config, 'utf8')).not.toContain('fixture-header-private');
+});
+
+test('segments mid-step stage replies, late parallel tools, concurrent turns and interjections consistently across live stream and SQLite history pages', async ({ launch }) => {
+  test.skip(!existsSync(releaseBinary), releaseMissing);
+  test.setTimeout(90_000);
+  const { app, page } = await launch();
+  const verifyDir = process.env.CORTANA_VERIFY_DIR;
+  if (verifyDir) await mkdir(verifyDir, { recursive: true });
+  await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setContentSize(1280, 820));
+  await appearance(page, 'light');
+  await openView(page, '对话');
+
+  // 1. Start multi-step turn: Step 1 dispatches [reply, shell] in parallel.
+  //    reply finishes immediately while shell pauses on approval — Step 1 is still running!
+  await send(page, turns.stageInterject);
+  const stageArticle = inline(page).getByRole('article', { name: 'Cortana 回复' })
+    .filter({ has: page.getByText(turns.stageReplyEarly, { exact: true }) });
+  await expect(stageArticle).toBeVisible();
+  await expect(stageArticle.locator('.segment-kicker')).toHaveText('阶段回复');
+  await expect(stageArticle.locator('.progress')).toHaveAttribute('data-status', 'running');
+  await expect(approvals(page).getByText(turns.stageCommand, { exact: true })).toBeVisible();
+  // Ensure no ghost empty assistant card renders while Step 1 is still running.
+  await expect(inline(page).getByRole('article', { name: 'Cortana 回复' })).toHaveCount(1);
+
+  // 2. Interleave an independent concurrent turn while Step 1 is still waiting on approval.
+  await send(page, turns.queued);
+  await expect(inline(page).getByText(turns.queuedReply, { exact: true })).toBeVisible();
+
+  // 3. Approve sibling shell command so tool_finished(shell) arrives AFTER stage reply and attaches to Step 1 in place.
+  await approvals(page).getByRole('button', { name: '允许', exact: true }).click();
+  await expect(stageArticle.locator('.progress')).toHaveAttribute('data-status', 'ok');
+  await expect(stageArticle.locator('.progress-toggle')).toContainText('1 步 · 2 次工具调用');
+
+  // 4. Step 2 starts with [memory_search, shell(stageStep2Command)] — shell pauses on approval so Step 2 has an IN-FLIGHT tool!
+  await expect(approvals(page).getByText(turns.stageStep2Command, { exact: true })).toBeVisible();
+
+  // 5. Send owner interjection WHILE Step 2's shell tool is still in-flight (before approving stageStep2Command)!
+  await send(page, turns.interjectNote);
+  const interjectBubble = inline(page).locator('.message.owner').filter({ hasText: turns.interjectNote });
+  await expect(interjectBubble.locator('.owner-status[data-interjected="true"]')).toHaveText('已插话');
+
+  // 6. Now approve Step 2's in-flight shell command AFTER 已插话 is already on screen:
+  //    Its late tool_finished result must route back into Step 2 ABOVE 已插话, then Step 3 finishes below 已插话!
+  await approvals(page).getByRole('button', { name: '允许', exact: true }).click();
+  const preInterjectSeg = inline(page).locator('.message.progress-segment');
+  await expect(preInterjectSeg).toBeVisible();
+  await expect(preInterjectSeg.locator('.progress-toggle')).toContainText('第 2 步 · 2 次工具调用');
+
+  const finalArticle = inline(page).getByRole('article', { name: 'Cortana 回复' })
+    .filter({ has: page.getByText(turns.interjectFinal, { exact: true }) });
+  await expect(finalArticle).toBeVisible();
+  await expect(finalArticle.locator('.progress-toggle')).toContainText('第 3 步 · 已压缩上下文');
+
+  const checkTimelineOrderAndExpand = async () => {
+    const order = await page.evaluate((needles) => {
+      const rows = [...document.querySelectorAll('.chat-scroll .message')];
+      return needles.map((needle) => rows.findIndex((row) =>
+        needle === '__PROGRESS_SEG__' ? row.classList.contains('progress-segment') : row.textContent?.includes(needle)));
+    }, [
+      turns.stageInterject,
+      turns.stageReplyEarly,
+      turns.queued,
+      turns.queuedReply,
+      '__PROGRESS_SEG__',
+      turns.interjectNote,
+      turns.interjectFinal,
+    ]);
+    for (let i = 0; i < order.length; i++) {
+      expect(order[i]).toBeGreaterThanOrEqual(0);
+      if (i > 0) expect(order[i - 1]).toBeLessThan(order[i]);
+    }
+    const stageCard = inline(page).getByRole('article', { name: 'Cortana 回复' })
+      .filter({ has: page.getByText(turns.stageReplyEarly, { exact: true }) });
+    const preCard = inline(page).locator('.message.progress-segment');
+    const postCard = inline(page).getByRole('article', { name: 'Cortana 回复' })
+      .filter({ has: page.getByText(turns.interjectFinal, { exact: true }) });
+
+    // Expand all 3 segments so Step 1 (parallel reply + late shell), Step 2 (pre-interjection in-flight tool result), and Step 3 are all visible:
+    for (const card of [stageCard, preCard, postCard]) {
+      const toggle = card.locator('.progress-toggle');
+      if (await toggle.getAttribute('aria-expanded') !== 'true') await toggle.click();
+    }
+    await expect(stageCard).toContainText('sibling-late-ok');
+    await expect(preCard).toContainText(turns.stageStep2Output);
+    await expect(preCard.locator('.reply-origin')).toContainText(turns.stageInterject);
+    await expect(postCard.locator('.reply-origin')).toHaveCount(0);
+    await expect(postCard).toContainText('已压缩上下文');
+  };
+
+  await checkTimelineOrderAndExpand();
+  const fitExpandedTimeline = async () => {
+    const neededHeight = await page.evaluate(() => {
+      const scroller = document.querySelector<HTMLElement>('.chat-scroll');
+      return Math.min(2600, Math.max(1400, (scroller?.scrollHeight ?? 1400) + 210));
+    });
+    await app.evaluate(({ BrowserWindow }, h) => BrowserWindow.getAllWindows()[0].setContentSize(1280, h), neededHeight);
+    await page.evaluate(async () => {
+      await document.fonts.ready;
+      const scroller = document.querySelector<HTMLElement>('.chat-scroll');
+      if (scroller) scroller.scrollTop = 0;
+    });
+  };
+  let liveShotBase64 = '';
+  if (verifyDir) {
+    await fitExpandedTimeline();
+    const liveBuf = await page.screenshot({ path: join(verifyDir, 'chat-chronological-expanded-live.png'), animations: 'disabled', scale: 'css' });
+    await writeFile(join(verifyDir, 'chat-chronological-live.png'), liveBuf);
+    liveShotBase64 = liveBuf.toString('base64');
+  }
+
+  // 7. Reload and verify real SQLite history projection, pagination, attribution, unique IDs, and reply_target guard.
+  await page.reload();
+  await expect(composer(page)).toBeEnabled();
+  await checkTimelineOrderAndExpand();
+  await expect(inline(page).locator('.message.owner').filter({ hasText: turns.interjectNote })
+    .locator('.owner-status[data-interjected="true"]')).toHaveText('已插话');
+  await expect(inline(page).locator('.message.progress-segment .progress-toggle')).toContainText('第 2 步 · 2 次工具调用');
+  await expect(inline(page).locator('.message.progress-segment').getByRole('button', { name: '回复此消息' })).toHaveCount(0);
+  if (verifyDir) {
+    await fitExpandedTimeline();
+    const reloadBuf = await page.screenshot({ path: join(verifyDir, 'chat-chronological-expanded-reloaded.png'), animations: 'disabled', scale: 'css' });
+    await writeFile(join(verifyDir, 'chat-chronological-reloaded.png'), reloadBuf);
+    const reloadShotBase64 = reloadBuf.toString('base64');
+    const sideBySideBase64 = await page.evaluate(async ([leftB64, rightB64]) => {
+      const loadImg = (b64: string) => new Promise<HTMLImageElement>((resolve, reject) => {
+        const img = new Image();
+        img.onload = () => resolve(img);
+        img.onerror = reject;
+        img.src = 'data:image/png;base64,' + b64;
+      });
+      const [leftImg, rightImg] = await Promise.all([loadImg(leftB64), loadImg(rightB64)]);
+      const headerH = 44;
+      const gap = 16;
+      const pad = 16;
+      const canvas = document.createElement('canvas');
+      canvas.width = leftImg.width + rightImg.width + gap + pad * 2;
+      canvas.height = Math.max(leftImg.height, rightImg.height) + headerH + pad * 2;
+      const ctx = canvas.getContext('2d')!;
+      ctx.fillStyle = '#edf1ee';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.fillStyle = '#1f2924';
+      ctx.font = '600 18px -apple-system, BlinkMacSystemFont, sans-serif';
+      ctx.fillText('实时流 (Live Stream · 展开态)', pad + 8, pad + 26);
+      ctx.fillText('SQLite 重载 (Reloaded History · 展开态)', pad + leftImg.width + gap + 8, pad + 26);
+      ctx.drawImage(leftImg, pad, pad + headerH);
+      ctx.drawImage(rightImg, pad + leftImg.width + gap, pad + headerH);
+      return canvas.toDataURL('image/png').replace(/^data:image\/png;base64,/, '');
+    }, [liveShotBase64, reloadShotBase64]);
+    await writeFile(join(verifyDir, 'chat-chronological-live-vs-reloaded.png'), Buffer.from(sideBySideBase64, 'base64'));
+  }
+
+  const audit = await page.evaluate(async () => {
+    const full = await window.cortana.request('history', { limit: 50 });
+    if (!full.ok) throw new Error(full.error);
+    const pages: typeof full.result.items[] = [];
+    let before: number | undefined;
+    for (let guard = 0; guard < 30; guard++) {
+      const res = await window.cortana.request('history', before === undefined ? { limit: 2 } : { limit: 2, before });
+      if (!res.ok) throw new Error(res.error);
+      pages.unshift(res.result.items);
+      if (!res.result.more || !res.result.items.length) break;
+      before = res.result.items[0].id;
+    }
+    const paged = pages.flat();
+    const progressItem = full.result.items.find((item) => item.source === 'progress');
+    const badReply = progressItem
+      ? await window.cortana.request('send', { message_id: 'reject-progress-ref', text: '不应允许引用纯进度块', reply_to: progressItem.id })
+      : null;
+    return { full: full.result.items, paged, badReply };
+  });
+
+  const fullIds = audit.full.map((item) => item.id);
+  const pagedIds = audit.paged.map((item) => item.id);
+  expect(new Set(fullIds).size).toBe(fullIds.length);
+  for (let i = 1; i < fullIds.length; i++) expect(fullIds[i]).toBeGreaterThan(fullIds[i - 1]);
+  expect(pagedIds).toEqual(fullIds);
+
+  const stageHistory = audit.full.find((item) => item.text === turns.stageReplyEarly)!;
+  expect(stageHistory.source).toBe('reply');
+  expect(stageHistory.trace?.steps.map((s) => s.step)).toEqual([1]);
+  expect(stageHistory.trace?.steps[0].tools.map((t) => [t.name, t.status])).toEqual([['reply', 'done'], ['shell', 'done']]);
+
+  const progressHistory = audit.full.find((item) => item.source === 'progress')!;
+  expect(progressHistory.replyable).toBe(false);
+  expect(progressHistory.trace?.steps.map((s) => s.step)).toEqual([2]);
+  expect(progressHistory.trace?.steps[0].tools.map((t) => [t.name, t.status])).toEqual([['memory_search', 'done'], ['shell', 'done']]);
+  expect(progressHistory.trace?.steps[0].tools[1].output).toContain(turns.stageStep2Output);
+  expect(progressHistory.in_reply_to?.text).toBe(turns.stageInterject);
+  expect(audit.badReply?.ok).toBe(false);
+
+  const interjectHistory = audit.full.find((item) => item.text === turns.interjectNote)!;
+  expect(interjectHistory.interjected).toBe(true);
+
+  const finalHistory = audit.full.find((item) => item.text === turns.interjectFinal)!;
+  expect(finalHistory.trace?.steps.map((s) => s.step)).toEqual([3]);
 });
 
 test('starts the packaged app with its bundled backend @package', async ({ launch }) => {

@@ -421,10 +421,12 @@ base_url = "${mock.baseUrl}"
 api_key = "placeholder"
 
 [claude_code]
+approval = "ask"
 command = ${JSON.stringify(fakeClaude)}
 
 [shell]
 approval = "allow"
+ask = ["pytest *"]
 
 [shell.env]
 PATH = ${JSON.stringify(`${binDir}:/usr/bin:/bin`)}
@@ -556,7 +558,10 @@ test('streams real concurrent task steps, redacted Claude Code sub-steps, reload
     await expect(task12Card).toContainText('第 2 步 · 正在思考', { timeout: 15_000 });
 
     // Expand Task #11's inline live steps inside ActivityRail and inspect minimal-disclosure sub-steps.
-    await expect(task11Card.locator('.progress')).toHaveAttribute('data-compact', 'true');
+    await expect(task11Card.locator('.activity-task-monitor')).toBeVisible();
+    await expect(task11Card.locator('.progress')).toHaveCount(0);
+    await expect(task12Card.locator('.activity-task-monitor')).toBeVisible();
+    await expect(task12Card.locator('.activity-task-sub')).toHaveCount(0);
     await task11Card.locator('.progress-toggle').click();
     await expect(task11Card).toContainText('上下文 5,200 token');
     await expect(task11Card).toContainText('src/server.py');

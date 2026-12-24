@@ -4,7 +4,7 @@ import { dirname, join, resolve } from 'node:path';
 import { _electron, expect, test as base, type ElectronApplication, type Locator, type Page } from '@playwright/test';
 
 type Session = { app: ElectronApplication; page: Page; data: string; config: string; close: () => Promise<void> };
-type Launch = (options?: { invalid?: boolean; worker?: boolean; taskSubsteps?: boolean; scene?: 'empty' | 'small' | 'large' }) => Promise<Session>;
+type Launch = (options?: { invalid?: boolean; worker?: boolean; taskSubsteps?: boolean | 'crowded'; scene?: 'empty' | 'small' | 'large' }) => Promise<Session>;
 
 function running(pid: number) {
   try {
@@ -64,7 +64,7 @@ const test = base.extend<{ launch: Launch }>({
             CORTANA_FAKE_DATA: data,
             CORTANA_FAKE_SCENE: scene,
             CORTANA_FAKE_WORKER: worker ? '1' : '0',
-            CORTANA_FAKE_TASK_SUBSTEPS: taskSubsteps ? '1' : '0',
+            CORTANA_FAKE_TASK_SUBSTEPS: taskSubsteps === 'crowded' ? 'crowded' : taskSubsteps ? '1' : '0',
             https_proxy: 'http://fixture-proxy.invalid:9000',
             PATH: process.platform === 'win32' ? process.env.PATH! : dirname(process.execPath) + ':/usr/bin:/bin',
           },
@@ -138,6 +138,7 @@ async function expectChannelAlerts(page: Page, count: number) {
 async function resize(app: ElectronApplication, page: Page, width: number, height: number) {
   await app.evaluate(({ BrowserWindow }, [w, h]) => BrowserWindow.getAllWindows()[0].setContentSize(w, h), [width, height]);
   await expect.poll(() => page.evaluate(() => [innerWidth, innerHeight])).toEqual([width, height]);
+  await page.evaluate(() => new Promise(requestAnimationFrame));
 }
 
 async function setTheme(page: Page, theme: 'light' | 'dark') {
@@ -153,7 +154,7 @@ async function workspaceGeometry(page: Page) {
     const frame = workspace.getBoundingClientRect();
     const header = workspace.querySelector('.chat-topbar, .view-header')!;
     const bar = header.getBoundingClientRect();
-    const button = header.querySelector('button')!.getBoundingClientRect();
+    const button = (header.querySelector('button') ?? workspace.querySelector('.sidebar-bar button'))!.getBoundingClientRect();
     const depth = (element: Element) => {
       let depth = 1;
       for (let parent = element.parentElement; parent && parent.id !== 'root'; parent = parent.parentElement) depth++;
@@ -162,7 +163,7 @@ async function workspaceGeometry(page: Page) {
     const elements = [...workspace.querySelectorAll('*')].filter((element) => !element.closest('.prose, svg'));
     const scrollers = [document.documentElement, workspace, ...workspace.querySelectorAll(
       '.pane-scroll, .split-nav, .split-reader, .chat-scroll, .progress, .step-io, .step-text, .activity-body, .feature-menu, ' +
-      '.sidebar-body, .view-header, .chat-topbar, .composer, .work-toolbar, .task-card, .activity-task, .file-toolbar',
+      '.sidebar-body, .view-header, .chat-topbar, .composer, .work-toolbar, .task-card, .activity-task, .activity-task-monitor, .file-toolbar',
     )];
     const stepIndexOffset = Math.max(0, ...[...workspace.querySelectorAll('.progress[data-open="true"]')].map((card) => {
       const lefts = [...card.querySelectorAll('.step-index')].map((node) => node.getBoundingClientRect().left);
@@ -276,7 +277,7 @@ async function expectAttachmentDrop(page: Page, mode: 'docked' | 'overlay') {
   await expect(page.locator('.attachment-drop')).toHaveCount(0);
 }
 
-async function expectRailPlacement(page: Page, mode: 'docked' | 'overlay') {
+async function expectRailPlacement(page: Page, mode: 'docked' | 'overlay', expectedWidth = 304) {
   await expect(rail(page)).toBeVisible();
   await expect(rail(page)).toHaveCSS('position', mode === 'docked' ? 'static' : 'relative');
   const size = await rail(page).evaluate((node) => {
@@ -300,7 +301,7 @@ async function expectRailPlacement(page: Page, mode: 'docked' | 'overlay') {
   expect(size.conversationHeight).toBeGreaterThan(0);
   if (mode === 'docked') {
     expect(Math.max(size.topEdge, size.bottomEdge, size.rightEdge)).toBeLessThanOrEqual(0.5);
-    expect(size.railWidth).toBe(304);
+    expect(size.railWidth).toBe(expectedWidth);
     expect(Math.abs(size.gap)).toBeLessThanOrEqual(0.5);
     expect(size.composerGap).toBeGreaterThan(0);
   } else {
@@ -382,21 +383,20 @@ test('streams turns with IME-safe sending and opens progress on demand', async (
   expect(stageAndInterjectOrder[0]).toBeLessThan(stageAndInterjectOrder[1]);
   expect(stageAndInterjectOrder[1]).toBeLessThan(stageAndInterjectOrder[2]);
   expect(stageAndInterjectOrder[2]).toBeLessThan(stageAndInterjectOrder[3]);
-  const live = page.getByRole('article', { name: 'Cortana 回复' })
-    .filter({ has: page.getByText('一切正常', { exact: true }) }).locator('.progress');
-  const progress = live.locator('.progress-toggle');
-  await expect(progress).toHaveAttribute('aria-expanded', 'false');
-  await expect(progress).toContainText('2 步 · 2 次工具调用');
-  await expect(progress).toContainText('1 项出错');
-  await expect(live.locator('.step')).toHaveCount(0);
-  await progress.click();
-  await expect(live.locator('.progress-toolbar')).toContainText('输入 1,240 · 输出 185');
-  await expect(live.locator('.progress-toolbar')).toContainText('已压缩上下文');
-  const first = live.locator('.step').first();
+  const stageCard = page.getByRole('article', { name: 'Cortana 回复' })
+    .filter({ has: page.getByText('我找到了相关记录。', { exact: true }) });
+  await expect(stageCard.locator('.segment-kicker')).toHaveText('阶段回复');
+  const stageProgress = stageCard.locator('.progress');
+  const stageToggle = stageProgress.locator('.progress-toggle');
+  await expect(stageToggle).toHaveAttribute('aria-expanded', 'false');
+  await expect(stageToggle).toContainText('1 步 · 2 次工具调用');
+  await expect(stageToggle).toContainText('1 项出错');
+  await expect(stageProgress.locator('.step')).toHaveCount(0);
+  await stageToggle.click();
+  await expect(stageProgress.locator('.progress-toolbar')).toContainText('输入 800 · 输出 100');
+  const first = stageProgress.locator('.step').first();
   const firstToggle = first.locator('.step-toggle');
-  await expect(firstToggle).toHaveAttribute('aria-expanded', 'false');
-  await expect(first.locator('.step-tool')).toHaveCount(0);
-  await firstToggle.click();
+  await expect(firstToggle).toHaveAttribute('aria-expanded', 'true');
   await expect(first.getByText('先核对已有笔记，再给出简短的结论。')).toBeVisible();
   await expect(first.getByText('我会先核对已有记录。')).toBeVisible();
   expect(await first.locator('.step-tool[data-status="done"] pre[aria-label="参数"]').textContent()).toBe('{\n  "query": "备份"\n}');
@@ -405,11 +405,20 @@ test('streams turns with IME-safe sending and opens progress on demand', async (
   await expect(first.getByRole('button', { name: '复制错误输出' })).toBeVisible();
   await expect(first.getByText('已截断')).toBeVisible();
   await expect(first.locator('.step-facts')).toContainText(/耗时 \d/);
-  await live.getByRole('button', { name: '展开全部' }).click();
+
+  const interjectedOwner = page.locator('.message.owner').filter({ hasText: '也看一下昨天' });
+  await expect(interjectedOwner.locator('.owner-status[data-interjected="true"]')).toHaveText('已插话');
+
+  const live = page.getByRole('article', { name: 'Cortana 回复' })
+    .filter({ has: page.getByText('一切正常', { exact: true }) }).locator('.progress');
+  const progress = live.locator('.progress-toggle');
+  await expect(progress).toHaveAttribute('aria-expanded', 'false');
+  await expect(progress).toContainText('第 2 步 · 已思考');
+  await expect(live.locator('.step')).toHaveCount(0);
+  await progress.click();
+  await expect(live.locator('.progress-toolbar')).toContainText('输入 440 · 输出 85');
+  await expect(live.locator('.progress-toolbar')).toContainText('已压缩上下文');
   await expect(live.getByText('根据备份笔记总结。')).toBeVisible();
-  await live.getByRole('button', { name: '收起全部' }).click();
-  await expect(live.locator('.step-section, .step-tool')).toHaveCount(0);
-  await live.getByRole('button', { name: '展开全部' }).click();
 
   const archived = page.locator('[id="history:56"] .progress');
   await expect(archived.locator('.progress-toggle')).toHaveAttribute('aria-expanded', 'false');
@@ -419,6 +428,9 @@ test('streams turns with IME-safe sending and opens progress on demand', async (
   await expect(archived.getByText('先读归档记录，再核对完成情况。')).toBeVisible();
   await expect(archived.locator('.step-tool-summary')).toHaveText('归档');
   await expect(archived.locator('.step-tool[data-status="error"]')).toContainText('备份服务暂时不可用。');
+  await archived.getByRole('button', { name: '收起全部' }).click();
+  await expect(archived.locator('.step-section, .step-tool')).toHaveCount(0);
+  await archived.getByRole('button', { name: '展开全部' }).click();
   await expect(page.getByLabel('对话消息')).not.toContainText(/\btopic\b|话题|〔/i);
 
   await page.emulateMedia({ reducedMotion: 'reduce' });
@@ -666,7 +678,11 @@ test('fits all eight views with wide navigation and compact chat in both themes'
           await expect(page.getByLabel('选择记录来源')).toContainText(example);
         } else await expect(page.getByText(example, { exact: true }).first()).toBeVisible();
         const sidebar = page.getByRole('navigation', { name: '侧栏导航' });
-        await expect(sidebar).toHaveCount(0);
+        await expect(sidebar).toHaveCount(width >= 1080 ? 1 : 0);
+        if (width >= 1080) {
+          await expect(sidebar.getByRole('button', { name: label, exact: true })).toHaveAttribute('aria-current', 'page');
+          expect((await sidebar.boundingBox())?.x).toBe(0);
+        }
         const geometry = await workspaceGeometry(page);
         expect(geometry.header.height).toBe(48);
         expect(geometry.header.border).toBe(id === 'chat' ? '0px' : '1px');
@@ -685,9 +701,10 @@ test('fits all eight views with wide navigation and compact chat in both themes'
           await expect(page.locator('.chat-topbar-activity')).toHaveCount(0);
           await expect(page.locator('.chat-tools')).toHaveCount(0);
           await expect(page.getByRole('heading', { name: '对话', exact: true })).toHaveCount(0);
+          const sideWidth = width >= 1080 ? (await sidebar.boundingBox())!.width : 0;
           const timeline = (await page.locator('.chat-scroll').boundingBox())!;
-          expect(Math.abs(timeline.x)).toBeLessThanOrEqual(0.5);
-          expect(Math.abs(timeline.width - width)).toBeLessThanOrEqual(0.5);
+          expect(Math.abs(timeline.x - sideWidth)).toBeLessThanOrEqual(0.5);
+          expect(Math.abs(timeline.width + sideWidth - width)).toBeLessThanOrEqual(0.5);
           await screenshot('chat-idle');
           await openMenu(page);
           await expect(featureNav(page).getByRole('button')).toHaveCount(8);
@@ -1451,11 +1468,16 @@ test('offers editable task starters on an empty timeline and switches navigation
   const { app, page } = await launch({ scene: 'empty' });
   await expect(composer(page)).toBeEnabled();
   const sidebar = page.getByRole('navigation', { name: '侧栏导航' });
+  await expect(sidebar).toBeVisible();
+  await expect(sidebar.locator('.result-link')).toHaveCount(0);
+  await page.getByRole('button', { name: '收起侧栏' }).click();
   await expect(sidebar).toHaveCount(0);
+  await page.keyboard.press('ControlOrMeta+Backslash');
+  await expect(sidebar).toBeVisible();
   await expect(page.locator('.chat-tools')).toHaveCount(0);
   for (const [width, height] of [[1440, 900], [1080, 640], [1079, 640], [760, 540], [480, 540]]) {
     await resize(app, page, width, height);
-    await expect(sidebar).toHaveCount(0);
+    await expect(sidebar).toHaveCount(width >= 1080 ? 1 : 0);
     await expect(menuTrigger(page)).toBeInViewport();
     await expect(page.getByRole('button', { name: '定时提醒' })).toBeInViewport();
     const mark = (await page.locator('.chat-empty .presence-mark').boundingBox())!;
@@ -1588,17 +1610,22 @@ test('jumps between the matching active task, pending approval and delivered res
   await expect(rail(page).locator('.prompt-card')).toHaveCount(0);
   await page.keyboard.press('ControlOrMeta+4');
   await openMenu(page);
+  await expect(page.getByRole('region', { name: '最近任务结果' })).toHaveCount(1);
+  await page.keyboard.press('Escape');
   await page.getByRole('region', { name: '最近任务结果' }).getByRole('button').first().click();
   await expect(page.locator('.message.notification-target')).toContainText('已完成本周备份检查');
   await expect(page.locator('.message.notification-target')).toBeInViewport();
+  await page.keyboard.press('ControlOrMeta+Backslash');
+  await openMenu(page);
+  await expect(page.locator('.feature-menu').getByRole('region', { name: '最近任务结果' })).toBeVisible();
+  await page.keyboard.press('Escape');
+  await page.keyboard.press('ControlOrMeta+Backslash');
 });
 
 test('paginates a long conversation and searches large task, session and source lists without clipping', async ({ launch }, info) => {
   const { app, page } = await launch({ scene: 'large' });
   await expect(composer(page)).toBeEnabled();
-  await openMenu(page);
-  await expect(page.locator('.result-link')).toHaveCount(5);
-  await page.keyboard.press('Escape');
+  await expect(page.locator('.sidebar .result-link')).toHaveCount(5);
   await expect(page.locator('.activity-task')).toHaveCount(8);
   await expect(page.locator('.chat-scroll .message')).toHaveCount(50);
   await page.locator('.chat-scroll').evaluate((node) => { node.scrollTop = 0; });
@@ -1755,7 +1782,8 @@ test('keeps the document opaque and separates the scrolled toolbar and floating 
     await expect(page.locator('.message.assistant > .prose').last()).toHaveCSS('backdrop-filter', 'none');
     for (const theme of ['light', 'dark']) {
       await page.evaluate((value) => { document.documentElement.dataset.theme = value; }, theme);
-      await expect(page.locator('.workspace')).toHaveCSS('background-image', /linear-gradient.*rgba\(.*rgb\(/);
+      await expect(page.locator('.workspace')).toHaveCSS('background-image', /linear-gradient.*rgb\(/);
+      await expect(page.locator('.sidebar')).toHaveCSS('background-color', /rgba\(/);
       // Keep the document itself free of gradients, filters and luminous outlines.
       await expect(bubble).toHaveCSS('background-image', 'none');
       await expect(bubble).toHaveCSS('box-shadow', 'none');
@@ -1922,4 +1950,301 @@ test('replies to a chosen bubble, preserves the draft and follows the reference 
   await quoted.click();
   await expect(item(178)).toBeInViewport();
   await expect(item(178)).toHaveClass(/notification-target/);
+});
+
+test('resizes left sidebar and right activity rail independently, protects center width on shrink, and restores dimensions after reload', async ({ launch }) => {
+  const { app, page } = await launch({ taskSubsteps: true });
+  const verifyDir = process.env.CORTANA_VERIFY_DIR;
+  if (verifyDir) await mkdir(verifyDir, { recursive: true });
+  await setTheme(page, 'light');
+  await openView(page, '对话');
+  await resize(app, page, 1280, 800);
+  await expect(composer(page)).toBeEnabled();
+  await expectRailPlacement(page, 'docked');
+
+  const measureLayout = () => page.evaluate(() => {
+    const sidebar = document.querySelector<HTMLElement>('.sidebar');
+    const chatScroll = document.querySelector<HTMLElement>('.chat-scroll')!;
+    const activityRail = document.querySelector<HTMLElement>('.activity-rail');
+    const sb = sidebar?.getBoundingClientRect();
+    const cs = chatScroll.getBoundingClientRect();
+    const ar = activityRail?.getBoundingClientRect();
+    return {
+      viewportWidth: window.innerWidth,
+      viewportHeight: window.innerHeight,
+      sidebarWidth: sb ? Math.round(sb.width) : 0,
+      chatLeft: Math.round(cs.left),
+      chatWidth: Math.round(cs.width),
+      railLeft: ar ? Math.round(ar.left) : 0,
+      railWidth: ar ? Math.round(ar.width) : 0,
+    };
+  });
+
+  const dragSeparator = async (label: string, deltaX: number) => {
+    const handle = page.getByRole('separator', { name: label });
+    await expect(handle).toBeVisible();
+    const box = (await handle.boundingBox())!;
+    const startX = Math.round(box.x + box.width / 2);
+    const startY = Math.round(box.y + box.height / 2);
+    await page.mouse.move(startX, startY);
+    await page.mouse.down();
+    await page.mouse.move(startX + deltaX, startY, { steps: 6 });
+    await page.mouse.up();
+  };
+
+  const initial = await measureLayout();
+  expect(initial).toEqual({
+    viewportWidth: 1280,
+    viewportHeight: 800,
+    sidebarWidth: 220,
+    chatLeft: 220,
+    chatWidth: 756,
+    railLeft: 976,
+    railWidth: 304,
+  });
+
+  // Drag left sidebar +56px (220 -> 276) and verify right rail stays 304px.
+  await dragSeparator('调整左侧栏宽度', 56);
+  const afterLeftDrag = await measureLayout();
+  expect(afterLeftDrag.sidebarWidth).toBe(276);
+  expect(afterLeftDrag.railWidth).toBe(304);
+  expect(afterLeftDrag.chatWidth).toBe(1280 - 276 - 304);
+
+  // Drag right activity rail left by 92px (304 -> 396) and verify left sidebar stays 276px.
+  await dragSeparator('调整右侧活动栏宽度', -92);
+  const afterBothDrag = await measureLayout();
+  expect(afterBothDrag).toEqual({
+    viewportWidth: 1280,
+    viewportHeight: 800,
+    sidebarWidth: 276,
+    chatLeft: 276,
+    chatWidth: 608,
+    railLeft: 884,
+    railWidth: 396,
+  });
+  if (verifyDir) {
+    await page.evaluate(async () => { await document.fonts.ready; });
+    await page.screenshot({ path: join(verifyDir, 'dual-rails-dragged-1280x800.png'), animations: 'disabled', scale: 'css' });
+  }
+
+  // Shrink window to 1080x760 where both rails remain open, but 276 + 396 + 420 = 1092 > 1080:
+  // dynamic clamping protects >= 420px center conversation width without overwriting saved preferences.
+  await resize(app, page, 1080, 760);
+  await expect.poll(async () => (await measureLayout()).chatWidth).toBeGreaterThanOrEqual(420);
+  const constrained1080 = await measureLayout();
+  expect(constrained1080.sidebarWidth).toBeGreaterThanOrEqual(184);
+  expect(constrained1080.railWidth).toBeGreaterThanOrEqual(268);
+  expect(constrained1080.chatWidth).toBeGreaterThanOrEqual(420);
+  expect(constrained1080.sidebarWidth + constrained1080.chatWidth + constrained1080.railWidth).toBe(1080);
+
+  // Shrink window further to 980x760 (< 1080px): left sidebar auto-hides, right rail stays docked at 396px, center >= 420px.
+  await resize(app, page, 980, 760);
+  const shrunk980 = await measureLayout();
+  expect(shrunk980).toEqual({
+    viewportWidth: 980,
+    viewportHeight: 760,
+    sidebarWidth: 0,
+    chatLeft: 0,
+    chatWidth: 584,
+    railLeft: 584,
+    railWidth: 396,
+  });
+
+  // Restore window to 1280x800: saved preferred widths (276px and 396px) return intact.
+  await resize(app, page, 1280, 800);
+  const restoredWindow = await measureLayout();
+  expect(restoredWindow).toEqual(afterBothDrag);
+
+  // Reload renderer: PreferenceStore restores exact 276px and 396px widths.
+  await page.reload();
+  await expect(composer(page)).toBeEnabled();
+  await expectRailPlacement(page, 'docked', 396);
+  const afterReload = await measureLayout();
+  expect(afterReload).toEqual(afterBothDrag);
+  if (verifyDir) {
+    await page.evaluate(async () => { await document.fonts.ready; });
+    await page.screenshot({ path: join(verifyDir, 'dual-rails-reloaded-1280x800.png'), animations: 'disabled', scale: 'css' });
+  }
+
+  // Collapse sidebar via Cmd+\, reload, verify collapsed persists, then expand via Cmd+\ and verify 276px persists.
+  await page.keyboard.press('ControlOrMeta+Backslash');
+  await expect(page.locator('.sidebar')).toHaveCount(0);
+  const collapsedLayout = await measureLayout();
+  expect(collapsedLayout.sidebarWidth).toBe(0);
+  expect(collapsedLayout.railWidth).toBe(396);
+  expect(collapsedLayout.chatWidth).toBe(1280 - 396);
+  await page.reload();
+  await expect(composer(page)).toBeEnabled();
+  await expect(page.locator('.sidebar')).toHaveCount(0);
+  await page.keyboard.press('ControlOrMeta+Backslash');
+  await expect(page.locator('.sidebar')).toBeVisible();
+  const reExpandedLayout = await measureLayout();
+  expect(reExpandedLayout).toEqual(afterBothDrag);
+
+  // Double-click each separator to reset to defaults (220px and 304px).
+  await page.getByRole('separator', { name: '调整左侧栏宽度' }).dblclick();
+  await page.getByRole('separator', { name: '调整右侧活动栏宽度' }).dblclick();
+  const afterReset = await measureLayout();
+  expect(afterReset).toEqual(initial);
+
+  if (verifyDir) {
+    await writeFile(join(verifyDir, 'rail-measurements.json'), JSON.stringify({
+      initial,
+      afterLeftDrag,
+      afterBothDrag,
+      constrained1080,
+      shrunk980,
+      restoredWindow,
+      afterReload,
+      collapsedLayout,
+      reExpandedLayout,
+      afterReset,
+    }, null, 2));
+  }
+});
+
+test('renders crowded and summaryless background task monitor cards cleanly at 304px default and 268px minimum widths', async ({ launch }) => {
+  const { app, page } = await launch({ taskSubsteps: 'crowded' });
+  const verifyDir = process.env.CORTANA_VERIFY_DIR;
+  if (verifyDir) await mkdir(verifyDir, { recursive: true });
+  await setTheme(page, 'light');
+  await openView(page, '对话');
+  await resize(app, page, 1280, 820);
+  await expect(composer(page)).toBeEnabled();
+  await expectRailPlacement(page, 'docked');
+
+  const task400 = rail(page).locator('.activity-task[data-task-id="400"]');
+  const task401 = rail(page).locator('.activity-task[data-task-id="401"]');
+  const task402 = rail(page).locator('.activity-task[data-task-id="402"]');
+  const task403 = rail(page).locator('.activity-task[data-task-id="403"]');
+  await expect(task400).toBeVisible();
+  await expect(task401).toBeVisible();
+  await expect(task402).toBeVisible();
+  await expect(task403).toBeVisible();
+  await expect(rail(page).locator('.activity-task .progress')).toHaveCount(0);
+  await expect(task400.locator('.activity-task-head .meta')).toHaveText('桌面 · 后台');
+  await expect(task400.locator('.activity-duration')).toHaveText(/^6m 5\ds$/);
+  await expect(task400.locator('.activity-task-badges')).toContainText('中断后继续');
+  await expect(task400.locator('.activity-task-badges')).toContainText('已回忆');
+  await expect(task402.locator('.activity-task-badges')).toHaveCount(0);
+  await expect(task402.locator('.activity-task-sub')).toHaveCount(0);
+  await expect(task403.locator('.activity-task-sub')).toHaveCount(0);
+  await expect(task402).toContainText('第 2 步 · 正在思考');
+  await expect(task403).toContainText('运行中');
+
+  const checkCardGeometry = async (expectedRailWidth: number, openIds: number[]) => {
+    const metrics = await page.evaluate(() => {
+      const railBox = document.querySelector<HTMLElement>('.activity-rail')!.getBoundingClientRect();
+      const inspect = (id: number) => {
+        const card = document.querySelector<HTMLElement>(`.activity-task[data-task-id="${id}"]`)!;
+        const head = card.querySelector<HTMLElement>('.activity-task-head')!.getBoundingClientRect();
+        const prompt = card.querySelector<HTMLElement>('.activity-task-link')!.getBoundingClientRect();
+        const badges = card.querySelector<HTMLElement>('.activity-task-badges')!.getBoundingClientRect();
+        const monitor = card.querySelector<HTMLElement>('.activity-task-monitor')!.getBoundingClientRect();
+        const stateTool = card.querySelector<HTMLElement>('.activity-state-tool')!;
+        const sub = card.querySelector<HTMLElement>('.activity-task-sub');
+        const subTarget = card.querySelector<HTMLElement>('.activity-sub-target');
+        const expandedSummaries = [...card.querySelectorAll<HTMLElement>('.tool-activity-summary, .step-tool-summary')];
+        const timers = card.querySelectorAll('.activity-duration, .progress-duration');
+        return {
+          promptBelowHead: prompt.top >= head.bottom - 1,
+          badgesBelowPrompt: badges.top >= prompt.bottom - 1,
+          monitorBelowBadges: monitor.top >= badges.bottom - 1,
+          promptHeight: Math.round(prompt.height),
+          stateText: card.querySelector<HTMLElement>('.activity-task-state')?.textContent ?? '',
+          stateToolText: stateTool.textContent ?? '',
+          stateToolClipped: stateTool.scrollWidth > stateTool.clientWidth + 1,
+          subTool: card.querySelector<HTMLElement>('.activity-sub-tool')?.textContent ?? '',
+          subState: card.querySelector<HTMLElement>('.activity-sub-state')?.textContent ?? '',
+          subTargetText: subTarget?.textContent ?? '',
+          subTargetClipped: subTarget ? subTarget.scrollHeight > subTarget.clientHeight + 2 : false,
+          subPresent: Boolean(sub),
+          expandedTexts: expandedSummaries.map((el) => el.textContent ?? ''),
+          expandedClipped: expandedSummaries.some((el) => el.scrollHeight > el.clientHeight + 2),
+          timerCount: timers.length,
+        };
+      };
+      return { railWidth: Math.round(railBox.width), c400: inspect(400), c401: inspect(401) };
+    });
+    expect(metrics.railWidth).toBe(expectedRailWidth);
+    for (const [id, c] of [[400, metrics.c400], [401, metrics.c401]] as const) {
+      expect(c.promptBelowHead).toBe(true);
+      expect(c.badgesBelowPrompt).toBe(true);
+      expect(c.monitorBelowBadges).toBe(true);
+      expect(c.promptHeight).toBeLessThanOrEqual(48);
+      expect(c.stateToolText).toBe('claude_code');
+      expect(c.stateToolClipped).toBe(false);
+      expect(c.timerCount).toBe(1);
+      if (!openIds.includes(id)) {
+        expect(c.subPresent).toBe(true);
+        expect(c.subTargetClipped).toBe(false);
+      } else {
+        expect(c.subPresent).toBe(false);
+        expect(c.expandedClipped).toBe(false);
+      }
+    }
+    expect(metrics.c400.stateText).toBe('第 4 步 · 正在运行 claude_code');
+    expect(metrics.c401.stateText).toBe('第 14 步 · 正在运行 claude_code');
+    if (!openIds.includes(400)) {
+      expect(metrics.c400.subTool).toBe('Edit');
+      expect(metrics.c400.subTargetText).toContain('activity_task_monitor_card.tsx');
+    } else {
+      expect(metrics.c400.expandedTexts.some((t) => t.includes('activity_task_monitor_card.tsx'))).toBe(true);
+    }
+    if (!openIds.includes(401)) {
+      expect(metrics.c401.subTool).toBe('Bash');
+      expect(metrics.c401.subState).toBe('等待确认');
+      expect(metrics.c401.subTargetText).toBe('npm test -- tests/tasks.test.ts');
+    } else {
+      expect(metrics.c401.expandedTexts.some((t) => t.includes('task_runner_inspector.tsx'))).toBe(true);
+      expect(metrics.c401.expandedTexts.some((t) => t.includes('npm test -- tests/tasks.test.ts'))).toBe(true);
+    }
+    const geometry = await workspaceGeometry(page);
+    expect(geometry.workspace).toBeLessThanOrEqual(10);
+    expect(geometry.overflow, JSON.stringify(geometry.overflowing)).toBeLessThanOrEqual(1);
+  };
+
+  // 1. Default 304px width (collapsed + full dual-rail screenshot, then expanded)
+  await checkCardGeometry(304, []);
+  if (verifyDir) {
+    await page.evaluate(async () => { await document.fonts.ready; });
+    await page.screenshot({ path: join(verifyDir, 'dual-rails-task-scene-1280x820.png'), animations: 'disabled', scale: 'css' });
+    await rail(page).screenshot({ path: join(verifyDir, 'task-rail-304-collapsed-light.png'), animations: 'disabled', scale: 'css' });
+  }
+  await task400.locator('.activity-task-toggle').click();
+  await task401.locator('.activity-task-toggle').click();
+  await expect(task400).toContainText('上下文 24,600 token');
+  await expect(task401).toContainText('上下文 18,400 token');
+  await checkCardGeometry(304, [400, 401]);
+  if (verifyDir) {
+    await rail(page).screenshot({ path: join(verifyDir, 'task-rail-304-expanded-light.png'), animations: 'disabled', scale: 'css' });
+  }
+  await task400.locator('.activity-task-toggle').click();
+  await task401.locator('.activity-task-toggle').click();
+
+  // 2. Drag right rail to minimum 268px width (+80px rightward clamps at 268px) — collapsed & expanded, light & dark
+  const handle = page.getByRole('separator', { name: '调整右侧活动栏宽度' });
+  const box = (await handle.boundingBox())!;
+  await page.mouse.move(Math.round(box.x + box.width / 2), Math.round(box.y + box.height / 2));
+  await page.mouse.down();
+  await page.mouse.move(Math.round(box.x + box.width / 2) + 80, Math.round(box.y + box.height / 2), { steps: 6 });
+  await page.mouse.up();
+  await page.mouse.move(4, 4);
+
+  await checkCardGeometry(268, []);
+  if (verifyDir) {
+    await rail(page).screenshot({ path: join(verifyDir, 'task-rail-268-collapsed-light.png'), animations: 'disabled', scale: 'css' });
+  }
+  await task400.locator('.activity-task-toggle').click();
+  await checkCardGeometry(268, [400]);
+  if (verifyDir) {
+    await task400.screenshot({ path: join(verifyDir, 'task-400-268-expanded-card.png'), animations: 'disabled', scale: 'css' });
+    await rail(page).screenshot({ path: join(verifyDir, 'task-rail-268-expanded-light.png'), animations: 'disabled', scale: 'css' });
+  }
+  await task401.locator('.activity-task-toggle').click();
+  await checkCardGeometry(268, [400, 401]);
+  if (verifyDir) {
+    await page.evaluate(() => { document.documentElement.dataset.theme = 'dark'; });
+    await rail(page).screenshot({ path: join(verifyDir, 'task-rail-268-expanded-dark.png'), animations: 'disabled', scale: 'css' });
+  }
 });

@@ -96,6 +96,81 @@ async function run() {
         ],
       }] }],
     };
+  } else if (process.env.CORTANA_FAKE_TASK_SUBSTEPS === 'crowded') {
+    const startedRef = now - (6 * 60 + 50) * 1000;
+    const startedLong = ago(18);
+    const startedStep2 = ago(3);
+    tasks.splice(0, tasks.length,
+      {
+        id: 400, origin: 'desktop',
+        prompt: '重构合成工作区窄栏监控卡片的信息层级，核对恢复执行、记忆检索与长路径文件名展示。',
+        start: 'now', every_minutes: null, created: startedRef, next: now, running: true, cancellable: true,
+        pending_delivery: false,
+        active_run: {
+          run_id: 'fixture-ref-400', started_at: startedRef, resumed: true, waiting_approval: false, pending_approvals: 0,
+          steps: [
+            { step: 1, started_at: startedRef + 2000, finished_at: startedRef + 9000, duration_ms: 7000, status: 'done', tools: [
+              {
+                call_id: 'mem-400', name: 'memory_search', summary: '窄栏任务卡设计约束', status: 'done',
+                output: '/memories/ui/task-card.md\n  1. 保持单总计时并完整显示文件名。',
+                started_at: startedRef + 3000, finished_at: startedRef + 8000, duration_ms: 5000,
+              },
+            ] },
+            { step: 4, started_at: ago(4), status: 'running', tools: [{
+              call_id: 'claude-400', name: 'claude_code', summary: '/workspace/synthetic/cortana-ui/packages/desktop',
+              status: 'running', started_at: ago(4), context_tokens: 24_600,
+              activities: [
+                { id: 'ref-read-1', kind: 'tool', name: 'Read', summary: '/workspace/synthetic/cortana-ui/packages/desktop/src/renderer/screens/progress.tsx', status: 'done', started_at: ago(3), duration_ms: 420 },
+                { id: 'ref-edit-2', kind: 'tool', name: 'Edit', summary: '/workspace/synthetic/cortana-ui/packages/desktop/src/renderer/components/deep/nested/activity_task_monitor_card.tsx', status: 'running', started_at: ago(1) },
+              ],
+            }] },
+          ],
+        },
+      },
+      {
+        id: 401, origin: 'desktop',
+        prompt: '排查合成沙盒项目的端到端状态同步与桌面监控面板在窄宽度下的徽章、计时与长路径截断表现，并输出复核摘要。',
+        start: 'now', every_minutes: null, created: startedLong, next: now, running: true, cancellable: true,
+        pending_delivery: false, delivering: true,
+        active_run: {
+          run_id: 'fixture-crowded-401', started_at: startedLong, waiting_approval: false, pending_approvals: 2,
+          steps: [
+            { step: 13, started_at: ago(12), finished_at: ago(8), duration_ms: 240_000, status: 'done', tools: [
+              { call_id: 'read-401', name: 'file_read', summary: '/workspace/synthetic/packages/desktop-monitor/src/state/sync_coordinator.ts', status: 'done', started_at: ago(12), finished_at: ago(8), duration_ms: 1800 },
+            ] },
+            { step: 14, started_at: ago(8), status: 'running', tools: [{
+              call_id: 'claude-401', name: 'claude_code', summary: '核对窄栏任务卡布局与路径折叠', status: 'running', started_at: ago(8), context_tokens: 18_400,
+              activities: [
+                { id: 'act-1', kind: 'note', name: 'Claude Code', summary: '已复核头部行与徽章行拆行表现', status: 'done', started_at: ago(7) },
+                { id: 'act-2', kind: 'tool', name: 'Edit', summary: '/workspace/synthetic/packages/desktop-monitor/src/components/deep/nested/task_runner_inspector.tsx', status: 'running', started_at: ago(5) },
+                { id: 'act-3', kind: 'tool', name: 'Bash', summary: 'npm test -- tests/tasks.test.ts', status: 'waiting_approval', started_at: ago(2) },
+              ],
+            }] },
+          ],
+        },
+      },
+      {
+        id: 402, origin: 'desktop',
+        prompt: '核对每周阅读索引归档完整性（无工具摘要场景）。',
+        start: 'now', every_minutes: null, created: startedStep2, next: now, running: true, cancellable: true,
+        pending_delivery: false,
+        active_run: {
+          run_id: 'fixture-summaryless-402', started_at: startedStep2, waiting_approval: false, pending_approvals: 0,
+          steps: [
+            { step: 1, started_at: startedStep2, finished_at: ago(2), duration_ms: 42_000, status: 'done', tools: [
+              { call_id: 'list-402', name: 'task_list', status: 'done', started_at: startedStep2, finished_at: ago(2), duration_ms: 180 },
+            ] },
+            { step: 2, started_at: ago(2), status: 'running', tools: [] },
+          ],
+        },
+      },
+      {
+        id: 403, origin: 'cli',
+        prompt: '同步离线备份校验清单。',
+        start: 'now', every_minutes: null, created: ago(1), next: now, running: true, cancellable: false,
+        pending_delivery: false,
+      },
+    );
   }
   const sessions = [
     { id: 'session-sample-01', title: '整理读书笔记索引', cwd: join(data, '示例项目'), last_used: ago(12), turns: 4,

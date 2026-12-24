@@ -240,40 +240,226 @@ it('links recent desktop task deliveries once using their visible keys and persi
   ]);
 });
 
-it('orders mid-turn replies before running turns and holds pre-interjection tool steps until post-interjection step starts', () => {
+it('routes late parallel tool results to mid-step stage replies without duplicating steps or fabricating tool order', () => {
   const inFlight = reduce(
     enqueue('m1'),
     started('m1'),
     event({ event: 'step_started', turn: 'm1', step: 1, at }, 2),
     event({ event: 'tool_started', turn: 'm1', step: 1, call_id: 'c1', name: 'memory_search', arguments: '{"query":"a"}', at }, 3),
+    event({ event: 'tool_started', turn: 'm1', step: 1, call_id: 'c2', name: 'desktop_reply', arguments: '{"text":"阶段回复"}', at: at + 2 }, 4),
+    event({ event: 'tool_started', turn: 'm1', step: 1, call_id: 'c3', name: 'read_file', arguments: '{"path":"a.md"}', at: at + 4 }, 5),
     enqueue('m2'),
     enqueue('other'),
     started('other'),
-    event({ event: 'interjected', turn: 'm1', message_id: 'm2' }, 4),
+    event({ event: 'interjected', turn: 'm1', message_id: 'm2' }, 6),
   );
   // While step 1 tools are still running, Turn(m1) stays above interjected Owner(m2).
   expect(inFlight.items.map((item) => item.key)).toEqual([
     'owner:m1', 'turn:m1', 'owner:m2', 'owner:other', 'turn:other',
   ]);
 
-  // Mid-turn desktop_reply inserts immediately before running Turn(m1).
-  const withStageReply = conversationReducer(
-    inFlight,
-    event({ event: 'message', kind: 'reply', turn: 'm1', text: '阶段回复', at: at + 10 }, 5),
-  );
-  expect(withStageReply.items.map((item) => item.key)).toEqual([
-    'owner:m1', 'event:5', 'turn:m1', 'owner:m2', 'owner:other', 'turn:other',
-  ]);
+  // Mid-step desktop_reply arrives BEFORE parallel sibling tools finish; it claims Step 1 in-place,
+  // while a second reply in the same step does not duplicate Step 1.
+  const withStageReplies = [
+    event({ event: 'message', kind: 'reply', turn: 'm1', text: '阶段回复一', history_id: 21, at: at + 10 }, 7),
+    event({ event: 'tool_finished', turn: 'm1', step: 1, call_id: 'c2', name: 'desktop_reply', is_error: false, output: 'sent', at: at + 11 }, 8),
+    event({ event: 'message', kind: 'reply', turn: 'm1', text: '同批补充说明', history_id: 22, at: at + 12 }, 9),
+  ].reduce(conversationReducer, inFlight);
 
-  // Once step 2 starts after interjection, Turn(m1) moves right below Owner(m2) without crossing Turn(other).
+  expect(withStageReplies.items.map((item) => item.key)).toEqual([
+    'owner:m1', 'event:7', 'event:9', 'turn:m1', 'owner:m2', 'owner:other', 'turn:other',
+  ]);
+  expect(withStageReplies.items[1]).toMatchObject({
+    type: 'message',
+    state: 'running',
+    steps: [{
+      step: 1,
+      status: 'running',
+      tools: [
+        { call_id: 'c1', name: 'memory_search', status: 'running' },
+        { call_id: 'c2', name: 'desktop_reply', status: 'done', output: 'sent' },
+        { call_id: 'c3', name: 'read_file', status: 'running' },
+      ],
+    }],
+  });
+  expect(withStageReplies.items[2]).toMatchObject({ type: 'message' });
+  expect(withStageReplies.items[2]).not.toHaveProperty('steps');
+
+  // Late sibling tool completions and step_finished(1) still find Step 1 on event:7;
+  // step_started(2) then starts fresh after interjected Owner(m2) without moving or repeating Step 1.
   const postInterject = [
-    event({ event: 'tool_finished', turn: 'm1', step: 1, call_id: 'c1', name: 'memory_search', is_error: false, output: 'ok', at: at + 20 }, 6),
-    event({ event: 'step_finished', turn: 'm1', step: 1, status: 'done', at: at + 20, duration_ms: 20 }, 7),
-    event({ event: 'step_started', turn: 'm1', step: 2, at: at + 30 }, 8),
-    event({ event: 'turn_finished', turn: 'm1', text: '最终结论', cancelled: false, error: null }, 9, at + 50),
-  ].reduce(conversationReducer, withStageReply);
+    event({ event: 'tool_finished', turn: 'm1', step: 1, call_id: 'c3', name: 'read_file', is_error: false, output: 'doc', at: at + 18 }, 10),
+    event({ event: 'tool_finished', turn: 'm1', call_id: 'c1', name: 'memory_search', is_error: false, output: 'ok', at: at + 20 }, 11),
+    event({ event: 'step_finished', turn: 'm1', step: 1, status: 'done', at: at + 20, duration_ms: 20 }, 12),
+    event({ event: 'step_started', turn: 'm1', step: 2, at: at + 30 }, 13),
+    event({ event: 'message_saved', message_id: 'm1', role: 'owner', history_id: 20 }, 14),
+    event({ event: 'message_saved', message_id: 'm1', role: 'cortana', history_id: 25 }, 15),
+    event({ event: 'turn_finished', turn: 'm1', text: '最终结论', cancelled: false, error: null }, 16, at + 50),
+  ].reduce(conversationReducer, withStageReplies);
 
   expect(postInterject.items.map((item) => item.key)).toEqual([
-    'owner:m1', 'event:5', 'owner:m2', 'turn:m1', 'owner:other', 'turn:other',
+    'owner:m1', 'event:7', 'event:9', 'owner:m2', 'owner:other', 'turn:other', 'turn:m1',
   ]);
+  expect(postInterject.items[1]).toMatchObject({
+    type: 'message',
+    state: 'done',
+    finishedAt: at + 20,
+    steps: [{
+      step: 1,
+      status: 'done',
+      tools: [
+        { call_id: 'c1', status: 'done', output: 'ok' },
+        { call_id: 'c2', status: 'done', output: 'sent' },
+        { call_id: 'c3', status: 'done', output: 'doc' },
+      ],
+    }],
+  });
+  expect(postInterject.items[6]).toMatchObject({
+    type: 'turn',
+    key: 'turn:m1',
+    historyId: 25,
+    state: 'done',
+    text: '最终结论',
+    steps: [{ step: 2, status: 'done' }],
+  });
+});
+
+it('freezes pre-interjection progress in place across multiple interjections and concurrent slow turns', () => {
+  const segmented = reduce(
+    enqueue('m1'),
+    started('m1'),
+    event({ event: 'message_saved', message_id: 'm1', role: 'owner', history_id: 30 }, 1),
+    event({ event: 'step_started', turn: 'm1', step: 1, at }, 2),
+    event({ event: 'tool_started', turn: 'm1', step: 1, call_id: 's1', name: 'shell', arguments: '{"cmd":"ls"}', at }, 3),
+    enqueue('ij1'),
+    enqueue('slow'),
+    started('slow'),
+    event({ event: 'step_started', turn: 'slow', step: 1, at: at + 5 }, 4),
+    event({ event: 'tool_started', turn: 'slow', step: 1, call_id: 'slow1', name: 'shell', arguments: '{"cmd":"sleep"}', at: at + 5 }, 5),
+    event({ event: 'interjected', turn: 'm1', message_id: 'ij1' }, 6),
+    event({ event: 'tool_finished', turn: 'm1', step: 1, call_id: 's1', name: 'shell', is_error: false, output: 'a\nb', at: at + 15 }, 7),
+    event({ event: 'step_finished', turn: 'm1', step: 1, status: 'done', at: at + 15, duration_ms: 15 }, 8),
+    event({ event: 'message_saved', message_id: 'ij1', role: 'owner', history_id: 32 }, 9),
+    event({ event: 'step_started', turn: 'm1', step: 2, at: at + 20 }, 10),
+    event({ event: 'tool_started', turn: 'm1', step: 2, call_id: 's2', name: 'read_file', arguments: '{"path":"a"}', at: at + 22 }, 11),
+    enqueue('ij2'),
+    event({ event: 'interjected', turn: 'm1', message_id: 'ij2' }, 12),
+    event({ event: 'tool_finished', turn: 'm1', step: 2, call_id: 's2', name: 'read_file', is_error: false, output: 'body', at: at + 30 }, 13),
+    event({ event: 'step_finished', turn: 'm1', step: 2, status: 'done', at: at + 30, duration_ms: 10 }, 14),
+    event({ event: 'message_saved', message_id: 'ij2', role: 'owner', history_id: 34 }, 15),
+    event({ event: 'step_started', turn: 'm1', step: 3, at: at + 35 }, 16),
+    event({ event: 'text', turn: 'm1', step: 3, delta: '综合两次插话后的答复' }, 17),
+    event({ event: 'message_saved', message_id: 'm1', role: 'cortana', history_id: 36 }, 18),
+    event({ event: 'turn_finished', turn: 'm1', text: '综合两次插话后的答复', cancelled: false, error: null }, 19, at + 45),
+    { type: 'history', more: false, items: [
+      { id: 10, at: at - 100, role: 'cortana', text: '更早历史' },
+      { id: 30, at, role: 'owner', text: 'm1' },
+      { id: 31, at: at + 15, role: 'cortana', text: '', source: 'progress', replyable: false },
+      { id: 32, at: at + 16, role: 'owner', text: 'ij1', interjected: true },
+      { id: 33, at: at + 30, role: 'cortana', text: '', source: 'progress', replyable: false },
+      { id: 34, at: at + 31, role: 'owner', text: 'ij2', interjected: true },
+      { id: 36, at: at + 45, role: 'cortana', text: '综合两次插话后的答复' },
+    ] },
+  );
+
+  expect(segmented.items.map((item) => item.key)).toEqual([
+    'owner:m1',
+    'turn:m1:seg:1',
+    'owner:ij1',
+    'owner:slow',
+    'turn:slow',
+    'turn:m1:seg:2',
+    'owner:ij2',
+    'turn:m1',
+  ]);
+  expect(segmented.items[1]).toMatchObject({
+    type: 'turn',
+    segment: 'progress',
+    state: 'done',
+    steps: [{ step: 1, status: 'done', tools: [{ call_id: 's1', status: 'done' }] }],
+  });
+  // Concurrent slow turn started at+5 remains in its chronological slot before Step 2 (at+20) and stays running.
+  expect(segmented.items[4]).toMatchObject({
+    type: 'turn',
+    key: 'turn:slow',
+    state: 'running',
+    steps: [{ step: 1, status: 'running', tools: [{ call_id: 'slow1', status: 'running' }] }],
+  });
+  expect(segmented.items[5]).toMatchObject({
+    type: 'turn',
+    segment: 'progress',
+    state: 'done',
+    steps: [{ step: 2, status: 'done', tools: [{ call_id: 's2', status: 'done' }] }],
+  });
+  expect(segmented.items[7]).toMatchObject({
+    type: 'turn',
+    historyId: 36,
+    state: 'done',
+    text: '综合两次插话后的答复',
+    steps: [{ step: 3, status: 'done' }],
+  });
+  expect(visibleHistory(segmented.history, segmented.items).map((item) => item.id)).toEqual([10]);
+});
+
+it('interrupts running tools inside claimed stage-reply segments on cancel or disconnect', () => {
+  const midStep = reduce(
+    enqueue('m1'),
+    started('m1'),
+    event({ event: 'step_started', turn: 'm1', step: 1, at }, 2),
+    event({ event: 'tool_started', turn: 'm1', step: 1, call_id: 'c1', name: 'shell', arguments: '{}', at }, 3),
+    event({ event: 'message', kind: 'reply', turn: 'm1', text: '正在执行长任务', at: at + 5 }, 4),
+  );
+  const stopped = conversationReducer(midStep, cancelled('m1'));
+  expect(stopped.items[1]).toMatchObject({
+    type: 'message',
+    state: 'cancelled',
+    steps: [{ step: 1, status: 'interrupted', tools: [{ call_id: 'c1', status: 'interrupted', is_error: true }] }],
+  });
+
+  const disconnected = conversationReducer(midStep, { type: 'disconnect', at: at + 30 });
+  expect(disconnected.items[1]).toMatchObject({
+    type: 'message',
+    state: 'interrupted',
+    error: '已断开',
+    steps: [{ step: 1, status: 'interrupted', tools: [{ call_id: 'c1', status: 'interrupted', is_error: true }] }],
+  });
+});
+
+it('places post-claim continuation steps after interleaved concurrent turns while updating claimed steps in place', () => {
+  const interleaved = reduce(
+    enqueue('m1'),
+    started('m1'),
+    event({ event: 'step_started', turn: 'm1', step: 1, at }, 2),
+    event({ event: 'tool_started', turn: 'm1', step: 1, call_id: 'r1', name: 'reply', arguments: '{}', at }, 3),
+    event({ event: 'tool_started', turn: 'm1', step: 1, call_id: 's1', name: 'shell', arguments: '{}', at }, 4),
+    event({ event: 'tool_finished', turn: 'm1', step: 1, call_id: 'r1', name: 'reply', is_error: false, output: 'ok', at: at + 2 }, 5),
+    event({ event: 'message', kind: 'reply', turn: 'm1', text: '阶段一汇报', at: at + 3 }, 6),
+    // Concurrent independent turn runs while m1 step 1 shell is still pending.
+    enqueue('q1'),
+    started('q1'),
+    event({ event: 'turn_finished', turn: 'q1', text: '并发回复完毕', cancelled: false, error: null }, 8),
+    // Now m1's step 1 shell completes in place, and step 2 starts chronologically after q1.
+    event({ event: 'tool_finished', turn: 'm1', step: 1, call_id: 's1', name: 'shell', is_error: false, output: 'done', at: at + 15 }, 9),
+    event({ event: 'step_finished', turn: 'm1', step: 1, status: 'done', duration_ms: 15, at: at + 15 }, 10),
+    event({ event: 'step_started', turn: 'm1', step: 2, at: at + 20 }, 11),
+    event({ event: 'turn_finished', turn: 'm1', text: '最终汇总', cancelled: false, error: null }, 12),
+  );
+  expect(interleaved.items.map((item) => item.key)).toEqual([
+    'owner:m1',
+    'event:6',
+    'owner:q1',
+    'turn:q1',
+    'turn:m1',
+  ]);
+  expect(interleaved.items[1]).toMatchObject({
+    type: 'message',
+    state: 'done',
+    steps: [{ step: 1, status: 'done', tools: [{ call_id: 'r1', status: 'done' }, { call_id: 's1', status: 'done' }] }],
+  });
+  expect(interleaved.items[4]).toMatchObject({
+    type: 'turn',
+    state: 'done',
+    text: '最终汇总',
+    steps: [{ step: 2, status: 'done' }],
+  });
 });

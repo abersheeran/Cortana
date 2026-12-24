@@ -174,12 +174,13 @@ export interface HistoryItem {
   at: number;
   role: 'owner' | 'cortana';
   text: string;
+  interjected?: boolean;
   reply_to?: ReplyReference;
   in_reply_to?: ReplyReference;
   replyable?: boolean;
   attachments?: PublicAttachment[];
   tools?: { name: string; is_error: boolean }[];
-  source?: 'reply' | 'task';
+  source?: 'reply' | 'task' | 'progress';
   task?: number | null;
   task_reply_id?: number | null;
   trace?: TurnTrace;

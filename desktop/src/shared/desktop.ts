@@ -1,7 +1,71 @@
 import type { Channel, Channels, Method, ProtocolEvent, PublicAttachment, RequestArgs, Result, RpcReply, Status } from './protocol.js';
 
+export const sidebarBounds = { defaultWidth: 220, min: 184, max: 320 } as const;
+export const activityRailBounds = { defaultWidth: 304, min: 268, max: 460 } as const;
+export const minConversationWidth = 420;
+
+export function resolveRailWidths(
+  viewportWidth: number,
+  sidebarOpen: boolean,
+  activityOpen: boolean,
+  preferredSidebar: number = sidebarBounds.defaultWidth,
+  preferredActivity: number = activityRailBounds.defaultWidth,
+): { sidebarWidth: number; activityRailWidth: number; maxSidebarWidth: number; maxActivityRailWidth: number } {
+  const clamp = (value: number, min: number, max: number) => Math.min(max, Math.max(min, Math.round(value)));
+  const prefLeft = clamp(preferredSidebar, sidebarBounds.min, sidebarBounds.max);
+  const prefRight = clamp(preferredActivity, activityRailBounds.min, activityRailBounds.max);
+  if (!Number.isFinite(viewportWidth) || viewportWidth <= 0 || (!sidebarOpen && !activityOpen)) {
+    return {
+      sidebarWidth: prefLeft,
+      activityRailWidth: prefRight,
+      maxSidebarWidth: sidebarBounds.max,
+      maxActivityRailWidth: activityRailBounds.max,
+    };
+  }
+  if (sidebarOpen && !activityOpen) {
+    const maxSidebarWidth = Math.max(sidebarBounds.min, Math.min(sidebarBounds.max, viewportWidth - minConversationWidth));
+    return {
+      sidebarWidth: Math.min(prefLeft, maxSidebarWidth),
+      activityRailWidth: prefRight,
+      maxSidebarWidth,
+      maxActivityRailWidth: activityRailBounds.max,
+    };
+  }
+  if (!sidebarOpen && activityOpen) {
+    const maxActivityRailWidth = Math.max(activityRailBounds.min, Math.min(activityRailBounds.max, viewportWidth - minConversationWidth));
+    return {
+      sidebarWidth: prefLeft,
+      activityRailWidth: Math.min(prefRight, maxActivityRailWidth),
+      maxSidebarWidth: sidebarBounds.max,
+      maxActivityRailWidth,
+    };
+  }
+  const budget = Math.max(sidebarBounds.min + activityRailBounds.min, viewportWidth - minConversationWidth);
+  let left = prefLeft;
+  let right = prefRight;
+  if (left + right > budget) {
+    let excess = left + right - budget;
+    const leftSlack = Math.max(0, left - sidebarBounds.min);
+    const rightSlack = Math.max(0, right - activityRailBounds.min);
+    const totalSlack = leftSlack + rightSlack;
+    if (totalSlack > 0) {
+      const trimLeft = Math.min(leftSlack, Math.round(excess * (leftSlack / totalSlack)));
+      left -= trimLeft;
+      excess -= trimLeft;
+      right = Math.max(activityRailBounds.min, right - excess);
+      if (left + right > budget) left = Math.max(sidebarBounds.min, budget - right);
+    }
+  }
+  const maxSidebarWidth = Math.max(sidebarBounds.min, Math.min(sidebarBounds.max, budget - right));
+  const maxActivityRailWidth = Math.max(activityRailBounds.min, Math.min(activityRailBounds.max, budget - left));
+  return { sidebarWidth: left, activityRailWidth: right, maxSidebarWidth, maxActivityRailWidth };
+}
+
 export interface Preferences {
   theme: 'system' | 'light' | 'dark';
+  sidebarCollapsed: boolean;
+  sidebarWidth: number;
+  activityRailWidth: number;
   notifications: boolean;
   globalShortcut: boolean;
   openAtLogin: boolean;

@@ -11,7 +11,7 @@ import { conversationReducer, initialConversation, type Conversation } from '../
 import { ChatScreen } from '../src/renderer/screens/chat';
 import { FileViewer, useFileViewer } from '../src/renderer/file-viewer';
 import { McpScreen } from '../src/renderer/screens/mcp';
-import { FeatureMenu } from '../src/renderer/navigation';
+import { FeatureMenu, Sidebar } from '../src/renderer/navigation';
 import { TurnProgress } from '../src/renderer/screens/progress';
 import { RecordsScreen } from '../src/renderer/screens/records';
 import { TasksScreen } from '../src/renderer/screens/work';
@@ -1193,4 +1193,296 @@ it('shows clean per-segment search hits, honest batch timing, de-duplicated prog
   }));
   expect(menuHtml).toMatch(/记录.*?(?:⌘F \/ ⌘5|Ctrl\+F \/ Ctrl\+5)/);
   expect(menuHtml).toMatch(/设置.*?(?:⌘, \/ ⌘8|Ctrl\+, \/ Ctrl\+8)/);
+});
+
+it('renders mid-step stage replies, late parallel tool completions, and interjections in chronological order (live and reloaded)', async () => {
+  vi.stubGlobal('innerWidth', 1280);
+  bridge.request.mockImplementation(async (method: string) => {
+    switch (method) {
+      case 'state': return initialConversation.activity;
+      case 'history': return { items: [], more: false };
+      case 'prompts': return { prompts: [] };
+      default: return {};
+    }
+  });
+
+  await act(async () => root.render(createElement(DesktopChat)));
+  await emit(
+    { event: 'turn_started', turn: 't1' },
+    { event: 'step_started', turn: 't1', step: 1, at: at + 10 },
+    { event: 'tool_started', turn: 't1', step: 1, call_id: 'c-reply', name: 'reply', arguments: '{}', summary: '先汇报阶段结果', at: at + 20 },
+    { event: 'tool_started', turn: 't1', step: 1, call_id: 'c-shell', name: 'shell', arguments: '{}', summary: 'cargo test', at: at + 25 },
+    { event: 'message', kind: 'reply', turn: 't1', text: '先汇报阶段结果', history_id: 21, at: at + 30 },
+  );
+
+  // While Step 1 sibling tool is still running, only the stage reply card renders (no empty ghost turn card above it):
+  let articles = [...container.querySelectorAll('.chat-scroll > article.message')];
+  expect(articles.map((el) => el.id)).toEqual(['event:5']);
+  expect(articles[0].querySelector('.segment-kicker')?.textContent).toBe('阶段回复');
+  expect(articles[0].querySelector('.progress-summary')?.textContent).toContain('第 1 步 · 正在运行 reply 等 2 项工具');
+
+  // Late tool_finished for reply leaves sibling shell running on the claimed Step 1:
+  await emit(
+    { event: 'tool_finished', turn: 't1', step: 1, call_id: 'c-reply', name: 'reply', output: 'Sent.', is_error: false, at: at + 32, duration_ms: 12 },
+  );
+  expect(container.querySelector('#event\\:5 .progress-summary')?.textContent).toContain('第 1 步 · 正在运行 shell');
+
+  // Late tool_finished + step_finished route to the stage reply's Step 1, then Step 2 renders below it:
+  await emit(
+    { event: 'tool_finished', turn: 't1', step: 1, call_id: 'c-shell', name: 'shell', output: 'ok', is_error: false, at: at + 60, duration_ms: 35 },
+    { event: 'step_finished', turn: 't1', step: 1, status: 'done', at: at + 65, duration_ms: 55 },
+    { event: 'step_started', turn: 't1', step: 2, at: at + 70 },
+    { event: 'tool_started', turn: 't1', step: 2, call_id: 'c-read', name: 'file_read', arguments: '{}', summary: 'Cargo.toml', at: at + 75 },
+    { event: 'tool_finished', turn: 't1', step: 2, call_id: 'c-read', name: 'file_read', output: '[package]', is_error: false, at: at + 85, duration_ms: 10 },
+    { event: 'step_finished', turn: 't1', step: 2, status: 'done', at: at + 90, duration_ms: 20 },
+  );
+
+  // Owner interjects via composer before Step 3: Step 2 freezes in place above the interjection, Step 3 continues below it:
+  let sentId = '';
+  bridge.request.mockImplementation(async (method: string, params?: Record<string, unknown>) => {
+    if (method === 'send') {
+      sentId = String(params?.message_id ?? '');
+      return {};
+    }
+    return {};
+  });
+  const textarea = container.querySelector<HTMLTextAreaElement>('.composer textarea')!;
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(textarea, '顺便看下配置');
+    textarea.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  await act(async () => {
+    textarea.form!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+  });
+  expect(sentId).toMatch(/^m-/);
+
+  await emit(
+    { event: 'interjected', message_id: sentId, turn: 't1' },
+    { event: 'message_saved', role: 'owner', message_id: sentId, history_id: 22 },
+    { event: 'step_started', turn: 't1', step: 3, at: at + 100 },
+    { event: 'text', turn: 't1', delta: '综合回复完成' },
+    { event: 'step_finished', turn: 't1', step: 3, status: 'done', at: at + 120, duration_ms: 20 },
+    { event: 'message_saved', role: 'cortana', message_id: 't1', history_id: 23 },
+    { event: 'turn_finished', turn: 't1', text: '综合回复完成', error: null, cancelled: false },
+  );
+
+  articles = [...container.querySelectorAll('.chat-scroll > article.message')];
+  expect(articles.map((el) => el.id)).toEqual(['event:5', 'turn:t1:seg:2', `owner:${sentId}`, 'turn:t1']);
+  expect(articles[1].classList.contains('progress-segment')).toBe(true);
+  expect(articles[1].querySelector('.progress-summary')?.textContent).toContain('第 2 步 · 1 次工具调用');
+  expect(articles[2].querySelector('.owner-status[data-interjected="true"]')?.textContent).toBe('已插话');
+  expect(articles[3].textContent).toContain('综合回复完成');
+
+  // Reloaded history preserves progress-segment, 已插话 badge, and stage reply trace:
+  const reloaded: HistoryItem[] = [
+    { id: 20, at, role: 'owner', text: '帮我跑测试' },
+    {
+      id: 21, at: at + 30, role: 'cortana', source: 'reply', text: '先汇报阶段结果',
+      trace: { status: 'ok', steps: [{ step: 1, status: 'done', tools: [{ call_id: 'c-shell', name: 'shell', status: 'done' }] }] },
+    },
+    {
+      id: 22, at: at + 90, role: 'cortana', source: 'progress', text: '', replyable: false,
+      trace: { status: 'ok', steps: [{ step: 2, status: 'done', tools: [{ call_id: 'c-read', name: 'file_read', status: 'done' }] }] },
+    },
+    { id: 23, at: at + 95, role: 'owner', text: '顺便看下配置', interjected: true },
+    { id: 24, at: at + 125, role: 'cortana', text: '综合回复完成' },
+  ];
+  const doc = new DOMParser().parseFromString(renderToStaticMarkup(createElement(() => createElement(ChatScreen, {
+    draft: useMessageDraft(), chat: initialConversation, timezone: '+00:00',
+    history: { items: reloaded, more: false }, historyError: '', restoreError: '',
+    loadOlder: vi.fn(), loadHistory: vi.fn(), send: vi.fn(),
+    answer: vi.fn(), answering: [], target: null, clearTarget: vi.fn(),
+    menuButton: null, featureMenuOpen: false, sleepPending: false, canStop: false, stopping: false,
+    onStopAll: vi.fn(), onStopTurn: vi.fn(), onTasks: vi.fn(), onMemory: vi.fn(),
+  }))), 'text/html');
+  const savedArticles = [...doc.querySelectorAll('.chat-scroll > article.message')];
+  expect(savedArticles.map((el) => el.id)).toEqual(['history:20', 'history:21', 'history:22', 'history:23', 'history:24']);
+  expect(savedArticles[1].querySelector('.segment-kicker')?.textContent).toBe('阶段回复');
+  expect(savedArticles[2].classList.contains('progress-segment')).toBe(true);
+  expect(savedArticles[2].getAttribute('data-history-id')).toBeNull();
+  expect(savedArticles[3].querySelector('.owner-status[data-interjected="true"]')?.textContent).toBe('已插话');
+});
+
+it('resizes Sidebar via keyboard and double-click and avoids duplicate recent-results when Sidebar is open', async () => {
+  const onCommit = vi.fn();
+  const chatWithTask = conversationReducer(initialConversation, {
+    type: 'history',
+    items: [{ id: 10, at, role: 'cortana', source: 'task', task: 7, text: '# 巡检完成\n一切正常' }],
+    more: false,
+  });
+  const trigger = { current: null };
+  await act(async () => root.render(createElement('div', null,
+    createElement(Sidebar, {
+      view: 'chat', pending: 0, runningTasks: 1, channelAlerts: 0, navigate: vi.fn(),
+      controls: null, chat: chatWithTask, timezone: '+00:00', onJump: vi.fn(),
+      width: 240, maxWidth: 320, onDragWidth: vi.fn(), onCommitWidth: onCommit,
+    }),
+    createElement(FeatureMenu, {
+      id: 'menu', view: 'chat', pending: 0, runningTasks: 1, channelAlerts: 0, navigate: vi.fn(),
+      presence: 'idle', trigger, onClose: vi.fn(), chat: chatWithTask, timezone: '+00:00',
+      showRecentResults: false, onJump: vi.fn(),
+    }),
+  )));
+
+  expect(container.querySelectorAll('[aria-label="最近任务结果"]')).toHaveLength(1);
+  const handle = container.querySelector<HTMLElement>('.sidebar-resizer[role="separator"]')!;
+  await key(handle, 'ArrowRight');
+  expect(onCommit).toHaveBeenLastCalledWith(256);
+  await act(async () => { handle.dispatchEvent(new MouseEvent('dblclick', { bubbles: true })); });
+  expect(onCommit).toHaveBeenLastCalledWith(220);
+});
+
+it('shows a single stopped marker whether cancellation hits a running stage reply or follows a completed pre-interjection segment', async () => {
+  vi.stubGlobal('innerWidth', 1280);
+  bridge.request.mockImplementation(async (method: string) => {
+    switch (method) {
+      case 'state': return initialConversation.activity;
+      case 'history': return { items: [], more: false };
+      case 'prompts': return { prompts: [] };
+      default: return {};
+    }
+  });
+  await act(async () => root.render(createElement(DesktopChat)));
+
+  // Case A: Cancelled while a stage reply's sibling tool is still running -> stage reply shows 已停止 once, no extra empty card.
+  await emit(
+    { event: 'turn_started', turn: 'stop-mid' },
+    { event: 'step_started', turn: 'stop-mid', step: 1, at: at + 5 },
+    { event: 'tool_started', turn: 'stop-mid', step: 1, call_id: 'r1', name: 'reply', arguments: '{}', at: at + 10 },
+    { event: 'tool_started', turn: 'stop-mid', step: 1, call_id: 's1', name: 'shell', arguments: '{}', summary: 'sleep 10', at: at + 12 },
+    { event: 'message', kind: 'reply', turn: 'stop-mid', text: '中途阶段说明', history_id: 31, at: at + 15 },
+    { event: 'tool_finished', turn: 'stop-mid', step: 1, call_id: 'r1', name: 'reply', output: 'Sent.', is_error: false, at: at + 16 },
+    { event: 'turn_finished', turn: 'stop-mid', text: '', error: null, cancelled: true },
+  );
+  let articles = [...container.querySelectorAll('.chat-scroll > article.message')];
+  expect(articles.map((el) => el.id)).toEqual(['event:5']);
+  expect(articles[0].querySelector('.progress-summary')?.textContent).toBe('已停止');
+
+  // Case B: Step 1 completed, owner interjected, then cancelled before Step 2 started -> 已停止 renders right below the interjection.
+  let interjectId = '';
+  bridge.request.mockImplementation(async (method: string, params?: Record<string, unknown>) => {
+    if (method === 'send') interjectId = String(params?.message_id ?? '');
+    return {};
+  });
+  await emit(
+    { event: 'turn_started', turn: 'stop-after' },
+    { event: 'step_started', turn: 'stop-after', step: 1, at: at + 105 },
+    { event: 'tool_started', turn: 'stop-after', step: 1, call_id: 'm1', name: 'memory_search', arguments: '{}', summary: '索引', at: at + 110 },
+    { event: 'tool_finished', turn: 'stop-after', step: 1, call_id: 'm1', name: 'memory_search', output: '1 hit', is_error: false, at: at + 115 },
+    { event: 'step_finished', turn: 'stop-after', step: 1, status: 'done', at: at + 116, duration_ms: 11 },
+  );
+  const textarea = container.querySelector<HTMLTextAreaElement>('.composer textarea')!;
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(textarea, '先停一下');
+    textarea.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  await act(async () => {
+    textarea.form!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+  });
+  await emit(
+    { event: 'interjected', message_id: interjectId, turn: 'stop-after' },
+    { event: 'turn_finished', turn: 'stop-after', text: '', error: null, cancelled: true },
+  );
+  articles = [...container.querySelectorAll('.chat-scroll > article.message')];
+  expect(articles.map((el) => el.id)).toEqual(['event:5', 'turn:stop-after:seg:1', `owner:${interjectId}`, 'turn:stop-after']);
+  expect(articles[1].querySelector('.progress-summary')?.textContent).toContain('1 步 · 1 次工具调用');
+  expect(articles[2].querySelector('.owner-status[data-interjected="true"]')?.textContent).toBe('已插话');
+  expect(articles[3].querySelector('.progress-summary')?.textContent).toBe('已停止');
+});
+
+it('routes in-flight pre-interjection tool results back above interjection and avoids duplicate reply-origin pills', async () => {
+  vi.stubGlobal('innerWidth', 1280);
+  let sentCount = 0;
+  let turn1Id = '';
+  let turn2Id = '';
+  let interjectId = '';
+  bridge.request.mockImplementation(async (method: string, params?: Record<string, unknown>) => {
+    switch (method) {
+      case 'state': return initialConversation.activity;
+      case 'history': return { items: [], more: false };
+      case 'prompts': return { prompts: [] };
+      case 'send': {
+        sentCount += 1;
+        const id = String(params?.message_id ?? '');
+        if (sentCount === 1) turn1Id = id;
+        else if (sentCount === 2) turn2Id = id;
+        else interjectId = id;
+        return {};
+      }
+      default: return {};
+    }
+  });
+  await act(async () => root.render(createElement(DesktopChat)));
+
+  const sendOwner = async (text: string) => {
+    const textarea = container.querySelector<HTMLTextAreaElement>('.composer textarea')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(textarea, text);
+      textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => {
+      textarea.form!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+  };
+
+  // Owner sends turn1 and turn2; turn2 completes in between.
+  await sendOwner('核对主流程');
+  await emit(
+    { event: 'message_saved', message_id: turn1Id, role: 'owner', history_id: 1 },
+    { event: 'turn_started', turn: turn1Id },
+    { event: 'step_started', turn: turn1Id, step: 1, at: at + 5 },
+    { event: 'tool_started', turn: turn1Id, step: 1, call_id: 'r1', name: 'reply', arguments: '{}', at: at + 6 },
+    { event: 'message', kind: 'reply', turn: turn1Id, text: '阶段说明一', history_id: 2, at: at + 7 },
+    { event: 'tool_finished', turn: turn1Id, step: 1, call_id: 'r1', name: 'reply', output: 'Sent.', is_error: false, at: at + 8 },
+    { event: 'step_finished', turn: turn1Id, step: 1, status: 'done', at: at + 9, duration_ms: 4 },
+  );
+  await sendOwner('独立插队任务');
+  await emit(
+    { event: 'message_saved', message_id: turn2Id, role: 'owner', history_id: 3 },
+    { event: 'turn_started', turn: turn2Id },
+    { event: 'text', turn: turn2Id, delta: '独立回复完成' },
+    { event: 'turn_finished', turn: turn2Id, text: '独立回复完成', error: null, cancelled: false },
+    // Step 2 of turn1 starts with an in-flight shell tool AFTER turn2:
+    { event: 'step_started', turn: turn1Id, step: 2, at: at + 20 },
+    { event: 'tool_started', turn: turn1Id, step: 2, call_id: 'pre-sh', name: 'shell', arguments: '{"command":"echo pre-ok"}', summary: 'echo pre-ok', at: at + 21 },
+  );
+
+  // Owner interjects WHILE Step 2's shell tool is still in-flight!
+  await sendOwner('补充核对第三步');
+  await emit(
+    { event: 'message_saved', message_id: interjectId, role: 'owner', history_id: 4 },
+    { event: 'interjected', message_id: interjectId, turn: turn1Id },
+    // Now the pre-interjection in-flight tool finishes AFTER interjected:
+    { event: 'tool_finished', turn: turn1Id, step: 2, call_id: 'pre-sh', name: 'shell', output: 'pre-interject-output', is_error: false, at: at + 30 },
+    { event: 'step_finished', turn: turn1Id, step: 2, status: 'done', at: at + 31, duration_ms: 11 },
+    // Step 3 runs after the interjection:
+    { event: 'step_started', turn: turn1Id, step: 3, at: at + 40 },
+    { event: 'text', turn: turn1Id, step: 3, delta: '第三步最终结论' },
+    { event: 'step_finished', turn: turn1Id, step: 3, status: 'done', at: at + 45, duration_ms: 5 },
+    { event: 'turn_finished', turn: turn1Id, text: '第三步最终结论', error: null, cancelled: false },
+  );
+
+  const articles = [...container.querySelectorAll('.chat-scroll > article.message')];
+  expect(articles.map((el) => el.id)).toEqual([
+    `owner:${turn1Id}`,
+    'event:5',
+    `owner:${turn2Id}`,
+    `turn:${turn2Id}`,
+    `turn:${turn1Id}:seg:2`,
+    `owner:${interjectId}`,
+    `turn:${turn1Id}`,
+  ]);
+
+  // Pre-interjection segment sits ABOVE 已插话, carries 回应 (after turn2), has no orphan .message-meta, and holds pre-sh's output!
+  const preSeg = articles[4];
+  expect(preSeg.classList.contains('progress-segment')).toBe(true);
+  expect(preSeg.querySelector('.message-meta')).toBeNull();
+  expect(preSeg.querySelector('.reply-origin')?.textContent).toContain('核对主流程');
+  await act(async () => preSeg.querySelector<HTMLButtonElement>('.progress-toggle')!.click());
+  expect(preSeg.querySelector('.step-io[aria-label="输出"]')?.textContent).toContain('pre-interject-output');
+
+  // Post-interjection final reply sits directly below 已插话 (same owner turn), so it does not repeat a redundant 回应 pill:
+  expect(articles[5].querySelector('.owner-status[data-interjected="true"]')?.textContent).toBe('已插话');
+  expect(articles[6].querySelector('.reply-origin')).toBeNull();
+  expect(articles[6].querySelector('.progress-summary')?.textContent).toBe('第 3 步');
 });

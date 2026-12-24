@@ -1,11 +1,17 @@
 import { shortcut, ariaShortcut } from '../platform';
-import { useEffect, useRef, useState, type RefObject } from 'react';
-import type { Answer } from '../../shared/protocol.js';
+import { Fragment, useEffect, useRef, useState, type RefObject } from 'react';
+import { activityRailBounds } from '../../shared/desktop.js';
+import type { Answer, StepTrace, Task, TokenUsage } from '../../shared/protocol.js';
 import { Badge, duringComposition, ErrorLine, Icon, PromptHtml, useClock, useResource } from '../components';
 import { promptKey, turnStartedAt, type Owner, type PromptCard, type Turn } from '../conversation';
-import { errorText, originLabel } from '../format';
+import { compactPath, errorText, formatDuration, formatTokens, originLabel } from '../format';
+import { ResizeHandle } from '../navigation';
 import type { TasksState } from '../tasks';
-import { runningDuration, runningLabel, taskActivityLine, turnLiveDetail, TurnProgress } from './progress';
+import {
+  activityStatus, contextLabel, latestTaskActivity, recallBadgeLabel, runningDuration, runningLabel,
+  stepLabel, taskActivityLine, taskStatusLabel, taskStatusParts, toolStatus, turnLiveDetail,
+} from './progress';
+import { recallInfo, summarizeRecall } from './recall';
 import { loadTasks, taskKind } from './work';
 
 function OpenPromptCard({ prompt, answer, disabled }: {
@@ -57,19 +63,152 @@ function ownerSummary(owner: Owner | undefined, fallback: string) {
   return line || owner?.attachments?.[0]?.name || fallback;
 }
 
-export function ActivityRail({ open, pending, promptsRef, answer, answering, replies, runningTasks, organizingMemory,
+function ActivityTaskCard({ task, now, onTasks }: {
+  task: Task; now: number; onTasks: (task?: number) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const run = task.active_run;
+  const duration = run ? runningDuration(Math.max(0, now - run.started_at)) || '0s' : '';
+  const steps = run?.steps ?? [];
+  const hasSteps = steps.length > 0;
+  const activeStep = steps.at(-1);
+  const statusText = taskStatusLabel(run);
+  const statusParts = taskStatusParts(run);
+  const subActivity = taskActivityLine(run);
+  const activeActivity = latestTaskActivity(run);
+  const activeSubTool = activeActivity && activeActivity.kind !== 'note' ? activeActivity : undefined;
+  const activeSubState = activeSubTool && activeSubTool.status !== 'running' && activeSubTool.status !== 'done'
+    ? (activityStatus[activeSubTool.status] ?? activeSubTool.status)
+    : undefined;
+  const activeSubTarget = activeSubTool?.summary ? compactPath(activeSubTool.summary, 42) : '';
+  const detail = run ? turnLiveDetail(activeStep, false, !!run.delivering) : undefined;
+  const liveRaw = subActivity ?? (detail?.kind === 'tool' ? detail.tool.summary : detail?.latestLine) ?? '';
+  const liveDisplay = liveRaw ? compactPath(liveRaw, 42) : '';
+  const recall = run ? summarizeRecall(steps.flatMap((step) => step.tools)) : undefined;
+  const recallBadge = recallBadgeLabel(recall);
+  const toolErrors = steps.reduce((count, step) => count + step.tools.filter((tool) => tool.status === 'error').length, 0);
+  const errors = steps.reduce((count, step) => count + Number(step.status === 'error'), toolErrors);
+  const hasBadges = Boolean(
+    run?.waiting_approval
+    || (run && !run.waiting_approval && run.delivering)
+    || (run && !run.waiting_approval && run.pending_approvals > 0)
+    || run?.resumed
+    || recallBadge
+    || errors > 0,
+  );
+  const usage = open && run ? (run.usage ?? steps.reduce<TokenUsage | undefined>((total, step) => step.usage ? {
+    input_tokens: (total?.input_tokens ?? 0) + step.usage.input_tokens,
+    output_tokens: (total?.output_tokens ?? 0) + step.usage.output_tokens,
+  } : total, undefined)) : undefined;
+
+  return <article className="activity-card activity-task" data-task-id={task.id}>
+    <div className="activity-task-head">
+      <h4>任务 #{task.id}</h4>
+      <span className="meta">{originLabel(task.origin)} · {taskKind[task.start]}</span>
+      {duration && <span className="activity-duration">{duration}</span>}
+    </div>
+    <button className="activity-task-link" type="button" title={task.prompt}
+      aria-label={`查看任务 #${task.id} 详情`} onClick={() => onTasks(task.id)}>
+      <span className="task-preview">{task.prompt}</span><Icon name="arrow" />
+    </button>
+    {hasBadges && <div className="activity-task-badges">
+      {run?.waiting_approval && <Badge tone="warning">等待确认</Badge>}
+      {run && !run.waiting_approval && run.delivering && <Badge tone="warning">投递中</Badge>}
+      {run && !run.waiting_approval && run.pending_approvals > 0 &&
+        <Badge tone="warning">{run.pending_approvals} 项待确认</Badge>}
+      {run?.resumed && <Badge>中断后继续</Badge>}
+      {recall && recallBadge && <span className="progress-recall-badge" data-recall-state={recall.state} title={recallBadge}>
+        <Icon name="memory" />{recallBadge}
+      </span>}
+      {errors > 0 && <Badge tone="danger">{errors} 项出错</Badge>}
+    </div>}
+    {(Boolean(run) || task.running) && <section className="activity-task-monitor" data-open={open}
+      data-waiting={run?.waiting_approval ? 'true' : undefined}
+      data-has-errors={errors > 0 ? 'true' : undefined}
+      aria-label={`任务 #${task.id} 执行进度`}>
+      <button className="activity-task-toggle progress-toggle" type="button"
+        aria-expanded={open} disabled={!hasSteps} onClick={() => setOpen((value) => !value)}>
+        <span className="activity-task-dot" aria-hidden="true" />
+        <span className="activity-task-state" title={statusText}>
+          {statusParts.step !== undefined && <span className="activity-state-step">{`第 ${statusParts.step} 步 · `}</span>}
+          <span className="activity-state-action">{statusParts.action}</span>
+          {statusParts.tool && <>{' '}<code className="activity-state-tool">{statusParts.tool}</code></>}
+          {statusParts.tail && <span className="activity-state-action">{statusParts.tail}</span>}
+        </span>
+        {hasSteps && <Icon name="down" />}
+      </button>
+      {!open && activeSubTool && <div className="activity-task-sub" data-status={activeSubTool.status} title={subActivity ?? undefined}>
+        <div className="activity-sub-head">
+          <code className="activity-sub-tool">{activeSubTool.name}</code>
+          {activeSubState && <>{' '}<span className="activity-sub-state">{activeSubState}</span></>}
+        </div>
+        {activeSubTarget && <>{' '}<p className="activity-sub-target">{activeSubTarget}</p></>}
+      </div>}
+      {!open && !activeSubTool && liveDisplay && <div className="activity-task-sub" title={liveRaw}>
+        <p className="activity-sub-target">{liveDisplay}</p>
+      </div>}
+      {open && hasSteps && <>
+        {usage && <p className="activity-task-usage">{formatTokens(usage)}</p>}
+        {steps.map((step) => {
+          const stepTime = formatDuration(step.duration_ms);
+          const showStepHead = steps.length > 1 || !step.tools.length || step.compacted;
+          return <Fragment key={step.step}>
+            {showStepHead && <p className="activity-step-head" data-status={step.status}>
+              {`第 ${step.step} 步 · ${stepLabel(step)}${stepTime ? ' · ' + stepTime : ''}${step.compacted ? ' · 已压缩' : ''}`}
+            </p>}
+            {step.tools.map((tool, index) => {
+              const toolRecall = recallInfo(tool);
+              const toolTime = formatDuration(tool.duration_ms);
+              return <div className="step-tool activity-step-tool" key={`${tool.call_id}:${index}`}
+                data-status={tool.status} data-kind={toolRecall ? 'memory' : 'tool'}
+                data-recall-state={toolRecall?.state}>
+                <div className="activity-tool-row">
+                  <code title={tool.name}>{tool.name}</code>
+                  {tool.summary && <span className="step-tool-summary" title={tool.summary}>{compactPath(tool.summary, 31)}</span>}
+                  <span className="activity-tool-state">
+                    {toolRecall?.label ?? toolStatus[tool.status]}{toolTime ? ` · ${toolTime}` : ''}
+                  </span>
+                </div>
+                {tool.context_tokens !== undefined && <p className="activity-tool-tokens">{contextLabel(tool.context_tokens)}</p>}
+                {(tool.activities ?? []).map((item) => {
+                  const actDuration = item.duration_ms ? formatDuration(item.duration_ms) : '';
+                  const statusLabel = activityStatus[item.status] ?? item.status;
+                  return <p className="tool-activity-item" key={item.id} data-status={item.status} data-kind={item.kind}>
+                    {item.kind === 'note' ? <span className="tool-activity-note">{item.summary ?? item.name}</span> : <>
+                      <code className="tool-activity-name">{item.name}</code>
+                      {item.summary && <span className="tool-activity-summary" title={item.summary}>{compactPath(item.summary, 31)}</span>}
+                      <span className="tool-activity-status">{statusLabel}</span>
+                      {actDuration && <span className="tool-activity-duration">{actDuration}</span>}
+                    </>}
+                  </p>;
+                })}
+              </div>;
+            })}
+            {step.error && <p className="activity-step-error">{step.error}</p>}
+          </Fragment>;
+        })}
+      </>}
+    </section>}
+  </article>;
+}
+
+export function ActivityRail({ open, docked = false, width = activityRailBounds.defaultWidth, maxWidth = activityRailBounds.max,
+  onDragWidth, onCommitWidth, pending, promptsRef, answer, answering, replies, runningTasks, organizingMemory,
   canStop, stopping, onStopAll, onStopTurn, onJump, onTasks, onMemory, onCollapse,
-  timezone = '+00:00', tasksState, tasksError = '', refreshTasks }: {
-  open: boolean; pending: PromptCard[]; promptsRef: RefObject<HTMLElement | null>;
+  tasksState, tasksError = '', refreshTasks }: {
+  open: boolean; docked?: boolean; width?: number; maxWidth?: number;
+  onDragWidth?: (width: number) => void; onCommitWidth?: (width: number) => void;
+  pending: PromptCard[]; promptsRef: RefObject<HTMLElement | null>;
   answer: (id: string, choice: Answer) => Promise<void>; answering: string[];
   replies: { runningTurns: Turn[]; queuedOwners: Owner[]; queuedCount: number;
-    owners: ReadonlyMap<string, Owner>; waitingTurns: ReadonlySet<string> };
+    owners: ReadonlyMap<string, Owner>; waitingTurns: ReadonlySet<string>;
+    segmentSteps?: ReadonlyMap<string, StepTrace>; segmentStarts?: ReadonlyMap<string, number> };
   runningTasks: number; organizingMemory: boolean; canStop: boolean; stopping: boolean;
   onStopAll: () => void; onStopTurn: (turn: string) => void; onJump: (id: string) => void;
   onTasks: (task?: number) => void; onMemory: () => void; onCollapse: () => void;
   timezone?: string; tasksState?: TasksState; tasksError?: string; refreshTasks?: () => Promise<unknown>;
 }) {
-  const { runningTurns, queuedOwners, queuedCount, owners, waitingTurns } = replies;
+  const { runningTurns, queuedOwners, queuedCount, owners, waitingTurns, segmentSteps, segmentStarts } = replies;
   const managed = tasksState !== undefined && refreshTasks !== undefined;
   const { data, refresh } = useResource(loadTasks, 10_000, !managed && runningTasks > 0);
   const previousRunningTasks = useRef(runningTasks);
@@ -99,6 +238,16 @@ export function ActivityRail({ open, pending, promptsRef, answer, answering, rep
   const hasOtherActivity = hasReplies || runningTasks > 0 || organizingMemory;
 
   return <aside className="activity-rail" aria-label="右侧活动栏">
+    {docked && onDragWidth && onCommitWidth && <ResizeHandle
+      side="right"
+      label="调整右侧活动栏宽度"
+      value={width}
+      min={activityRailBounds.min}
+      max={maxWidth}
+      defaultWidth={activityRailBounds.defaultWidth}
+      onDrag={onDragWidth}
+      onCommit={onCommitWidth}
+    />}
     <header className="activity-header">
       <h2>{pending.length > 0 && !hasOtherActivity ? '等你确认' : '正在处理'}</h2>
       <button type="button" className="button quiet icon-button" aria-label="收起活动栏" title="收起活动栏"
@@ -117,18 +266,20 @@ export function ActivityRail({ open, pending, promptsRef, answer, answering, rep
         </header>
         {runningTurns.map((turn) => {
           const summary = ownerSummary(owners.get(turn.id), '进行中的回复');
-          const step = turn.steps.at(-1);
+          const step = turn.steps.at(-1) ?? segmentSteps?.get(turn.id);
           const status = runningLabel(step, waitingTurns.has(turn.id), !!turn.text);
-          const duration = runningDuration(Math.max(0, now - turnStartedAt(turn))) || '0s';
+          const startAt = segmentStarts?.get(turn.id) ?? turnStartedAt(turn);
+          const duration = runningDuration(Math.max(0, now - startAt)) || '0s';
           const detail = turnLiveDetail(step, !!turn.text);
-          const live = detail?.kind === 'tool' ? detail.tool.summary : detail?.latestLine;
+          const liveRaw = detail?.kind === 'tool' ? detail.tool.summary : detail?.latestLine;
+          const live = liveRaw ? compactPath(liveRaw, 38) : undefined;
           return <article className="activity-card activity-reply" key={turn.id}>
             <button type="button" className="activity-jump" onClick={() => onJump(turn.key)}>
               <span className="activity-summary" title={summary}>{summary}</span>
               <span className="activity-reply-status">
                 <span className="activity-state" title={status}>{status}</span><span className="activity-duration">{duration}</span>
               </span>
-              {live && <span className="activity-live-detail" data-kind={detail?.kind} title={live}>{live}</span>}
+              {live && <span className="activity-live-detail" data-kind={detail?.kind} title={liveRaw}>{live}</span>}
             </button>
             <button type="button" className="button quiet icon-button" aria-label="停止此回复" title="停止此回复"
               disabled={stopping} onClick={() => onStopTurn(turn.id)}><Icon name="stop" /></button>
@@ -149,39 +300,7 @@ export function ActivityRail({ open, pending, promptsRef, answer, answering, rep
           <div className="grow"><h3>后台任务{activeTasks.length > 0 && <span> {activeTasks.length}</span>}</h3>{activeTasks.length === 0 && <p className="meta">{runningTasks} 项任务运行中</p>}</div>
           <button type="button" className="button quiet activity-link" onClick={() => onTasks()}>查看任务</button>
         </header>
-        {activeTasks.map((task) => {
-          const run = task.active_run;
-          const duration = run ? runningDuration(Math.max(0, now - run.started_at)) || '0s' : '';
-          const subActivity = taskActivityLine(run);
-          return <article className="activity-card activity-task" key={task.id} data-task-id={task.id}>
-            <button className="activity-task-link" type="button" title={task.prompt}
-              aria-label={`查看任务 #${task.id} 详情`} onClick={() => onTasks(task.id)}>
-              <span className="task-preview">{task.prompt}</span><Icon name="arrow" />
-            </button>
-            <div className="activity-task-head">
-              <h4>任务 #{task.id}</h4>
-              <span className="meta">{originLabel(task.origin)} · {taskKind[task.start]}{run?.resumed ? ' · 中断后继续' : ''}</span>
-              {run?.waiting_approval && <Badge tone="warning">等待确认</Badge>}
-              {run && !run.waiting_approval && run.delivering && <Badge tone="warning">投递中</Badge>}
-              {run && !run.waiting_approval && run.pending_approvals > 0 &&
-                <Badge tone="warning">{run.pending_approvals} 项待确认</Badge>}
-              {duration && <span className="activity-duration">{duration}</span>}
-            </div>
-            {run && <div className="activity-task-progress">
-              {subActivity && <p className="activity-task-sub" title={subActivity}>{subActivity}</p>}
-              <TurnProgress
-                trace={{ status: 'running', started_at: run.started_at, usage: run.usage, steps: run.steps }}
-                timezone={timezone}
-                waiting={run.waiting_approval}
-                delivering={!!run.delivering}
-                pendingApprovals={run.pending_approvals}
-                resumed={run.resumed}
-                compact
-                ariaLabel={`任务 #${task.id} 执行进度`}
-              />
-            </div>}
-          </article>;
-        })}
+        {activeTasks.map((task) => <ActivityTaskCard key={task.id} task={task} now={now} onTasks={onTasks} />)}
       </section>}
       {organizingMemory && <section className="activity-section activity-memory" aria-label="记忆整理">
         <header className="activity-section-head">

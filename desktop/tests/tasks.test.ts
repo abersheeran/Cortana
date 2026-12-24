@@ -475,7 +475,9 @@ it('opens and closes ActivityRail from live task events without lagging on activ
   // Even though `tasks` RPC failed, the live card MUST remain visible (not cleared by transient error):
   const railCard = container.querySelector('.activity-task[data-task-id="12"]')!;
   expect(railCard).not.toBeNull();
-  expect(railCard.querySelector('.progress')?.getAttribute('data-compact')).toBe('true');
+  expect(railCard.querySelector('.activity-task-monitor')).not.toBeNull();
+  expect(railCard.querySelector('.progress')).toBeNull();
+  expect(railCard.querySelectorAll('.activity-duration')).toHaveLength(1);
 
   // Expand to check note (no "完成 0ms"), denied status ("已拒绝"), summary, and preserved context_tokens:
   await act(async () => railCard.querySelector<HTMLButtonElement>('.progress-toggle')!.click());
@@ -635,4 +637,173 @@ it('closes still-running sub-activities on task_tool_finished (both explicit and
   const card = container.querySelector('.task-card[data-task-id="16"]')!;
   expect(card.querySelector('.progress-toolbar')?.textContent).toContain('输入 140 · 输出 32');
   expect(card.querySelector('.step-facts')?.textContent).not.toContain('输入 140');
+});
+
+it('renders dedicated ActivityTaskCard for crowded recall+sub-activity tasks and summaryless tasks without nested progress', async () => {
+  const ultraLongFile = '/workspace/synthetic/cortana-ui/packages/desktop/src/renderer/components/deep/nested/activity_task_monitor_card.tsx';
+  bridge.request.mockImplementation(async (method: string) => {
+    switch (method) {
+      case 'state': return { ...initialConversation.activity, tasks_running: 3 };
+      case 'history': return { items: [], more: false };
+      case 'prompts': return { prompts: [] };
+      case 'tasks': return {
+        seq: 4,
+        tasks: [
+          makeTask(87, {
+            origin: 'desktop',
+            start: 'now',
+            prompt: '复核桌面后台监控长路径卡片布局，保持单总计时与完整文件名可读性',
+            active_run: {
+              run_id: 'r87',
+              started_at: baseAt - 411_000,
+              resumed: true,
+              waiting_approval: false,
+              pending_approvals: 0,
+              steps: [
+                {
+                  step: 1,
+                  status: 'done',
+                  started_at: baseAt - 410_000,
+                  finished_at: baseAt - 405_000,
+                  duration_ms: 5000,
+                  tools: [{
+                    call_id: 'mem-87',
+                    name: 'memory_search',
+                    summary: '任务卡片层次',
+                    output: '/memories/ui/task-card.md\n  保持单总计时与完整文件名',
+                    status: 'done',
+                  }],
+                },
+                {
+                  step: 4,
+                  status: 'running',
+                  started_at: baseAt - 60_000,
+                  tools: [{
+                    call_id: 'cc-4',
+                    name: 'claude_code',
+                    summary: '/workspace/synthetic/cortana-ui/packages/desktop',
+                    context_tokens: 24_600,
+                    status: 'running',
+                    activities: [{
+                      id: 'act-edit-87',
+                      kind: 'tool',
+                      name: 'Edit',
+                      summary: ultraLongFile,
+                      status: 'running',
+                      started_at: baseAt - 12_000,
+                    }],
+                  }],
+                },
+              ],
+            },
+          }),
+          makeTask(88, {
+            start: 'at',
+            prompt: '检查线上构建告警并生成修复补丁草稿，完成后在桌面回报关键变更与验证输出',
+            active_run: {
+              run_id: 'r88',
+              started_at: baseAt,
+              waiting_approval: false,
+              pending_approvals: 2,
+              steps: [
+                {
+                  step: 1,
+                  status: 'done',
+                  started_at: baseAt + 5,
+                  finished_at: baseAt + 25,
+                  duration_ms: 20,
+                  tools: [{
+                    call_id: 'mem-1',
+                    name: 'memory_search',
+                    summary: '构建告警',
+                    output: '/memories/ops/build.md\n  1. 检查构建缓存',
+                    status: 'done',
+                  }],
+                },
+                {
+                  step: 14,
+                  status: 'running',
+                  started_at: baseAt + 40,
+                  tools: [{
+                    call_id: 'cc-14',
+                    name: 'claude_code',
+                    summary: '/Users/demo/workspace/packages/backend/services/api',
+                    status: 'running',
+                    activities: [{
+                      id: 'act-bash',
+                      kind: 'approval',
+                      name: 'Bash',
+                      summary: 'npm test -- tests/tasks.test.ts',
+                      status: 'waiting_approval',
+                      started_at: baseAt + 50,
+                    }],
+                  }],
+                },
+              ],
+            },
+          }),
+          makeTask(89, {
+            prompt: '无摘要后台检查',
+            active_run: {
+              run_id: 'r89',
+              started_at: baseAt + 10,
+              waiting_approval: false,
+              pending_approvals: 0,
+              steps: [{
+                step: 1,
+                status: 'running',
+                started_at: baseAt + 15,
+                tools: [{ call_id: 'sh-1', name: 'shell', status: 'running', started_at: baseAt + 20 }],
+              }],
+            },
+          }),
+        ],
+      };
+      default: return {};
+    }
+  });
+
+  await act(async () => root.render(createElement(DesktopApp, { view: 'chat' })));
+
+  // Task #87: task.png-style card (桌面 · 后台, single timer, 中断后继续 + 已回忆, 第 4 步 claude_code, Edit ultra-long path preserving full filename):
+  const refCard = container.querySelector('.activity-task[data-task-id="87"]')!;
+  expect(refCard).not.toBeNull();
+  expect(refCard.querySelector('.activity-task-head .meta')?.textContent).toBe('桌面 · 后台');
+  expect(refCard.querySelectorAll('.activity-duration')).toHaveLength(1);
+  const badgeTexts = [...refCard.querySelectorAll('.activity-task-badges > *')].map((el) => el.textContent);
+  expect(badgeTexts).toEqual(['中断后继续', '已回忆']);
+  expect(refCard.querySelector('.activity-task-state')?.textContent).toBe('第 4 步 · 正在运行 claude_code');
+  expect(refCard.querySelector('.activity-state-tool')?.textContent).toBe('claude_code');
+  const refSub = refCard.querySelector('.activity-task-sub')!;
+  expect(refSub.getAttribute('title')).toBe(`Edit ${ultraLongFile}`);
+  expect(refSub.querySelector('.activity-sub-tool')?.textContent).toBe('Edit');
+  expect(refSub.querySelector('.activity-sub-target')?.textContent).toContain('activity_task_monitor_card.tsx');
+
+  await act(async () => refCard.querySelector<HTMLButtonElement>('.activity-task-toggle')!.click());
+  expect(refCard.querySelector('.activity-task-sub')).toBeNull();
+  expect(refCard.querySelectorAll('.activity-duration')).toHaveLength(1);
+  expect(refCard.querySelector('.tool-activity-summary')?.textContent).toContain('activity_task_monitor_card.tsx');
+
+  // Task #88: Step 14 claude_code + waiting_approval Bash sub-activity structured onto separate tool/status and command target rows:
+  const crowded = container.querySelector('.activity-task[data-task-id="88"]')!;
+  expect(crowded).not.toBeNull();
+  expect(crowded.querySelector('.progress')).toBeNull();
+  expect(crowded.querySelectorAll('.activity-duration')).toHaveLength(1);
+  expect(crowded.querySelector('.activity-task-state')?.textContent).toBe('第 14 步 · 正在运行 claude_code');
+  const sub = crowded.querySelector('.activity-task-sub')!;
+  expect(sub.getAttribute('title')).toBe('等待确认 Bash npm test -- tests/tasks.test.ts');
+  expect(sub.querySelector('.activity-sub-tool')?.textContent).toBe('Bash');
+  expect(sub.querySelector('.activity-sub-state')?.textContent).toBe('等待确认');
+  expect(sub.querySelector('.activity-sub-target')?.textContent).toBe('npm test -- tests/tasks.test.ts');
+
+  await act(async () => crowded.querySelector<HTMLButtonElement>('.activity-task-toggle')!.click());
+  expect(crowded.querySelector('.activity-task-sub')).toBeNull();
+  expect(crowded.querySelectorAll('.activity-step-head')).toHaveLength(2);
+  expect(crowded.querySelector('.tool-activity-summary')?.textContent).toBe('npm test -- tests/tasks.test.ts');
+
+  // Summaryless real task card: no empty badges row and no orphan sub line:
+  const plain = container.querySelector('.activity-task[data-task-id="89"]')!;
+  expect(plain.querySelector('.activity-task-badges')).toBeNull();
+  expect(plain.querySelector('.activity-task-sub')).toBeNull();
+  expect(plain.querySelector('.activity-task-state')?.textContent).toBe('第 1 步 · 正在运行 shell');
 });

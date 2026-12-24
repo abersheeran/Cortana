@@ -3,11 +3,11 @@ import { toolFiles } from '../../shared/local-files.js';
 import type { StepToolTrace, StepTrace, TaskActiveRun, TaskTrace, ToolActivity, TurnTrace } from '../../shared/protocol.js';
 import { api } from '../api';
 import { CopyButton, ErrorLine, Icon, LocalFileContext, useClock } from '../components';
-import { errorText, formatDuration, formatJsonDisplay, formatTokens, localClockTime } from '../format';
+import { compactPath, errorText, formatDuration, formatJsonDisplay, formatTokens, localClockTime } from '../format';
 import { isRecallTool, recallInfo, summarizeRecall } from './recall';
 
-const toolStatus = { running: '运行中', done: '完成', error: '出错', interrupted: '已中断' };
-const activityStatus: Record<string, string> = {
+export const toolStatus = { running: '运行中', done: '完成', error: '出错', interrupted: '已中断' };
+export const activityStatus: Record<string, string> = {
   running: '进行中',
   done: '完成',
   error: '出错',
@@ -17,7 +17,7 @@ const activityStatus: Record<string, string> = {
 };
 
 export function hasProgress(steps: StepTrace[]) {
-  return steps.length > 1 || steps.some((step) => step.reasoning?.trim() || step.note?.trim() || step.tools.length ||
+  return steps.length > 1 || steps.some((step) => step.step > 1 || step.reasoning?.trim() || step.note?.trim() || step.tools.length ||
     step.compacted || step.error || step.status === 'error' || step.status === 'interrupted');
 }
 
@@ -57,8 +57,17 @@ export function turnLiveDetail(step: StepTrace | undefined, replying: boolean, d
   }
 }
 
-function contextLabel(tokens: number) {
+export function contextLabel(tokens: number) {
   return `上下文 ${tokens.toLocaleString('zh-CN')} token`;
+}
+
+export function recallBadgeLabel(recall: ReturnType<typeof summarizeRecall>) {
+  if (!recall) return undefined;
+  return recall.state === 'running' ? '回忆中'
+    : recall.state === 'found' ? `已回忆${recall.procedural ? ' · 程序性记忆' : ''}`
+    : recall.state === 'error' ? '回忆失败'
+    : recall.state === 'empty' ? '未找到记忆'
+    : recall.state === 'interrupted' ? '回忆中断' : '已回忆';
 }
 
 export function runningLabel(step: StepTrace | undefined, waiting: boolean, replying: boolean, delivering = false) {
@@ -75,6 +84,37 @@ export function runningLabel(step: StepTrace | undefined, waiting: boolean, repl
   return activeStep ? `第 ${activeStep.step} 步 · ${label}` : label;
 }
 
+export interface TaskStatusParts {
+  step?: number;
+  action: string;
+  tool?: string;
+  tail?: string;
+}
+
+export function taskStatusParts(run: TaskActiveRun | undefined): TaskStatusParts {
+  if (!run) return { action: '运行中' };
+  const lastStep = run.steps.at(-1);
+  if (run.waiting_approval) {
+    return lastStep ? { step: lastStep.step, action: '等待确认' } : { action: '等待确认' };
+  }
+  const activeStep = lastStep?.status === 'running' ? lastStep : undefined;
+  const step = activeStep?.step;
+  const runningTools = activeStep?.tools.filter(({ status }) => status === 'running') ?? [];
+  const recalling = runningTools.length > 0 && runningTools.every(isRecallTool);
+  if (recalling) {
+    return { step, action: runningTools.length > 1 ? `正在回忆（${runningTools.length} 项）` : '正在回忆' };
+  }
+  if (runningTools.length > 1) {
+    return { step, action: '正在运行', tool: runningTools[0].name, tail: ` 等 ${runningTools.length} 项工具` };
+  }
+  if (runningTools.length === 1) {
+    return { step, action: '正在运行', tool: runningTools[0].name };
+  }
+  if (run.delivering) return { step, action: '正在投递结果' };
+  if (activeStep && !activeStep.tools.length) return { step, action: '正在思考' };
+  return { step, action: '正在处理' };
+}
+
 export function taskStatusLabel(run: TaskActiveRun | undefined) {
   if (!run) return '运行中';
   const activeStep = run.steps.at(-1);
@@ -84,12 +124,16 @@ export function taskStatusLabel(run: TaskActiveRun | undefined) {
   return runningLabel(activeStep, false, false, !!run.delivering);
 }
 
-export function taskActivityLine(run: TaskActiveRun | undefined): string | null {
+export function latestTaskActivity(run: TaskActiveRun | undefined): ToolActivity | undefined {
   const tool = run?.steps.at(-1)?.tools.findLast((tool) => tool.status === 'running' && tool.activities?.length);
-  return activityLine(latestToolActivity(tool));
+  return latestToolActivity(tool);
 }
 
-function stepLabel(step: StepTrace) {
+export function taskActivityLine(run: TaskActiveRun | undefined): string | null {
+  return activityLine(latestTaskActivity(run));
+}
+
+export function stepLabel(step: StepTrace) {
   if (step.status === 'interrupted') return '已中断';
   if (step.tools.length && step.tools.every(isRecallTool)) return step.reasoning?.trim() ? '思考与回忆' : '回忆记忆';
   if (step.tools.length) return step.reasoning?.trim() ? '思考与工具调用' : '工具调用';
@@ -176,9 +220,10 @@ function StepTool({ tool }: { tool: StepToolTrace }) {
   const recall = recallInfo(tool);
   const { summary, argument } = toolFiles(tool);
   const file = summary ?? argument;
+  const displaySummary = tool.summary ? compactPath(tool.summary) : undefined;
   const link = file && onLocalFile && <button type="button" className="step-tool-summary local-file-link"
     title={'在 Cortana 中打开：' + file.path} data-local-file={file.path}
-    onClick={() => onLocalFile(file.path, file.fragment)}>{tool.summary || <code>{tool.name}</code>}</button>;
+    onClick={() => onLocalFile(file.path, file.fragment)}>{displaySummary || <code>{tool.name}</code>}</button>;
   const duration = formatDuration(tool.duration_ms);
   const hasActivities = (tool.activities?.length ?? 0) > 0 || tool.context_tokens !== undefined;
   return <article className="step-tool" data-status={tool.status} data-kind={recall ? 'memory' : 'tool'}
@@ -187,7 +232,7 @@ function StepTool({ tool }: { tool: StepToolTrace }) {
       <span className="step-tool-dot" aria-hidden="true" />
       {recall && <><Icon name="memory" /><span className="step-tool-kind">回忆</span></>}
       {(!link || tool.summary) && <code title={tool.name}>{tool.name}</code>}
-      {link || (tool.summary && <span className="step-tool-summary" title={tool.summary}>{tool.summary}</span>)}
+      {link || (displaySummary && <span className="step-tool-summary" title={tool.summary}>{displaySummary}</span>)}
       <span className="step-tool-status">{recall?.label ?? toolStatus[tool.status]}</span>
       {duration && <span className="step-tool-duration">{duration}</span>}
     </header>
@@ -238,7 +283,7 @@ function LivePreview({ detail, completed, onOpen }: {
         data-recall-state={recall?.state}>
         {recall && <><Icon name="memory" /><span className="recall-badge">回忆</span></>}
         <code title={detail.tool.name}>{detail.tool.name}</code>
-        {detail.tool.summary && <span className="progress-live-target" title={detail.tool.summary}>{detail.tool.summary}</span>}
+        {detail.tool.summary && <span className="progress-live-target" title={detail.tool.summary}>{compactPath(detail.tool.summary)}</span>}
         {recallText && <span className="progress-live-recall-state" title={recallText}>
           {recallText}
         </span>}
@@ -281,28 +326,30 @@ export function TurnProgress({
   const duration = running
     ? (trace.started_at !== undefined ? runningDuration(Math.max(0, now - trace.started_at)) : '')
     : formatDuration(trace.duration_ms);
-  const completeSummary = toolCount || steps.length > 1 ? `${steps.length} 步${toolCount ? ` · ${toolCount} 次工具调用` : ''}`
-    : steps[0]?.reasoning ? '已思考' : steps[0]?.compacted ? '已压缩上下文' : `${steps.length} 步`;
+  const firstStep = steps[0]?.step ?? 1;
+  const lastStep = steps.at(-1)?.step ?? firstStep;
+  const rangeLabel = steps.length === 1 ? `第 ${firstStep} 步` : `第 ${firstStep}–${lastStep} 步`;
+  const completeSummary = firstStep > 1
+    ? (toolCount ? `${rangeLabel} · ${toolCount} 次工具调用`
+      : steps.length === 1 && steps[0]?.reasoning ? `${rangeLabel} · 已思考`
+      : steps.length === 1 && steps[0]?.compacted ? `${rangeLabel} · 已压缩上下文`
+      : rangeLabel)
+    : (toolCount || steps.length > 1 ? `${steps.length} 步${toolCount ? ` · ${toolCount} 次工具调用` : ''}`
+      : steps[0]?.reasoning ? '已思考' : steps[0]?.compacted ? '已压缩上下文' : `${steps.length} 步`);
   const summary = running ? runningLabel(activeStep, awaiting, replying, delivering)
     : status === 'interrupted' ? stopped ? '已停止' : '已中断'
     : status === 'error' ? '执行失败' : completeSummary;
   const extraSummary = !running && (status === 'interrupted' || status === 'error') &&
-    (toolCount > 0 || steps.length > 1) ? completeSummary : '';
+    (toolCount > 0 || steps.length > 1 || firstStep > 1) ? completeSummary : '';
   const usage = open ? (trace.usage ?? steps.reduce<TurnTrace['usage']>((total, { usage }) => usage ? {
     input_tokens: (total?.input_tokens ?? 0) + usage.input_tokens,
     output_tokens: (total?.output_tokens ?? 0) + usage.output_tokens,
   } : total, undefined)) : undefined;
 
-  const recallBadge = recall ? (
-    recall.state === 'running' ? '回忆中'
-      : recall.state === 'found' ? `已回忆${recall.procedural ? ' · 程序性记忆' : ''}`
-      : recall.state === 'error' ? '回忆失败'
-      : recall.state === 'empty' ? '未找到记忆'
-      : recall.state === 'interrupted' ? '回忆中断' : '已回忆'
-  ) : undefined;
+  const recallBadge = recallBadgeLabel(recall);
   const hasTrailing = Boolean(duration) || steps.length > 0;
   const showLiveTools = running && toolCount > 0;
-  const showCompacted = steps.some(({ compacted }) => compacted) && summary !== '已压缩上下文';
+  const showCompacted = steps.some(({ compacted }) => compacted) && !summary.endsWith('已压缩上下文');
   const hasToolbar = showLiveTools || Boolean(usage) || resumed || showCompacted || steps.length > 1;
 
   return <section className="progress" data-open={open} data-status={status}

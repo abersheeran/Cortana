@@ -1,13 +1,23 @@
 import { revealLabel } from '../platform';
 import {
   Fragment, createContext, memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState,
-  type DragEvent, type FormEvent, type KeyboardEvent, type ReactNode, type RefObject,
+  type CSSProperties, type DragEvent, type FormEvent, type KeyboardEvent, type ReactNode, type RefObject,
 } from 'react';
-import { maxAttachments, type Answer, type HistoryItem, type PublicAttachment, type ReplyReference, type TurnTrace } from '../../shared/protocol.js';
+import { activityRailBounds, resolveRailWidths, sidebarBounds } from '../../shared/desktop.js';
+import {
+  maxAttachments,
+  type Answer, type HistoryItem, type PublicAttachment, type ReplyReference, type StepTrace, type TurnTrace,
+} from '../../shared/protocol.js';
 import { api } from '../api';
 import { incomingFiles, type DraftAttachment } from '../attachments';
-import { CopyButton, duringComposition, ErrorLine, Icon, LocalFileContext, Markdown, PresenceMark, PromptHtml, useMinWidth, type OpenLocalFile } from '../components';
-import { promptKey, taskResultText, turnStartedAt, visibleHistory, type ChatItem, type Conversation, type HistoryPage, type Owner, type PromptCard, type Turn } from '../conversation';
+import {
+  CopyButton, duringComposition, ErrorLine, Icon, LocalFileContext, Markdown, PresenceMark, PromptHtml,
+  useMinWidth, useViewportWidth, type OpenLocalFile,
+} from '../components';
+import {
+  promptKey, taskResultText, turnStartedAt, visibleHistory,
+  type ChatItem, type Conversation, type HistoryPage, type Owner, type PromptCard, type Turn,
+} from '../conversation';
 import { errorText, fileSize, localTime } from '../format';
 import { runningTaskCount, type TasksState } from '../tasks';
 import type { useMessageDraft } from '../use-desktop';
@@ -309,21 +319,25 @@ function OwnerMessage({ text, at, timezone, id, status, error, attachments, hist
     <footer className="message-meta">
       {text.trim() && <CopyButton text={text} label="复制此消息" iconOnly />}
       <ReplyButton id={historyId} role="owner" text={text} attachments={attachments} />
-      {status && <span role="status">{status}</span>}
+      {status && <span className="owner-status" role="status" data-interjected={status === '已插话' ? 'true' : undefined}>{status}</span>}
       <Time at={at} timezone={timezone} />
     </footer>
     <ErrorLine>{error}</ErrorLine>
   </article>;
 }
 
-function Reply({ id, at, timezone, text, task, taskReplyId, taskResult = false, children, historyId, trace, inReplyTo }: {
+function Reply({ id, at, timezone, text, task, taskReplyId, taskResult = false, stage = false, progressOnly = false,
+  children, historyId, trace, inReplyTo }: {
   id: string; at: number; timezone: string; text: string; task?: number | null; taskReplyId?: number | null;
-  taskResult?: boolean; children?: ReactNode; historyId?: number; trace?: TurnTrace; inReplyTo?: ReplyOrigin;
+  taskResult?: boolean; stage?: boolean; progressOnly?: boolean;
+  children?: ReactNode; historyId?: number; trace?: TurnTrace; inReplyTo?: ReplyOrigin;
 }) {
   const onLocalFile = useContext(LocalFileContext);
   const actions = useContext(ReplyActions);
   const { body, taskId } = taskResult ? taskResultText(text, task) : { body: text, taskId: null };
-  return <article className="message assistant" id={id} data-history-id={historyId} aria-label={taskResult ? '后台任务结果' : 'Cortana 回复'}>
+  const label = taskResult ? '后台任务结果' : progressOnly ? '执行进度' : 'Cortana 回复';
+  return <article className={'message assistant' + (progressOnly ? ' progress-segment' : '')}
+    id={id} data-history-id={historyId} aria-label={label}>
     {taskResult && <header className="task-origin"><Icon name="result" />
       {taskId == null ? '后台任务' : '后台任务 · #' + taskId}</header>}
     {!taskResult && inReplyTo && <button type="button" className="reply-origin"
@@ -333,6 +347,7 @@ function Reply({ id, at, timezone, text, task, taskReplyId, taskResult = false, 
       <Icon name="reply" /><strong>回应</strong><span dir="auto">{inReplyTo.text}</span>
     </button>}
     {children}
+    {!taskResult && stage && <header className="segment-kicker">阶段回复</header>}
     {taskResult && taskId != null && <TaskTraceLoader taskId={taskId} replyId={taskReplyId}
       onlyIfSingle={taskReplyId == null} timezone={timezone} />}
     {body && <Markdown text={body} onLocalFile={onLocalFile} />}
@@ -340,17 +355,25 @@ function Reply({ id, at, timezone, text, task, taskReplyId, taskResult = false, 
       <PermissionHint onReply={historyId && text.trim() && actions?.select && !actions.selectedId
         ? () => actions.select?.({ id: historyId, role: 'cortana', text: replyPreview(text) })
         : undefined} />}
-    <footer className="message-meta">
+    {!progressOnly && <footer className="message-meta">
       <Time at={at} timezone={timezone} />
       <ReplyButton id={historyId} role="cortana" text={text} />
       {body && <CopyButton text={body} label="复制此消息" iconOnly />}
-    </footer>
+    </footer>}
   </article>;
 }
 
-const Message = memo(function Message({ item, timezone, prompt, hasPendingPrompt, onOpenPrompts, inReplyTo }: {
-  item: ChatItem; timezone: string; prompt?: PromptCard; hasPendingPrompt: boolean; onOpenPrompts: (id: string) => void;
-  inReplyTo?: ReplyOrigin;
+const traceStatusMap = {
+  running: 'running',
+  done: 'ok',
+  cancelled: 'interrupted',
+  interrupted: 'interrupted',
+  error: 'error',
+} as const;
+
+const Message = memo(function Message({ item, timezone, prompt, hasPendingPrompt, hasRenderedSegment = false, onOpenPrompts, inReplyTo }: {
+  item: ChatItem; timezone: string; prompt?: PromptCard; hasPendingPrompt: boolean; hasRenderedSegment?: boolean;
+  onOpenPrompts: (id: string) => void; inReplyTo?: ReplyOrigin;
 }) {
   const onLocalFile = useContext(LocalFileContext);
   switch (item.type) {
@@ -360,25 +383,47 @@ const Message = memo(function Message({ item, timezone, prompt, hasPendingPrompt
         historyId={item.historyId} replyTo={item.replyTo} status={status} error={item.error} attachments={item.attachments} />;
     }
     case 'turn': {
-      if (item.state === 'done' && !item.text && !hasProgress(item.steps)) return null;
+      const progressOnly = item.segment === 'progress';
+      if (!item.text && !item.error && !hasProgress(item.steps) &&
+        (item.state === 'done' || ((item.state === 'running' || item.state === 'cancelled') && hasRenderedSegment))) {
+        return null;
+      }
       const startedAt = turnStartedAt(item);
-      const status = { running: 'running', done: 'ok', cancelled: 'interrupted', interrupted: 'interrupted', error: 'error' } as const;
-      const trace: TurnTrace = { status: status[item.state], steps: item.steps,
-        started_at: startedAt, finished_at: item.finishedAt,
-        duration_ms: item.finishedAt === undefined ? undefined : Math.max(0, item.finishedAt - startedAt) };
+      const trace: TurnTrace = {
+        status: traceStatusMap[item.state],
+        steps: item.steps,
+        started_at: startedAt,
+        finished_at: item.finishedAt,
+        duration_ms: item.finishedAt === undefined ? undefined : Math.max(0, item.finishedAt - startedAt),
+      };
       return <Reply id={item.key} at={item.at} timezone={timezone} text={item.text} trace={trace} inReplyTo={inReplyTo}
-        historyId={item.state === 'done' ? item.historyId : undefined}>
-        <TurnProgress trace={trace} timezone={timezone} waiting={hasPendingPrompt} replying={!!item.text}
+        progressOnly={progressOnly} historyId={!progressOnly && item.state === 'done' ? item.historyId : undefined}>
+        <TurnProgress trace={trace} timezone={timezone} waiting={!progressOnly && hasPendingPrompt} replying={!!item.text}
           stopped={item.state === 'cancelled'} />
         <ErrorLine>{item.error}</ErrorLine>
       </Reply>;
     }
-    case 'message':
+    case 'message': {
       if (item.message.kind === 'notice') {
         return <aside className="chat-notice" role="status" id={item.key}><Markdown text={item.message.text} onLocalFile={onLocalFile} /></aside>;
       }
-      return <Reply id={item.key} at={item.at} timezone={timezone} text={item.message.text} historyId={item.message.history_id}
-        inReplyTo={inReplyTo} task={item.message.task} taskReplyId={item.message.task_reply_id} taskResult={item.message.kind === 'task'} />;
+      const traceState = item.state ?? 'done';
+      const startedAt = item.startedAt ?? item.steps?.[0]?.started_at ?? item.at;
+      const trace: TurnTrace | undefined = item.steps?.length ? {
+        status: traceStatusMap[traceState],
+        steps: item.steps,
+        started_at: startedAt,
+        finished_at: item.finishedAt,
+        duration_ms: item.finishedAt === undefined ? undefined : Math.max(0, item.finishedAt - startedAt),
+      } : undefined;
+      const stage = item.message.kind === 'reply';
+      return <Reply id={item.key} at={item.at} timezone={timezone} text={item.message.text}
+        historyId={item.message.history_id} trace={trace} stage={stage}
+        inReplyTo={inReplyTo} task={item.message.task} taskReplyId={item.message.task_reply_id} taskResult={item.message.kind === 'task'}>
+        {trace && hasProgress(trace.steps) && <TurnProgress trace={trace} timezone={timezone}
+          waiting={traceState === 'running' && hasPendingPrompt} replying={false} stopped={traceState === 'cancelled'} />}
+      </Reply>;
+    }
     case 'prompt':
       if (!prompt) return null;
       if (prompt.open) return <button type="button" className="button quiet inline-prompt waiting" id={item.key}
@@ -392,14 +437,19 @@ const Message = memo(function Message({ item, timezone, prompt, hasPendingPrompt
 
 const HistoryMessage = memo(function HistoryMessage({ item, timezone }: { item: HistoryItem; timezone: string }) {
   const props = { id: 'history:' + item.id, text: item.text, at: item.at, timezone, historyId: item.replyable === false ? undefined : item.id };
-  if (item.role === 'owner') return <OwnerMessage {...props} attachments={item.attachments} replyTo={item.reply_to} />;
+  if (item.role === 'owner') {
+    return <OwnerMessage {...props} status={item.interjected ? '已插话' : undefined}
+      attachments={item.attachments} replyTo={item.reply_to} />;
+  }
   const legacy: TurnTrace | undefined = item.source !== 'reply' && item.source !== 'task' && item.tools?.length
     ? { status: 'ok', steps: [{ step: 1, status: 'done',
       tools: item.tools.map((tool, index) => ({ ...tool, call_id: String(index), status: tool.is_error ? 'error' : 'done' })),
     }] } : undefined;
   const trace = item.trace ?? legacy;
   const origin = item.in_reply_to ? { id: item.in_reply_to.id, text: item.in_reply_to.text } : undefined;
-  return <Reply {...props} trace={trace} inReplyTo={origin} task={item.task} taskReplyId={item.task_reply_id} taskResult={item.source === 'task'}>
+  const progressOnly = item.source === 'progress';
+  return <Reply {...props} trace={trace} inReplyTo={origin} stage={item.source === 'reply'} progressOnly={progressOnly}
+    task={item.task} taskReplyId={item.task_reply_id} taskResult={item.source === 'task'}>
     {trace && <TurnProgress trace={trace} timezone={timezone} />}
   </Reply>;
 });
@@ -413,7 +463,8 @@ function dated(days: Set<string>, day: string, key: string, content: ReactNode) 
 export function ChatScreen({ chat, draft, presence, presenceLabel, timezone, history, historyError, restoreError, loadOlder, loadHistory,
   send, answer, answering, target, clearTarget, readingPosition, menuButton, featureMenuOpen, sleepPending,
   canStop, stopping, onStopAll, onStopTurn, onTasks, onMemory, tasksState, tasksError, refreshTasks,
-  onLocalFile, fileViewerDocked = false, canReply = false, peekaboo }: {
+  onLocalFile, fileViewerDocked = false, canReply = false, peekaboo,
+  sidebarOpen = false, preferredSidebarWidth, preferredActivityWidth, onDragActivityWidth, onCommitActivityWidth, onDockedChange }: {
   readingPosition?: RefObject<{ key: string; offset: number } | null>;
   draft: MessageDraft; presence?: string; presenceLabel?: string; onSearch?: () => void;
   onLocalFile?: OpenLocalFile; fileViewerDocked?: boolean;
@@ -421,6 +472,12 @@ export function ChatScreen({ chat, draft, presence, presenceLabel, timezone, his
   loadOlder: (limit?: number) => Promise<boolean>; loadHistory: () => Promise<unknown>;
   canReply?: boolean;
   peekaboo?: string;
+  sidebarOpen?: boolean;
+  preferredSidebarWidth?: number;
+  preferredActivityWidth?: number;
+  onDragActivityWidth?: (width: number) => void;
+  onCommitActivityWidth?: (width: number) => void;
+  onDockedChange?: (docked: boolean) => void;
   send: (text: string, attachments?: DraftAttachment[], replyTo?: ReplyReference) => Promise<boolean>;
   answer: (id: string, value: Answer) => Promise<void>;
   answering: string[]; target: { key: string } | null; clearTarget: () => void;
@@ -443,31 +500,88 @@ export function ChatScreen({ chat, draft, presence, presenceLabel, timezone, his
   const pending = useMemo(() => Object.values(chat.prompts).filter((prompt) => prompt.open), [chat.prompts]);
   const waitingTurns = useMemo(() => new Set(pending.flatMap(({ source }) =>
     source && 'turn' in source ? [source.turn] : [])), [pending]);
-  const runningTurns: Turn[] = [];
-  const queuedOwners: Owner[] = [];
-  const owners = new Map<string, Owner>();
-  for (const item of chat.items) {
-    if (item.type === 'turn' && item.state === 'running') runningTurns.push(item);
-    if (item.type === 'owner') {
-      owners.set(item.id, item);
-      if (item.state === 'queued') queuedOwners.push(item);
+
+  const { runningTurns, queuedOwners, owners, turnsWithSegments, cancelledTurnsWithSegment, segmentSteps, segmentStarts, activeJumpKeys } = useMemo(() => {
+    const running: Turn[] = [];
+    const queued: Owner[] = [];
+    const ownerMap = new Map<string, Owner>();
+    const segmented = new Set<string>();
+    const cancelledSegmented = new Set<string>();
+    const stepsMap = new Map<string, StepTrace>();
+    const startsMap = new Map<string, number>();
+    const jumpKeys = new Map<string, string>();
+    for (const item of chat.items) {
+      if (item.type === 'turn') {
+        if (item.segment === 'progress') {
+          segmented.add(item.id);
+          if (item.state === 'cancelled') cancelledSegmented.add(item.id);
+          startsMap.set(item.id, Math.min(startsMap.get(item.id) ?? Infinity, turnStartedAt(item)));
+          const lastStep = item.steps.at(-1);
+          if (lastStep) stepsMap.set(item.id, lastStep);
+          jumpKeys.set(item.id, item.key);
+        } else if (item.state === 'running') {
+          running.push(item);
+        }
+      } else if (item.type === 'message' && item.message.kind === 'reply' && item.message.turn) {
+        const turnId = item.message.turn;
+        segmented.add(turnId);
+        if (item.state === 'cancelled') cancelledSegmented.add(turnId);
+        if (item.startedAt !== undefined) {
+          startsMap.set(turnId, Math.min(startsMap.get(turnId) ?? Infinity, item.startedAt));
+        }
+        const lastStep = item.steps?.at(-1);
+        if (lastStep) stepsMap.set(turnId, lastStep);
+        jumpKeys.set(turnId, item.key);
+      } else if (item.type === 'owner') {
+        ownerMap.set(item.id, item);
+        if (item.state === 'queued') queued.push(item);
+      }
     }
-  }
+    const finalJumpKeys = new Map<string, string>();
+    for (const turn of running) {
+      const visibleMain = !!turn.text || !!turn.error || hasProgress(turn.steps) || !segmented.has(turn.id);
+      finalJumpKeys.set(turn.id, visibleMain ? turn.key : (jumpKeys.get(turn.id) ?? turn.key));
+    }
+    return {
+      runningTurns: running,
+      queuedOwners: queued,
+      owners: ownerMap,
+      turnsWithSegments: segmented,
+      cancelledTurnsWithSegment: cancelledSegmented,
+      segmentSteps: stepsMap,
+      segmentStarts: startsMap,
+      activeJumpKeys: finalJumpKeys,
+    };
+  }, [chat.items]);
+
   const queuedCount = Math.max(chat.activity.queued, queuedOwners.length);
   const runningTasks = runningTaskCount(tasksState, chat.activity.tasks_running);
   const organizingMemory = chat.activity.sleeping || sleepPending;
   const busy = chat.activity.busy || runningTurns.length > 0 || queuedCount > 0;
   const hasActivity = pending.length > 0 || runningTurns.length > 0 || queuedCount > 0 || runningTasks > 0 || organizingMemory;
+  const viewportWidth = useViewportWidth();
   const narrow = !useMinWidth(900) || fileViewerDocked;
   const [railOverride, setRailOverride] = useState<boolean | null>(null);
   const railOpen = hasActivity && (railOverride ?? (!narrow || pending.length > 0));
   const docked = railOpen && !narrow;
   const overlay = railOpen && narrow;
+  const [fallbackActivityWidth, setFallbackActivityWidth] = useState<number>(activityRailBounds.defaultWidth);
+  const railLayout = resolveRailWidths(
+    viewportWidth,
+    sidebarOpen,
+    docked,
+    preferredSidebarWidth ?? sidebarBounds.defaultWidth,
+    preferredActivityWidth ?? fallbackActivityWidth,
+  );
   const previousPrompts = useRef(new Set<string>());
   const promptsRef = useRef<HTMLElement>(null);
   const activityToggle = useRef<HTMLButtonElement>(null);
   const focusPromptsOnOpen = useRef<string | null>(null);
   const focusToggleOnClose = useRef(false);
+
+  useLayoutEffect(() => {
+    onDockedChange?.(docked);
+  }, [docked, onDockedChange]);
 
   useLayoutEffect(() => {
     if (!hasActivity || pending.some(({ prompt_id }) => !previousPrompts.current.has(prompt_id))) setRailOverride(null);
@@ -673,7 +787,8 @@ export function ChatScreen({ chat, draft, presence, presenceLabel, timezone, his
     setShowJump(false);
   };
   const jumpToTurn = (id: string) => {
-    const turn = document.getElementById(id);
+    const resolvedKey = activeJumpKeys.get(id.replace(/^turn:/, '')) ?? id;
+    const turn = document.getElementById(resolvedKey) ?? document.getElementById(id);
     if (!turn) return;
     if (overlay) closeRail(false);
     sticky.current = false;
@@ -713,10 +828,19 @@ export function ChatScreen({ chat, draft, presence, presenceLabel, timezone, his
     let activeOwnerKey: string | null = null;
     for (const item of saved) {
       if (item.role === 'owner') activeOwnerKey = 'history:' + item.id;
+      else if (item.in_reply_to) activeOwnerKey = 'history:' + item.in_reply_to.id;
       else if (item.source === 'task') activeOwnerKey = null;
     }
     const turnOwners = new Map<string, Owner>();
     return chat.items.map((item) => {
+      const suppressSegmentTurn = item.type === 'turn' && item.segment !== 'progress' && (
+        (item.state === 'running' && turnsWithSegments.has(item.id)) ||
+        (item.state === 'cancelled' && cancelledTurnsWithSegment.has(item.id))
+      );
+      if (item.type === 'turn' && !item.text && !item.error && !hasProgress(item.steps) &&
+        (item.state === 'done' || suppressSegmentTurn)) {
+        return null;
+      }
       let origin: ReplyOrigin | undefined;
       if (item.type === 'owner') {
         if (item.state === 'interjected' && item.interjectedTurn) turnOwners.set(item.interjectedTurn, item);
@@ -727,23 +851,27 @@ export function ChatScreen({ chat, draft, presence, presenceLabel, timezone, his
         else if (item.message.kind === 'reply' && item.message.turn) {
           const owner = turnOwners.get(item.message.turn);
           const preview = owner ? ownerOriginPreview(owner) : '';
-          if (owner && preview.trim() && activeOwnerKey !== owner.key) {
-            origin = { id: owner.historyId, key: owner.key, text: preview };
+          if (owner && preview.trim()) {
+            if (activeOwnerKey !== owner.key) origin = { id: owner.historyId, key: owner.key, text: preview };
+            activeOwnerKey = owner.key;
           }
         }
       } else if (item.type === 'turn') {
         const owner = turnOwners.get(item.id);
         const preview = owner ? ownerOriginPreview(owner) : '';
-        if (owner && preview.trim() && activeOwnerKey !== owner.key) {
-          origin = { id: owner.historyId, key: owner.key, text: preview };
+        if (owner && preview.trim()) {
+          if (activeOwnerKey !== owner.key) origin = { id: owner.historyId, key: owner.key, text: preview };
+          activeOwnerKey = owner.key;
         }
       }
+      const turnId = item.type === 'turn' ? item.id : item.type === 'message' ? item.message.turn : undefined;
       return dated(days, localTime(item.at, timezone).day, item.key,
         <Message item={item} timezone={timezone} inReplyTo={origin}
+          hasRenderedSegment={suppressSegmentTurn}
           prompt={item.type === 'prompt' ? chat.prompts[item.id] : undefined}
-          hasPendingPrompt={item.type === 'turn' && waitingTurns.has(item.id)} onOpenPrompts={openPrompts} />);
+          hasPendingPrompt={!!turnId && waitingTurns.has(turnId)} onOpenPrompts={openPrompts} />);
     });
-  }, [earlierRows, saved, chat.items, chat.prompts, timezone, waitingTurns, openPrompts]);
+  }, [earlierRows, saved, chat.items, chat.prompts, timezone, turnsWithSegments, cancelledTurnsWithSegment, waitingTurns, openPrompts]);
 
   const dragFiles = (event: DragEvent) => event.dataTransfer.types.includes('Files');
   const activityLabel = pending.length > 0 ? `等你确认 ${pending.length}`
@@ -751,9 +879,13 @@ export function ChatScreen({ chat, draft, presence, presenceLabel, timezone, his
       runningTurns.length > 0 && `${runningTurns.length} 条回复中`, queuedCount > 0 && `${queuedCount} 条排队`,
     ].filter(Boolean).join(' · ')
     : runningTasks > 0 ? `${runningTasks} 项任务运行中` : '整理记忆中';
+  const surfaceStyle = docked
+    ? { '--activity-rail-width': `${railLayout.activityRailWidth}px` } as CSSProperties
+    : undefined;
 
   return <LocalFileContext value={onLocalFile}><ReplyActions value={replies}><div className={'chat-surface' +
     (docked ? ' has-rail' : overlay ? ' has-overlay' : '') + (welcome ? ' welcome' : '') + (replyTo ? ' has-reply' : '')}
+    style={surfaceStyle}
     onDragEnter={(event) => {
       if (!dragFiles(event)) return;
       event.preventDefault();
@@ -828,8 +960,14 @@ export function ChatScreen({ chat, draft, presence, presenceLabel, timezone, his
         box.current?.focus();
       }} />}
     </footer>
-    <ActivityRail open={railOpen} pending={pending} promptsRef={promptsRef} answer={answer} answering={answering}
-      replies={{ runningTurns, queuedOwners, queuedCount, owners, waitingTurns }} runningTasks={runningTasks} organizingMemory={organizingMemory}
+    <ActivityRail open={railOpen} docked={docked}
+      width={railLayout.activityRailWidth}
+      maxWidth={railLayout.maxActivityRailWidth}
+      onDragWidth={onDragActivityWidth ?? setFallbackActivityWidth}
+      onCommitWidth={onCommitActivityWidth ?? setFallbackActivityWidth}
+      pending={pending} promptsRef={promptsRef} answer={answer} answering={answering}
+      replies={{ runningTurns, queuedOwners, queuedCount, owners, waitingTurns, segmentSteps, segmentStarts }}
+      runningTasks={runningTasks} organizingMemory={organizingMemory}
       canStop={canStop} stopping={stopping} onStopAll={onStopAll} onStopTurn={onStopTurn} onJump={jumpToTurn}
       onTasks={onTasks} onMemory={onMemory} onCollapse={() => closeRail()}
       timezone={timezone} tasksState={tasksState} tasksError={tasksError} refreshTasks={refreshTasks} />

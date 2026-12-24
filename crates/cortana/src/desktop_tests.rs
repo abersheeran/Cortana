@@ -1485,31 +1485,36 @@ async fn streams_turns_and_only_interjects_before_a_command_barrier() {
     assert_eq!(items[0]["role"], "owner");
     assert_eq!(items[1]["source"], "reply");
     assert_eq!(items[1]["text"], progress);
-    assert!(items[1].get("tools").is_none());
-    assert!(items[1].get("trace").is_none());
-    assert_eq!(items[2]["text"], "progress?");
     assert_eq!(
-        items[3]["tools"],
+        items[1]["tools"],
         json!([
             {"name":"reply", "is_error":false}, {"name":"missing_offline_tool", "is_error":true},
         ])
     );
+    assert_eq!(items[2]["text"], "progress?");
+    assert_eq!(items[2]["interjected"], true);
+    assert!(items[3].get("tools").is_none());
     assert!(items[4]["text"].as_str().unwrap().contains("MCP 未配置"));
     assert_eq!(items[6]["text"], "After command");
     assert!(items[6].get("tools").is_none());
     assert!(items[6].get("trace").is_none());
-    assert!(items[1].get("trace").is_none());
+    let stage_trace = &items[1]["trace"];
+    assert_eq!(stage_trace["status"], "ok");
+    assert_eq!(stage_trace["steps"][0]["step"], 1);
+    assert_eq!(stage_trace["steps"][0]["reasoning"], "checking");
+    assert_eq!(
+        stage_trace["steps"][0]["note"],
+        "Checking the saved records"
+    );
+    assert_eq!(
+        stage_trace["steps"][0]["tools"][0]["arguments"],
+        start["arguments"]
+    );
+    assert_eq!(stage_trace["steps"][0]["tools"][1]["status"], "error");
     let trace = &items[3]["trace"];
     assert_eq!(trace["status"], "ok");
     assert_eq!(trace["usage"], end1["usage"]);
-    assert_eq!(trace["steps"][0]["reasoning"], "checking");
-    assert_eq!(trace["steps"][0]["note"], "Checking the saved records");
-    assert_eq!(
-        trace["steps"][0]["tools"][0]["arguments"],
-        start["arguments"]
-    );
-    assert_eq!(trace["steps"][0]["tools"][1]["status"], "error");
-    assert_eq!(trace["steps"][1]["step"], 2);
+    assert_eq!(trace["steps"][0]["step"], 2);
     for frame in [&step1, &end1, &step2, &end2, &start, &finish, &history] {
         let serialized = frame.to_string();
         for hidden in ["\"topic\"", "\"topic_title\"", "\"run_id\"", "话题", "〔"] {
@@ -2379,20 +2384,29 @@ async fn step_finished_precedes_delayed_compaction_interjection_and_cancel() {
         "live step 1 duration {live_step1_ms}ms included compaction delay"
     );
     let timeline = gui.result("history", None).await;
-    let final_item = timeline["items"]
-        .as_array()
-        .unwrap()
+    let items = timeline["items"].as_array().unwrap();
+    let pre_item = items
         .iter()
-        .find(|item| item["text"] == "Compacted final reply")
+        .find(|item| item["source"] == "progress")
         .unwrap();
-    let hist_step1_ms = final_item["trace"]["steps"][0]["duration_ms"]
+    let hist_step1_ms = pre_item["trace"]["steps"][0]["duration_ms"]
         .as_u64()
         .unwrap();
     assert!(
         hist_step1_ms < 120,
         "history step 1 duration {hist_step1_ms}ms unexpectedly high"
     );
-    assert_eq!(final_item["trace"]["steps"][1]["compacted"], true);
+    let mid_item = items
+        .iter()
+        .find(|item| item["text"] == "also note this")
+        .unwrap();
+    assert_eq!(mid_item["interjected"], true);
+    let final_item = items
+        .iter()
+        .find(|item| item["text"] == "Compacted final reply")
+        .unwrap();
+    assert_eq!(final_item["trace"]["steps"][0]["step"], 2);
+    assert_eq!(final_item["trace"]["steps"][0]["compacted"], true);
 
     // Turn 2: Cancel while Compactor is blocked between Step 1 and Step 2.
     // Step 1 must remain "done" and NOT emit a duplicate "interrupted" or "error" step_finished.
@@ -3402,15 +3416,24 @@ async fn desktop_history_keeps_both_interjection_frames_inside_the_turn() {
         messages,
         [
             "Start work",
+            "",
             "First correction",
             "Second correction",
             "Final answer"
         ]
     );
-    let steps = items[3]["trace"]["steps"].as_array().unwrap();
-    assert_eq!(steps.len(), 2);
-    assert_eq!(steps[0]["note"], "Checking");
-    assert_eq!(steps[0]["tools"][0]["status"], "done");
+    assert_eq!(items[1]["source"], "progress");
+    assert_eq!(items[1]["replyable"], false);
+    let pre_steps = items[1]["trace"]["steps"].as_array().unwrap();
+    assert_eq!(pre_steps.len(), 1);
+    assert_eq!(pre_steps[0]["step"], 1);
+    assert_eq!(pre_steps[0]["note"], "Checking");
+    assert_eq!(pre_steps[0]["tools"][0]["status"], "done");
+    assert_eq!(items[2]["interjected"], true);
+    assert_eq!(items[3]["interjected"], true);
+    let post_steps = items[4]["trace"]["steps"].as_array().unwrap();
+    assert_eq!(post_steps.len(), 1);
+    assert_eq!(post_steps[0]["step"], 2);
     gui.close().await;
 }
 

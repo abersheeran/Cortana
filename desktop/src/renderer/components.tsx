@@ -220,12 +220,21 @@ export function Confirm({ title, children, action, cancelLabel = '返回', onCan
 
 function onWindowResize(update: () => void) {
   window.addEventListener('resize', update);
-  return () => window.removeEventListener('resize', update);
+  const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(update) : null;
+  if (typeof document !== 'undefined' && document.documentElement) observer?.observe(document.documentElement);
+  return () => {
+    window.removeEventListener('resize', update);
+    observer?.disconnect();
+  };
 }
 
 /** Sample all panel thresholds from the same window size during resize. */
 export function useMinWidth(width: number) {
   return useSyncExternalStore(onWindowResize, () => window.innerWidth >= width, () => true);
+}
+
+export function useViewportWidth() {
+  return useSyncExternalStore(onWindowResize, () => window.innerWidth, () => 1200);
 }
 
 export function useClock(active: boolean) {

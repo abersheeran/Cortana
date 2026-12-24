@@ -151,3 +151,36 @@ export function fileSize(bytes: number) {
   const scale = unit === 'KiB' ? 1024 : unit === 'MiB' ? 1024 ** 2 : 1024 ** 3;
   return `${(bytes / scale).toLocaleString('zh-CN', { maximumFractionDigits: 1 })} ${unit}`;
 }
+
+function middleTruncatePath(rawPath: string, maxChars: number): string {
+  const chars = Array.from(rawPath);
+  if (chars.length <= maxChars || !(/[\/\\]/.test(rawPath)) || /^https?:\/\//i.test(rawPath)) return rawPath;
+  const sep = rawPath.includes('\\') && !rawPath.includes('/') ? '\\' : '/';
+  const parts = rawPath.split(/[\/\\]/);
+  const file = parts.at(-1) || parts.at(-2) || '';
+  if (!file) return rawPath;
+  const fileChars = Array.from(file);
+  const absolute = parts[0] === '';
+  // Keep normal filenames intact so narrow cards never chop identifiers or extensions.
+  if (fileChars.length > 48 && fileChars.length + 2 >= maxChars) {
+    return '…' + sep + fileChars.slice(-Math.max(12, maxChars - 2)).join('');
+  }
+  const parent = parts.length >= 3 ? parts.at(-2) : '';
+  const root = absolute ? sep + (parts[1] ?? '') : parts[0];
+  const withParent = parent ? `${root}${sep}…${sep}${parent}${sep}${file}` : `${root}${sep}…${sep}${file}`;
+  if (Array.from(withParent).length <= maxChars) return withParent;
+  const withRoot = `${root}${sep}…${sep}${file}`;
+  if (Array.from(withRoot).length <= maxChars) return withRoot;
+  return (absolute ? `${sep}…${sep}` : `…${sep}`) + file;
+}
+
+/** Preserve trailing filenames on long path-like tool targets while leaving non-paths untouched. */
+export function compactPath(value: string, maxChars = 44): string {
+  if (Array.from(value).length <= maxChars) return value;
+  if (!/\s/.test(value)) return middleTruncatePath(value, maxChars);
+  const trailingPath = /^(.*\S)\s+((?:~\/|\/|[A-Za-z]:[\/\\]|\S+[\/\\])\S+)$/.exec(value);
+  if (!trailingPath) return value;
+  const prefix = trailingPath[1] + ' ';
+  const budget = Math.max(18, maxChars - Array.from(prefix).length);
+  return prefix + middleTruncatePath(trailingPath[2], budget);
+}
