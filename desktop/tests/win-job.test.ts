@@ -39,12 +39,14 @@ it.runIf(process.platform === 'win32')('kills a detached orphan only when its Wi
   }
 }, 15_000);
 
-it.runIf(process.platform === 'win32')('keeps fatal output from a backend that exits before assignment', async () => {
+// 259 is both a possible exit code and the Win32 STILL_ACTIVE sentinel.
+it.runIf(process.platform === 'win32').each([1, 259])('keeps fatal output on early exit %i', async (code) => {
   const native = createRequire(import.meta.url)('../dist/main/win-job.node');
   const job = native.createJob();
   const fatal = JSON.stringify({ type: 'fatal', message: 'Missing config' });
-  const child = spawn(process.execPath, ['-e', 'console.log(process.argv[1]); process.exitCode = 1;', fatal],
-    { windowsHide: true });
+  const child = spawn(process.execPath, [
+    '-e', 'console.log(process.argv[1]); process.exitCode = Number(process.argv[2]);', fatal, String(code),
+  ], { windowsHide: true });
   try {
     const closed = once(child, 'close');
     let output = '';
@@ -54,11 +56,12 @@ it.runIf(process.platform === 'win32')('keeps fatal output from a backend that e
     const sleep = new Int32Array(new SharedArrayBuffer(4));
     while (Date.now() < deadline) {
       try { process.kill(child.pid!, 0); } catch { break; }
-      Atomics.wait(sleep, 0, 0, 10);
+      Atomics.wait(sleep, 0, 0, 1);
     }
+    // Assign as soon as libuv detects exit, potentially before the handle is signaled.
     expect(() => process.kill(child.pid!, 0)).toThrow();
     expect(() => native.assignPid(job, child.pid)).not.toThrow();
-    expect((await closed)[0]).toBe(1);
+    expect((await closed)[0]).toBe(code);
     expect(output.trim()).toBe(fatal);
   } finally {
     native.closeJob(job);
