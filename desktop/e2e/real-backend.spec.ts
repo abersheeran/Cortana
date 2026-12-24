@@ -683,6 +683,136 @@ echo '{"data":{"onBehalfOf":{"openId":"ou_fixture","userName":"本机测试"}}}'
   await expect(field).toHaveValue('0.79');
 });
 
+test('finds, saves and removes Codex settings independently of Claude Code', async ({ launch }) => {
+  test.skip(!existsSync(releaseBinary), releaseMissing);
+  const { page, fixture, pids } = await launch();
+  const button = (name: string) => page.getByRole('button', { name, exact: true });
+  const category = (name: string) => page.locator('.config-nav').getByRole('button', { name, exact: true });
+  const field = (name: string) => page.getByLabel(name, { exact: true });
+  const state = () => page.evaluate(async () => (await window.cortana.snapshot()).backend);
+  const status = (name: string) => page.locator('.backend-details .fields > div')
+    .filter({ has: page.getByText(name, { exact: true }) }).locator('dd');
+  const restart = async (enabled: boolean) => {
+    await button('重启后端').click();
+    await expect.poll(async () => (await state()).status?.features).toMatchObject({ claude_code: true, codex: enabled });
+    pids.add((await state()).pid!);
+    await category('通用').click();
+    await expect(status('Codex')).toHaveText(enabled ? '已启用' : '未启用');
+    await expect(status('Claude Code')).toHaveText('已启用');
+  };
+  const remove = async () => {
+    await button('停用并移除配置').click();
+    const dialog = page.getByRole('dialog', { name: '停用并移除 Codex？' });
+    await expect(dialog).toContainText('从配置文件中删除本组全部设置');
+    await dialog.getByRole('button', { name: '停用并移除', exact: true }).click();
+    await expect(page.getByRole('heading', { name: '待停用 Codex' })).toBeVisible();
+  };
+
+  pids.add(await readyInSettings(page, fixture));
+  await expect(status('Codex')).toHaveText('未启用');
+  await category('Claude Code').click();
+  await button('启用 Claude Code').click();
+  await field('启动命令').fill('fixture-claude');
+  await field('搜索设置').fill('codex.command');
+  await page.keyboard.press('Enter');
+  await button('启用 Codex').click();
+  await expect(field('启动命令')).toHaveAttribute('placeholder', 'codex');
+  await expect(field('启动命令')).toHaveValue('');
+  await expect(field('审批方式')).toHaveValue('');
+  await button('保存更改').click();
+  await expect(page.locator('.config-notice')).toContainText('重启后端后生效');
+  expect((await state()).status?.features.codex).toBe(false);
+
+  await page.keyboard.press('ControlOrMeta+1');
+  await expect(composer(page)).toBeEnabled();
+  await page.keyboard.press('ControlOrMeta+,');
+  await category('Codex').click();
+  await expect(field('启动命令')).toHaveValue('');
+  await expect(field('审批方式')).toHaveValue('');
+
+  await field('启动命令').fill('fixture-codex');
+  await button('添加命令行参数').click();
+  await field('命令行参数 1').fill('--model');
+  await button('添加命令行参数').click();
+  await field('命令行参数 2').fill('offline');
+  await field('审批方式').selectOption('ask');
+  await button('保存更改').click();
+  await expect(page.locator('.config-notice')).toContainText('重启后端后生效');
+
+  await page.keyboard.press('ControlOrMeta+1');
+  await page.reload();
+  await expect(composer(page)).toBeEnabled();
+  await page.keyboard.press('ControlOrMeta+,');
+  await category('Codex').click();
+  await expect(field('启动命令')).toHaveValue('fixture-codex');
+  await expect(field('命令行参数 1')).toHaveValue('--model');
+  await expect(field('命令行参数 2')).toHaveValue('offline');
+  await expect(field('审批方式')).toHaveValue('ask');
+
+  const beforeRedacted = await readFile(fixture.config, 'utf8');
+  const withRedacted = beforeRedacted.replace(
+    /\[codex\][\s\S]*?(?=\n\[|$)/,
+    '[codex]\ncommand = "fixture-codex"\nargs = ["--api-key", "fixture-private-codex"]\napproval = "auto"\n',
+  );
+  await writeFile(fixture.config, withRedacted, { mode: 0o600 });
+  await page.keyboard.press('ControlOrMeta+1');
+  await page.keyboard.press('ControlOrMeta+,');
+  await category('Codex').click();
+  await expect(field('启动命令')).toHaveValue('fixture-codex');
+  await expect(field('审批方式')).toHaveValue('');
+  await expect(page.getByText('参数可能包含凭据，已隐藏整组内容。')).toBeVisible();
+  await expect(page.locator('body')).not.toContainText('fixture-private-codex');
+  await field('审批方式').selectOption('ask');
+  await field('审批方式').selectOption('');
+  await expect(button('保存更改')).toHaveCount(0);
+  await field('审批方式').selectOption('ask');
+  await button('保存更改').click();
+  await expect(page.locator('.config-notice')).toContainText('重启后端后生效');
+  const afterApprovalEdit = await readFile(fixture.config, 'utf8');
+  expect(afterApprovalEdit).toContain('args = ["--api-key", "fixture-private-codex"]');
+  expect(afterApprovalEdit).toContain('approval = "ask"');
+  expect(afterApprovalEdit).toContain('[claude_code]');
+  expect(afterApprovalEdit).toContain('fixture-claude');
+  expect(afterApprovalEdit).toContain('api_key = "placeholder"');
+  await restart(true);
+
+  await page.keyboard.press('ControlOrMeta+1');
+  const turnsBefore = fixture.mock.conversationTurns.length;
+  await send(page, '核对编码工具注册');
+  await expect.poll(() => fixture.mock.conversationTurns.length).toBeGreaterThan(turnsBefore);
+  const activeTurn = fixture.mock.conversationTurns.at(-1)!;
+  expect(activeTurn.tools).toEqual(expect.arrayContaining(['claude_code', 'claude_code_sessions', 'codex', 'codex_sessions']));
+  expect(activeTurn.system).toContain('`[claude_code].approval = "auto"`, `[codex].approval = "ask"`');
+  expect(activeTurn.system).toContain('Keep `claude_code` as the default coding agent');
+  expect(activeTurn.system).toContain('Use `codex` when the owner names or requests Codex');
+
+  await page.keyboard.press('ControlOrMeta+,');
+  await category('Codex').click();
+  await remove();
+  await button('恢复配置').click();
+  await expect(field('启动命令')).toHaveValue('fixture-codex');
+  await expect(button('保存更改')).toHaveCount(0);
+  await remove();
+  await button('保存更改').click();
+  await expect(button('启用 Codex')).toBeVisible();
+  const saved = await readFile(fixture.config, 'utf8');
+  expect(saved).not.toContain('[codex]');
+  expect(saved).toContain('[claude_code]');
+  expect(saved).toContain('fixture-claude');
+  expect(saved).toContain('api_key = "placeholder"');
+  expect((await state()).status?.features.codex).toBe(true);
+  await restart(false);
+
+  await page.keyboard.press('ControlOrMeta+1');
+  const turnsAfter = fixture.mock.conversationTurns.length;
+  await send(page, '核对停用后编码工具注册');
+  await expect.poll(() => fixture.mock.conversationTurns.length).toBeGreaterThan(turnsAfter);
+  const disabledTurn = fixture.mock.conversationTurns.at(-1)!;
+  expect(disabledTurn.tools).toEqual(expect.arrayContaining(['claude_code', 'claude_code_sessions']));
+  expect(disabledTurn.tools).not.toContain('codex');
+  expect(disabledTurn.tools).not.toContain('codex_sessions');
+});
+
 test('edits local settings, validates drafts and restarts with the saved model without exposing credentials', async ({ launch }) => {
   if (process.platform === 'win32') test.setTimeout(150_000);
   test.skip(!existsSync(releaseBinary), releaseMissing);

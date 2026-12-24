@@ -208,6 +208,7 @@ pub(super) fn status(config_path: &Path, config: &Config) -> Result<Value, BoxEr
         "features": {
             "reply_to": true,
             "claude_code": config.claude_code.is_some(),
+            "codex": config.codex.is_some(),
             "files": config.files.as_ref().map(|_| config.local_policy.file_mode.name()),
             "shell": config.shell.as_ref().map(|shell| shell.approval.mode().name()),
             "mcp": config.mcp.is_some(),

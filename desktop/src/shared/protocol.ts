@@ -17,6 +17,7 @@ export interface Status {
   features: {
     reply_to?: boolean;
     claude_code: boolean;
+    codex: boolean;
     files: 'auto' | 'ask' | 'allow' | null;
     shell: 'auto' | 'ask' | 'allow' | null;
     mcp: boolean;
@@ -612,6 +613,7 @@ export function readStatus(value: unknown): Status {
     features: {
       ...(features?.reply_to === true ? { reply_to: true } : {}),
       claude_code: features?.claude_code === true,
+      codex: features?.codex === true,
       files: approvalMode(features?.files),
       shell: approvalMode(features?.shell),
       mcp: features?.mcp === true,

@@ -873,6 +873,40 @@ async fn ask_mode_file_write_uses_the_originating_desktop_prompt_and_waits_to_cr
 }
 
 #[tokio::test]
+async fn desktop_reports_both_coding_agents_and_registers_their_tools() {
+    let temp = Temp::new();
+    fs::write(
+        temp.0.join("config.toml"),
+        "[model]\nname='scripted'\n[sleep]\nidle_minutes=0\n[claude_code]\n[codex]\n",
+    )
+    .unwrap();
+    let script = Script::new([Step::Reply("ready")]);
+    let (mut gui, ready) = Gui::start(&temp, script.clone(), false).await;
+    assert_eq!(ready["features"]["claude_code"], true);
+    assert_eq!(ready["features"]["codex"], true);
+    assert_eq!(
+        gui.result("status", None).await["features"],
+        ready["features"]
+    );
+    gui.send("check", "Check tools").await;
+    assert_eq!(gui.event("turn_finished").await["text"], "ready");
+    gui.close().await;
+
+    let requests = script.requests.lock().unwrap();
+    for name in [
+        "claude_code",
+        "claude_code_sessions",
+        "codex",
+        "codex_sessions",
+    ] {
+        assert!(
+            requests[0].tools.iter().any(|tool| tool.name == name),
+            "{name}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn ready_status_and_request_validation() {
     let temp = Temp::new();
     let (mut gui, mut ready) = Gui::start(&temp, Script::new([]), false).await;
@@ -885,7 +919,8 @@ async fn ready_status_and_request_validation() {
     assert_eq!(
         ready["features"],
         json!({
-            "claude_code": false, "files": "auto", "shell": null, "mcp": false, "sleep_idle_minutes": 0, "reply_to":true,
+            "claude_code": false, "codex": false, "files": "auto", "shell": null,
+            "mcp": false, "sleep_idle_minutes": 0, "reply_to": true,
         })
     );
     ready.as_object_mut().unwrap().remove("event");
@@ -4771,7 +4806,7 @@ async fn pending_clarification_reads_live_foreground_activity() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn task_codex_uses_existing_single_use_cards_and_progress_without_new_features() {
+async fn task_codex_uses_existing_single_use_cards_and_progress() {
     use std::os::unix::fs::PermissionsExt;
     let temp = Temp::new();
     let repo = Temp::new();
@@ -4819,7 +4854,7 @@ echo '{"method":"turn/completed","params":{"turn":{"id":"t","status":"completed"
     ]);
     let (mut gui, ready) = Gui::start(&temp, script, false).await;
     assert_eq!(ready["features"]["claude_code"], false);
-    assert!(ready["features"].get("codex").is_none());
+    assert_eq!(ready["features"]["codex"], true);
     let prompt = gui.event("prompt").await;
     let html = prompt["html"].as_str().unwrap();
     for part in ["Codex 请求权限", "old", "new", "+PRIVATE_DIFF"] {

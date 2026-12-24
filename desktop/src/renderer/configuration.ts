@@ -12,6 +12,7 @@ export const categories = [
   { key: 'files', title: '文件读写', icon: 'folder', keywords: '权限 审批 允许 询问 图片' },
   { key: 'shell', title: 'Shell', icon: 'terminal', keywords: '命令 终端 权限 执行 环境变量 自动审批' },
   { key: 'claude_code', title: 'Claude Code', icon: 'code', keywords: '编程 命令 启动参数 审批' },
+  { key: 'codex', title: 'Codex', icon: 'code', keywords: '编程 命令 启动参数 审批' },
   { key: 'mcp', title: 'MCP 服务器', icon: 'mcp', keywords: '工具 接入 授权 OAuth 连接 服务器' },
   { key: 'channels', title: 'Telegram 与飞书', icon: 'channels', keywords: '通道 机器人 token 白名单 lark 轮询 代答 附件' },
 ] as const satisfies readonly { key: string; title: string; icon: IconName; keywords: string }[];
@@ -108,6 +109,13 @@ export const groups: Record<Exclude<SettingsPage, 'general' | 'permissions'>, Gr
         '自动时，Cortana 审批权限和计划，只把无法代答的问题交给你。每次询问时，所有审批和提问都交给你。'),
     ] },
   ],
+  codex: [
+    { title: '本机 Codex', path: ['codex'], detail: '使用本机已登录的 Codex 会话处理点名交给 Codex 的编程、审查与排查任务（同时启用时默认编程代理仍为 Claude Code）。', fields: [
+      text('command', '启动命令', 'codex', '留空时默认使用 PATH 中的 codex。'), args,
+      select('approval', '审批方式', [['', '自动（由 Cortana 审批）'], ['ask', '每次询问我']],
+        '单次生效。自动时，Cortana 先按本机路径与命令规则审核，仅将超界操作、动态权限或无法代答的问题交给你；每次询问时，所有写操作、提权命令和提问都交给你。'),
+    ] },
+  ],
   mcp: [
     { title: '默认限制', path: ['mcp'], fields: [
       number('call_timeout_seconds', '单次调用超时（秒）', '300', 1),
@@ -190,6 +198,9 @@ export function fieldPath(group: Group, field: Field, original: ConfigTable) {
   return [...group.path, ...(legacy ? ['judge_model'] : field.key.split('.'))];
 }
 
+/** An empty table enables these tools. Removing the table disables them. */
+export const isOptionalSection = (name: string) => ['shell', 'claude_code', 'codex', 'mcp'].includes(name);
+
 /** Compare literal fields, never fill missing values from effective defaults.
  * Per-key patches let the Rust editor keep secret values out of the renderer. */
 export function settingsChanges(original: ConfigTable, draft: ConfigTable, prefix: string[] = []): ConfigEdit[] {
@@ -200,8 +211,7 @@ export function settingsChanges(original: ConfigTable, draft: ConfigTable, prefi
     if (before === after) continue;
     const path = [...prefix, name];
     if (isTable(after) && (isTable(before) || before === undefined) && !(prefix[0] !== 'mcp' && prefix.at(-1) === 'extra')) {
-      // Section presence enables these tools, even without an explicit setting.
-      if (!before && !prefix.length && ['shell', 'claude_code', 'mcp'].includes(name)) {
+      if (!before && !prefix.length && isOptionalSection(name)) {
         changes.push({ path, value: {} });
       }
       changes.push(...settingsChanges(before ?? {}, after, path));
@@ -222,6 +232,11 @@ export function nameIssue(name: string, servers: ConfigTable) {
 export function fieldIssue(field: Field, value: ConfigValue | undefined): string | undefined {
   if (field.key === 'name' && (typeof value !== 'string' || !value.trim())) return '请填写主模型名称。';
   if (value === undefined || value === null) return;
+  if (field.key === 'command' && typeof value === 'string' && !value.trim()) {
+    return field.hint === 'claude' || field.hint === 'codex'
+      ? '请填写启动命令，或清空以使用默认命令。'
+      : '请填写启动命令。';
+  }
   if (field.kind === 'list' && field.key !== 'args' && Array.isArray(value) && value.some((s) => typeof s !== 'string' || !s.trim())) {
     return '请填写或移除空白项。';
   }

@@ -55,7 +55,7 @@ After the backend loads the config and builds the app, it emits `ready` once. Th
  "timezone": "+08:00",
  "model": "gpt-4.1",
  "tape": "desktop",
- "features": {"reply_to": true, "claude_code": true, "files": "auto", "shell": "auto", "mcp": true, "sleep_idle_minutes": 30},
+ "features": {"reply_to": true, "claude_code": true, "codex": true, "files": "auto", "shell": "auto", "mcp": true, "sleep_idle_minutes": 30},
  "channels": [
    {"name": "desktop", "label": "桌面", "configured": true, "enabled": true, "state": "running"},
    {"name": "telegram", "label": "Telegram", "configured": true, "enabled": true, "state": "starting"}
@@ -63,6 +63,7 @@ After the backend loads the config and builds the app, it emits `ready` once. Th
 ```
 
 - `model` is the main model name only. No base URL, key, or header appears in any message.
+- `features.claude_code` and `features.codex` report whether the running backend loaded `[claude_code]` and `[codex]`, respectively. Both `ready` and `status` use these booleans. Clients treat an omitted flag as `false`. Claude Code remains the default coding agent when both are enabled.
 - `features.files` reports `"auto"` (default), `"ask"`, or `"allow"` for file tools, or `null` when disabled. Clients also treat an omitted field from an older backend as `null`.
 - `features.shell` is `"auto"`, `"ask"`, `"allow"`, or `null` when `[shell]` is absent.
 - `channels` summarizes each slot at startup. Query `channels` for settings and follow the `channel` events for state changes.
@@ -175,7 +176,7 @@ An ordinary reply may include an optional `trace` object. It appears for multipl
 
 ## Owner prompts
 
-Claude Code permissions and questions, file, shell, MCP, and Lark reply approvals, and the arguments that `/mcp prompt` asks for appear as prompts when the run started in the desktop conversation, including from its background tasks. They use Telegram HTML, rows of buttons, and a free text reply. The owner can answer while a turn is running.
+Claude Code and Codex permissions and questions, file, shell, MCP, and Lark reply approvals, and the arguments that `/mcp prompt` asks for appear as prompts when the run started in the desktop conversation, including from its background tasks. They use Telegram HTML, rows of buttons, and a free text reply. The owner can answer while a turn is running. Codex approvals apply only to the current request.
 
 ```json
 {"event": "prompt", "prompt_id": "p-3", "html": "<b>Shell 命令请求</b>\n来源：后台任务\n…",
@@ -226,7 +227,7 @@ Params: none. Result: `{"summary": "..."}` after a manual sleep finishes, with t
 
 The desktop main process runs the bundled or configured binary as `cortana --config PATH desktop-config` for one request at a time. This is independent of the v4 host so first-run setup is available before the host can load a configuration. Only the main process chooses the path, binary, working directory and environment. The JSON request goes to stdin. The helper never opens a conversation, calls a model, runs configured tools or claims channel leases.
 
-- `{"action":"read"}` returns `{ok:true,snapshot:{revision,settings,default_prompt,issue}}`. A missing file has revision `missing`. The settings contain literal, unexpanded fields. A null value stands for a stored secret. Telegram and Lark remain on the live channel protocol below.
+- `{"action":"read"}` returns `{ok:true,snapshot:{revision,settings,default_prompt,issue}}`. A missing file has revision `missing`. The settings contain literal, unexpanded fields. A null value stands for a stored secret, including an entire `args` list that may contain credentials. Omit unchanged fields from edits to preserve their values. Telegram and Lark remain on the live channel protocol below.
 - `{"action":"save","revision":"…","edits":[{"path":["model","name"],"value":"example"}]}` applies targeted edits in order. Path segments are literal keys. A null value removes an entry. An empty object can create a tool section. `{"rename_server":"old","to":"new"}` renames an existing server without round-tripping credentials. The result is a fresh redacted snapshot. Changes take effect the next time the host starts.
 - Errors are `{ok:false,code,error}`. A `revision_conflict` requires reading the current document again. Writes share the channel editor's file lock, startup validation and private atomic file replacement. Neither the request nor parser excerpts belong in logs.
 
@@ -319,7 +320,7 @@ Params: none. Result: `{"seq": 12, "tasks": [...]}` with every task in the share
 - `cancellable` is `true` when this backend can deliver to the origin, including Telegram while it runs under the desktop lease.
 - `pending_delivery` marks a saved result awaiting delivery. Reconciliation can resend it without rerunning the task.
 - `has_history` is `true` when the task's tape (`cortana:task:{id}`) already has persisted entries.
-- `active_run` is present when `running` is `true` and live progress is tracked in memory. It contains `run_id`, `started_at`, optional `resumed`, optional `delivering` (true once model execution finished and result delivery is in progress), `waiting_approval` (true only when the task is genuinely blocked awaiting synchronous owner approval or a Claude Code question), `pending_approvals` (count of open non-blocking deferred approvals for this task), optional `usage`, and `steps`. Task step/tool entries use minimal disclosure: tools include `call_id`, `name`, optional allowlist-extracted `summary`, `status`, timings, and optional in-memory redacted `activities`, `session_id`, and `context_tokens` on `claude_code` calls; raw tool `arguments`, `output`, `reasoning`, and `note` are omitted.
+- `active_run` is present when `running` is `true` and live progress is tracked in memory. It contains `run_id`, `started_at`, optional `resumed`, optional `delivering` (true once model execution finished and result delivery is in progress), `waiting_approval` (true only when the task is genuinely blocked awaiting synchronous owner approval or a question from Claude Code or Codex), `pending_approvals` (count of open non-blocking deferred approvals for this task), optional `usage`, and `steps`. Task tools expose only `call_id`, `name`, optional allowlist-extracted `summary`, `status`, timings, and optional in-memory redacted `activities`, `session_id`, and `context_tokens` on `claude_code` and `codex` calls. Raw tool `arguments`, `output`, `reasoning`, and `note` are omitted.
 - `origin` is the source conversation. Internal topic/thread identifiers are never included.
 
 ### Task progress events
@@ -334,7 +335,7 @@ Every task progress event carries a monotonic `seq`, `task` (task ID), and optio
 | `task_step_finished` | `seq`, `task`, `run_id`, `step`, `at`, `duration_ms`, `status`, optional `llm_duration_ms`, `usage`, `error` | The step ended (`done`, `error`, or `interrupted`), with sanitized short `error` if failed. |
 | `task_tool_started` | `seq`, `task`, `run_id`, `step`, `call_id`, `name`, optional `summary`, `at` | A tool call started inside the task step (`summary` uses structural allowlist fields only; raw `arguments` are omitted). |
 | `task_tool_finished` | `seq`, `task`, `run_id`, `step`, `call_id`, `name`, `is_error`, `at`, optional `duration_ms`, optional `activities` | The tool call finished (raw `output` is omitted; `activities` is included when ending the parent tool closed still-open sub-activities). |
-| `task_tool_activity` | `seq`, `task`, `run_id`, `step`, `call_id`, `waiting_approval`, optional `activities`, optional `session_id`, optional `context_tokens` | Structured, allowlist-redacted in-memory sub-steps for a running `claude_code` tool call (bounded to 40 entries, never persisted to SQLite; `activities` is omitted on metadata-only `session_id`/`context_tokens` updates; item statuses include `running`, `done`, `error`, `waiting_approval`, `denied`, `interrupted`). |
+| `task_tool_activity` | `seq`, `task`, `run_id`, `step`, `call_id`, `waiting_approval`, optional `activities`, optional `session_id`, optional `context_tokens` | A running `claude_code` or `codex` call can report up to 40 redacted sub-steps, kept in memory only. Updates to just `session_id` or `context_tokens` omit `activities`. Item statuses include `running`, `done`, `error`, `waiting_approval`, `denied`, and `interrupted`. |
 | `task_phase` | `seq`, `task`, `run_id`, `phase`, `at` | Run-level phase transition such as `"delivering"` after model steps complete. |
 | `task_approval` | `seq`, `task`, `run_id`, `waiting_approval`, `pending_approvals` | The task's blocking approval wait flag or non-blocking deferred approval count changed. |
 | `task_finished` | `seq`, `task`, `run_id`, `outcome`, `at`, optional `error` | The task run ended (`completed`, `failed`, `cancelled`, or `interrupted`) after clearing its active flight. |

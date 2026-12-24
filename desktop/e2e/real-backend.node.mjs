@@ -68,7 +68,9 @@ test('real backend speaks NDJSON through Backend and shuts down cleanly', {
   assert.equal(ready.data_dir, fixture.data);
   assert.equal(ready.tape, 'desktop');
   assert.equal(ready.timezone, '+08:00');
-  assert.deepEqual(ready.features, { reply_to: true, shell: 'ask', files: 'auto', claude_code: false, mcp: false, sleep_idle_minutes: 0 });
+  assert.deepEqual(ready.features, {
+    reply_to: true, shell: 'ask', files: 'auto', claude_code: false, codex: false, mcp: false, sleep_idle_minutes: 0,
+  });
   assert.ok(channels.channels.some(({ name }) => name === 'desktop'));
   const { channels: summaries, ...status } = await backend.request('status');
   assert.deepEqual(status, ready);

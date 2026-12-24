@@ -35,8 +35,9 @@ it('keeps untouched secrets and nested parameters out of targeted edits', () => 
 });
 
 it('can add explicitly empty tools and discard untouched implicit defaults', () => {
-  expect(settingsChanges({}, { claude_code: {}, mcp: {}, shell: {} })).toEqual([
-    { path: ['claude_code'], value: {} }, { path: ['mcp'], value: {} }, { path: ['shell'], value: {} },
+  expect(settingsChanges({}, { claude_code: {}, codex: {}, mcp: {}, shell: {} })).toEqual([
+    { path: ['claude_code'], value: {} }, { path: ['codex'], value: {} },
+    { path: ['mcp'], value: {} }, { path: ['shell'], value: {} },
   ]);
   expect(settingsChanges({}, { files: {}, topic: { compact: {} }, sleep: {} })).toEqual([]);
   const settings = withField({}, ['mcp', 'servers', 'constructor', 'headers', '__proto__'], 'untouched');
@@ -51,6 +52,16 @@ it('validates the configuration across pages, including unselected servers', () 
     expect(firstIssue({ ...valid, [key]: invalid }, valid)?.page).toBe('assistant');
   }
   expect(firstIssue({ ...valid, max_steps: 0, timezone: '-14:00' }, valid)).toBeUndefined();
+  expect(firstIssue({ ...valid, codex: {} }, valid)).toBeUndefined();
+  expect(firstIssue({ ...valid, codex: { command: '  ' } }, valid)).toMatchObject({
+    page: 'codex', path: ['codex', 'command'], issue: '启动命令 · 请填写启动命令，或清空以使用默认命令。',
+  });
+  expect(firstIssue({ ...valid, mcp: { servers: { local: { command: '' } } } }, valid)).toMatchObject({
+    page: 'mcp', server: 'local', path: ['mcp', 'servers', 'local', 'command'], issue: '请填写启动命令。',
+  });
+  expect(firstIssue({ ...valid, mcp: { servers: { local: { command: '  ' } } } }, valid)).toMatchObject({
+    page: 'mcp', server: 'local', path: ['mcp', 'servers', 'local', 'command'], issue: '请填写启动命令。',
+  });
   expect(firstIssue({ model: { name: 'test', extra: { tools: [] } } }, valid)?.page).toBe('model');
   const draft = { ...valid, mcp: { servers: { notes: { type: 'http' } } } };
   expect(firstIssue(draft, valid)).toMatchObject({ page: 'mcp', server: 'notes', path: ['mcp', 'servers', 'notes', 'url'] });
@@ -79,6 +90,71 @@ it('covers both transports and locates Chinese labels, literal keys, server name
   expect(matchingSettings('echo_reasoning', data)[0].field).toBe('model.echo_reasoning');
   expect(matchingSettings('work', data)[0].server).toBe('work');
   expect(matchingSettings('redirect_uri', data)[0].server).toBe('work');
+});
+
+it('finds Codex and its fields before enabling it and edits only the selected path', () => {
+  expect(matchingSettings('Codex', {})).toContainEqual({ page: 'codex', title: 'Codex' });
+  for (const field of ['codex.command', 'codex.args', 'codex.approval']) {
+    expect(matchingSettings(field, {})[0]).toMatchObject({ page: 'codex', field });
+  }
+  const original = {
+    model: { name: 'offline', api_key: null },
+    claude_code: { approval: 'ask' },
+    codex: { command: '/opt/homebrew/bin/codex', args: null, approval: 'auto' },
+  };
+  for (const { path, value } of [
+    { path: ['codex', 'command'], value: 'local-codex' },
+    { path: ['codex', 'approval'], value: 'ask' },
+    { path: ['model', 'name'], value: 'next' },
+    { path: ['codex'], value: null },
+  ]) {
+    expect(settingsChanges(original, withField(original, path, value ?? undefined))).toEqual([{ path, value }]);
+  }
+});
+
+it.each([{ args: null }, { args: [] }])('echoes Codex and restores explicit auto and args=$args without edits', ({ args }) => {
+  const original = { codex: { command: '/opt/homebrew/bin/codex', args, approval: 'auto' }, claude_code: { approval: 'ask' } };
+  let data: ConfigTable = original;
+  const container = document.createElement('div');
+  const root = createRoot(container);
+  const render = () => flushSync(() => root.render(createElement(FieldGroups, {
+    groups: groups.codex, original, data, defaultPrompt: '',
+    change: (path, value) => { data = withField(data, path, value); },
+  })));
+  try {
+    render();
+    expect(container.querySelector<HTMLInputElement>('[aria-label="启动命令"]')!.value).toBe(original.codex.command);
+    const approval = container.querySelector<HTMLSelectElement>('select[aria-label="审批方式"]')!;
+    expect(Array.from(approval.options, (option) => [option.value, option.text]))
+      .toEqual([['', '自动（由 Cortana 审批）'], ['ask', '每次询问我']]);
+    expect(approval.value).toBe('');
+    for (const mode of ['ask', '']) {
+      approval.value = mode;
+      approval.dispatchEvent(new Event('change', { bubbles: true }));
+      render();
+      expect(approval.value).toBe(mode);
+      expect(settingsChanges(original, data)).toEqual(mode ? [{ path: ['codex', 'approval'], value: 'ask' }] : []);
+    }
+
+    const list = container.querySelector<HTMLElement>('[data-field="codex.args"]')!;
+    if (args === null) {
+      expect(list.textContent).toContain('参数可能包含凭据，已隐藏整组内容。');
+      expect(list.querySelector('textarea')).toBeNull();
+    }
+    const add = list.querySelector('button')!;
+    expect(add.textContent).toBe(args === null ? '替换参数' : '添加命令行参数');
+    add.click();
+    render();
+    expect(settingsChanges(original, data)).toEqual([{ path: ['codex', 'args'], value: [''] }]);
+    const undo = args === null ? '撤销 · 命令行参数' : '移除命令行参数 1';
+    list.querySelector<HTMLButtonElement>(`[aria-label="${undo}"]`)!.click();
+    render();
+    expect(data).toEqual(original);
+    expect(settingsChanges(original, data)).toEqual([]);
+    expect(container.querySelector('[data-changed]')).toBeNull();
+  } finally {
+    root.unmount();
+  }
 });
 
 it('lets Windows owners select or reset PowerShell without changing approvals', () => {

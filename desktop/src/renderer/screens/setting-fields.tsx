@@ -165,8 +165,9 @@ function Editor({ data, original, group, field, defaultPrompt, change }: {
       onChange={(e) => set(before === undefined && e.target.checked === field.enabled ? undefined : e.target.checked)} />;
   } else if (mode === 'select') {
     const selected = field.key === 'type' ? current === 'streamable-http' ? 'http' : current || 'stdio' : current;
+    const defaultValue = field.key === 'approval' && before === 'auto' ? before : undefined;
     input = <select {...control} value={field.options?.some(([value]) => value === selected) ? String(selected) : ''}
-      onChange={(e) => set(e.target.value || undefined)}>
+      onChange={(e) => set(e.target.value || defaultValue)}>
       {field.options?.map(([value, title]) => <option key={value} value={value}>{title}</option>)}
     </select>;
   } else if (mode === 'list' && current === null) {
@@ -176,8 +177,9 @@ function Editor({ data, original, group, field, defaultPrompt, change }: {
       <button className="button quiet" type="button" onClick={() => set(undefined)}>移除参数</button>
     </div>;
   } else if (mode === 'list') {
+    const empty = Array.isArray(before) && before.length === 0 ? before : undefined;
     input = <ListEditor field={field} items={Array.isArray(current) ? current as string[] : []}
-      onChange={(items) => set(items.length ? items : undefined)} />;
+      onChange={(items) => set(items.length ? items : empty)} />;
   } else if (mode === 'pairs' || mode === 'extra') {
     input = <Pairs entries={isTable(current) ? current : {}} field={field} path={path} change={change} />;
   } else if (mode === 'prompt') {

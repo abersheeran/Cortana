@@ -32,6 +32,14 @@ it.each([2, 3, '4', null, undefined])('rejects incompatible status protocol %s',
   expect(() => readEvent({ event: 'ready', protocol, channels: [] }, redactDiagnostic)).toThrow('需要版本 4');
 });
 
+it.each([true, false, 'true', undefined])('decodes Codex status %s independently of Claude Code', (codex) => {
+  const features = codex === undefined ? { claude_code: true } : { claude_code: true, codex };
+  const status = { protocol: 4, features };
+  const expected = { claude_code: true, codex: codex === true };
+  expect(readStatus(status).features).toMatchObject(expected);
+  expect(readEvent({ event: 'ready', ...status, channels: [] }, redactDiagnostic)).toMatchObject({ features: expected });
+});
+
 it.each(['auto', 'ask', 'allow', null, undefined, 'unknown'])('decodes file approval mode %s', (files) => {
   const mode = files === 'auto' || files === 'ask' || files === 'allow' ? files : null;
   const status = { protocol: 4, features: files === undefined ? {} : { files } };

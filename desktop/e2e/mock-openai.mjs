@@ -74,7 +74,7 @@ function textOf(content) {
   return Array.isArray(content) ? content.filter(({ type }) => type === 'text').map(({ text }) => text).join('\n') : '';
 }
 
-async function complete(request, response, plain, mediaHold, stageStep2Ready, stageInterjectHold, requests, attachmentInputs, replyInputs) {
+async function complete(request, response, plain, mediaHold, stageStep2Ready, stageInterjectHold, requests, attachmentInputs, replyInputs, conversationTurns) {
   if (request.method !== 'POST' || request.url !== '/v1/chat/completions') {
     response.writeHead(404).end();
     return;
@@ -147,6 +147,10 @@ async function complete(request, response, plain, mediaHold, stageStep2Ready, st
   }
 
   requests.push('conversation');
+  conversationTurns.push({
+    system,
+    tools: tools?.map(({ function: spec }) => spec.name) ?? [],
+  });
   const owner = messages.findLastIndex(({ role }) => role === 'user');
   const content = messages[owner]?.content;
   const input = textOf(content);
@@ -267,8 +271,10 @@ export async function startMockOpenAi() {
   const attachmentInputs = [];
   /** @type {{ role: string, text: string }[][]} */
   const replyInputs = [];
+  /** @type {{ system: string, tools: string[] }[]} */
+  const conversationTurns = [];
   const server = createServer((request, response) => {
-    void complete(request, response, plain.promise, mediaHold.promise, stageStep2Ready, stageInterjectHold.promise, requests, attachmentInputs, replyInputs).catch(() => {
+    void complete(request, response, plain.promise, mediaHold.promise, stageStep2Ready, stageInterjectHold.promise, requests, attachmentInputs, replyInputs, conversationTurns).catch(() => {
       requests.push('invalid');
       if (!response.headersSent) response.writeHead(400);
       response.end();
@@ -283,6 +289,7 @@ export async function startMockOpenAi() {
     requests,
     attachmentInputs,
     replyInputs,
+    conversationTurns,
     stageStep2Ready: stageStep2Ready.promise,
     releaseStageInterject: () => stageInterjectHold.resolve(undefined),
     releaseMediaHold: () => mediaHold.resolve(undefined),

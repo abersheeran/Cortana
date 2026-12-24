@@ -245,6 +245,52 @@ fn supports_inline_and_dotted_tables_and_recoverable_validation_errors() {
 }
 
 #[test]
+fn changing_codex_approval_preserves_hidden_args_and_other_sections_verbatim() {
+    let temp = Temp::new();
+    let path = temp.0.join("config.toml");
+    let original = r#"# shared configuration
+[model]
+name = 'offline'
+api_key = 'fixture-private-model' # keep
+
+[claude_code]
+approval = 'ask'
+
+[codex] # local agent
+command = '/opt/homebrew/bin/codex'
+args = ['--api-key', 'fixture-private-codex'] # keep both arguments
+approval = "auto" # once per request
+
+[telegram]
+enabled = false
+api_base = 'http://127.0.0.1:1111'
+"#;
+    fs::write(&path, original).unwrap();
+    let base = handle(&path, Request::Read).unwrap();
+    let saved = change(
+        &path,
+        &base,
+        json!([{"path":["codex","approval"], "value":"ask"}]),
+    )
+    .unwrap();
+    for snapshot in [&base, &saved] {
+        assert!(!snapshot.to_string().contains("fixture-private"));
+        let settings = &snapshot["settings"];
+        assert_eq!(settings["model"].get("api_key"), Some(&Json::Null));
+        assert_eq!(settings["codex"].get("args"), Some(&Json::Null));
+        assert_eq!(settings["codex"]["command"], "/opt/homebrew/bin/codex");
+        assert_eq!(settings["claude_code"]["approval"], "ask");
+        assert!(settings.get("telegram").is_none());
+    }
+    assert_eq!(base["settings"]["codex"]["approval"], "auto");
+    assert_eq!(saved["settings"]["codex"]["approval"], "ask");
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        original.replace("\"auto\"", "\"ask\"")
+    );
+}
+
+#[test]
 fn codex_survives_settings_saves_and_removal_of_last_dotted_key() {
     let temp = Temp::new();
     let path = temp.0.join("config.toml");

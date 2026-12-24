@@ -71,6 +71,7 @@ export function GeneralSettings({ backend, prefs, save, notify, loginItemAvailab
       {status && <Fields rows={[
         ['版本', status.version + ' · 协议 ' + status.protocol], ['模型', status.model], ['时区', 'UTC' + status.timezone],
         ['Claude Code', status.features.claude_code ? '已启用' : '未启用'],
+        ['Codex', status.features.codex ? '已启用' : '未启用'],
         ['文件读写', status.features.files ? fileModes[status.features.files] : '未启用'],
         ['Shell', status.features.shell ? shellModes[status.features.shell] : '未启用'],
         ['MCP', status.features.mcp ? '已启用' : '未启用'],

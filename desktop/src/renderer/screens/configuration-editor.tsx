@@ -7,7 +7,7 @@ import type { Channels } from '../../shared/protocol.js';
 import { api } from '../api';
 import { Badge, Confirm, ErrorLine, HeaderActions, Icon, type Notify } from '../components';
 import {
-  categories, firstIssue, groups, isTable, matchingSettings, nameIssue, serverGroups,
+  categories, firstIssue, groups, isOptionalSection, isTable, matchingSettings, nameIssue, serverGroups,
   settingsChanges, tableAt, valueAt, withField, type SettingsPage, type SettingsTarget,
 } from '../configuration';
 import { GeneralSettings } from './settings';
@@ -136,6 +136,8 @@ export function SettingsScreen({ actions, entry, restart, restarting, needsResta
   const [saving, setSaving] = useState(false);
   const [loading, setLoading] = useState(true);
   const body = useRef<HTMLDivElement>(null);
+  const focusFrame = useRef(0);
+  useEffect(() => () => cancelAnimationFrame(focusFrame.current), []);
   const edits = useMemo(() => [...renames, ...settingsChanges(original, draft)], [renames, original, draft]);
   const dirty = !!edits.length;
   const modified = new Set(edits.map((edit) => {
@@ -143,7 +145,7 @@ export function SettingsScreen({ actions, entry, restart, restarting, needsResta
     return ['system_prompt', 'timezone', 'max_steps', 'sleep', 'data_dir'].includes(edit.path[0]) ? 'assistant' : edit.path[0];
   }));
   const title = categories.find((item) => item.key === page)!.title;
-  const optional = page === 'claude_code' || page === 'mcp' || page === 'shell';
+  const optional = isOptionalSection(page);
   const absent = optional && !isTable(draft[page]);
   const servers = tableAt(draft, serverPath);
   const reset = useCallback((base: ConfigSnapshot) => {
@@ -180,12 +182,13 @@ export function SettingsScreen({ actions, entry, restart, restarting, needsResta
   }, [dirty, saving, guard, notify]);
 
   const navigate = (target: SettingsTarget) => {
+    cancelAnimationFrame(focusFrame.current);
     if (target.page === 'channels') return openChannels(target.field);
     const { page, server, field } = target;
     setPage(page);
     setServer(server);
     if (body.current) body.current.scrollTop = 0;
-    if (field) requestAnimationFrame(() => {
+    if (field) focusFrame.current = requestAnimationFrame(() => {
       const row = body.current?.querySelector<HTMLElement>('[data-field="' + CSS.escape(field) + '"]');
       row?.scrollIntoView({ block: 'center' });
       row?.querySelector<HTMLElement>('input, textarea, select, .config-add')?.focus({ preventScroll: true });
@@ -193,6 +196,7 @@ export function SettingsScreen({ actions, entry, restart, restarting, needsResta
   };
 
   const change = (path: string[], value: ConfigValue | undefined) => {
+    cancelAnimationFrame(focusFrame.current);
     if (!conflict) setIssue('');
     const last = path.at(-1);
     if (server && path.length === 4 && (last === 'type' || last === 'auth' && !value)) {
@@ -320,21 +324,30 @@ export function SettingsScreen({ actions, entry, restart, restarting, needsResta
                 })}>移除</button>
               </> : <>
                 <h2 className="grow">{title}</h2>
-                {!absent && <button className="button quiet" onClick={() => setConfirm({
-                  title: '移除 ' + title + ' 配置？', message: '保存时会删除本组全部配置' +
-                    (page === 'mcp' ? '，包括所有服务器' : '') + '，重启后将停用此功能。',
-                  action: '移除配置', proceed: () => change([page], undefined),
-                })}>移除配置</button>}
+                {!absent && <button className="button quiet danger" onClick={() => setConfirm({
+                  title: '停用并移除 ' + title + '？',
+                  message: '保存更改并重启后端后将停用 ' + title + '，并从配置文件中删除本组全部设置' +
+                    (page === 'mcp' ? '（包括所有服务器）' : '') + '。',
+                  action: '停用并移除', proceed: () => change([page], undefined),
+                })}>停用并移除配置</button>}
               </>}
             </div>}
             {absent ? <section className="surface config-disabled">
               <span className="item-icon"><Icon name={categories.find((item) => item.key === page)!.icon} /></span>
-              <h3>{title} 尚未启用</h3>
-              <p>{page === 'mcp' ? '接入本机或远程工具，按服务器管理权限。' :
-                page === 'shell' ? '允许 Cortana 在本机运行命令，可设置审批规则。' : '把编程任务交给本机已登录的 Claude Code。'}</p>
-              <button className="button primary" onClick={() => change([page], original[page] ?? {})}>
-                {original[page] ? '恢复配置' : '启用 ' + (page === 'mcp' ? 'MCP' : title)}
-              </button>
+              {isTable(original[page]) ? <>
+                <h3>待停用 {title}</h3>
+                <p>点击「保存更改」并重启后端后将停用 {title}，并从配置文件中删除本组已保存的设置。</p>
+                <button className="button primary" onClick={() => change([page], original[page])}>恢复配置</button>
+              </> : <>
+                <h3>{title} 尚未启用</h3>
+                <p>{page === 'mcp' ? '接入本机或远程工具，按服务器管理权限。' :
+                  page === 'shell' ? '允许 Cortana 在本机运行命令，可设置审批规则。' :
+                  page === 'codex' ? '把点名交给 Codex 的编程、审查与排查任务交给本机已登录的 Codex（默认编程代理仍为 Claude Code）。' :
+                  '把编程任务交给本机已登录的 Claude Code。'}</p>
+                <button className="button primary" onClick={() => change([page], {})}>
+                  启用 {page === 'mcp' ? 'MCP' : title}
+                </button>
+              </>}
             </section> : <>
               {page === 'mcp' && !server && <ServerList servers={servers} add={() => setNaming(true)}
                 open={(name) => navigate({ page, server: name })} />}
