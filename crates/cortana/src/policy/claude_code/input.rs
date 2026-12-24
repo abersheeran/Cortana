@@ -78,6 +78,12 @@ fn write(raw: &Value) -> (Value, bool) {
     let edits = raw["edits"]
         .as_array()
         .map_or(std::slice::from_ref(raw), Vec::as_slice);
+    if let Some(changes) = raw["changes"].as_array() {
+        for diff in changes.iter().filter_map(|change| change["diff"].as_str()) {
+            bytes += diff.len();
+            lines += diff.lines().count();
+        }
+    }
     for edit in edits {
         for key in ["content", "old_string", "new_string", "new_source"] {
             if let Some(text) = edit[key].as_str() {
@@ -88,7 +94,7 @@ fn write(raw: &Value) -> (Value, bool) {
     }
     let (mut value, truncated) = bounded(redacted(raw), PREVIEW);
     if truncated {
-        for key in ["file_path", "notebook_path", "path"] {
+        for key in ["file_path", "notebook_path", "path", "paths"] {
             if let Some(path) = raw.get(key) {
                 value[key] = redacted(path);
             }
@@ -106,10 +112,14 @@ pub(super) fn preview(request: &Permission) -> (Value, bool) {
         "Bash" => {
             let command = redact(args["command"].as_str().unwrap_or_default());
             let limit = 16 * 1024;
-            (
-                json!({"command":excerpt(&command, limit)}),
-                command.len() > limit,
-            )
+            let mut input = json!({"command":excerpt(&command, limit)});
+            let mut truncated = command.len() > limit;
+            if !args["network"].is_null() {
+                let (network, shortened) = bounded(redacted(&args["network"]), 4096);
+                input["network"] = network;
+                truncated |= shortened;
+            }
+            (input, truncated)
         }
         "ExitPlanMode" => {
             let plan = redact(args["plan"].as_str().unwrap_or_default());

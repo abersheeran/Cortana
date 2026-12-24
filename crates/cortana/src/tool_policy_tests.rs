@@ -164,6 +164,17 @@ async fn managed_paths_redirect_before_file_access_or_approval() {
         settings.data_dir = data_alias.clone();
         settings.live.tasks_path = dir.0.join("scheduler/tasks.json");
         let tasks_path = settings.live.tasks_path.clone();
+        let codex_path = data_alias.join("codex-sessions.json");
+        settings.codex = Some(
+            cortana_codex::Codex::new(
+                cortana_codex::CodexConfig {
+                    sessions_path: codex_path.clone(),
+                    ..Default::default()
+                },
+                Arc::new(Owners::default()),
+            )
+            .unwrap(),
+        );
         let sessions_path = data_alias.join("claude-code-sessions.json");
         settings.claude_code = Some(
             ClaudeCode::open(
@@ -319,6 +330,15 @@ async fn managed_paths_redirect_before_file_access_or_approval() {
             ));
         }
         cases.push((sessions_path.clone(), CLAUDE_ADVICE, CLAUDE_ADVICE));
+        let codex_advice = "`codex_sessions` and `codex`";
+        cases.push((codex_path, codex_advice, codex_advice));
+        for name in [
+            "codex-sessions.json.tmp",
+            "codex-sessions.json.lock",
+            "codex-sessions.json.flights/example.lock",
+        ] {
+            cases.push((canonical_data.join(name), codex_advice, codex_advice));
+        }
 
         let mut calls = Vec::new();
         let mut expected = Vec::new();

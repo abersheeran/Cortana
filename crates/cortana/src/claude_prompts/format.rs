@@ -4,6 +4,7 @@ use cortana_channel_telegram::escape_html;
 use cortana_claude_code::{Permission, Question, SessionInfo};
 use serde_json::Value;
 
+use super::Agent;
 use crate::prompt_surface::PromptContext;
 
 pub(crate) const BODY_LIMIT: usize = 3300;
@@ -150,6 +151,7 @@ impl Body {
 }
 
 pub(super) fn permission(
+    agent: Agent,
     format: Format,
     session: &SessionInfo,
     request: &Permission,
@@ -159,7 +161,10 @@ pub(super) fn permission(
     let mut body = Body::new(
         format,
         session,
-        &format!("Claude Code 请求使用 {}", request.tool),
+        &match agent {
+            Agent::Claude => format!("Claude Code 请求使用 {}", request.tool),
+            Agent::Codex => format!("Codex 请求权限 · {}", request.tool),
+        },
         context,
     );
     if let Some(reason) = reason {
@@ -168,6 +173,12 @@ pub(super) fn permission(
     if let Some(path) = &request.blocked_path {
         body.line(&format!("受限路径：{path}"), 350);
     }
+    if agent == Agent::Codex
+        && request.tool != "Bash"
+        && let Some(description) = &request.description
+    {
+        body.line(&format!("请求说明：{description}"), 400);
+    }
     let input = &request.input;
     let field = |name: &str| input[name].as_str();
     match request.tool.as_str() {
@@ -175,7 +186,34 @@ pub(super) fn permission(
             if let Some(description) = &request.description {
                 body.line(description, 400);
             }
+            if !input["network"].is_null() {
+                body.line(&format!("网络访问：{}", input["network"]), 420);
+            }
             body.code(field("command").unwrap(), BODY_LIMIT);
+        }
+        "ApplyPatch" => {
+            let paths = input["paths"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>();
+            body.line(&format!("目标文件（{}）", paths.len()), 80);
+            body.code(&paths.join("\n"), BODY_LIMIT);
+            if let Some(changes) = input["changes"].as_array() {
+                let budget = BODY_LIMIT.saturating_sub(body.text.len()) / changes.len().max(1);
+                for change in changes {
+                    let path = change["path"].as_str().unwrap_or_default();
+                    let kind = change["kind"]["type"]
+                        .as_str()
+                        .or_else(|| change["kind"].as_str())
+                        .unwrap_or("修改");
+                    body.line(&format!("{kind} · {path}"), 240);
+                    if let Some(diff) = change["diff"].as_str() {
+                        body.code(&first_lines(diff), budget.min(700));
+                    }
+                }
+            }
         }
         "Edit" | "MultiEdit" => {
             file_path(&mut body, input);
@@ -241,12 +279,13 @@ fn pretty(input: &Value) -> String {
 }
 
 pub(super) fn question(
+    agent: Agent,
     format: Format,
     session: &SessionInfo,
     question: &Question,
     context: &PromptContext,
 ) -> String {
-    let mut body = Body::new(format, session, "Claude Code 提问", context);
+    let mut body = Body::new(format, session, &format!("{} 提问", agent.name()), context);
     body.add(&question.header, 220, ("<b>", "</b>"));
     body.line(&question.question, 720);
     body.text.push('\n');

@@ -162,13 +162,13 @@ fn prior_prompts(entries: &[TapeEntry], current: &ToolCall) -> Vec<String> {
             continue;
         };
         for call in &message.tool_calls {
-            if call.name != "claude_code" {
+            if call.name != current.name {
                 continue;
             }
             if let Some(session) = session {
                 let matches = match call.arguments["session"].as_str() {
                     Some(id) => id == session,
-                    None => started_session(&entries[index..], &call.id, session),
+                    None => started_session(&entries[index..], call, session),
                 };
                 if !matches {
                     continue;
@@ -183,7 +183,7 @@ fn prior_prompts(entries: &[TapeEntry], current: &ToolCall) -> Vec<String> {
 }
 
 // Call IDs can repeat in another batch. Decode only the session ID, never result text.
-fn started_session(batch: &[TapeEntry], call_id: &str, session: &str) -> bool {
+fn started_session(batch: &[TapeEntry], call: &ToolCall, session: &str) -> bool {
     #[derive(Deserialize)]
     struct Started {
         #[serde(alias = "session")]
@@ -193,9 +193,9 @@ fn started_session(batch: &[TapeEntry], call_id: &str, session: &str) -> bool {
         match &entry.kind {
             EntryKind::Message(Message::Assistant(_)) => break,
             EntryKind::Message(Message::Tool(result))
-                if !call_id.is_empty()
-                    && result.call_id == call_id
-                    && result.name == "claude_code"
+                if !call.id.is_empty()
+                    && result.call_id == call.id
+                    && result.name == call.name
                     && entry.meta["run_id"] == batch[0].meta["run_id"] =>
             {
                 return !result.is_error

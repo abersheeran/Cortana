@@ -802,7 +802,7 @@ fn compact_arguments(call: &ToolCall) -> Value {
         // Generated task instructions and other sessions' prompts must not
         // re-enter the judge through general action history.
         "task_create" => action_fields(args, &["at", "delay_minutes", "every_minutes"]),
-        "claude_code" => action_fields(args, &["cwd", "title"]),
+        "claude_code" | "codex" => action_fields(args, &["cwd", "title"]),
         "file_write" => json!({
             "path": compact_value(&args["path"], &mut 1),
             "content_bytes": args["content"].as_str().map(str::len),

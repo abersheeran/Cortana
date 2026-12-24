@@ -97,7 +97,8 @@ fn handle(path: &Path, request: Request) -> Result<Json, Error> {
     let mut doc = document(&old)?.into_mut();
     // An implicit [mcp] may only exist because of one server. Removing the
     // server or a last dotted field must not disable its parent tool.
-    let mut enabled = ["mcp", "shell", "claude_code"].map(|key| (key, doc.contains_key(key)));
+    let mut enabled =
+        ["mcp", "shell", "claude_code", "codex"].map(|key| (key, doc.contains_key(key)));
     for edit in edits {
         if let Edit::Set { path, value } = &edit
             && let [section] = path.as_slice()
@@ -171,6 +172,7 @@ fn editable(key: &str) -> bool {
             | "files"
             | "shell"
             | "claude_code"
+            | "codex"
             | "mcp"
     )
 }
@@ -357,7 +359,7 @@ fn apply(doc: &mut DocumentMut, edit: Edit) -> Result<(), Error> {
         && value.as_object().is_some_and(|object| object.is_empty())
         && !parents.iter().any(|k| k == "extra")
     {
-        // An explicit empty section enables Claude Code, Shell or MCP.
+        // An explicit empty section enables a coding agent, Shell or MCP.
         if !table.contains_key(key) {
             table.insert(key, Item::Table(Table::new()));
         }

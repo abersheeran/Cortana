@@ -11,6 +11,7 @@ rust-version = "1.100"
 async-trait = "0.1"
 base64 = "0.23"
 cortana-claude-code = { path = "crates/cortana-claude-code" }
+cortana-codex = { path = "crates/cortana-codex" }
 cortana-platform = { path = "crates/cortana-platform" }
 cortana-core = { path = "crates/cortana-core" }
 cortana-files = { path = "crates/cortana-files" }

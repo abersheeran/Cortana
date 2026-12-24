@@ -1910,3 +1910,42 @@ fn lark_settings_fail_closed_on_invalid_intervals_sizes_prefix_and_fields() {
         assert!(parse(&text, false).is_err(), "{invalid}");
     }
 }
+
+#[test]
+fn codex_is_optional_independent_and_rejects_sandbox_bypasses() {
+    assert!(parse(MINIMAL, false).unwrap().codex.is_none());
+    let default = parse(&format!("{MINIMAL}[codex]"), false).unwrap();
+    assert_eq!(default.codex_approval, ClaudeCodeApproval::Auto);
+    let code = default.codex.unwrap();
+    assert_eq!(code.command, Path::new("codex"));
+    assert!(code.args.is_empty());
+    assert_eq!(
+        code.sessions_path,
+        Path::new(CONFIG_DIR).join("codex-sessions.json")
+    );
+    let config = parse(&format!("data_dir='custom'\n{MINIMAL}[claude_code]\napproval='auto'\n[codex]\napproval='ask'\ncommand='bin/codex'\nargs=['--model','fake']"),false).unwrap();
+    assert_eq!(config.claude_code_approval, ClaudeCodeApproval::Auto);
+    assert_eq!(config.codex_approval, ClaudeCodeApproval::Ask);
+    assert_eq!(config.openai.model, "example-model");
+    let code = config.codex.unwrap();
+    assert_eq!(code.command, std::path::absolute("bin/codex").unwrap());
+    assert_eq!(code.args, ["--model", "fake"]);
+    assert_eq!(
+        code.sessions_path,
+        Path::new(CONFIG_DIR).join("custom/codex-sessions.json")
+    );
+    for bad in [
+        "command=''",
+        "command='  '",
+        "approval='allow'",
+        "unknown=1",
+        "args=['--dangerously-bypass-approvals-and-sandbox']",
+        "args=['--yolo']",
+        "args=['--yolo=true']",
+    ] {
+        assert!(
+            parse(&format!("{MINIMAL}[codex]\n{bad}"), false).is_err(),
+            "{bad}"
+        );
+    }
+}

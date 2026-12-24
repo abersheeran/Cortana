@@ -116,6 +116,8 @@ fn build_app(temp: &Temp, model: Arc<Script>) -> Arc<App> {
                 claude_code: None,
                 shell_approval: None,
                 claude_code_approval: None,
+                codex: None,
+                codex_approval: None,
                 files: None,
                 file_delivery: None,
                 shell: None,

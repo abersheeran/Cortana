@@ -1,5 +1,4 @@
-//! Single-use decisions for Claude Code. The child never supplies evidence
-//! of owner authorization. Only the manual mode has a permission prompt.
+//! Shared review for coding agents. Child requests never establish owner authorization.
 mod context;
 mod denials;
 mod input;
@@ -73,7 +72,7 @@ impl Category {
     fn of(tool: &str) -> Self {
         match tool {
             "Read" | "Glob" | "Grep" | "LS" | "NotebookRead" => Self::ReadLocal,
-            "Edit" | "MultiEdit" | "Write" | "NotebookEdit" => Self::WriteLocal,
+            "Edit" | "MultiEdit" | "Write" | "NotebookEdit" | "ApplyPatch" => Self::WriteLocal,
             "Bash" => Self::Shell,
             "WebFetch" | "WebSearch" => Self::Network,
             _ => Self::Other,
@@ -126,7 +125,7 @@ impl ClaudeCodePolicy {
         if !owners.is_run_authorized(run).await {
             return None;
         }
-        let request = model_request(QUESTION, data);
+        let request = model_request(ctx, QUESTION, data);
         let result = judge::answer(
             judge.review(),
             &request,
@@ -163,9 +162,18 @@ fn payload(context: &Context, ctx: &ToolContext, session: &SessionInfo) -> Value
     data
 }
 
-fn model_request(instructions: &str, data: Value) -> LlmRequest {
+fn instructions_for(ctx: &ToolContext, instructions: &str) -> String {
+    let system = format!("{INTENT}\n{instructions}");
+    if ctx.call.name == "codex" {
+        system.replace("Claude Code", "Codex")
+    } else {
+        system
+    }
+}
+
+fn model_request(ctx: &ToolContext, instructions: &str, data: Value) -> LlmRequest {
     LlmRequest {
-        system: format!("{INTENT}\n{instructions}"),
+        system: instructions_for(ctx, instructions),
         messages: vec![Message::User(data.to_string())],
         ..Default::default()
     }
@@ -239,7 +247,8 @@ impl<'a> ClaudeRequest<'a> {
 
     /// Return the stable shared-ledger identity for this exact Claude Code request.
     pub(crate) fn denial_key(&self) -> crate::approvals::DenialKey {
-        let fingerprint = if self.request.tool == "Bash" {
+        let fingerprint = if self.request.tool == "Bash" && self.request.input["network"].is_null()
+        {
             self.request.input["command"]
                 .as_str()
                 .map(cortana_shell::normalized_command_hash)
@@ -396,10 +405,25 @@ impl<'a> ClaudeRequest<'a> {
             && self.allow_unchanged() == ClaudeDecision::Allow
     }
 
-    // A link may have changed while loading the tape, even on a local read.
+    /// Whether targets failed validation or contain invisible characters.
+    pub(crate) fn is_unverifiable(&self) -> bool {
+        matches!(self.hard, Some(targets::INVALID | targets::HIDDEN))
+    }
+
+    /// Recheck aliases and resolved targets after reading the tape.
     fn allow_unchanged(&self) -> ClaudeDecision {
         let current = Self::new(self.policy, self.session, self.request);
         if current.hard.is_some() || current.targets != self.targets {
+            ClaudeDecision::Deny("审批期间目标路径发生变化，请停止并核对实际路径。".into())
+        } else {
+            ClaudeDecision::Allow
+        }
+    }
+
+    /// Recheck that resolved targets and local classification did not shift while waiting on the owner.
+    pub(crate) fn targets_unchanged(&self) -> ClaudeDecision {
+        let current = Self::new(self.policy, self.session, self.request);
+        if current.hard != self.hard || current.targets != self.targets {
             ClaudeDecision::Deny("审批期间目标路径发生变化，请停止并核对实际路径。".into())
         } else {
             ClaudeDecision::Allow
@@ -418,7 +442,10 @@ impl<'a> ClaudeRequest<'a> {
         use ClaudeDecision::*;
         let active = &context.denials;
         let (input, truncated) = input::preview(self.request);
-        let full = self.request.tool == "ExitPlanMode"
+        let full = matches!(
+            self.request.tool.as_str(),
+            "ExitPlanMode" | "RequestPermissions" | "WriteStdin"
+        ) || !self.request.input["network"].is_null()
             || self.targets.system_write
             || !active.is_empty()
             || context.owner_messages.is_empty()
@@ -461,7 +488,7 @@ impl<'a> ClaudeRequest<'a> {
         data["targets_truncated"] = json!(targets.len() > 128);
         data["input"] = input;
         data["input_truncated"] = json!(truncated);
-        let mut request = model_request(FAST, data);
+        let mut request = model_request(ctx, FAST, data);
         let deadline = Instant::now() + judge::JUDGE_TIMEOUT;
         if !full && let AutoJudge::TwoStage { fast, .. } = judge {
             // Reserve time for full review even if the fast classifier hangs.
@@ -478,7 +505,7 @@ impl<'a> ClaudeRequest<'a> {
                 return Some(Allow);
             }
         }
-        request.system = format!("{INTENT}\n{REVIEW}");
+        request.system = instructions_for(ctx, REVIEW);
         let result = judge::answer(judge.review(), &request, deadline).await;
         if !owners.is_run_authorized(&ctx.run).await {
             return Some(Revoked);

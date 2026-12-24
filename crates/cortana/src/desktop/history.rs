@@ -215,7 +215,8 @@ pub(crate) fn summarize_turn_tool(name: &str, args: &Value) -> Option<String> {
             }
             Some(target)
         }
-        "claude_code" => first(&["title", "cwd", "session"]),
+        "claude_code" | "codex" => first(&["title", "cwd", "session"]),
+        "codex_sessions" => first(&["cwd", "session"]),
         "mcp_call" => {
             let (server, tool) = text("server")
                 .zip(text("tool"))
@@ -1749,6 +1750,17 @@ mod tests {
                 json!({"tape":"desktop~t9", "from":3, "char_offset":32}),
                 Some("desktop #3 · 偏移 32"),
             ),
+            (
+                "codex",
+                json!({"title":"检查脚本","cwd":"/repo","session":"s1"}),
+                Some("检查脚本"),
+            ),
+            (
+                "codex",
+                json!({"cwd":"/repo","session":"s1"}),
+                Some("/repo"),
+            ),
+            ("codex_sessions", json!({"session":"s1"}), Some("s1")),
             (
                 "claude_code",
                 json!({"title":"检查脚本", "cwd":"/project", "session":"s1"}),

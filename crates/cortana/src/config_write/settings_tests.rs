@@ -243,3 +243,34 @@ fn supports_inline_and_dotted_tables_and_recoverable_validation_errors() {
     assert!(err.message.contains("第 2 行"));
     assert!(!err.message.contains("test-malformed"));
 }
+
+#[test]
+fn codex_survives_settings_saves_and_removal_of_last_dotted_key() {
+    let temp = Temp::new();
+    let path = temp.0.join("config.toml");
+    fs::write(&path, "codex.approval = 'ask'\n[model]\nname='offline'\n").unwrap();
+    let base = handle(&path, Request::Read).unwrap();
+    let next = change(&path, &base, json!([{"path":["max_steps"],"value":3}])).unwrap();
+    assert_eq!(next["settings"]["codex"]["approval"], "ask");
+    assert!(
+        fs::read_to_string(&path)
+            .unwrap()
+            .contains("codex.approval = 'ask'")
+    );
+    let next = change(
+        &path,
+        &next,
+        json!([{"path":["codex","approval"],"value":null}]),
+    )
+    .unwrap();
+    assert_eq!(next["settings"]["codex"], json!({}));
+    assert!(fs::read_to_string(&path).unwrap().contains("[codex]"));
+    assert!(
+        change(
+            &path,
+            &next,
+            json!([{"path":["codex","args"],"value":["--yolo"]}])
+        )
+        .is_err()
+    );
+}

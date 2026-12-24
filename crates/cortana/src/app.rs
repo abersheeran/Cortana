@@ -8,6 +8,7 @@ use std::{
 use async_trait::async_trait;
 use cortana_channel_telegram::{OutboundMedia, SentMedia};
 use cortana_claude_code::ClaudeCode;
+use cortana_codex::Codex;
 use cortana_core::{
     Agent, BoxError, EntryKind, Error, Hook, LlmRequest, LlmResponse, Message, Model, RunContext,
     RunOutput, TapeStore, Tool, ToolCall, ToolContext, ToolDecision, ToolResult, tool,
@@ -108,6 +109,10 @@ pub(super) struct AppSettings {
     pub shell_approval: Option<crate::policy::ApprovalMode>,
     /// The configured Claude Code approval mode, if Claude Code is enabled.
     pub claude_code_approval: Option<crate::config::ClaudeCodeApproval>,
+    /// Local Codex tools when configured.
+    pub codex: Option<Codex>,
+    /// Active Codex permission mode for tool guidance.
+    pub codex_approval: Option<crate::config::ClaudeCodeApproval>,
     pub files: Option<Files>,
     pub file_delivery: Option<(Arc<Owners>, crate::policy::LocalPolicy)>,
     pub shell: Option<Shell>,
@@ -254,6 +259,9 @@ impl App {
             let task_progress = task_progress.clone();
             move |id, count| task_progress.set_pending_approvals(id, count)
         }));
+        if let Some(codex) = &settings.codex {
+            codex.on_activity(Arc::new(task_progress.clone()));
+        }
         if let Some(claude_code) = &settings.claude_code {
             claude_code.on_activity(Arc::new(task_progress.clone()));
         }
@@ -330,7 +338,7 @@ impl App {
             .hook(Arc::new(ReplyContext))
             .hook(LoopGuard::wrap_up().hook())
             .hook(Arc::new(approvals.clone()));
-        if settings.claude_code.is_some() {
+        if settings.claude_code.is_some() || settings.codex.is_some() {
             builder = builder.hook(Arc::new(BackgroundClaudeCode));
         }
         if let Some(files) = &settings.files {
@@ -345,6 +353,7 @@ impl App {
             .into_iter()
             .chain(live.tools())
             .chain(settings.claude_code.iter().flat_map(ClaudeCode::tools))
+            .chain(settings.codex.iter().flat_map(Codex::tools))
             .chain(settings.shell.iter().map(Shell::tool))
             .chain(settings.mcp.iter().flat_map(Mcp::tools))
         {
@@ -1393,10 +1402,12 @@ impl TopicHooks {
     }
 }
 
-/// Keeps Claude Code in background tasks instead of blocking a conversation turn.
+/// Keeps coding agents in background tasks instead of blocking a conversation turn.
 struct BackgroundClaudeCode;
 
 const FOREGROUND_CLAUDE_CODE: &str = r#"Claude Code only runs in scheduled tasks because a turn can take many minutes and would keep the owner waiting. Before task_create in chat and before claude_code inside a task, read the multi-turn conversation. If compacted or referring to earlier turns, check transcript_search and transcript_read first. Inspect claude_code_sessions with cwd for repository work, then {"session": "<id>"} for each candidate. Compare each initial goal, prior prompts and results, cwd, context_tokens and running status. A "started" turn is interrupted if the session is idle or a newer turn exists. Decide whether to resume or start fresh using all this context. Create a background task with task_create. Give it a self-contained prompt with the owner's requirements as stated, the context they rely on, the directory or session to continue, and how to check the result. Leave the design to Claude Code. Then tell the owner the work has started."#;
+
+const FOREGROUND_CODEX: &str = r#"Codex only runs in scheduled tasks because a turn can take many minutes and would keep the owner waiting. Before task_create in chat and before codex inside a task, read the multi-turn conversation. If compacted or referring to earlier turns, check transcript_search and transcript_read first. Inspect codex_sessions with cwd for repository work, then {"session": "<id>"} for each candidate. Compare each initial goal, prior prompts and results, cwd, context_tokens and running status. A "started" turn is interrupted if the session is idle or a newer turn exists. Decide whether to resume or start fresh using all this context. Create a background task with task_create. Give it a self-contained prompt with the owner's requirements as stated, the context they rely on, the directory or session to continue, and how to check the result. Leave the design to Codex. Then tell the owner the work has started."#;
 
 #[async_trait]
 impl Hook for BackgroundClaudeCode {
@@ -1405,8 +1416,12 @@ impl Hook for BackgroundClaudeCode {
         run: &RunContext,
         call: &mut ToolCall,
     ) -> Result<ToolDecision, BoxError> {
-        if call.name == "claude_code" && !is_task(run) {
-            return Ok(ToolDecision::Deny(FOREGROUND_CLAUDE_CODE.into()));
+        if !is_task(run) {
+            match call.name.as_str() {
+                "claude_code" => return Ok(ToolDecision::Deny(FOREGROUND_CLAUDE_CODE.into())),
+                "codex" => return Ok(ToolDecision::Deny(FOREGROUND_CODEX.into())),
+                _ => {}
+            }
         }
         Ok(ToolDecision::Proceed)
     }

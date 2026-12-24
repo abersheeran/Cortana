@@ -93,6 +93,8 @@ impl Temp {
             claude_code: None,
             shell_approval: None,
             claude_code_approval: None,
+            codex: None,
+            codex_approval: None,
             file_delivery: None,
             files: Some(Files::new(
                 FilesConfig {
@@ -390,6 +392,8 @@ async fn respond_returns_and_records_the_wrap_up_at_the_configured_step_limit() 
             claude_code: None,
             shell_approval: None,
             claude_code_approval: None,
+            codex: None,
+            codex_approval: None,
             file_delivery: None,
             files: None,
             shell: None,
@@ -801,6 +805,8 @@ async fn conversations_hand_claude_code_to_background_tasks() {
             claude_code: Some(claude_code),
             shell_approval: None,
             claude_code_approval: None,
+            codex: None,
+            codex_approval: None,
             file_delivery: None,
             files: None,
             shell: None,
@@ -880,6 +886,14 @@ async fn topic_tape_names_do_not_make_foreground_turns_background_tasks() {
         decide(&topic_turn, "claude_code_sessions").await,
         ToolDecision::Proceed
     );
+    let ToolDecision::Deny(codex_deny) = decide(&topic_turn, "codex").await else {
+        panic!("foreground codex must be denied");
+    };
+    assert!(codex_deny.contains("Codex only runs in scheduled tasks"));
+    assert!(codex_deny.contains("codex_sessions"));
+    for (run, name) in [(&topic_turn, "codex_sessions"), (&background_task, "codex")] {
+        assert_eq!(decide(run, name).await, ToolDecision::Proceed);
+    }
     assert_eq!(
         decide(&background_task, "claude_code").await,
         ToolDecision::Proceed
@@ -915,6 +929,8 @@ async fn exposes_claude_code_tools_when_enabled() {
             claude_code: Some(claude_code),
             shell_approval: None,
             claude_code_approval: None,
+            codex: None,
+            codex_approval: None,
             file_delivery: None,
             files: None,
             shell: None,
@@ -1041,6 +1057,8 @@ impl Temp {
                 claude_code: None,
                 shell_approval: None,
                 claude_code_approval: None,
+                codex: None,
+                codex_approval: None,
                 file_delivery: None,
                 files: None,
                 shell: None,
@@ -1083,6 +1101,8 @@ async fn only_apps_with_shell_settings_offer_the_shell_tool() {
                 claude_code: None,
                 shell_approval: None,
                 claude_code_approval: None,
+                codex: None,
+                codex_approval: None,
                 file_delivery: None,
                 files: None,
                 shell,
@@ -2806,4 +2826,55 @@ async fn browser_guidance_requires_a_site_enabled_server() {
         }
         assert!(!system.contains("`shell`"));
     }
+}
+
+#[tokio::test]
+async fn coding_agents_appear_together_before_fallback_files() {
+    let dir = Temp::new();
+    let model = Arc::new(Script::default());
+    let owner = Arc::new(Owners::default());
+    let mut settings = dir.settings(model.clone());
+    settings.claude_code = Some(
+        ClaudeCode::open(
+            cortana_claude_code::ClaudeCodeConfig {
+                sessions_path: dir.0.join("claude-code-sessions.json"),
+                ..Default::default()
+            },
+            owner.clone(),
+        )
+        .unwrap(),
+    );
+    settings.codex = Some(
+        Codex::new(
+            cortana_codex::CodexConfig {
+                sessions_path: dir.0.join("codex-sessions.json"),
+                ..Default::default()
+            },
+            owner,
+        )
+        .unwrap(),
+    );
+    let app = App::new(
+        model.clone(),
+        model.clone(),
+        Arc::new(InMemoryTapeStore::default()),
+        Memory::open(&dir.0).unwrap(),
+        settings,
+    )
+    .unwrap();
+    app.respond("cli", "Check tools", None, None).await.unwrap();
+    let requests = model.requests.lock().unwrap();
+    let names = requests[0]
+        .tools
+        .iter()
+        .map(|tool| tool.name.as_str())
+        .collect::<Vec<_>>();
+    assert!(names.windows(4).any(|group| group
+        == [
+            "claude_code",
+            "claude_code_sessions",
+            "codex",
+            "codex_sessions"
+        ]));
+    assert!(names.ends_with(&["file_read", "file_write", "file_edit"]));
 }

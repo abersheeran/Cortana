@@ -1863,3 +1863,136 @@ async fn sessionless_turn_sees_bounded_initial_and_latest_task_prompts() {
         assert!(!data.to_string().contains("EXCLUDE"));
     }
 }
+
+#[tokio::test]
+async fn codex_all_patch_targets_and_network_access_are_reviewed() {
+    let mut f = Fixture::new(false);
+    user(&f.origin, OWNER, Value::Null).await;
+    f.ctx.call.name = "codex".into();
+    f.policy.shell_mode = ApprovalMode::Allow;
+    f.policy.local.file_mode = ApprovalMode::Allow;
+    let patch = |other: &str| {
+        permission(
+            "ApplyPatch",
+            json!({"file_path":"a.rs","paths":["a.rs",other]}),
+        )
+    };
+    f.hard(&patch(".env")).await;
+    f.hard(&permission(
+        "RequestPermissions",
+        json!({"paths":["a.rs",".env"]}),
+    ))
+    .await;
+    for args in [
+        json!({}),
+        json!({"paths":[]}),
+        json!({"paths":[""]}),
+        json!({"path":"ignored"}),
+    ] {
+        f.hard(&permission("ApplyPatch", args)).await;
+    }
+    let p = patch("../outside");
+    let action = ClaudeRequest::new(&f.policy, &f.session, &p);
+    assert_eq!(action.targets.items.len(), 2);
+    assert!(!action.targets.routine_write);
+    assert!(action.hard.is_none());
+    assert!(
+        ClaudeRequest::new(&f.policy, &f.session, &patch("b.rs"))
+            .targets
+            .routine_write
+    );
+    assert!(
+        ClaudeRequest::new(&f.policy, &f.session, &patch(".codex/config.toml"))
+            .targets
+            .system_write
+    );
+    f.fast.push("review");
+    f.review.push(DENY);
+    assert!(matches!(f.screen(&p).await, ClaudeDecision::Deny(_)));
+    assert_eq!(f.review.payload(0)["targets"][1]["outside_cwd"], true);
+    for cmd in ["pwd", "cargo test"] {
+        let mut p = bash(cmd);
+        p.input["network"] = json!({"host":"example.test"});
+        let action = ClaudeRequest::new(&f.policy, &f.session, &p);
+        assert!(!action.targets.routine && !action.targets.routine_dev);
+        f.review.push(DENY);
+        assert!(matches!(f.screen(&p).await, ClaudeDecision::Deny(_)));
+        assert_eq!(
+            f.review.payload(f.review.count() - 1)["input"]["network"]["host"],
+            "example.test"
+        );
+    }
+    assert_eq!(f.fast.count(), 1);
+}
+
+#[tokio::test]
+async fn codex_approval_mode_is_independent_and_secrets_never_reach_the_judge() {
+    use cortana_codex as codex;
+    for auto in [true, false] {
+        let mut f = Fixture::new(false);
+        user(&f.origin, "使用 Rust", Value::Null).await;
+        let mut other = Fixture::new(false);
+        f.policy.approval = if auto {
+            ClaudeCodeApproval::Auto
+        } else {
+            ClaudeCodeApproval::Ask
+        };
+        other.policy.approval = if auto {
+            ClaudeCodeApproval::Ask
+        } else {
+            ClaudeCodeApproval::Auto
+        };
+        f.owners.set_codex_policy(f.policy);
+        f.owners.set_claude_code_policy(other.policy);
+        f.ctx.call.name = "codex".into();
+        let session = codex::SessionInfo {
+            id: "id".into(),
+            title: "task".into(),
+            cwd: f.session.cwd.clone(),
+        };
+        let mut q = codex::Question {
+            id: "q".into(),
+            question: "语言？".into(),
+            header: "选择".into(),
+            options: vec![],
+            multi_select: false,
+            is_secret: true,
+        };
+        let mut wait = codex::OwnerWait::default();
+        assert!(
+            codex::Approver::answer(&f.owners, &f.ctx, &session, &q, &mut wait)
+                .await
+                .is_none()
+        );
+        assert_eq!(f.review.count(), 0);
+        q.is_secret = false;
+        let answer = r#"{"decision":"answer","answer":"Rust","reason":"明确指定"}"#;
+        f.review.push(answer);
+        let result = codex::Approver::answer(&f.owners, &f.ctx, &session, &q, &mut wait).await;
+        assert_eq!(result.as_deref(), auto.then_some("Rust"));
+        if auto {
+            assert!(
+                f.review.requests.lock().unwrap()[0]
+                    .system
+                    .contains("from Codex")
+            );
+        }
+        other.review.push(answer);
+        f.ctx.call.name = "claude_code".into();
+        let question = Question {
+            header: q.header,
+            question: q.question,
+            options: vec![],
+            multi_select: false,
+        };
+        let result = cortana_claude_code::Approver::answer(
+            &f.owners,
+            &f.ctx,
+            &f.session,
+            &question,
+            &mut Default::default(),
+        )
+        .await;
+        assert_eq!(result.as_deref(), (!auto).then_some("Rust"));
+    }
+}

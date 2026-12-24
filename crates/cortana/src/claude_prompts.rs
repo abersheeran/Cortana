@@ -48,6 +48,7 @@ pub(super) struct Owners {
     browser_judge: OnceLock<AutoJudge>,
     lark_judge: OnceLock<AutoJudge>,
     claude_code: OnceLock<ClaudeCodePolicy>,
+    codex: OnceLock<ClaudeCodePolicy>,
     /// Fallback for Claude Code refusals that could not be written to the tape.
     pub(super) claude_denials: DenialLedger,
 }
@@ -80,6 +81,11 @@ impl Owners {
     /// Install Claude Code screening before starting any sessions.
     pub(super) fn set_claude_code_policy(&self, policy: ClaudeCodePolicy) {
         let _ = self.claude_code.set(policy);
+    }
+
+    /// Install Codex screening independently of the Claude Code approval mode.
+    pub(super) fn set_codex_policy(&self, policy: ClaudeCodePolicy) {
+        let _ = self.codex.set(policy);
     }
 
     /// Installs the judge used to review actions on sites the owner has allowed.
@@ -451,6 +457,28 @@ impl Owners {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Agent {
+    Claude,
+    Codex,
+}
+
+impl Agent {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Claude => "Claude Code",
+            Self::Codex => "Codex",
+        }
+    }
+
+    fn policy(self, owners: &Owners) -> Option<&ClaudeCodePolicy> {
+        match self {
+            Self::Claude => owners.claude_code.get(),
+            Self::Codex => owners.codex.get(),
+        }
+    }
+}
+
 #[async_trait]
 impl Approver for Owners {
     async fn approve(
@@ -460,12 +488,123 @@ impl Approver for Owners {
         request: &Permission,
         wait: &mut OwnerWait,
     ) -> Approval {
+        self.approve_action(Agent::Claude, ctx, session, request, || wait.enter())
+            .await
+    }
+
+    async fn answer(
+        &self,
+        ctx: &ToolContext,
+        session: &SessionInfo,
+        question: &Question,
+        wait: &mut OwnerWait,
+    ) -> Option<String> {
+        self.answer_question(Agent::Claude, ctx, session, question, false, || {
+            wait.enter()
+        })
+        .await
+    }
+}
+
+fn codex_session(session: &cortana_codex::SessionInfo) -> SessionInfo {
+    SessionInfo {
+        id: session.id.clone(),
+        title: session.title.clone(),
+        cwd: session.cwd.clone(),
+    }
+}
+
+#[async_trait]
+impl cortana_codex::Approver for Owners {
+    async fn approve(
+        &self,
+        ctx: &ToolContext,
+        session: &cortana_codex::SessionInfo,
+        request: &cortana_codex::Permission,
+        wait: &mut cortana_codex::OwnerWait,
+    ) -> cortana_codex::Approval {
+        let permission = Permission {
+            tool: request.tool.clone(),
+            input: request.input.clone(),
+            description: request.reason.clone(),
+            blocked_path: request
+                .blocked_path
+                .as_ref()
+                .map(|path| path.to_string_lossy().into_owned()),
+            can_always: false,
+        };
+        match self
+            .approve_action(
+                Agent::Codex,
+                ctx,
+                &codex_session(session),
+                &permission,
+                || wait.enter(),
+            )
+            .await
+        {
+            Approval::Allow | Approval::AllowAlways => cortana_codex::Approval::Allow,
+            Approval::Deny(note) => cortana_codex::Approval::Deny {
+                message: note.unwrap_or_else(|| "主人拒绝了该操作。".into()),
+            },
+        }
+    }
+
+    async fn answer(
+        &self,
+        ctx: &ToolContext,
+        session: &cortana_codex::SessionInfo,
+        question: &cortana_codex::Question,
+        wait: &mut cortana_codex::OwnerWait,
+    ) -> Option<String> {
+        let is_secret = question.is_secret;
+        let question = Question {
+            header: question.header.clone(),
+            question: question.question.clone(),
+            options: question
+                .options
+                .iter()
+                .map(|opt| cortana_claude_code::Choice {
+                    label: opt.label.clone(),
+                    description: opt.description.clone(),
+                })
+                .collect(),
+            multi_select: question.multi_select,
+        };
+        self.answer_question(
+            Agent::Codex,
+            ctx,
+            &codex_session(session),
+            &question,
+            is_secret,
+            || wait.enter(),
+        )
+        .await
+    }
+}
+
+impl Owners {
+    async fn approve_action(
+        &self,
+        agent: Agent,
+        ctx: &ToolContext,
+        session: &SessionInfo,
+        request: &Permission,
+        enter: impl FnOnce() + Send,
+    ) -> Approval {
         let run = &ctx.run;
         if !self.is_run_authorized(run).await {
             return Approval::Deny(Some(REVOKED.into()));
         }
-        let policy = self.claude_code.get();
+        let policy = agent.policy(self);
         let action = policy.map(|policy| ClaudeRequest::new(policy, session, request));
+        if agent == Agent::Codex
+            && let Some(action) = &action
+            && action.is_unverifiable()
+            && let Some(reason) = action.hard
+        {
+            return Approval::Deny(Some(reason.into()));
+        }
         let denial_key = action.as_ref().map(ClaudeRequest::denial_key);
         if let Some(key) = &denial_key
             && let Some(reason) = self.active_denial(run, key).await
@@ -496,7 +635,7 @@ impl Approver for Owners {
         let Some(destination) = self.resolve_destination(run).await else {
             return Approval::Deny(Some(unavailable(run)));
         };
-        wait.enter();
+        enter();
         let _wait = self.blocking_approval_guard(run);
         let options = if hard.is_some() || screened_reason.is_some() || !request.can_always {
             ApprovalOptions::Once
@@ -507,13 +646,17 @@ impl Approver for Owners {
         let prompt = || async {
             match destination {
                 Destination::Html(surface) => {
-                    let body = format::permission(Format::Html, session, request, &context, reason);
+                    let body =
+                        format::permission(agent, Format::Html, session, request, &context, reason);
                     html_approval(
                         self,
                         run,
                         surface,
                         &body,
-                        "回复这条消息：拒绝，并告诉 Claude Code 应该怎么做。",
+                        match agent {
+                            Agent::Claude => "回复这条消息：拒绝，并告诉 Claude Code 应该怎么做。",
+                            Agent::Codex => "拒绝后请告诉 Codex 接下来怎么做。",
+                        },
                         options,
                         &context,
                     )
@@ -521,12 +664,21 @@ impl Approver for Owners {
                     .map_err(|error| error.to_string())
                 }
                 Destination::Terminal(terminal) => {
-                    let body =
-                        format::permission(Format::Plain, session, request, &context, reason);
+                    let body = format::permission(
+                        agent,
+                        Format::Plain,
+                        session,
+                        request,
+                        &context,
+                        reason,
+                    );
                     terminal_approval(
                         terminal,
                         body,
-                        "输入选项编号；或者输入文字，表示拒绝并告诉 Claude Code 应该怎么做。",
+                        match agent {
+                            Agent::Claude => "输入选项编号；或者输入文字，表示拒绝并告诉 Claude Code 应该怎么做。",
+                            Agent::Codex => "输入选项编号；或者输入文字，表示拒绝并告诉 Codex 应该怎么做。",
+                        },
                         options,
                     )
                     .await
@@ -534,11 +686,28 @@ impl Approver for Owners {
                 }
             }
         };
-        let decision = if let Some(key) = denial_key.clone() {
+        // An allow for a concurrent call in another agent or working directory
+        // must never stand in for this Codex invocation. Refusals stay shared.
+        let decision = if agent == Agent::Claude
+            && let Some(key) = denial_key.clone()
+        {
             self.dedup_blocking(run, key, prompt).await
         } else {
             prompt().await
         };
+        if agent == Agent::Codex {
+            if !self.is_run_authorized(run).await {
+                return Approval::Deny(Some(REVOKED.into()));
+            }
+            if matches!(
+                decision,
+                Ok(ApprovalChoice::Allow | ApprovalChoice::AllowAlways)
+            ) && let Some(action) = &action
+                && let ClaudeDecision::Deny(reason) = action.targets_unchanged()
+            {
+                return Approval::Deny(Some(reason));
+            }
+        }
         match decision {
             Ok(ApprovalChoice::Allow | ApprovalChoice::AllowSite(_)) => Approval::Allow,
             Ok(ApprovalChoice::AllowAlways) => Approval::AllowAlways,
@@ -557,18 +726,21 @@ impl Approver for Owners {
         }
     }
 
-    async fn answer(
+    async fn answer_question(
         &self,
+        agent: Agent,
         ctx: &ToolContext,
         session: &SessionInfo,
         question: &Question,
-        wait: &mut OwnerWait,
+        is_secret: bool,
+        enter: impl FnOnce() + Send,
     ) -> Option<String> {
         let run = &ctx.run;
         if !self.is_run_authorized(run).await {
             return None;
         }
-        if let Some(policy) = self.claude_code.get()
+        if !is_secret
+            && let Some(policy) = agent.policy(self)
             && policy.approval == ClaudeCodeApproval::Auto
         {
             let answer = policy.answer(self, ctx, session, question).await;
@@ -582,19 +754,29 @@ impl Approver for Owners {
         let Some(destination) = self.resolve_destination(run).await else {
             tracing::warn!(
                 channel = origin_name(origin(run)),
-                "No destination for Claude Code question"
+                "No destination for {} question",
+                agent.name()
             );
             return None;
         };
-        wait.enter();
+        enter();
         let _wait = self.blocking_approval_guard(run);
         let context = self.prompt_context(run).await;
         let answer = match destination {
             Destination::Html(surface) => {
-                html_question(self, run, surface, session, question, &context).await
+                html_question(
+                    (agent, is_secret),
+                    self,
+                    run,
+                    surface,
+                    session,
+                    question,
+                    &context,
+                )
+                .await
             }
             Destination::Terminal(terminal) => {
-                let mut body = format::question(Format::Plain, session, question, &context);
+                let mut body = format::question(agent, Format::Plain, session, question, &context);
                 let _ = write!(body, "\n{}. 跳过", question.options.len() + 1);
                 body.push_str(if question.multi_select {
                     "\n输入选项编号，多个用逗号分隔；或者输入文字作为自定义答案。"
@@ -608,11 +790,13 @@ impl Approver for Owners {
             }
         };
         match answer {
+            Ok(_) if agent == Agent::Codex && !self.is_run_authorized(run).await => None,
             Ok(answer) => answer,
             Err(_) => {
                 tracing::warn!(
                     channel = origin_name(origin(run)),
-                    "Could not deliver Claude Code question"
+                    "Could not deliver {} question",
+                    agent.name()
                 );
                 None
             }
@@ -1019,6 +1203,7 @@ fn question_buttons(question: &Question, selected: &[bool]) -> Vec<Vec<Button>> 
 }
 
 async fn html_question(
+    (agent, is_secret): (Agent, bool),
     owners: &Owners,
     run: &RunContext,
     surface: HtmlSurface<'_>,
@@ -1029,7 +1214,7 @@ async fn html_question(
     let mut auth = owners
         .blocking_prompt_auth(Some(run), &surface, Some(thread(run)))
         .await;
-    let body = format::question(Format::Html, session, question, context);
+    let body = format::question(agent, Format::Html, session, question, context);
     let hint = if question.multi_select {
         "可以多选，选好后点「提交」。回复这条消息可以输入自定义答案。"
     } else {
@@ -1074,9 +1259,16 @@ async fn html_question(
         drop(asking);
         return Err(error);
     }
-    let outcome = answer
-        .as_ref()
-        .map_or_else(|| "已跳过".to_owned(), |text| format!("回答：{text}"));
+    let outcome = answer.as_ref().map_or_else(
+        || "已跳过".to_owned(),
+        |text| {
+            if is_secret {
+                "已回答".to_owned()
+            } else {
+                format!("回答：{text}")
+            }
+        },
+    );
     auth.close(asking, &body, &outcome).await?;
     Ok(answer)
 }

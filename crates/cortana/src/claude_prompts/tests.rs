@@ -45,6 +45,7 @@ fn shows_bash_description_command_and_blocked_path_with_html_escaping() {
     request.description = Some("Display <output>".into());
     request.blocked_path = Some("/tmp/<blocked>".into());
     let html = format::permission(
+        Agent::Claude,
         Format::Html,
         &session(),
         &request,
@@ -63,6 +64,7 @@ fn shows_bash_description_command_and_blocked_path_with_html_escaping() {
         assert!(html.contains(part), "{html}");
     }
     let plain = format::permission(
+        Agent::Claude,
         Format::Plain,
         &session(),
         &request,
@@ -83,6 +85,7 @@ fn shows_edit_write_web_and_plan_details() {
         json!({"file_path":"/a<b.rs","old_string":"let a = 1;","new_string":"let a = 2;"}),
     );
     let html = format::permission(
+        Agent::Claude,
         Format::Html,
         &session(),
         &edit,
@@ -97,6 +100,7 @@ fn shows_edit_write_web_and_plan_details() {
         json!({"file_path":"/a.rs","edits":[{"old_string":"a","new_string":"b"},{"old_string":"c","new_string":"d"}]}),
     );
     let html = format::permission(
+        Agent::Claude,
         Format::Html,
         &session(),
         &multi,
@@ -111,6 +115,7 @@ fn shows_edit_write_web_and_plan_details() {
         }),
     );
     let html = format::permission(
+        Agent::Claude,
         Format::Html,
         &session(),
         &write,
@@ -125,6 +130,7 @@ fn shows_edit_write_web_and_plan_details() {
     );
     assert!(
         format::permission(
+            Agent::Claude,
             Format::Html,
             &session(),
             &notebook,
@@ -136,6 +142,7 @@ fn shows_edit_write_web_and_plan_details() {
     let web = permission("WebFetch", json!({"url":"https://example.com/?a=1&b=2"}));
     assert!(
         format::permission(
+            Agent::Claude,
             Format::Html,
             &session(),
             &web,
@@ -147,6 +154,7 @@ fn shows_edit_write_web_and_plan_details() {
     let plan = permission("ExitPlanMode", json!({"plan":"# Plan\n1. Fix <code>"}));
     assert!(
         format::permission(
+            Agent::Claude,
             Format::Html,
             &session(),
             &plan,
@@ -158,6 +166,7 @@ fn shows_edit_write_web_and_plan_details() {
     let fallback = permission("Other", json!({"nested":{"text":"<x>"}}));
     assert!(
         format::permission(
+            Agent::Claude,
             Format::Html,
             &session(),
             &fallback,
@@ -181,6 +190,7 @@ fn bounds_html_even_with_entities_and_unicode_while_showing_full_terminal_plans(
         ..permission("ExitPlanMode", json!({"plan":heavy}))
     };
     let html = format::permission(
+        Agent::Claude,
         Format::Html,
         &session,
         &request,
@@ -194,6 +204,7 @@ fn bounds_html_even_with_entities_and_unicode_while_showing_full_terminal_plans(
             .any(|entity| text.starts_with(entity))
     }));
     let plain = format::permission(
+        Agent::Claude,
         Format::Plain,
         &session,
         &request,
@@ -210,7 +221,14 @@ fn bounds_html_even_with_entities_and_unicode_while_showing_full_terminal_plans(
         option.description = heavy.clone();
     }
     assert!(
-        format::question(Format::Html, &session, &question, &PromptContext::default()).len()
+        format::question(
+            Agent::Claude,
+            Format::Html,
+            &session,
+            &question,
+            &PromptContext::default()
+        )
+        .len()
             <= 3300
     );
     assert!(Format::Html.excerpt(&heavy, 450).len() <= 450);
@@ -219,12 +237,24 @@ fn bounds_html_even_with_entities_and_unicode_while_showing_full_terminal_plans(
 #[test]
 fn shows_question_choices_and_joins_multiselect_labels_in_order() {
     let multi = question(true);
-    let html = format::question(Format::Html, &session(), &multi, &PromptContext::default());
+    let html = format::question(
+        Agent::Claude,
+        Format::Html,
+        &session(),
+        &multi,
+        &PromptContext::default(),
+    );
     assert!(html.contains("<b>A &amp; B</b>\nWhich &lt;option&gt;?"));
     assert!(html.contains("<b>One</b>\nPick &lt;One&gt;"));
     assert!(
-        format::question(Format::Plain, &session(), &multi, &PromptContext::default())
-            .contains("1. One\nPick <One>")
+        format::question(
+            Agent::Claude,
+            Format::Plain,
+            &session(),
+            &multi,
+            &PromptContext::default()
+        )
+        .contains("1. One\nPick <One>")
     );
     let buttons = question_buttons(&multi, &[false, true, false]);
     assert_eq!(buttons[0][0].label, "☐ One");
@@ -359,7 +389,13 @@ fn background_cards_show_the_source_and_session() {
         source: Some(crate::prompt_surface::PromptSource::Task(4)),
         reply_to: Some(17),
     };
-    let body = format::question(Format::Plain, &session(), &question(false), &context);
+    let body = format::question(
+        Agent::Claude,
+        Format::Plain,
+        &session(),
+        &question(false),
+        &context,
+    );
     assert!(body.contains("来源：后台任务\n会话：Fix <feature>"));
     assert!(!body.contains("话题："));
 }
@@ -430,4 +466,36 @@ printf '%s\n' '{"type":"result","subtype":"success","result":"done"}'
         reply["response"]["response"],
         json!({"behavior":"deny","message":unavailable(&ctx.run)})
     );
+}
+
+#[test]
+fn codex_cards_show_the_correct_agent_and_all_patch_paths_before_diffs() {
+    let request = permission(
+        "ApplyPatch",
+        json!({
+            "paths":["file<a>","file&b","moved"],
+            "changes":[{"path":"file<a>","kind":{"type":"update","move_path":"moved"},"diff":format!("+foo{}","x".repeat(4000))},
+                {"path":"file&b","kind":"add","diff":"+bar"}]
+        }),
+    );
+    let ctx = PromptContext::default();
+    let html = format::permission(Agent::Codex, Format::Html, &session(), &request, &ctx, None);
+    for word in [
+        "Codex 请求权限",
+        "ApplyPatch",
+        "file&lt;a&gt;",
+        "file&amp;b",
+        "moved",
+        "+foo",
+        "update",
+        "+bar",
+    ] {
+        assert!(html.contains(word), "{word}: {html}");
+    }
+    assert!(html.len() <= format::BODY_LIMIT);
+    assert!(!html.contains("Claude Code"));
+    for agent in [Agent::Claude, Agent::Codex] {
+        let text = format::question(agent, Format::Plain, &session(), &question(false), &ctx);
+        assert!(text.starts_with(&format!("{} 提问", agent.name())));
+    }
 }

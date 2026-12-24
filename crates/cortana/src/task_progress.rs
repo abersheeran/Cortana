@@ -818,6 +818,50 @@ impl Hook for TaskTracker {
     }
 }
 
+impl cortana_codex::Observer for TaskTracker {
+    fn on_activity(&self, ctx: &ToolContext, activity: cortana_codex::Activity) {
+        use cortana_codex::{Activity, WaitOutcome as Outcome};
+        let activity = match activity {
+            Activity::Session { session_id } => ClaudeActivity::Session { session_id },
+            Activity::ContextTokens { tokens } => ClaudeActivity::ContextTokens { tokens },
+            Activity::Tool {
+                id,
+                done: true,
+                is_error,
+                ..
+            } => ClaudeActivity::ToolFinished {
+                tool_id: id,
+                is_error,
+            },
+            Activity::Tool {
+                id, name, summary, ..
+            } => ClaudeActivity::ToolStarted {
+                tool_id: id,
+                name,
+                summary: (!summary.is_empty()).then_some(summary),
+            },
+            Activity::WaitingOwner {
+                tool_id,
+                tool,
+                summary,
+            } => ClaudeActivity::WaitingOwner {
+                tool_id,
+                tool,
+                summary,
+            },
+            Activity::Resumed { tool_id, outcome } => ClaudeActivity::Resumed {
+                tool_id,
+                outcome: match outcome {
+                    Outcome::Allowed => WaitOutcome::Allowed,
+                    Outcome::Denied => WaitOutcome::Denied,
+                    Outcome::Interrupted => WaitOutcome::Interrupted,
+                },
+            },
+        };
+        ClaudeObserver::on_activity(self, ctx, activity);
+    }
+}
+
 impl ClaudeObserver for TaskTracker {
     fn on_activity(&self, ctx: &ToolContext, activity: ClaudeActivity) {
         let Some(id) = task_id(&ctx.run) else {
@@ -1116,11 +1160,13 @@ pub(super) fn summarize_task_tool(name: &str, args: &Value) -> Option<String> {
     };
     match name {
         "shell" => field("command").and_then(summarize_shell_command),
-        "claude_code" => field("cwd").and_then(sanitize_shown_path).or_else(|| {
-            field("session")
-                .and_then(sanitize_identifier)
-                .map(|id| format!("session {id}"))
-        }),
+        "claude_code" | "codex" | "codex_sessions" => {
+            field("cwd").and_then(sanitize_shown_path).or_else(|| {
+                field("session")
+                    .and_then(sanitize_identifier)
+                    .map(|id| format!("session {id}"))
+            })
+        }
         "file_read" | "file_write" | "file_edit" | "send_file" => {
             field("path").and_then(sanitize_shown_path)
         }
@@ -1505,6 +1551,56 @@ mod tests {
         }
         assert!(last_event_seq > 100);
         assert_eq!(snapshot_count, 16);
+    }
+
+    #[tokio::test]
+    async fn codex_activity_updates_the_existing_task_tool() {
+        use cortana_codex::Activity;
+        let tracker = TaskTracker::default();
+        let (desktop, mut rx) = Desktop::channel();
+        tracker.attach_desktop(desktop);
+        let mut sink = tracker.on_start(&sample_info(7)).unwrap();
+        let mut ctx = task_tool_context(7, "run-7", "call-codex");
+        ctx.call.name = "codex".into();
+        cortana_core::Hook::on_run_start(&tracker, &ctx.run, "go")
+            .await
+            .unwrap();
+        cortana_core::Hook::on_step_start(&tracker, &ctx.run)
+            .await
+            .unwrap();
+        sink(cortana_core::RunEvent::ToolStart(ctx.call.clone()));
+        while rx.try_recv().is_ok() {}
+        let mut event = |activity| {
+            cortana_codex::Observer::on_activity(&tracker, &ctx, activity);
+            rx.try_recv().unwrap().unwrap()
+        };
+        assert_eq!(
+            event(Activity::Session {
+                session_id: "t".into()
+            })["session_id"],
+            "t"
+        );
+        assert_eq!(
+            event(Activity::ContextTokens { tokens: 500 })["context_tokens"],
+            500
+        );
+        let item = |done| Activity::Tool {
+            id: "p".into(),
+            name: "ApplyPatch".into(),
+            summary: "2 files".into(),
+            done,
+            is_error: false,
+        };
+        assert_eq!(event(item(false))["activities"][0]["summary"], "2 files");
+        assert_eq!(event(item(true))["activities"][0]["status"], "done");
+        assert_eq!(
+            summarize_task_tool("codex", &json!({"cwd":"/tmp/repo","title":"private"})).as_deref(),
+            Some("/tmp/repo")
+        );
+        assert_eq!(
+            summarize_task_tool("codex_sessions", &json!({"session":"s1"})).as_deref(),
+            Some("session s1")
+        );
     }
 
     #[tokio::test]

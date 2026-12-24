@@ -13,8 +13,8 @@ use crate::policy::{
     under,
 };
 
-const INVALID: &str = "无法核实请求路径";
-const HIDDEN: &str = "工具名、命令或路径含隐形控制字符";
+pub(super) const INVALID: &str = "无法核实请求路径";
+pub(super) const HIDDEN: &str = "工具名、命令或路径含隐形控制字符";
 
 /// One addressed path as written and as resolved through existing symlinks.
 #[derive(PartialEq, Serialize)]
@@ -134,11 +134,31 @@ impl Targets {
         if let Some(path) = &request.blocked_path {
             candidates.push(file_path(path, cwd, paths)?);
         }
+        let start = candidates.len();
+        if let Some(values) = request.input.get("paths") {
+            for value in values.as_array().ok_or(INVALID)? {
+                let path = value
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or(INVALID)?;
+                candidates.push(file_path(path, cwd, paths)?);
+            }
+        }
+        if request.tool == "ApplyPatch"
+            && candidates.len() == start
+            && request.input["file_path"]
+                .as_str()
+                .is_none_or(|s| s.trim().is_empty())
+        {
+            return Err(INVALID);
+        }
         if matches!(category, Category::ReadLocal | Category::WriteLocal) {
-            let start = candidates.len();
             for key in ["file_path", "notebook_path", "path"] {
                 if let Some(value) = request.input.get(key) {
-                    candidates.push(file_path(value.as_str().ok_or(INVALID)?, cwd, paths)?);
+                    let path = file_path(value.as_str().ok_or(INVALID)?, cwd, paths)?;
+                    if !candidates[start..].contains(&path) {
+                        candidates.push(path);
+                    }
                 }
             }
             if candidates.len() == start {
@@ -268,6 +288,10 @@ impl Targets {
             && request.input["command"]
                 .as_str()
                 .is_some_and(|command| command.len() <= 16 * 1024);
+        if category == Category::Shell && !request.input["network"].is_null() {
+            self.routine = false;
+            self.routine_dev = false;
+        }
         self.routine_write = category == Category::WriteLocal
             && hard.is_none()
             && !self.system_write

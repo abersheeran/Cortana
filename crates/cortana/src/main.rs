@@ -40,6 +40,7 @@ use std::{
 };
 
 use cortana_claude_code::ClaudeCode;
+use cortana_codex::Codex;
 use cortana_core::{BoxError, Model};
 use cortana_files::Files;
 use cortana_mcp::Mcp;
@@ -231,7 +232,7 @@ async fn run_command(
     };
     let terminal = (command == Command::Chat).then(Terminal::default);
     let owners = Arc::new(Owners::new(desktop.clone(), terminal.clone()));
-    // Desktop can enable Lark after startup. All three policies use the same model pair.
+    // Desktop can enable Lark after startup. Action policies use the same model pair.
     let action_judge = AutoJudge::TwoStage {
         fast: Arc::new(OpenAiModel::new(action_fast)?),
         review: model.clone(),
@@ -243,7 +244,7 @@ async fn run_command(
     let outbox = Arc::new(RouterOutbox(owners.clone()));
     let configured_shell_mode = config.shell.as_ref().map(|shell| shell.approval.mode());
     let configured_claude_code = config.claude_code.is_some();
-    if config.claude_code.is_some() {
+    if configured_claude_code || config.codex.is_some() {
         let mut local = config.local_policy.clone();
         if let Some(home) = config
             .shell
@@ -252,18 +253,31 @@ async fn run_command(
         {
             local.paths.set_shell_home(std::path::Path::new(home));
         }
-        owners.set_claude_code_policy(ClaudeCodePolicy {
-            local,
+        let policy = |approval, use_judge: bool| ClaudeCodePolicy {
+            local: local.clone(),
             shell_rules: config
                 .shell
                 .as_ref()
                 .map(|shell| shell.rules.clone())
                 .unwrap_or_default(),
             shell_mode: configured_shell_mode.unwrap_or(crate::policy::ApprovalMode::Auto),
-            approval: config.claude_code_approval,
-            judge: judge_claude.then_some(action_judge),
-        });
+            approval,
+            judge: use_judge.then(|| action_judge.clone()),
+        };
+        if configured_claude_code {
+            owners.set_claude_code_policy(policy(config.claude_code_approval, judge_claude));
+        }
+        if config.codex.is_some() {
+            owners.set_codex_policy(policy(
+                config.codex_approval,
+                config.codex_approval == ClaudeCodeApproval::Auto,
+            ));
+        }
     }
+    let codex = config
+        .codex
+        .map(|settings| Codex::new(settings, owners.clone()))
+        .transpose()?;
     let claude_code = config
         .claude_code
         .map(|settings| ClaudeCode::open(settings, owners.clone()))
@@ -328,6 +342,8 @@ async fn run_command(
                     persona: config.persona,
                     live: config.live,
                     claude_code: claude_code.clone(),
+                    codex_approval: codex.as_ref().map(|_| config.codex_approval),
+                    codex,
                     shell_approval: configured_shell_mode,
                     claude_code_approval: configured_claude_code
                         .then_some(config.claude_code_approval),

@@ -12,6 +12,7 @@ use crate::policy::{
 use cortana_channel_lark::LarkConfig;
 use cortana_channel_telegram::{DEFAULT_API_BASE, TelegramConfig};
 use cortana_claude_code::ClaudeCodeConfig;
+use cortana_codex::CodexConfig;
 use cortana_core::BoxError;
 use cortana_files::FilesConfig;
 use cortana_live::{LiveConfig, TaskRetryPolicy, UtcOffset};
@@ -35,7 +36,7 @@ const USAGE: &str = "Usage
 
 The default config file is $HOME/.cortana/config.toml.
 Add [lark] to observe Lark using the local lark-cli user login.
-Add [claude_code] to enable local Claude Code sessions. Cortana handles approvals by default.
+Add [claude_code] or [codex] to enable local coding sessions. Cortana handles approvals by default.
 File tools are enabled by default. Use [files] to change approval, images, or enablement.
 Add [shell] to let Cortana run shell commands. Low-risk ones run without asking.
 Add [mcp] with [mcp.servers.<name>] tables to use the owner's MCP servers.
@@ -115,6 +116,10 @@ pub(super) struct Config {
     pub claude_code: Option<ClaudeCodeConfig>,
     /// How Cortana handles Claude Code permissions and questions.
     pub claude_code_approval: ClaudeCodeApproval,
+    /// Optional local Codex app-server settings.
+    pub codex: Option<CodexConfig>,
+    /// How Cortana handles Codex permissions and questions.
+    pub codex_approval: ClaudeCodeApproval,
     pub files: Option<FilesConfig>,
     pub local_policy: LocalPolicy,
     pub shell: Option<ShellSetup>,
@@ -322,6 +327,25 @@ impl Config {
             args: settings.args,
             sessions_path: data_dir.join("claude-code-sessions.json"),
         });
+        let codex_approval = file
+            .codex
+            .as_ref()
+            .map(|settings| settings.approval)
+            .unwrap_or_default();
+        let codex = if let Some(settings) = file.codex {
+            Some(
+                CodexConfig {
+                    command: settings
+                        .command
+                        .unwrap_or_else(|| CodexConfig::default().command),
+                    args: settings.args,
+                    sessions_path: data_dir.join("codex-sessions.json"),
+                }
+                .validated()?,
+            )
+        } else {
+            None
+        };
         let files = file.files.unwrap_or_default();
         let home = lookup("HOME")
             .map(PathBuf::from)
@@ -365,6 +389,8 @@ impl Config {
             lark,
             claude_code,
             claude_code_approval,
+            codex,
+            codex_approval,
             files,
             local_policy,
             shell,
@@ -387,7 +413,8 @@ struct ConfigFile {
     topic: Option<TopicSettings>,
     telegram: Option<TelegramSettings>,
     lark: Option<LarkSettings>,
-    claude_code: Option<ClaudeCodeSettings>,
+    claude_code: Option<CodingSettings>,
+    codex: Option<CodingSettings>,
     files: Option<FilesSettings>,
     shell: Option<ShellSettings>,
     sleep: Option<SleepSettings>,
@@ -801,7 +828,7 @@ impl LarkSettings {
     }
 }
 
-/// Permission handling for the external Claude Code process.
+/// Permission handling for a local coding agent.
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum ClaudeCodeApproval {
@@ -814,7 +841,7 @@ pub(crate) enum ClaudeCodeApproval {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ClaudeCodeSettings {
+struct CodingSettings {
     #[serde(default)]
     approval: ClaudeCodeApproval,
     command: Option<PathBuf>,

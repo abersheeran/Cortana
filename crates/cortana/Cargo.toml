@@ -11,6 +11,7 @@ cortana-platform.workspace = true
 async-trait.workspace = true
 base64.workspace = true
 cortana-claude-code.workspace = true
+cortana-codex.workspace = true
 cortana-core.workspace = true
 cortana-files.workspace = true
 cortana-live.workspace = true

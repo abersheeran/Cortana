@@ -86,6 +86,11 @@ command = "claude"                      # Optional. Defaults to claude on PATH.
 args = ["--model", "haiku"]              # Optional arguments appended to each turn.
 approval = "auto"                       # Default. Use "ask" to review every request.
 
+[codex]                                 # Optional. Omit the section to disable.
+command = "codex"                       # Optional. Defaults to codex on PATH.
+args = []                               # Global arguments before app-server.
+approval = "auto"                       # Independent of Claude Code. Also accepts "ask".
+
 [files]                                 # Optional. File tools are enabled by default.
 enabled = true                          # Set to false to disable file tools.
 approval = "auto"                       # Also accepts "ask" and "allow".
@@ -156,6 +161,12 @@ In Telegram and the desktop app, use the prompt's buttons or answer it with text
 
 Live consolidates memory once you have been idle for the configured time and no task is running. Only conversations restart the idle timer. New messages and due tasks interrupt automatic sleep. `/dream` waits for active work in the current process and consolidates memory on demand while new work in that process waits. Note access is serialized across processes, and each data directory supports one consolidation pass at a time. Ctrl-C stops the running command.
 
+## Codex
+
+Add `[codex]` to enable local Codex background tasks. Cortana checks `codex_sessions` before starting or resuming a thread with `codex`. The data directory holds recent turn summaries in `codex-sessions.json`. Codex keeps the full thread. With both agents enabled, Claude Code remains the default. Ask for Codex by name for an independent implementation, review or diagnosis, or continue an existing Codex session.
+
+Cortana launches `codex app-server` with a read-only, no-network base sandbox and disables configured Codex MCP servers and direct host integrations for the thread. Cortana reviews commands and every file in a patch for single use. It never saves Codex allow rules. With `approval = "auto"` it answers questions from verified context when possible. With `"ask"` it forwards questions and permissions that need review to you. Only you can answer secret questions.
+
 ## Lark
 
 `cortana desktop` hosts the enabled Lark channel. `cortana lark` runs it independently. Both use the `lark.lock` lease in the data directory.
@@ -176,7 +187,7 @@ Use `lark_search` to search the archive and `lark_reply` to reply to a specific 
 
 `file_read`, `file_write`, and `file_edit` are the last resort when no dedicated tool or script fits. `file_read` reads UTF-8 text, lists directories, and views PNG, JPEG, WebP, and GIF images. `file_write` creates or overwrites one text file, and `file_edit` makes exact replacements. Use absolute paths or `~/` paths when `HOME` is set.
 
-The app redirects file tool requests for memory, installed skills, transcripts, tasks, and enabled Claude Code session records to their dedicated tools. The shared policy evaluates the expanded and resolved paths.
+The app redirects file tool requests for memory, installed skills, transcripts, tasks, and enabled Claude Code and Codex session records to their dedicated tools. The shared policy evaluates the expanded and resolved paths.
 
 - `auto` allows ordinary local reads, writes and edits and reads of system and persistence files. Writes to system paths and startup or persistence configuration ask unless covered by a rule or topic grant.
 - Cortana can read its own config and data and change non-credential settings. Changes to credentials, auth headers or credentialed endpoint URLs, invalid config TOML, and writes to `mcp-credentials.json` require approval. Reads and mutations of sensitive credential locations outside Cortana’s own data also require approval.

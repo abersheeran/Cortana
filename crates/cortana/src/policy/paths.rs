@@ -315,6 +315,11 @@ impl LocalPaths {
                         (pair[0].as_deref(), pair[1].as_deref()),
                         (Some(".git"), Some("hooks" | "config"))
                             | (Some(".github"), Some("workflows"))
+                            | (Some(".codex"), Some("rules" | "hooks.json" | "config.toml"))
+                            | (
+                                Some(".claude"),
+                                Some("settings.json" | "settings.local.json")
+                            )
                     )
                 })
         {
@@ -456,6 +461,7 @@ fn unambiguous_credential_stem(stem: &str) -> bool {
 
 #[rustfmt::skip]
 const CREDENTIAL_LOCATIONS: &[&str] = &[
+    ".codex/auth.json", ".claude/.credentials.json",
     ".ssh", ".gnupg", ".aws", ".azure", ".kube", ".password-store", ".1password", ".op",
     ".bitwarden", ".sops", ".config/gh/hosts.yml", ".config/gh/hosts.yaml", ".config/gcloud",
     ".config/1Password", ".config/op", ".config/rclone", ".config/sops", ".config/stripe",
@@ -489,3 +495,37 @@ const PERSISTENCE: &[&str] = &[
     ".bash_login", ".profile", ".cshrc", ".tcshrc", ".kshrc", ".gitconfig", ".gitignore_global",
     ".config", ".claude", ".codex", ".cursor", ".vscode",
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{Temp, local_policy};
+
+    #[test]
+    fn coding_agent_secrets_and_persistence_are_classified() {
+        let home = Temp::new();
+        let paths = local_policy(&home.0).paths;
+        for name in [".codex/auth.json", ".claude/.credentials.json"] {
+            let path = home.0.join(name);
+            assert_eq!(
+                paths.classify(&path, &path),
+                PathClass::SensitiveCredential,
+                "{name}"
+            );
+        }
+        for name in [
+            ".codex/rules/a.rules",
+            ".codex/hooks.json",
+            ".codex/config.toml",
+            ".claude/settings.json",
+            ".claude/settings.local.json",
+        ] {
+            let path = home.0.join("repo").join(name);
+            assert_eq!(
+                paths.classify(&path, &path),
+                PathClass::SystemOrPersistence,
+                "{name}"
+            );
+        }
+    }
+}

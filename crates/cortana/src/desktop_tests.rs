@@ -250,6 +250,16 @@ impl Gui {
         if let Some(mode) = shell_status {
             status["features"]["shell"] = json!(mode);
         }
+        let codex = config.codex.map(|settings| {
+            owner.set_codex_policy(crate::policy::ClaudeCodePolicy {
+                local: config.local_policy.clone(),
+                shell_rules: Default::default(),
+                shell_mode: ApprovalMode::Auto,
+                approval: config.codex_approval,
+                judge: None,
+            });
+            cortana_codex::Codex::new(settings, owner.clone()).unwrap()
+        });
         let claude_code = config
             .claude_code
             .map(|settings| ClaudeCode::open(settings, owner.clone()).unwrap());
@@ -293,6 +303,8 @@ impl Gui {
                     claude_code: claude_code.clone(),
                     shell_approval: None,
                     claude_code_approval: None,
+                    codex_approval: codex.as_ref().map(|_| config.codex_approval),
+                    codex,
                     file_delivery: config
                         .lark
                         .as_ref()
@@ -2732,6 +2744,8 @@ async fn external_lease_holder_releases_to_desktop_without_running_the_same_task
                 claude_code: None,
                 shell_approval: None,
                 claude_code_approval: None,
+                codex: None,
+                codex_approval: None,
                 file_delivery: None,
                 files: None,
                 shell: None,
@@ -4752,5 +4766,102 @@ async fn pending_clarification_reads_live_foreground_activity() {
         request.messages.first(), Some(Message::User(input)) if input.contains("Which work?") && input.contains("State: running\nActive prompt: inspect the ledger")
     )));
     release.notify_one();
+    gui.close().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn task_codex_uses_existing_single_use_cards_and_progress_without_new_features() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = Temp::new();
+    let repo = Temp::new();
+    let cli = temp.0.join("fake-codex");
+    fs::write(&cli, r#"#!/bin/sh
+set -eu
+read -r init
+echo '{"id":1,"result":{}}'
+read -r initialized
+read -r config
+echo '{"id":2,"result":{"config":{}}}'
+read -r thread
+echo '{"id":3,"result":{"thread":{"id":"codex-1"}}}'
+read -r name
+echo '{"id":4,"result":{}}'
+read -r turn
+echo '{"id":5,"result":{"turn":{"id":"t"}}}'
+echo '{"method":"item/started","params":{"item":{"id":"patch","type":"fileChange","changes":[{"path":"old","kind":{"type":"update","move_path":"new"},"diff":"+PRIVATE_DIFF"}]}}}'
+echo '{"id":22,"method":"item/fileChange/requestApproval","params":{"itemId":"patch"}}'
+read -r approval
+printf '%s\n' "$approval" > approval
+echo '{"method":"item/completed","params":{"item":{"id":"patch","type":"fileChange","status":"completed"}}}'
+echo '{"id":23,"method":"item/tool/requestUserInput","params":{"questions":[{"id":"q","header":"输入","question":"测试内容","isSecret":true}]}}'
+read -r answer
+echo '{"method":"turn/completed","params":{"turn":{"id":"t","status":"completed","items":[{"type":"agentMessage","text":"ok"}]}}}'
+"#).unwrap();
+    fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(temp.0.join("config.toml"),format!("[model]\nname='scripted'\n[sleep]\nidle_minutes=0\n[codex]\ncommand={}\napproval='ask'\n",json!(cli))).unwrap();
+    let at = now();
+    fs::write(
+        temp.0.join("tasks.json"),
+        json!({"next_id":2,"tasks":[{
+            "id":1,"origin":"desktop","thread":"desktop~t9","prompt":"Review via Codex",
+            "created":at,"start":"now","next":at,"every_minutes":null
+        }]})
+        .to_string(),
+    )
+    .unwrap();
+    let script = Script::new([
+        Step::Calls(vec![call(
+            "codex",
+            json!({"cwd":repo.0,"prompt":"rename","title":"rename"}),
+        )]),
+        Step::Reply("done"),
+    ]);
+    let (mut gui, ready) = Gui::start(&temp, script, false).await;
+    assert_eq!(ready["features"]["claude_code"], false);
+    assert!(ready["features"].get("codex").is_none());
+    let prompt = gui.event("prompt").await;
+    let html = prompt["html"].as_str().unwrap();
+    for part in ["Codex 请求权限", "old", "new", "+PRIVATE_DIFF"] {
+        assert!(html.contains(part), "{html}");
+    }
+    assert!(!prompt["buttons"].to_string().contains("always"));
+    let snapshot = gui.result("tasks", None).await;
+    let run = &snapshot["tasks"][0]["active_run"];
+    assert_eq!(run["waiting_approval"], true);
+    let tool = &run["steps"][0]["tools"][0];
+    assert_eq!(tool["session_id"], "codex-1");
+    assert_eq!(tool["activities"][0]["status"], "waiting_approval");
+    assert!(!snapshot.to_string().contains("PRIVATE_DIFF"));
+    gui.result(
+        "answer",
+        Some(json!({"prompt_id":prompt["prompt_id"],"button":"allow"})),
+    )
+    .await;
+    gui.event("prompt_closed").await;
+    let q = gui.event("prompt").await;
+    assert!(q["html"].as_str().unwrap().contains("Codex 提问"));
+    assert!(!q["html"].as_str().unwrap().contains("[secret]"));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(repo.0.join("approval")).unwrap()).unwrap()["result"],
+        json!({"decision":"accept"})
+    );
+    gui.result(
+        "answer",
+        Some(json!({"prompt_id":q["prompt_id"],"text":"PRIVATE_ANSWER"})),
+    )
+    .await;
+    assert!(
+        !gui.event("prompt_closed")
+            .await
+            .to_string()
+            .contains("PRIVATE_ANSWER")
+    );
+    assert_eq!(gui.event("task_finished").await["outcome"], "completed");
+    let trace = gui
+        .result("task_trace", Some(json!({"id":1})))
+        .await
+        .to_string();
+    assert!(!trace.contains("PRIVATE_ANSWER") && !trace.contains("PRIVATE_DIFF"));
     gui.close().await;
 }
