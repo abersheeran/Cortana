@@ -83,6 +83,7 @@ api_base = "${bot.baseUrl}"
         ...(process.platform === 'win32' ? {
           SystemRoot: process.env.SystemRoot || 'C:\\Windows', USERPROFILE: home, TEMP: root, TMP: root,
           PATH: process.env.PATH || '', PATHEXT: process.env.PATHEXT || '.EXE;.CMD',
+          ...(process.env.ProgramFiles && { ProgramFiles: process.env.ProgramFiles }),
           ...(process.env.PSModuleAnalysisCachePath && { PSModuleAnalysisCachePath: process.env.PSModuleAnalysisCachePath }),
           LOCALAPPDATA: home, APPDATA: home, WINDIR: process.env.WINDIR || 'C:\\Windows',
           COMSPEC: process.env.ComSpec || 'C:\\Windows\\System32\\cmd.exe',

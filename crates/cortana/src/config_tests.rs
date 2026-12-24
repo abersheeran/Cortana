@@ -999,6 +999,22 @@ fn shell_requires_a_nonempty_home() {
 }
 
 #[test]
+fn shell_interpreter_is_optional_and_accepts_only_known_versions() {
+    use cortana_shell::PowerShellVersion::{Auto, Seven, Windows};
+
+    for (setting, expected) in [
+        ("", Auto),
+        ("powershell = 'auto'", Auto),
+        ("powershell = '7'", Seven),
+        ("powershell = '5.1'", Windows),
+    ] {
+        let config = parse_shell(&format!("[shell]\n{setting}"), &|_| Some(HOME.into())).unwrap();
+        assert_eq!(config.shell.unwrap().powershell, expected);
+    }
+    assert!(parse_shell("[shell]\npowershell = 'other.exe'", &|_| Some(HOME.into())).is_err());
+}
+
+#[test]
 fn shell_environment_expansion_can_override_the_baseline() {
     let shell = parse_shell(r#"
 [shell]

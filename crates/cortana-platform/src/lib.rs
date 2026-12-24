@@ -5,8 +5,8 @@
 mod local_dir;
 #[cfg(windows)]
 pub use local_dir::{
-    is_local_path_component, resolve_local_dir_no_network, resolve_local_path_no_network,
-    strip_verbatim_disk,
+    is_local_path_component, resolve_local_dir_no_network, resolve_local_executable_no_network,
+    resolve_local_path_no_network, strip_verbatim_disk,
 };
 
 #[cfg(unix)]
@@ -391,6 +391,28 @@ pub fn read_regular(path: &Path) -> io::Result<File> {
 fn is_transparent_reparse_tag(tag: u32) -> bool {
     // Only Cloud Files (CLOUD through CLOUD_F) and CompactOS (WOF).
     (tag & !0x0000_F000) == 0x9000_001A || tag == 0x8000_0017
+}
+
+// Mirror the Win32 flags for offline tests on other platforms.
+#[cfg(all(test, not(windows)))]
+const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+#[cfg(all(test, not(windows)))]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+
+#[cfg(any(windows, test))]
+fn matches_executable(attrs: u32, tag: u32, app_exec_alias: bool) -> bool {
+    const IO_REPARSE_TAG_APPEXECLINK: u32 = 0x8000_001B;
+    if attrs & FILE_ATTRIBUTE_DIRECTORY != 0 {
+        return false;
+    }
+    if attrs & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+        return !app_exec_alias;
+    }
+    if app_exec_alias {
+        tag == IO_REPARSE_TAG_APPEXECLINK
+    } else {
+        is_transparent_reparse_tag(tag)
+    }
 }
 
 #[cfg(windows)]
@@ -829,6 +851,32 @@ mod tests {
             },
         ] {
             assert!(!cloud.matches_after_read(changed));
+        }
+    }
+
+    #[test]
+    fn executable_probes_distinguish_local_files_from_store_aliases() {
+        let reparse = FILE_ATTRIBUTE_REPARSE_POINT;
+        for (attrs, tag, local, alias) in [
+            (0x80, 0, true, false),               // NORMAL
+            (0x80, 0x8000_001B, true, false),     // tag alone is insufficient
+            (reparse, 0x8000_0017, true, false),  // WOF
+            (reparse, 0x9000_001A, true, false),  // CLOUD
+            (reparse, 0x9000_F01A, true, false),  // CLOUD_F
+            (reparse, 0x8000_001B, false, true),  // APPEXECLINK
+            (reparse, 0xA000_000C, false, false), // SYMLINK
+            (reparse, 0xA000_0003, false, false), // MOUNT_POINT
+            (reparse, 0, false, false),
+        ] {
+            assert_eq!(matches_executable(attrs, tag, false), local, "{tag:#x}");
+            assert_eq!(matches_executable(attrs, tag, true), alias, "{tag:#x}");
+            for app_exec_alias in [false, true] {
+                assert!(!matches_executable(
+                    attrs | FILE_ATTRIBUTE_DIRECTORY,
+                    tag,
+                    app_exec_alias
+                ));
+            }
         }
     }
 

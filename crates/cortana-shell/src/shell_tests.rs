@@ -221,12 +221,61 @@ async fn denied_audit_keeps_only_a_normalized_command_hash() {
     assert!(data.get("command").is_none());
 }
 
+#[cfg(windows)]
+#[tokio::test]
+async fn the_selected_powershell_matches_the_tool_and_ignores_the_command_environment() {
+    let dir = Temp::new();
+    let mut env = BTreeMap::new();
+    for (key, relative) in [
+        ("PATH", "pwsh.exe"),
+        ("ProgramFiles", r"PowerShell\7\pwsh.exe"),
+        (
+            "LOCALAPPDATA",
+            r"Microsoft\WindowsApps\Microsoft.PowerShell_8wekyb3d8bbwe\pwsh.exe",
+        ),
+    ] {
+        let fake = dir.0.join(relative);
+        fs::create_dir_all(fake.parent().unwrap()).unwrap();
+        fs::write(fake, b"not an interpreter").unwrap();
+        env.insert(key.to_string(), dir.0.display().to_string());
+    }
+    for (version, name, major) in [
+        (PowerShellVersion::Windows, "Windows PowerShell 5.1", "5"),
+        (PowerShellVersion::Seven, "PowerShell 7", "7"),
+    ] {
+        let mut config = dir.config();
+        config.env = env.clone();
+        let shell = Shell::with_powershell(config, Arc::new(Owner::default()), version);
+        let tool = shell.tool();
+        assert!(tool.spec().description.contains(name));
+        let ctx = context(json!({"command":"$PSVersionTable.PSVersion.Major"}));
+        let missing =
+            version == PowerShellVersion::Seven && shell.0.powershell.executable().is_err();
+        let output = invoke(&*tool, &ctx).await;
+        if missing {
+            let err = output.unwrap_err().to_string();
+            assert!(
+                err.contains("PowerShell 7 was not found"),
+                "{version:?}: {err}"
+            );
+        } else {
+            let out = output.unwrap();
+            assert!(
+                out.contains(&format!("stdout:\n{major}")),
+                "{version:?}: {out}"
+            );
+        }
+    }
+}
+
 #[test]
 fn the_description_names_the_configured_shell_and_explains_code_mode() {
     let dir = Temp::new();
     #[cfg(windows)]
     let check_description = |description: &str| {
-        assert!(description.contains("PowerShell 5.1"));
+        assert!(
+            description.contains(powershell::PowerShell::resolve(PowerShellVersion::Auto).name)
+        );
         assert!(description.contains("Background processes end with the command"));
     };
     #[cfg(unix)]
@@ -791,6 +840,34 @@ async fn approval_and_powershell_use_the_same_resolved_directory() {
             format!("exit code: 0\nstdout:\n{}\n", expected.display())
         );
     }
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn deferred_shell_ignores_interpreters_added_to_cwd_during_approval() {
+    let dir = Temp::new();
+    let (tool, answer, received) = deferred_shell(&dir);
+    let major = if tool.spec().description.contains("PowerShell 7") {
+        7
+    } else {
+        5
+    };
+    let ctx = context(json!({"command":"$PSVersionTable.PSVersion.Major", "cwd":dir.0}));
+    let pending = invoke(&*tool, &ctx).await.unwrap();
+    assert!(pending.contains("Approval pending"), "{pending}");
+
+    // Use a runnable decoy so selecting either local name would produce different output.
+    let decoy = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\whoami.exe");
+    for name in ["pwsh.exe", "powershell.exe"] {
+        fs::copy(&decoy, dir.0.join(name)).unwrap();
+    }
+    answer.send(Decision::Allow).unwrap();
+    let result = received.await.unwrap();
+    assert!(result.approved && !result.is_error, "{result:?}");
+    assert!(
+        result.output.contains(&format!("stdout:\n{major}")),
+        "{result:?}"
+    );
 }
 
 #[cfg(windows)]

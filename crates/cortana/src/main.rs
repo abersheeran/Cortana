@@ -279,19 +279,21 @@ async fn run_command(
             }),
         )
     });
-    let shell = config
-        .shell
-        .map(|settings| build_shell_config(settings, local_policy.clone(), &config.openai, &model))
-        .transpose()?
-        .map(|(settings, policy)| {
-            Shell::new(
-                settings,
-                Arc::new(shell_prompts::ShellAuthorizer {
-                    owners: owners.clone(),
-                    policy,
-                }),
-            )
-        });
+    let shell = if let Some(settings) = config.shell {
+        let version = settings.powershell;
+        let (execution, policy) =
+            build_shell_config(settings, local_policy.clone(), &config.openai, &model)?;
+        Some(Shell::with_powershell(
+            execution,
+            Arc::new(shell_prompts::ShellAuthorizer {
+                owners: owners.clone(),
+                policy,
+            }),
+            version,
+        ))
+    } else {
+        None
+    };
     let mcp = config
         .mcp
         .map(|settings| Mcp::open(settings, owners.clone()))

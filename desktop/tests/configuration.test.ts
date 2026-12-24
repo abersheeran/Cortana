@@ -81,6 +81,35 @@ it('covers both transports and locates Chinese labels, literal keys, server name
   expect(matchingSettings('redirect_uri', data)[0].server).toBe('work');
 });
 
+it('lets Windows owners select or reset PowerShell without changing approvals', () => {
+  const original = { shell: { approval: 'ask', allow: ['git status'] } };
+  let data: ConfigTable = original;
+  const container = document.createElement('div');
+  const root = createRoot(container);
+  try {
+    flushSync(() => root.render(createElement(FieldGroups, {
+      groups: groups.shell, original, data, defaultPrompt: '',
+      change: (path, value) => { data = withField(data, path, value); },
+    })));
+    const select = container.querySelector<HTMLSelectElement>('select[aria-label="PowerShell 版本"]');
+    if (process.platform !== 'win32') {
+      expect(select).toBeNull();
+      return;
+    }
+    expect(Array.from(select!.options, option => option.value)).toEqual(['', '7', '5.1']);
+    expect(select!.value).toBe('');
+    for (const version of ['7', '5.1', '']) {
+      const before = data;
+      select!.value = version;
+      select!.dispatchEvent(new Event('change', { bubbles: true }));
+      expect(settingsChanges(before, data)).toEqual([{ path: ['shell', 'powershell'], value: version || null }]);
+    }
+    expect(data).toEqual(original);
+  } finally {
+    root.unmount();
+  }
+});
+
 it('offers only automatic and manual Claude Code approval and preserves the enabled section', () => {
   expect(matchingSettings('审批', {})).toContainEqual({ page: 'claude_code', title: 'Claude Code' });
   const container = document.createElement('div');

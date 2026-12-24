@@ -1,6 +1,6 @@
 # cortana-shell
 
-Create `Shell` with a `ShellConfig` and an application-provided `Approver`, then register `Shell::tool()`. The settings supply the complete child environment, the default working directory and the default timeout. On Windows, the tool uses the system Windows PowerShell 5.1 without a profile or interactive input. A Windows Job Object owns the process tree. The application asks before each command unless the owner explicitly allows it.
+Create `Shell` with a `ShellConfig` and an application-provided `Approver`, then register `Shell::tool()`. The settings supply the complete child environment, the default working directory and the default timeout. On Windows, `Shell::new` prefers PowerShell 7 (standard installation or Microsoft Store) and falls back to Windows PowerShell 5.1 if 7 is absent. Use `Shell::with_powershell` to pin a version. The tool runs without loading profiles or accepting interactive input. A Windows Job Object owns the process tree. The application asks before each command unless the owner explicitly allows it.
 
 On macOS, the tool runs `/bin/zsh -f -c` with empty stdin in an existing absolute directory. The approver receives the validated command, working directory and timeout. It can allow execution with an audit basis, deny it with optional directions, or defer execution until the owner responds. An existing approval ID lets the caller reuse a pending request.
 

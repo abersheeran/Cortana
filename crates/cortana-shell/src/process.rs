@@ -13,7 +13,7 @@ use tokio::{
 };
 
 use crate::{
-    ShellConfig, Validated,
+    Inner, Validated,
     capture::{PIPE_OPEN, Reader},
 };
 
@@ -61,7 +61,8 @@ fn powershell_executes_exactly_the_trimmed_approval() {
 }
 
 impl Running {
-    pub(crate) fn start(config: &ShellConfig, request: &Validated<'_>) -> io::Result<Self> {
+    pub(super) fn start(shell: &Inner, request: &Validated<'_>) -> io::Result<Self> {
+        let config = &shell.config;
         let started = Instant::now();
         #[cfg(unix)]
         let mut command = {
@@ -71,22 +72,14 @@ impl Running {
         };
         #[cfg(windows)]
         let mut command = {
-            // Use the system executable, not an executable found in the working directory.
-            let shell = std::env::var_os("SystemRoot")
-                .filter(|root| !root.is_empty() && std::path::Path::new(root).is_absolute())
-                .ok_or_else(|| io::Error::other("missing SystemRoot"))?;
-            let mut cmd = Command::new(
-                std::path::Path::new(&shell)
-                    .join(r"System32\WindowsPowerShell\v1.0\powershell.exe"),
-            );
+            let mut cmd = Command::new(shell.powershell.executable()?);
             cmd.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"])
                 .arg(powershell_command(request.command));
             cmd
         };
         command.env_clear();
         #[cfg(windows)]
-        // Preserve the runtime root and the host's configured PowerShell module
-        // cache, without importing a PowerShell 7 module path into Windows PowerShell.
+        // Let the selected engine build its own PSModulePath.
         for key in ["SystemRoot", "PSModuleAnalysisCachePath"] {
             if let Some(value) = std::env::var_os(key) {
                 command.env(key, value);

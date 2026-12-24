@@ -279,6 +279,7 @@ impl LocalPaths {
                         &root,
                         &[
                             "Microsoft/Windows/Start Menu/Programs/Startup",
+                            "Microsoft/WindowsApps",
                             "PowerShell",
                             "WindowsPowerShell",
                         ],

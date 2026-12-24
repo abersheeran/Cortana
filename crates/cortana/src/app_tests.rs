@@ -1128,6 +1128,7 @@ fn auto_shell_uses_the_main_model_as_reviewer_when_no_separate_judge_is_configur
     };
     let shell_settings = crate::build_shell_config(
         crate::config::ShellSetup {
+            powershell: Default::default(),
             env: Default::default(),
             home: PathBuf::from("/tmp"),
             approval: crate::config::ShellApproval::Auto(None),
@@ -2698,6 +2699,7 @@ async fn configured_shell_model_fast_screen_escalates_to_the_main_reviewer() {
     };
     let config = crate::build_shell_config(
         crate::config::ShellSetup {
+            powershell: Default::default(),
             env: Default::default(),
             home: "/tmp".into(),
             rules: Default::default(),

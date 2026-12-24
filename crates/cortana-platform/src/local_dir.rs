@@ -33,7 +33,7 @@ use windows_sys::{
     },
 };
 
-use super::{file_info, is_transparent_reparse_tag, reparse_tag, wide_path};
+use super::{file_info, is_transparent_reparse_tag, matches_executable, reparse_tag, wide_path};
 
 const SHARE: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 
@@ -121,16 +121,51 @@ fn append_components<'a>(
 
 /// Resolve an existing local directory without following a network mapping.
 pub fn resolve_local_dir_no_network(path: &Path) -> io::Result<PathBuf> {
-    resolve(path, true)
+    resolve(path, true).map(|(path, _)| path)
+}
+
+/// Resolve an executable on a local disk without following its final reparse point.
+/// Require an App Execution Alias for Store installations and an ordinary or
+/// transparently filtered file otherwise. Return the resolved path for Win32.
+pub fn resolve_local_executable_no_network(
+    path: &Path,
+    app_exec_alias: bool,
+) -> io::Result<PathBuf> {
+    let parent = path.parent().ok_or_else(invalid)?;
+    let name = path.file_name().ok_or_else(invalid)?;
+    // file_name returns only normal components, but folds trailing separators and "\.".
+    if !is_local_path_component(name)
+        || !path
+            .as_os_str()
+            .as_encoded_bytes()
+            .ends_with(name.as_encoded_bytes())
+    {
+        return Err(invalid());
+    }
+
+    let (resolved_parent, dir) = resolve(parent, true)?;
+    let child = open_child(&dir, name)?;
+    let attrs = file_info(&child)?.dwFileAttributes;
+    let tag = if attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        reparse_tag(&child)?
+    } else {
+        0
+    };
+    if !matches_executable(attrs, tag, app_exec_alias) {
+        return Err(invalid());
+    }
+    Ok(strip_verbatim_disk(&resolved_parent.join(name)))
 }
 
 /// Resolve a local file or directory, allowing a missing suffix below an existing
 /// directory. Link and SUBST targets themselves must exist on a local disk.
 pub fn resolve_local_path_no_network(path: &Path) -> io::Result<PathBuf> {
-    resolve(path, false)
+    resolve(path, false).map(|(path, _)| path)
 }
 
-fn resolve(path: &Path, directory: bool) -> io::Result<PathBuf> {
+// Keep the last existing component open. In directory mode this is always the
+// requested directory, so callers can probe a child without reopening its path.
+fn resolve(path: &Path, directory: bool) -> io::Result<(PathBuf, File)> {
     let mut path = normalize(path)?;
     let mut must_exist: usize = 0;
     'restart: for hop in 0..=32 {
@@ -208,7 +243,7 @@ fn resolve(path: &Path, directory: bool) -> io::Result<PathBuf> {
                 {
                     let mut result = final_path(&dir)?;
                     append_components(&mut result, std::iter::once(part).chain(parts))?;
-                    return Ok(result);
+                    return Ok((result, dir));
                 }
                 Err(error) => return Err(error),
             };
@@ -234,7 +269,7 @@ fn resolve(path: &Path, directory: bool) -> io::Result<PathBuf> {
             current.push(name);
             dir = child;
         }
-        return final_path(&dir);
+        return Ok((final_path(&dir)?, dir));
     }
     Err(invalid())
 }

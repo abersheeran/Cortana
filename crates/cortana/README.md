@@ -94,6 +94,7 @@ max_images = 3                          # Set to 0 to disable image storage and 
 # ask = ["~/work/private.txt"]          # Optional paths requiring approval each time.
 
 [shell]                                 # Optional. Omit the section to disable.
+# powershell = "auto"                   # Windows only. Prefer 7, fall back to 5.1, or pin "7" or "5.1".
 approval = "auto"                       # Default. Routine commands run directly, with a judge for the rest.
 # approval = "ask"                      # Ask before each command outside allow instead.
 # provider = "typesafe"                 # Optional judge provider. Also accepts "openai".

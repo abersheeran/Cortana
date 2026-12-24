@@ -7,7 +7,8 @@ Cortana 的 Windows 和 macOS 桌面端。按 Ctrl + ,（Mac 使用 ⌘,）打�
 在 Windows x64 上运行 `release\win-unpacked\Cortana.exe`，保留整个目录。首次打开时填写「主模型名称」「接口地址」「API 密钥」，使用服务商提供的基础地址，例如 `https://api.openai.com/v1`。点击「保存更改」和「重启后端」，再按 Ctrl + 1 返回对话。首次保存默认采用本机当前 UTC 偏移，可在「对话与记忆」中更改。
 
 - 默认配置为 `%USERPROFILE%\.cortana\config.toml`。设置 HOME 后改用该主目录，CORTANA_CONFIG 可指定配置文件。密钥写入本机配置，应用读取设置时隐藏密钥。不要分享配置文件。
-- 在设置中启用 Shell 后使用 Windows PowerShell 5.1。默认每次询问，按完整命令匹配允许和询问规则。临时授权仅对同一话题、目录和完整命令生效。Ctrl + K 打开菜单，Ctrl + S 保存设置，Ctrl + Alt + 空格显示或隐藏窗口。
+- 在「设置 → Shell」中启用命令执行，选择 PowerShell 版本，保存并重启后端。自动模式优先使用 PowerShell 7，未安装时使用 Windows PowerShell 5.1。指定版本后若找不到该版本，执行时会提示错误。
+- 默认每次询问，按完整命令匹配允许和询问规则。临时授权仅对同一话题、目录和完整命令生效。Ctrl + K 打开菜单，Ctrl + S 保存设置，Ctrl + Alt + 空格显示或隐藏窗口。
 - 从源码构建需要 Node.js 24、Rust 1.100+ MSVC、Visual Studio C++ 工具、Windows SDK 和 CMake。下面的命令从仓库根目录运行。已构建后端时可以将 CORTANA_BIN 指向该 exe。
 
 ```powershell

@@ -87,7 +87,9 @@ export const groups: Record<Exclude<SettingsPage, 'general' | 'permissions'>, Gr
     ] },
   ],
   shell: isWindows ? [
-    { title: 'Windows PowerShell 5.1', path: ['shell'], detail: '以你的 Windows 账户运行命令。默认逐条确认，规则只匹配完整命令。', fields: [
+    { title: '命令执行', path: ['shell'], detail: '以你的 Windows 账户运行命令。默认逐条确认，规则只匹配完整命令。', fields: [
+      select('powershell', 'PowerShell 版本', [['', '自动（优先使用 7）'], ['7', 'PowerShell 7'], ['5.1', 'Windows PowerShell 5.1']],
+        '自动模式下找不到 PowerShell 7 时使用 5.1。指定版本后不会自动切换。'),
       select('approval', '审批方式', [['', '默认（每次询问）'], ['ask', '每次询问'], ['allow', '直接允许']]),
       list('allow', '允许的命令', 'git status'), list('ask', '总是询问的命令', 'git push'),
     ] },

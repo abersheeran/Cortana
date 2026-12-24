@@ -3,7 +3,8 @@
 use async_trait::async_trait;
 use cortana_core::{InMemoryTapeStore, RunContext, Tape, Tool, ToolCall, ToolContext, ToolError};
 use cortana_files::{self as files, Files, FilesConfig};
-use cortana_shell::{self as shell, Shell, ShellConfig};
+use cortana_platform::{resolve_local_executable_no_network, strip_verbatim_disk};
+use cortana_shell::{self as shell, PowerShellVersion, Shell, ShellConfig};
 use serde_json::{Value, json};
 use std::{
     fs, io,
@@ -142,36 +143,70 @@ async fn read_write_edit_and_reject_special_paths() {
     }
 }
 
-#[tokio::test]
-async fn powershell_unicode_exit_and_timeout() {
-    let dir = Fixture::new("shell");
+fn powershell_versions() -> Vec<(PowerShellVersion, u8)> {
+    let mut versions = vec![(PowerShellVersion::Windows, 5)];
+    let installed = |key: &str, relative: &str, alias| {
+        std::env::var_os(key).is_some_and(|root| {
+            resolve_local_executable_no_network(&PathBuf::from(root).join(relative), alias).is_ok()
+        })
+    };
+    // Detect the standard MSI independently so a resolver regression cannot skip Seven.
+    if fs::symlink_metadata(r"C:\Program Files\PowerShell\7\pwsh.exe").is_ok()
+        || installed("ProgramFiles", r"PowerShell\7\pwsh.exe", false)
+        || installed(
+            "LOCALAPPDATA",
+            r"Microsoft\WindowsApps\Microsoft.PowerShell_8wekyb3d8bbwe\pwsh.exe",
+            true,
+        )
+    {
+        versions.push((PowerShellVersion::Seven, 7));
+    }
+    versions
+}
+
+fn shell_tool(home: &Path, version: PowerShellVersion, timeout: u64) -> Arc<dyn Tool> {
     let env = ["SystemRoot", "PATH", "USERPROFILE", "TEMP", "TMP"]
         .into_iter()
         .filter_map(|k| std::env::var(k).ok().map(|v| (k.to_string(), v)))
         .collect();
-    let shell = Shell::new(
+    Shell::with_powershell(
         ShellConfig {
-            home: dir.0.clone(),
+            home: home.to_owned(),
             env,
-            timeout: Duration::from_secs(8),
+            timeout: Duration::from_secs(timeout),
         },
         Arc::new(Owner),
+        version,
     )
-    .tool();
-    let out = invoke(
-        &*shell,
-        json!({"command":"Write-Output '中文测试'; exit 7"}),
-    )
-    .await
-    .unwrap();
-    assert!(out.contains("exit code: 7\nstdout:\n中文测试"), "{out}");
-    let out = invoke(
-        &*shell,
-        json!({"command":"Start-Sleep -Seconds 30","timeout_seconds":1}),
-    )
-    .await
-    .unwrap_err();
-    assert!(out.to_string().contains("timed out"), "{out}");
+    .tool()
+}
+
+#[tokio::test]
+async fn powershell_unicode_exit_and_timeout() {
+    let dir = Fixture::new("shell");
+    for (version, major) in powershell_versions() {
+        let shell = shell_tool(&dir.0, version, 8);
+        let command = r#"
+$text = '中文测试 "double" ''single'' $env:PATH & |'
+[Console]::Write("$text $($PSVersionTable.PSVersion.Major)")
+[Console]::Error.Write("错误 $text")
+exit 7
+"#;
+        let out = invoke(&*shell, json!({"command":command})).await.unwrap();
+        let text = r#"中文测试 "double" 'single' $env:PATH & |"#;
+        assert_eq!(
+            out,
+            format!("exit code: 7\nstdout:\n{text} {major}\nstderr:\n错误 {text}"),
+            "{version:?}"
+        );
+        let out = invoke(
+            &*shell,
+            json!({"command":"Start-Sleep -Seconds 30","timeout_seconds":1}),
+        )
+        .await
+        .unwrap_err();
+        assert!(out.to_string().contains("timed out"), "{version:?}: {out}");
+    }
 }
 
 #[test]
@@ -333,50 +368,47 @@ fn reads_a_compact_os_file() {
         }
         panic!("compact failed on {format}: {output:?}");
     }
+    assert!(resolve_local_executable_no_network(&path, false).is_ok());
+    assert!(resolve_local_executable_no_network(&path, true).is_err());
     let file = cortana_platform::read_regular(&path).unwrap();
     assert_eq!(io::read_to_string(file).unwrap(), contents);
 }
 
 #[tokio::test]
 async fn cancelling_powershell_releases_its_descendants_file_handles() {
-    let dir = Fixture::new("job");
-    let shell = Shell::new(
-        ShellConfig {
-            home: dir.0.clone(),
-            env: ["SystemRoot", "PATH", "USERPROFILE", "TEMP", "TMP"]
-                .into_iter()
-                .filter_map(|k| std::env::var(k).ok().map(|v| (k.to_string(), v)))
-                .collect(),
-            timeout: Duration::from_secs(30),
-        },
-        Arc::new(Owner),
-    )
-    .tool();
+    use tokio::time::{sleep, timeout};
+
     // A separate child owns an exclusive handle. The marker appears only after
     // opening it so cancellation cannot race process creation.
     let command = r#"
 $child = "`$f = [IO.File]::Open('held', 'Create', 'ReadWrite', 'None'); [IO.File]::WriteAllText('ready', 'ready'); Start-Sleep -Seconds 20"
-$p = Start-Process -FilePath "$PSHOME\powershell.exe" -WindowStyle Hidden -ArgumentList '-NoProfile','-NonInteractive','-Command',$child -PassThru
+$p = Start-Process -FilePath ([Diagnostics.Process]::GetCurrentProcess().MainModule.FileName) -WindowStyle Hidden -ArgumentList '-NoProfile','-NonInteractive','-Command',$child -PassThru
 $p.WaitForExit()
 "#;
-    let mut running = Box::pin(invoke(&*shell, json!({"command":command})));
-    let held = dir.0.join("held");
-    let ready = dir.0.join("ready");
-    tokio::select! {
-        result=&mut running=>panic!("child exited before cancellation: {result:?}"),
-        result=tokio::time::timeout(Duration::from_secs(10),async {
-            while !ready.exists() {tokio::time::sleep(Duration::from_millis(25)).await;}
-        })=>result.unwrap(),
-    }
-    assert!(held.exists() && fs::File::open(&held).is_err());
-    drop(running);
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while fs::File::open(&held).is_err() {
-            tokio::time::sleep(Duration::from_millis(25)).await;
+    for (version, major) in powershell_versions() {
+        let dir = Fixture::new(&format!("job-{major}"));
+        let shell = shell_tool(&dir.0, version, 30);
+        let mut running = Box::pin(invoke(&*shell, json!({"command":command})));
+        let held = dir.0.join("held");
+        let ready = dir.0.join("ready");
+        tokio::select! {
+            result = &mut running => panic!("{version:?} exited before cancellation: {result:?}"),
+            result = timeout(Duration::from_secs(10), async {
+                while !ready.exists() {
+                    sleep(Duration::from_millis(25)).await;
+                }
+            }) => result.unwrap(),
         }
-    })
-    .await
-    .unwrap();
+        assert!(held.exists() && fs::File::open(&held).is_err());
+        drop(running);
+        timeout(Duration::from_secs(5), async {
+            while fs::File::open(&held).is_err() {
+                sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
 }
 
 #[tokio::test]
@@ -534,6 +566,106 @@ fn local_resolution_folds_before_junctions_and_requires_complete_link_targets() 
             io::ErrorKind::InvalidInput
         );
     }
+}
+
+#[test]
+fn executable_probes_resolve_the_parent_and_never_follow_file_links() {
+    use std::os::windows::fs::symlink_file;
+
+    let dir = Fixture::new("executable");
+    let target = dir.0.join("target");
+    fs::create_dir(&target).unwrap();
+    let exe = target.join("pwsh.exe");
+    fs::write(&exe, b"fixture").unwrap();
+    let expected = strip_verbatim_disk(&exe.canonicalize().unwrap());
+    let link = junction(&dir.0, "link", &format!(r"\??\{}", target.display()));
+    for path in [&exe, &link.join("pwsh.exe")] {
+        assert_eq!(
+            resolve_local_executable_no_network(path, false).unwrap(),
+            expected
+        );
+        assert!(resolve_local_executable_no_network(path, true).is_err());
+    }
+
+    let reject = |path: &Path| {
+        for alias in [false, true] {
+            assert_eq!(
+                resolve_local_executable_no_network(path, alias)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidInput,
+                "{path:?}, alias={alias}"
+            );
+        }
+    };
+    reject(&target);
+    reject(&exe.join("."));
+    reject(&exe.join(""));
+    reject(Path::new(r"C:\"));
+    reject(&target.join("pwsh.exe:stream"));
+    for (name, destination) in [
+        ("local.exe", exe.as_path()),
+        ("remote.exe", Path::new(r"\\127.0.0.1\share\pwsh.exe")),
+    ] {
+        let path = dir.0.join(name);
+        match symlink_file(destination, &path) {
+            Ok(()) => reject(&path),
+            Err(error) if error.raw_os_error() == Some(1314) => {
+                eprintln!(
+                    "Skipping {name}: creating symlinks requires Developer Mode or privilege"
+                );
+            }
+            Err(error) => panic!("could not create {name}: {error}"),
+        }
+    }
+}
+
+#[test]
+fn windows_apps_executables_require_the_alias_probe() {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
+    let Some(root) = std::env::var_os("LOCALAPPDATA") else {
+        return;
+    };
+    let apps = PathBuf::from(root).join(r"Microsoft\WindowsApps");
+    let apps = match cortana_platform::resolve_local_dir_no_network(&apps) {
+        Ok(path) => path,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return,
+        Err(error) => panic!("could not resolve {apps:?}: {error}"),
+    };
+    let mut reparse_exes = 0;
+    let mut verified_alias = false;
+    let mut dirs = vec![apps.clone()];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(&dir).unwrap() {
+            let entry = entry.unwrap();
+            let metadata = entry.metadata().unwrap();
+            let reparse = metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0;
+            let path = entry.path();
+            if metadata.is_dir() {
+                // Include package family directories, without traversing junctions.
+                if dir == apps && !reparse {
+                    dirs.push(path);
+                }
+            } else if reparse
+                && path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+            {
+                reparse_exes += 1;
+                assert!(
+                    resolve_local_executable_no_network(&path, false).is_err(),
+                    "{path:?}"
+                );
+                verified_alias |= resolve_local_executable_no_network(&path, true).is_ok();
+            }
+        }
+    }
+    assert!(
+        reparse_exes == 0 || verified_alias,
+        "no app execution alias among {reparse_exes} reparse executables"
+    );
 }
 
 #[test]

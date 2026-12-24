@@ -120,6 +120,11 @@ fn path_classes_protect_credentials_and_keep_source_and_ordinary_settings_separa
         ("~/Documents/PowerShell/profile.ps1", SystemOrPersistence),
         #[cfg(windows)]
         (
+            "~/AppData/Local/Microsoft/WindowsApps/Microsoft.PowerShell_8wekyb3d8bbwe/pwsh.exe",
+            SystemOrPersistence,
+        ),
+        #[cfg(windows)]
+        (
             "~/AppData/Roaming/Microsoft/Credentials/key",
             SensitiveCredential,
         ),

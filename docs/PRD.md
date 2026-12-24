@@ -336,7 +336,8 @@ Shell 自动审批、已放行网站上的操作评估、Claude Code 自动审�
 
 配置 `[shell]` 后，Cortana 可以在对话和任务中以代码执行模式（code mode）使用 `shell`：凡是能通过运行已有脚本/CLI 或一段简短的内联脚本（如 `python3 - <<'PY'`、`node -e`、`jq`、`rg`、`awk`、`sqlite3`）一次解决的问题——包括跨文件搜索、大文件解析、筛选、聚合、计算、批量转换或快速查看本机状态与 Git 状态——优先在本地跑脚本并只输出精炼结果，不把大块原始数据读进上下文、也不靠多轮工具调用自己一步步做。编码、多步修改和耗时较长的工作由后台任务中的 Claude Code 承担。Dreaming 无法调用 `shell`。命令输出、网页及文档内容都只作为数据处理。
 
-- Windows 使用系统自带的 Windows PowerShell 5.1，以无配置文件、非交互方式执行。工作目录限已存在的本机目录，审批前不访问网络共享。默认和 ask 模式均逐条确认，允许和询问规则仅匹配完整命令，冲突时询问优先。「暂时允许」仅匹配当前话题内同一工作目录的同一条完整命令，不授权前缀或脚本的其他参数。显式选择「直接允许」时按该设置执行。Windows 不使用下述 zsh 前缀和自动审批规则。命令结束、超时或被取消时清理其作业对象内的子进程。文件工具支持盘符绝对路径和主目录缩写，不接受网络共享、设备路径或备用数据流。Windows 路径规则也支持以 `\**` 结尾的子树模式。
+- Windows 可在「设置 → Shell → PowerShell 版本」选择解释器，保存并重启后端后生效。`[shell]` 下的 `powershell` 省略或设为 `"auto"` 时优先使用 PowerShell 7（依次查找标准安装目录和 Microsoft Store 版本），未找到时使用系统自带的 Windows PowerShell 5.1。设为 `"7"` 或 `"5.1"` 时只使用指定版本，缺失时执行命令会报告错误。两个版本均不加载个人配置文件，以非交互方式执行。
+- Windows 工作目录限已存在的本机目录，审批前不访问网络共享。默认和 ask 模式均逐条确认，允许和询问规则仅匹配完整命令，冲突时询问优先。「暂时允许」仅匹配当前话题内同一工作目录的同一条完整命令，不授权前缀或脚本的其他参数。显式选择「直接允许」时按该设置执行。Windows 不使用下述 zsh 前缀和自动审批规则。命令结束、超时或被取消时清理其作业对象内的子进程。文件工具支持盘符绝对路径和主目录缩写，不接受网络共享、设备路径或备用数据流。Windows 路径规则也支持以 `\**` 结尾的子树模式。
 - macOS 每条命令通过 `/bin/zsh -f -c` 执行，不加载主人的 shell 启动文件。标准输入为空，标准流不连接终端。工作目录默认为主人的主目录，也可指定任何实际存在的绝对目录。
 - 应用从自身环境透传存在的 `PATH`、`HOME`、`USER`、`LOGNAME`、`SHELL`、`TMPDIR`、`LANG`、`LC_ALL`、`LC_CTYPE`、`LC_COLLATE`、`LC_MESSAGES`、`LC_MONETARY`、`LC_NUMERIC`、`LC_TIME`、`TZ`，以及 `HTTPS_PROXY`、`HTTP_PROXY`、`ALL_PROXY`、`NO_PROXY` 和这些代理变量的小写形式，再设置 `TERM=dumb`。Windows 还透传存在的 `SystemRoot`、`WINDIR`、`PATHEXT`、`ComSpec`、`USERPROFILE`、`APPDATA`、`LOCALAPPDATA`、`ProgramFiles`、`ProgramData`、`TEMP`、`TMP`。Windows 执行器在应用传入的环境生效前保留宿主的 `SystemRoot` 和 `PSModuleAnalysisCachePath`。`[shell.env]` 可以添加或覆盖变量，值与 MCP 配置一样支持 `${VAR}` 展开。白名单防止意外继承凭据，命令仍拥有主人账户的文件和服务访问权限。
 - 超时从命令启动开始计算，默认 60 秒，可设为 1–600 秒。超时后结束整个进程组，命令正常退出时也会清理组内遗留的后台进程。需要常驻的服务通过 `launchd` 或 `brew services` 管理。每条命令单独审批和执行，可并发调用，没有全局并发上限。

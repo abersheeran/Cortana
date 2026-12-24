@@ -139,6 +139,8 @@ pub(super) enum JudgeConfig {
 
 /// Shell settings resolved before the application constructs a judge client.
 pub(super) struct ShellSetup {
+    /// Interpreter preference for Windows.
+    pub powershell: cortana_shell::PowerShellVersion,
     /// Complete environment for shell commands.
     pub env: BTreeMap<String, String>,
     /// Default working directory.
@@ -824,6 +826,8 @@ struct ClaudeCodeSettings {
 #[serde(deny_unknown_fields)]
 struct ShellSettings {
     #[serde(default)]
+    powershell: cortana_shell::PowerShellVersion,
+    #[serde(default)]
     approval: ApprovalMode,
     #[serde(default)]
     allow: Vec<String>,
@@ -944,6 +948,7 @@ impl ShellSettings {
             Some(JUDGE_CHOICES),
         )?;
         Ok(ShellSetup {
+            powershell: self.powershell,
             env,
             home: home.into(),
             approval: match self.approval {
