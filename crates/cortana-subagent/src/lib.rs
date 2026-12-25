@@ -3,7 +3,7 @@
 
 use async_trait::async_trait;
 use cortana_core::{RunContext, Tool, ToolContext, ToolError, tool};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
@@ -19,6 +19,31 @@ pub const SUBAGENT_LABEL_KEY: &str = "cortana.subagent.label";
 pub const SUBAGENT_SCRATCH_KEY: &str = "cortana.subagent.scratch";
 /// Explicit, canonical roots outside the working directory.
 pub const SUBAGENT_ALLOWED_PATHS_KEY: &str = "cortana.subagent.allowed_paths";
+/// Browser execution mode (`"isolated"` or `"shared"`).
+pub const SUBAGENT_BROWSER_MODE_KEY: &str = "cortana.subagent.browser_mode";
+/// Explicit macOS `CGWindowID` values assigned to a child run.
+pub const SUBAGENT_ALLOWED_WINDOWS_KEY: &str = "cortana.subagent.allowed_windows";
+
+/// Browser execution mode for a subagent task.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BrowserMode {
+    /// Default: run against a dedicated isolated browser environment with per-child contexts.
+    #[default]
+    Isolated,
+    /// Explicitly reuse the owner's primary shared browser session (with site conflict protection).
+    Shared,
+}
+
+impl BrowserMode {
+    /// Wire string stored in `RunContext::state`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Isolated => "isolated",
+            Self::Shared => "shared",
+        }
+    }
+}
 
 /// Whether this run is a child.
 pub fn is_subagent(run: &RunContext) -> bool {
@@ -31,6 +56,30 @@ pub fn subagent_id(run: &RunContext) -> Option<&str> {
 /// Return the child display label.
 pub fn subagent_label(run: &RunContext) -> Option<&str> {
     run.state.get(SUBAGENT_LABEL_KEY)?.as_str()
+}
+/// Return the child browser mode, defaulting to [`BrowserMode::Isolated`].
+pub fn subagent_browser_mode(run: &RunContext) -> BrowserMode {
+    match run
+        .state
+        .get(SUBAGENT_BROWSER_MODE_KEY)
+        .and_then(Value::as_str)
+    {
+        Some("shared") => BrowserMode::Shared,
+        _ => BrowserMode::Isolated,
+    }
+}
+/// Return the macOS window IDs assigned to a child run, or `None` when absent/invalid.
+pub fn subagent_allowed_windows(run: &RunContext) -> Option<Vec<u32>> {
+    let items = run.state.get(SUBAGENT_ALLOWED_WINDOWS_KEY)?.as_array()?;
+    let mut windows = Vec::with_capacity(items.len());
+    for item in items {
+        let id = u32::try_from(item.as_u64()?).ok()?;
+        if id == 0 {
+            return None;
+        }
+        windows.push(id);
+    }
+    Some(windows)
 }
 
 /// An independent unit of work.
@@ -47,17 +96,38 @@ pub struct Task {
     /// Additional file roots to validate.
     #[serde(default)]
     pub allowed_paths: Vec<String>,
+    /// Browser mode: `isolated` (default) or `shared` (owner's primary logged-in browser).
+    #[serde(default)]
+    pub browser_mode: BrowserMode,
+    /// Explicit macOS `CGWindowID` values assigned to this child. When empty, desktop UI tools are hidden.
+    #[serde(default)]
+    pub allowed_windows: Vec<u32>,
     /// Model step budget, bounded before dispatch.
     #[serde(default = "default_steps")]
     pub max_steps: i64,
+    /// Host-assigned execution ID populated during [`SubagentHost::prepare`].
+    #[serde(skip)]
+    pub execution_id: String,
 }
 fn default_steps() -> i64 {
     24
 }
 
+/// RAII handle holding batch-level pre-reserved resources until the batch finishes or cancels.
+pub type BatchGuard = Box<dyn Send + Sync>;
+
 /// Executes isolated children with the application's authorization and cleanup hooks.
 #[async_trait]
 pub trait SubagentHost: Send + Sync {
+    /// Atomically validate and pre-reserve batch-wide resources before spawning any child.
+    async fn prepare(
+        &self,
+        _parent: &ToolContext,
+        _tasks: &mut [Task],
+    ) -> Result<Option<BatchGuard>, ToolError> {
+        Ok(None)
+    }
+
     /// Run to completion. Dropping this future must cancel work and release its resources.
     /// Return steps taken and either the final answer or a diagnostic.
     async fn run(&self, parent: ToolContext, task: Task) -> (usize, Result<String, ToolError>);
@@ -69,12 +139,15 @@ static ACTIVE: Semaphore = Semaphore::const_new(8);
 pub fn subagent(host: Arc<dyn SubagentHost>, max_steps: Option<usize>) -> Arc<dyn Tool> {
     tool(
         "subagent",
-        "Run 1–4 independent, self-contained tasks concurrently and return ordered final results. Each child has private scratch, scoped files, and mediated browser/desktop access. No shell, coding agents, memory or messaging. Give each a distinct target and only required file paths.",
+        "Run 1–4 independent, self-contained tasks concurrently and return ordered final results. Each child has private scratch, scoped files, and mediated browser/desktop access. No shell, coding agents, memory or messaging. Browser defaults to isolated contexts (`browser_mode: \"isolated\"`); pass `browser_mode: \"shared\"` only when a task explicitly needs the owner's logged-in browser. Pass `allowed_windows` (macOS CGWindowIDs) only to children that need `macos_ui`; children without `allowed_windows` receive no desktop UI tool. Give each child distinct targets.",
         json!({"type":"object","additionalProperties":false,"required":["tasks"],"properties":{
             "tasks":{"type":"array","minItems":1,"maxItems":4,"items":{"type":"object","additionalProperties":false,
             "required":["label","prompt"],"properties":{
             "id":{"type":"string","minLength":1},"label":{"type":"string","minLength":1},"prompt":{"type":"string","minLength":1},
-            "allowed_paths":{"type":"array","items":{"type":"string"}},"max_steps":{"type":"integer","default":24}}}}
+            "allowed_paths":{"type":"array","items":{"type":"string"}},
+            "browser_mode":{"type":"string","enum":["isolated","shared"],"default":"isolated"},
+            "allowed_windows":{"type":"array","items":{"type":"integer","minimum":1}},
+            "max_steps":{"type":"integer","default":24}}}}
         }}),
         move |ctx, args| {
             let host = host.clone();
@@ -82,7 +155,8 @@ pub fn subagent(host: Arc<dyn SubagentHost>, max_steps: Option<usize>) -> Arc<dy
                 if is_subagent(&ctx.run) {
                     return Err("Recursive delegation is unavailable.".into());
                 }
-                let tasks = validate(args, max_steps)?;
+                let mut tasks = validate(args, max_steps)?;
+                let _batch_guard = host.prepare(&ctx, &mut tasks).await?;
                 let mut pending = JoinSet::new();
                 let mut indices = HashMap::new();
                 let mut results = Vec::new();
@@ -128,6 +202,7 @@ fn validate(args: Value, cap: Option<usize>) -> Result<Vec<Task>, ToolError> {
         return Err("Expected 1 to 4 tasks.".into());
     }
     let mut ids = HashSet::new();
+    let mut windows = HashSet::new();
     for (i, task) in tasks.iter_mut().enumerate() {
         let id = task.id.get_or_insert_with(|| format!("sub-{}", i + 1));
         if id.trim().is_empty()
@@ -136,6 +211,14 @@ fn validate(args: Value, cap: Option<usize>) -> Result<Vec<Task>, ToolError> {
             || task.prompt.trim().is_empty()
         {
             return Err("Expected unique nonempty ids and nonempty labels and prompts.".into());
+        }
+        for &wid in &task.allowed_windows {
+            if wid == 0 || !windows.insert(wid) {
+                return Err(
+                    "WindowConflict: allowed_windows must contain unique positive window IDs."
+                        .into(),
+                );
+            }
         }
         let limit = cap.filter(|n| *n > 0).unwrap_or(64).clamp(2, 64);
         task.max_steps = task.max_steps.clamp(2, limit as i64);
@@ -247,5 +330,99 @@ mod tests {
         }
         assert!((2..=8).contains(&counts.peak.load(SeqCst)));
         assert_eq!(counts.running.load(SeqCst), 0);
+    }
+
+    #[test]
+    fn validates_browser_mode_and_allowed_windows() {
+        let tasks = validate(
+            json!({"tasks":[
+                {"label":"a","prompt":"x"},
+                {"label":"b","prompt":"y","browser_mode":"shared","allowed_windows":[10, 11]}
+            ]}),
+            None,
+        )
+        .unwrap();
+        assert_eq!(tasks[0].browser_mode, BrowserMode::Isolated);
+        assert!(tasks[0].allowed_windows.is_empty());
+        assert_eq!(tasks[1].browser_mode, BrowserMode::Shared);
+        assert_eq!(tasks[1].allowed_windows, vec![10, 11]);
+
+        for bad in [
+            json!([{"label":"a","prompt":"x","browser_mode":"unknown"}]),
+            json!([{"label":"a","prompt":"x","allowed_windows":[0]}]),
+            json!([{"label":"a","prompt":"x","allowed_windows":[7, 7]}]),
+            json!([
+                {"label":"a","prompt":"x","allowed_windows":[7]},
+                {"label":"b","prompt":"y","allowed_windows":[7]}
+            ]),
+        ] {
+            assert!(validate(json!({"tasks":bad}), None).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn prepare_guard_runs_before_spawn_and_drops_on_completion() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, SeqCst);
+            }
+        }
+        struct GuardedHost {
+            dropped: Arc<AtomicBool>,
+            fail: bool,
+        }
+        #[async_trait]
+        impl SubagentHost for GuardedHost {
+            async fn prepare(
+                &self,
+                _: &ToolContext,
+                tasks: &mut [Task],
+            ) -> Result<Option<BatchGuard>, ToolError> {
+                if self.fail {
+                    return Err("ProcessBusy: reserved".into());
+                }
+                for (i, t) in tasks.iter_mut().enumerate() {
+                    t.execution_id = format!("exec-{i}");
+                }
+                Ok(Some(Box::new(DropFlag(self.dropped.clone()))))
+            }
+            async fn run(&self, _: ToolContext, task: Task) -> (usize, Result<String, ToolError>) {
+                assert!(!self.dropped.load(SeqCst));
+                (1, Ok(task.execution_id))
+            }
+        }
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let tool = subagent(
+            Arc::new(GuardedHost {
+                dropped: dropped.clone(),
+                fail: false,
+            }),
+            None,
+        );
+        let out = tool
+            .call(&ctx(), json!({"tasks":[{"label":"a","prompt":"x"}]}))
+            .await
+            .unwrap();
+        assert!(dropped.load(SeqCst));
+        assert!(out.contains("exec-0"));
+
+        let failed = subagent(
+            Arc::new(GuardedHost {
+                dropped: Arc::new(AtomicBool::new(false)),
+                fail: true,
+            }),
+            None,
+        );
+        assert!(
+            failed
+                .call(&ctx(), json!({"tasks":[{"label":"a","prompt":"x"}]}))
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("ProcessBusy")
+        );
     }
 }

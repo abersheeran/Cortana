@@ -29,17 +29,29 @@ const ARGUMENT_CHARS: usize = 1_500;
 const TELEGRAM_HINT: &str = "回复这条消息：拒绝，并告诉 Cortana 应该怎么做。";
 const TERMINAL_HINT: &str = "输入选项编号；或者输入文字，表示拒绝并告诉 Cortana 应该怎么做。";
 
-#[async_trait]
-impl Owner for Owners {
-    fn is_subagent(&self, run: &RunContext) -> bool {
-        cortana_subagent::is_subagent(run)
-    }
-    fn allows_subagent_server(&self, name: &str) -> bool {
+impl Owners {
+    fn is_peekaboo_server(&self, name: &str) -> bool {
         name.to_ascii_lowercase().contains("peekaboo")
             || self
                 .peekaboo
                 .get()
                 .is_some_and(|names| names.iter().any(|n| n == name))
+    }
+}
+
+#[async_trait]
+impl Owner for Owners {
+    fn is_subagent(&self, run: &RunContext) -> bool {
+        cortana_subagent::is_subagent(run)
+    }
+    fn use_isolated_browser(&self, run: &RunContext) -> bool {
+        cortana_subagent::is_subagent(run)
+            && cortana_subagent::subagent_browser_mode(run)
+                == cortana_subagent::BrowserMode::Isolated
+    }
+    fn allows_subagent_server(&self, _name: &str) -> bool {
+        // Subagents use scoped `macos_ui` (when assigned `allowed_windows`), never Peekaboo MCP.
+        false
     }
     fn image_dir(&self, run: &RunContext) -> Option<std::path::PathBuf> {
         self.is_subagent(run)
@@ -55,14 +67,14 @@ impl Owner for Owners {
         &self,
         ctx: &ToolContext,
         server: &str,
-        tool: &str,
+        _tool: &str,
         args: &serde_json::Map<String, Value>,
     ) -> Result<(), String> {
         if !self.is_run_authorized(&ctx.run).await {
             return Err("Authorization revoked.".into());
         }
-        if self.allows_subagent_server(server) {
-            crate::window::verify_pre(ctx, server, tool, args)?;
+        if !self.is_subagent(&ctx.run) && self.is_peekaboo_server(server) {
+            crate::window::check_parent_peekaboo_conflict(&ctx.run, args)?;
         }
         Ok(())
     }
@@ -88,22 +100,19 @@ impl Owner for Owners {
         if let Some(reason) = self.active_denial(&ctx.run, &key).await {
             return Err(reason);
         }
-        if self.allows_subagent_server(server) {
-            crate::window::pre(ctx, server, tool, args)?;
+        if !self.is_subagent(&ctx.run) && self.is_peekaboo_server(server) {
+            crate::window::check_parent_peekaboo_conflict(&ctx.run, args)?;
         }
         Ok(())
     }
     fn post_call_observe(
         &self,
-        ctx: &ToolContext,
-        server: &str,
-        tool: &str,
-        args: &serde_json::Map<String, Value>,
-        text: Option<&str>,
+        _ctx: &ToolContext,
+        _server: &str,
+        _tool: &str,
+        _args: &serde_json::Map<String, Value>,
+        _text: Option<&str>,
     ) -> Result<(), String> {
-        if self.allows_subagent_server(server) {
-            crate::window::post(ctx, server, tool, args, text)?;
-        }
         Ok(())
     }
 
@@ -151,11 +160,11 @@ impl Owner for Owners {
             Some((channel, Destination::Html(surface))) => {
                 let body = tagged(
                     run,
+                    request.sites,
                     Format::Html,
                     card(Format::Html, request, topic_scope.as_ref()),
                 );
                 if !cortana_subagent::is_subagent(run)
-                    && !self.allows_subagent_server(request.server)
                     && let Some(app) = self.app()
                 {
                     let (key, summary) = approval_key(request);
@@ -209,6 +218,7 @@ impl Owner for Owners {
                         terminal,
                         tagged(
                             run,
+                            request.sites,
                             Format::Plain,
                             card(Format::Plain, request, topic_scope.as_ref()),
                         ),
@@ -244,11 +254,17 @@ impl Owner for Owners {
     }
 }
 
-fn tagged(run: &RunContext, format: Format, body: String) -> String {
-    format!(
-        "{}{body}",
-        format.excerpt(&crate::subagents::title(run, ""), 220)
-    )
+fn tagged(run: &RunContext, sites: bool, format: Format, body: String) -> String {
+    let prefix = if sites && cortana_subagent::is_subagent(run) {
+        let mode = match cortana_subagent::subagent_browser_mode(run) {
+            cortana_subagent::BrowserMode::Isolated => "独立隔离浏览器",
+            cortana_subagent::BrowserMode::Shared => "共享已登录浏览器",
+        };
+        crate::subagents::title(run, &format!("({mode}) "))
+    } else {
+        crate::subagents::title(run, "")
+    };
+    format!("{}{body}", format.excerpt(&prefix, 220))
 }
 
 fn approval_options(request: &ApprovalRequest<'_>) -> (ApprovalOptions, Option<TopicScope>) {

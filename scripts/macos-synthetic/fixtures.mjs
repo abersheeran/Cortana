@@ -60,15 +60,16 @@ export function overlap(a, b) {
 const rows = file => readFileSync(file, 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse);
 export async function synthetic(stage, drive) {
   const processes = [];
-  const logs = ['A','B'].map(lane => join(stage, lane + '.jsonl'));
+  const logs = ['A','B','C'].map(lane => join(stage, lane + '.jsonl'));
   const obs = join(stage, 'observer.jsonl');
   const windows = [];
   let result;
   try {
     await start(processes, join(stage,'observer'), ['--duration','65','--out',obs]);
     for (const [i,log] of logs.entries()) {
+      const extra = i === 2 ? ['--second-title', 'CortanaSynth2b'] : [];
       const w = await start(processes, join(stage,'CortanaSynth'), [
-        '--title', 'CortanaSynth' + i, '--log', log, '--x', String(80+460*i), '--y','100','--ttl','60',
+        '--title', 'CortanaSynth' + i, ...extra, '--log', log, '--x', String(80+460*i), '--y','100','--ttl','60',
       ]);
       assert.equal(w.pid,processes.at(-1).pid);
       windows.push(w);
@@ -82,13 +83,14 @@ export async function synthetic(stage, drive) {
   const observations = rows(obs);
   assert.ok(observations.length > 2 && observations.at(-1).tag === 'end');
   assert.ok(observations.every(o => o.valid), 'WindowServer observation unavailable');
-  const [a,b] = logs.map(rows);
+  const [a,b,c] = logs.map(rows);
   const actions = events => events.filter(e => !['ready','shutdown'].includes(e.kind));
   const counts = events => Object.fromEntries([...new Set(actions(events).map(e => e.kind))].map(k => [k,events.filter(e => e.kind===k).length]));
   const first = observations[0];
   const metrics = {
     ...result, ...overlap(actions(a),actions(b)), kindsA: counts(a), kindsB: counts(b),
     finalTextA:a.at(-1).final_text, finalTextB:b.at(-1).final_text,
+    finalTextC1:c.at(-1).final_text, finalTextC2:c.at(-1).second_final_text,
     buttonHitsA:a.at(-1).button_hits, buttonHitsB:b.at(-1).button_hits,
     observerSamples:observations.length,
     synthPidBecameFrontmost: observations.some(o => windows.some(w => w.pid === o.frontmost_pid)),

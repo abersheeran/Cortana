@@ -489,9 +489,29 @@ impl Server {
         }
     }
 
+    /// Cached catalog entry from this server's own catalog store (file-backed for primary
+    /// servers, pure in-memory for isolated browser companions).
+    pub(crate) fn entry(&self) -> Option<ServerEntry> {
+        let hash = catalog::config_hash(&self.config.transport);
+        self.catalog
+            .get(self.config.name.as_ref())
+            .filter(|entry| entry.config_hash == hash)
+    }
+
+    /// Whether this server's own catalog covers its current transport.
+    pub(crate) fn is_discovered(&self) -> bool {
+        let hash = catalog::config_hash(&self.config.transport);
+        !self.catalog.is_stale(self.config.name.as_ref(), &hash)
+    }
+
+    /// Whether this server is an isolated browser companion (ephemeral catalog + scrubbed env).
+    pub(crate) fn is_companion(&self) -> bool {
+        self.config.scrub_extension_env
+    }
+
     /// Whether this server uses Playwright extension mode for its browser window.
     pub(crate) fn uses_extension_window(&self) -> bool {
-        stdio::is_playwright_extension(&self.config)
+        !self.config.scrub_extension_env && stdio::is_playwright_extension(&self.config)
     }
 
     pub(crate) fn can_call_internally(&self, tool: &str) -> bool {

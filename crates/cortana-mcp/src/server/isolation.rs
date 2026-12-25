@@ -33,10 +33,18 @@ impl Usage {
         }
         Ok(())
     }
-    fn busy(&self, site: &str, caller: &TabOwner, except: Option<&str>) -> bool {
+    fn busy(
+        &self,
+        site: &str,
+        caller: &TabOwner,
+        except: Option<&str>,
+        server_supports_context: bool,
+    ) -> bool {
+        let uses_context = |o: &TabOwner| server_supports_context && o.child && o.isolated_browser;
         let conflicts = |owner: Option<&TabOwner>| {
             (caller.child || owner.is_some_and(|o| o.child))
                 && !owner.is_some_and(|o| o.tape == caller.tape)
+                && !owner.is_some_and(uses_context)
         };
         self.flights
             .active
@@ -58,9 +66,13 @@ impl Guard {
         caller: &TabOwner,
         site: Option<String>,
         creating: bool,
+        server_supports_context: bool,
     ) -> Result<Reservation, BoxError> {
         let mut u = self.usage.lock().unwrap();
-        if site.as_deref().is_some_and(|s| u.busy(s, caller, None)) {
+        if site
+            .as_deref()
+            .is_some_and(|s| u.busy(s, caller, None, server_supports_context))
+        {
             return Err("SiteBusy: another run uses this site in the shared profile.".into());
         }
         u.flights.next += 1;
@@ -157,7 +169,8 @@ impl Server {
         let action = Call::new(name, &arguments);
         let creating = matches!(action, Call::New);
         let navigating = creating || matches!(action, Call::Navigate);
-        let isolated = self.supports_isolated_context();
+        let server_supports_context = self.supports_isolated_context();
+        let isolated = server_supports_context && caller.child && caller.isolated_browser;
         if let Some(id) = tabs::target_tab_id(name, &arguments) {
             self.report_once(conn).await?;
             conn.usage.lock().unwrap().check(id, caller)?;
@@ -178,7 +191,7 @@ impl Server {
             None
         };
         let _flight = if navigating {
-            Some(conn.reserve(caller, site, creating)?)
+            Some(conn.reserve(caller, site, creating, server_supports_context)?)
         } else {
             None
         };
@@ -208,7 +221,11 @@ impl Server {
             if !isolated
                 && let Some(id) = page.or(target.as_deref())
                 && let Some(site) = conn.page_for(Some(id)).as_deref().and_then(sites::from_url)
-                && conn.usage.lock().unwrap().busy(&site, caller, Some(id))
+                && conn
+                    .usage
+                    .lock()
+                    .unwrap()
+                    .busy(&site, caller, Some(id), server_supports_context)
             {
                 let (tool, args) = if fresh {
                     (

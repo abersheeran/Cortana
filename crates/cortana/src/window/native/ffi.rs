@@ -22,6 +22,12 @@ struct Rect {
     origin: Point,
     size: Point,
 }
+#[derive(Default)]
+#[repr(C)]
+struct ProcessSerialNumber {
+    high: u32,
+    low: u32,
+}
 
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
@@ -57,6 +63,8 @@ unsafe extern "C" {
     fn _AXUIElementGetWindow(e: Ref, id: *mut u32) -> i32;
     fn AXValueGetTypeID() -> usize;
     fn AXValueGetValue(v: Ref, kind: u32, out: *mut Point) -> u8;
+    fn GetFrontProcess(psn: *mut ProcessSerialNumber) -> i32;
+    fn GetProcessPID(psn: *const ProcessSerialNumber, pid: *mut i32) -> i32;
 }
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
@@ -81,6 +89,7 @@ unsafe extern "C" {
     ) -> Ref;
     fn CGEventSetLocation(event: Ref, p: Point);
     fn CGEventSetWindowLocation(event: Ref, p: Point);
+    fn CGEventSetFlags(event: Ref, flags: u64);
     fn CGEventSetIntegerValueField(event: Ref, field: u32, v: i64);
     fn CGEventCreateKeyboardEvent(src: Ref, code: u16, down: bool) -> Ref;
     fn CGEventKeyboardSetUnicodeString(event: Ref, len: usize, chars: *const u16);
@@ -301,6 +310,88 @@ fn poster() -> Result<Post, String> {
     })
     .ok_or_else(|| "Window-routed input is unavailable on this macOS version.".into())
 }
+#[cfg(test)]
+static TEST_FRONTMOST_PID: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// Returns the live frontmost application PID via Process Manager (`GetFrontProcess` +
+/// `GetProcessPID`), failing closed if macOS cannot report it.
+pub(super) fn frontmost_pid() -> Result<i32, String> {
+    #[cfg(test)]
+    {
+        let override_pid = TEST_FRONTMOST_PID.load(std::sync::atomic::Ordering::SeqCst);
+        if override_pid < 0 {
+            return Err("ForegroundBusy: unable to determine frontmost application.".into());
+        }
+        if override_pid > 0 {
+            return Ok(override_pid);
+        }
+    }
+    let mut psn = ProcessSerialNumber::default();
+    let mut pid: i32 = 0;
+    unsafe {
+        if GetFrontProcess(&mut psn) != 0 || GetProcessPID(&psn, &mut pid) != 0 || pid <= 0 {
+            return Err("ForegroundBusy: unable to determine frontmost application.".into());
+        }
+    }
+    Ok(pid)
+}
+
+/// Refuses background input (mouse, drag, scroll, AX action, or keyboard) whenever the target
+/// application is currently the owner's frontmost app.
+pub(super) fn check_not_frontmost(w: &Window) -> Result<(), String> {
+    if frontmost_pid()? == w.pid {
+        return Err(
+            "ForegroundBusy: target application is in the foreground; background input refused."
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+fn ax_window_id(elem: &Cf) -> Option<u32> {
+    let mut wid = 0u32;
+    unsafe {
+        if CFGetTypeID(elem.0) == AXUIElementGetTypeID()
+            && _AXUIElementGetWindow(elem.0, &mut wid) == 0
+            && wid > 0
+        {
+            Some(wid)
+        } else {
+            None
+        }
+    }
+}
+
+fn control_window_id(node: &Cf) -> Option<u32> {
+    if let Some(win) = node.attr("AXWindow")
+        && let Some(wid) = ax_window_id(&win)
+    {
+        return Some(wid);
+    }
+    let mut cur = node.attr("AXParent");
+    for _ in 0..8 {
+        let Some(elem) = cur else {
+            break;
+        };
+        if let Some(wid) = ax_window_id(&elem) {
+            return Some(wid);
+        }
+        if let Some(win) = elem.attr("AXWindow")
+            && let Some(wid) = ax_window_id(&win)
+        {
+            return Some(wid);
+        }
+        cur = elem.attr("AXParent");
+    }
+    None
+}
+
+fn app_ax(pid: i32) -> Result<Cf, String> {
+    let app = Cf::own(unsafe { AXUIElementCreateApplication(pid) })?;
+    unsafe { AXUIElementSetMessagingTimeout(app.0, 1.5) };
+    Ok(app)
+}
+
 struct Input<'a> {
     src: Cf,
     w: &'a Window,
@@ -311,6 +402,7 @@ impl Input<'_> {
         if !(self.active)() {
             return Err("StaleSnapshot: run or window lease no longer active.".into());
         }
+        check_not_frontmost(self.w)?;
         let current = live(self.w.window_id)?;
         if !self.w.same(&current) {
             return Err(format!(
@@ -352,6 +444,7 @@ impl Input<'_> {
             } else {
                 Cf::own(CGEventCreateMouseEvent(self.src.0, kind, screen, button))?
             };
+            CGEventSetFlags(ev.0, 0);
             CGEventSetWindowLocation(ev.0, p);
             let wid = i64::from(self.w.window_id);
             for (field, value) in [
@@ -369,11 +462,42 @@ impl Input<'_> {
         }
         Ok(())
     }
-    fn keyboard(&self, code: u16, chars: &[u16]) -> Result<(), String> {
+    fn verify_keyboard_window(&self, app: &Cf) -> Result<(), String> {
+        let win_count = app.attr("AXWindows").map_or(0, |arr| arr.items(64).count());
+        let main_wid = app.attr("AXMainWindow").and_then(|w| ax_window_id(&w));
+        if win_count > 1 {
+            if main_wid != Some(self.w.window_id) {
+                return Err(format!(
+                    "KeyboardTargetMismatch: window {} is not the application's active main window (main={main_wid:?}).",
+                    self.w.window_id
+                ));
+            }
+        } else if let Some(mw) = main_wid
+            && mw != self.w.window_id
+        {
+            return Err(format!(
+                "KeyboardTargetMismatch: window {} does not match application main window {mw}.",
+                self.w.window_id
+            ));
+        }
+        if let Some(focused) = app.attr("AXFocusedUIElement")
+            && let Some(fwid) = control_window_id(&focused)
+            && fwid != self.w.window_id
+        {
+            return Err(format!(
+                "KeyboardTargetMismatch: focused control belongs to window {fwid}, not {}.",
+                self.w.window_id
+            ));
+        }
+        Ok(())
+    }
+    fn keyboard(&self, app: &Cf, code: u16, chars: &[u16]) -> Result<(), String> {
         self.verify()?;
+        self.verify_keyboard_window(app)?;
         for down in [true, false] {
             unsafe {
                 let ev = Cf::own(CGEventCreateKeyboardEvent(self.src.0, code, down))?;
+                CGEventSetFlags(ev.0, 0);
                 if !chars.is_empty() {
                     CGEventKeyboardSetUnicodeString(ev.0, chars.len(), chars.as_ptr());
                 }
@@ -409,15 +533,8 @@ impl Input<'_> {
         self.verify()?;
         if matches!(a.action.as_str(), "type" | "set_value" | "press_key") {
             let node = control.ok_or("A control ref is required.")?;
-            if let Some(win) = node.attr("AXWindow") {
-                let mut wid = 0;
-                if unsafe {
-                    CFGetTypeID(win.0) != AXUIElementGetTypeID()
-                        || _AXUIElementGetWindow(win.0, &mut wid) != 0
-                } || wid != self.w.window_id
-                {
-                    return Err(STALE.into());
-                }
+            if control_window_id(node) != Some(self.w.window_id) {
+                return Err(STALE.into());
             }
             if a.action == "set_value" {
                 let val = Cf::string(
@@ -429,18 +546,31 @@ impl Input<'_> {
                 return node.set("AXValue", val.0);
             }
             let code = a.key.as_deref().map(key).transpose()?;
+            let app = app_ax(self.w.pid)?;
+            let win_count = app.attr("AXWindows").map_or(0, |arr| arr.items(64).count());
+            let main_wid = app.attr("AXMainWindow").and_then(|w| ax_window_id(&w));
+            // On a multi-window background process, AppKit routes CGEventPostToPid key events to
+            // AXMainWindow. A window-routed SLEventPostToPid click into the control switches
+            // AXMainWindow without raising z-order or activating the app.
+            if win_count > 1 && main_wid != Some(self.w.window_id) {
+                let pt = self.point(xy.0, xy.1)?;
+                self.mouse(1, pt, 0, 1, None)?;
+                self.mouse(2, pt, 0, 1, None)?;
+                sleep(Duration::from_millis(25));
+            }
             node.set("AXFocused", unsafe { kCFBooleanTrue })?;
             sleep(Duration::from_millis(25));
             self.verify()?;
+            self.verify_keyboard_window(&app)?;
             if a.action == "press_key" {
-                return self.keyboard(code.ok_or("Missing key")?, &[]);
+                return self.keyboard(&app, code.ok_or("Missing key")?, &[]);
             }
             let text = a.text.as_deref().ok_or("Missing text")?;
             if a.clear {
                 node.set("AXValue", Cf::string("")?.0)?;
             }
             for ch in text.chars() {
-                self.keyboard(0, ch.encode_utf16(&mut [0; 2]))?;
+                self.keyboard(&app, 0, ch.encode_utf16(&mut [0; 2]))?;
                 sleep(Duration::from_millis(25));
             }
             return Ok(());
@@ -502,11 +632,17 @@ impl Input<'_> {
                     Ok(())
                 })();
                 if dragging {
+                    let fg_aborted = res
+                        .as_ref()
+                        .is_err_and(|e| e.starts_with("ForegroundBusy:"));
                     if res.is_ok() {
                         self.mouse(up, end, button, 1, None)?;
-                    } else if live(self.w.window_id).is_ok_and(|live| {
-                        live.pid == self.w.pid && live.window_id == self.w.window_id
-                    }) && let Ok(post) = poster()
+                    } else if !fg_aborted
+                        && check_not_frontmost(self.w).is_ok()
+                        && live(self.w.window_id).is_ok_and(|live| {
+                            live.pid == self.w.pid && live.window_id == self.w.window_id
+                        })
+                        && let Ok(post) = poster()
                     {
                         let screen = Point {
                             x: last.x + self.w.bounds[0],
@@ -516,6 +652,7 @@ impl Input<'_> {
                             if let Ok(ev) =
                                 Cf::own(CGEventCreateMouseEvent(self.src.0, up, screen, button))
                             {
+                                CGEventSetFlags(ev.0, 0);
                                 CGEventSetWindowLocation(ev.0, last);
                                 let wid = i64::from(self.w.window_id);
                                 for (field, value) in [
@@ -560,4 +697,67 @@ pub(super) fn drive(
         return Ok(Value::Array(Tree::read(w, active)?.rows));
     }
     Ok(Value::Array(tree.rows))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    struct ResetFrontmost;
+    impl Drop for ResetFrontmost {
+        fn drop(&mut self) {
+            TEST_FRONTMOST_PID.store(0, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn foreground_check_blocks_frontmost_and_fails_closed_on_query_error() {
+        let _reset = ResetFrontmost;
+        let w = Window {
+            pid: 4242,
+            window_id: 77,
+            app_name: "TestApp".into(),
+            title: "Win".into(),
+            bounds: [10., 10., 200., 120.],
+        };
+        TEST_FRONTMOST_PID.store(9999, Ordering::SeqCst);
+        assert!(check_not_frontmost(&w).is_ok());
+
+        TEST_FRONTMOST_PID.store(4242, Ordering::SeqCst);
+        assert!(
+            check_not_frontmost(&w)
+                .unwrap_err()
+                .starts_with("ForegroundBusy:")
+        );
+
+        // Input::verify() enforces foreground refusal for mouse, drag, scroll, AXPress, and keyboard.
+        let active = || true;
+        let input = Input {
+            src: Cf::own(unsafe { CGEventSourceCreate(-1) }).unwrap(),
+            w: &w,
+            active: &active,
+        };
+        assert!(
+            input
+                .mouse(1, Point { x: 50., y: 50. }, 0, 1, None)
+                .unwrap_err()
+                .starts_with("ForegroundBusy:")
+        );
+        let app = app_ax(w.pid).unwrap();
+        assert!(
+            input
+                .keyboard(&app, 36, &[])
+                .unwrap_err()
+                .starts_with("ForegroundBusy:")
+        );
+
+        // Failure to query frontmost PID fails closed.
+        TEST_FRONTMOST_PID.store(-1, Ordering::SeqCst);
+        assert!(
+            check_not_frontmost(&w)
+                .unwrap_err()
+                .starts_with("ForegroundBusy:")
+        );
+    }
 }

@@ -328,6 +328,12 @@ pub trait Owner: Send + Sync {
         false
     }
 
+    /// Whether a subagent run should use a server's isolated companion browser instead of the
+    /// owner's primary shared browser session.
+    fn use_isolated_browser(&self, run: &RunContext) -> bool {
+        self.is_subagent(run)
+    }
+
     /// Additional server names mediated by the host's desktop gate.
     fn allows_subagent_server(&self, _server: &str) -> bool {
         false

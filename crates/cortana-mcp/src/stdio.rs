@@ -144,15 +144,38 @@ pub(crate) struct StdioProcess {
     stderr: Arc<Mutex<String>>,
 }
 
+/// Environment variables stripped from isolated browser companion processes so parent
+/// shell/launchd extension tokens or profile overrides can never bleed in.
+pub(crate) const SCRUBBED_EXTENSION_ENV: &[&str] = &[
+    "PLAYWRIGHT_MCP_EXTENSION",
+    "PLAYWRIGHT_MCP_EXTENSION_TOKEN",
+    "PLAYWRIGHT_MCP_PROFILE",
+    "PLAYWRIGHT_MCP_EXECUTABLE_PATH",
+    "DEBUG",
+    "PWDEBUG",
+];
+
 impl StdioProcess {
     /// Spawns the server in a new process group and completes the MCP handshake, with
     /// `watcher` handling what the server sends.
     ///
     /// A failed or cancelled start kills the whole group.
+    #[cfg(test)]
     pub(crate) async fn start(
         server: &ServerName,
         transport: &Transport,
         watcher: Watcher,
+    ) -> Result<Self, ConnectError> {
+        Self::start_with(server, transport, watcher, false).await
+    }
+
+    /// Spawns the server, optionally scrubbing Playwright extension environment variables
+    /// inherited from the parent process before applying `transport`'s own env map.
+    pub(crate) async fn start_with(
+        server: &ServerName,
+        transport: &Transport,
+        watcher: Watcher,
+        scrub_extension_env: bool,
     ) -> Result<Self, ConnectError> {
         let Transport::Stdio {
             command,
@@ -164,6 +187,11 @@ impl StdioProcess {
             return Err(ConnectError::new("not a stdio transport"));
         };
         let mut child = Command::new(command);
+        if scrub_extension_env {
+            for key in SCRUBBED_EXTENSION_ENV {
+                child.env_remove(key);
+            }
+        }
         child
             .args(args)
             .envs(env)

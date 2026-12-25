@@ -13,6 +13,7 @@ TabManager.prototype.create = async function (...args) {
   const log = event => appendFileSync(join(stage, 'contexts.jsonl'), JSON.stringify({
     event, tabId:tab.tabId, contextId:tab.contextId ?? 'default',
     version:context.browser()?.version(),
+    tokenScrubbed: !process.env.PLAYWRIGHT_MCP_EXTENSION_TOKEN && !process.env.PLAYWRIGHT_MCP_EXTENSION,
   }) + '\n', { mode:0o600 });
   log('open');
   context.once('close', () => log('close'));

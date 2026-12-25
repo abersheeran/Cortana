@@ -1,16 +1,18 @@
 //! Opt-in, production-wiring acceptance driver for scripts/verify-subagent-real.mjs.
 //! The model is deterministic. Every action is a normal model tool call on the app.
 use super::*;
-use cortana_mcp::{ApprovalDefault, McpConfig, ServerConfig, Transport};
+use cortana_mcp::{ApprovalDefault, IsolatedBrowser, McpConfig, ServerConfig, Transport};
+use std::collections::BTreeMap;
 use std::path::Path;
 use tokio::sync::Barrier;
 
 struct Probe {
     url: Option<String>,
-    windows: [u32; 2],
+    windows: [u32; 4],
     work: PathBuf,
+    app_dir: PathBuf,
     sync: Barrier,
-    parent: Mutex<String>,
+    tabs: Mutex<[String; 2]>,
 }
 fn call(name: &str, arguments: Value) -> ToolCall {
     ToolCall {
@@ -19,10 +21,10 @@ fn call(name: &str, arguments: Value) -> ToolCall {
         arguments,
     }
 }
-fn browser(name: &str, arguments: Value) -> ToolCall {
+fn browser(server: &str, name: &str, arguments: Value) -> ToolCall {
     call(
         "mcp_call",
-        json!({"name":format!("edge__browser_{name}"),"arguments":arguments}),
+        json!({"name":format!("{server}__browser_{name}"),"arguments":arguments}),
     )
 }
 fn tab_id(text: &str) -> &str {
@@ -30,70 +32,160 @@ fn tab_id(text: &str) -> &str {
         .find_map(|s| s.strip_prefix("- Tab ID: "))
         .expect("stable id")
 }
+fn find_ref(view: &Value, name: &str) -> Value {
+    view["elements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["identifier"] == name || v["title"] == name || v["label"] == name)
+        .expect("synthetic element")["ref"]
+        .clone()
+}
 
 impl Probe {
     fn parent_step(&self, r: &[&ToolResult]) -> Option<ToolCall> {
-        let edge = self.url.is_some();
-        if let Some(base) = &self.url
-            && r.is_empty()
-        {
-            return Some(browser(
-                "tabs",
-                json!({"action":"new","url":format!("{base}/owner-secret?secret=OWNER_ONLY_999")}),
-            ));
-        }
         for result in r {
             assert!(!result.is_error, "{}", result.content);
         }
-        let i = r.len() - usize::from(edge);
-        if i == 0 {
-            if edge {
-                *self.parent.lock().unwrap() = tab_id(&r[0].content).to_owned();
+        if let Some(base) = &self.url {
+            match r.len() {
+                0 => {
+                    // Phase 1: default isolated subagents against `--extension --background` server
+                    // via production `isolated_browser::attach` companion.
+                    Some(call(
+                        "subagent",
+                        json!({"tasks": (["A","B"].map(|lane|json!({
+                            "label": lane, "prompt": lane, "allowed_paths": [self.work]
+                        })))}),
+                    ))
+                }
+                1 => {
+                    let joined: Value = serde_json::from_str(&r[0].content).unwrap();
+                    for child in joined["results"].as_array().unwrap() {
+                        assert_eq!(child["status"], "completed", "{child}");
+                    }
+                    // Capture companion context-close evidence before shutdown.
+                    let root = self.work.parent().unwrap();
+                    let audit = fs::read_to_string(root.join("contexts.jsonl")).unwrap();
+                    fs::write(root.join("at-join.jsonl"), audit).unwrap();
+                    // Ephemeral companion must NEVER create or pollute parent's catalog file.
+                    assert!(
+                        !self.app_dir.join("catalog").exists(),
+                        "isolated companion polluted parent catalog"
+                    );
+                    // Phase 2: open parent secret tab on `shared_edge` (local headless, never owner's Edge).
+                    Some(browser(
+                        "shared_edge",
+                        "tabs",
+                        json!({"action":"new","url":format!("{base}/owner-secret?secret=OWNER_ONLY_999")}),
+                    ))
+                }
+                2 => {
+                    // Dispatch explicit `browser_mode: "shared"` subagent targeting the same origin.
+                    Some(call(
+                        "subagent",
+                        json!({"tasks": [{
+                            "label": "S",
+                            "prompt": "S",
+                            "browser_mode": "shared",
+                            "allowed_paths": [self.work]
+                        }]}),
+                    ))
+                }
+                3 => {
+                    let joined: Value = serde_json::from_str(&r[2].content).unwrap();
+                    assert_eq!(joined["results"][0]["status"], "completed", "{joined}");
+                    Some(browser("shared_edge", "tabs", json!({"action":"list"})))
+                }
+                4 => {
+                    let report = &r[3].content;
+                    assert!(
+                        report.contains("OWNER_ONLY_999")
+                            && report.lines().filter(|s| s.starts_with("- t")).count() == 1,
+                        "{report}"
+                    );
+                    // Companion schema (`isolatedContext`) must never pollute primary `edge`'s catalog.
+                    let catalog: Value = serde_json::from_str(
+                        &fs::read_to_string(self.app_dir.join("catalog")).unwrap(),
+                    )
+                    .unwrap();
+                    if let Some(edge_entry) = catalog["servers"].get("edge") {
+                        assert!(
+                            !edge_entry.to_string().contains("isolatedContext"),
+                            "companion schema polluted primary edge catalog: {edge_entry}"
+                        );
+                    }
+                    None
+                }
+                _ => unreachable!(),
             }
-            return Some(call(
-                "subagent",
-                json!({"tasks": (["A","B"].map(|lane|json!({"label":lane,"prompt":lane,"allowed_paths":[self.work]})))}),
-            ));
-        }
-        let joined: Value = serde_json::from_str(&r[usize::from(edge)].content).unwrap();
-        for child in joined["results"].as_array().unwrap() {
-            assert_eq!(child["status"], "completed", "{child}");
-        }
-        if edge {
-            if i == 1 {
-                return Some(browser("tabs", json!({"action":"list"})));
-            }
-            // Capture evidence before the parent or the browser can shut down.
-            let root = self.work.parent().unwrap();
-            let audit = fs::read_to_string(root.join("contexts.jsonl")).unwrap();
-            fs::write(root.join("at-join.jsonl"), audit).unwrap();
-            let report = &r[2].content;
-            assert!(
-                report.contains("OWNER_ONLY_999")
-                    && report.lines().filter(|s| s.starts_with("- t")).count() == 1,
-                "{report}"
-            );
         } else {
-            // The same targets are immediately available to the parent after join.
-            match i {
-                1 | 2 => {
-                    return Some(call(
+            match r.len() {
+                0 => Some(call(
+                    "subagent",
+                    json!({"tasks": [
+                        {"label": "A", "prompt": "A", "allowed_paths": [self.work], "allowed_windows": [self.windows[0]]},
+                        {"label": "B", "prompt": "B", "allowed_paths": [self.work], "allowed_windows": [self.windows[1]]},
+                        {"label": "C", "prompt": "C", "allowed_paths": [self.work], "allowed_windows": [self.windows[2], self.windows[3]]},
+                        {"label": "D", "prompt": "D", "allowed_paths": [self.work]}
+                    ]}),
+                )),
+                1..=3 => {
+                    if r.len() == 1 {
+                        let joined: Value = serde_json::from_str(&r[0].content).unwrap();
+                        for child in joined["results"].as_array().unwrap() {
+                            assert_eq!(child["status"], "completed", "{child}");
+                        }
+                    }
+                    let wid = [self.windows[0], self.windows[1], self.windows[3]][r.len() - 1];
+                    Some(call(
                         "macos_ui",
-                        json!({"action":"inspect_window","window_id":self.windows[i-1]}),
-                    ));
+                        json!({"action":"inspect_window","window_id":wid}),
+                    ))
                 }
-                3 | 4 => {
-                    return Some(call(
-                        "file_write",
-                        json!({"path":self.work.join(if i==3{"A"}else{"B"}),"content":"released"}),
-                    ));
-                }
-                _ => {}
+                4 | 5 => Some(call(
+                    "file_write",
+                    json!({"path":self.work.join(if r.len()==4{"A"}else{"B"}),"content":"released"}),
+                )),
+                _ => None,
             }
         }
-        None
     }
+
+    async fn shared_edge_step(&self, base: &str, r: &[&ToolResult]) -> Option<ToolCall> {
+        match r.len() {
+            0 => Some(browser(
+                "shared_edge",
+                "tabs",
+                json!({"action":"new","url":format!("{base}/same-site-conflict")}),
+            )),
+            1 => {
+                assert!(
+                    r[0].is_error && r[0].content.contains("SiteBusy:"),
+                    "{}",
+                    r[0].content
+                );
+                Some(browser("shared_edge", "tabs", json!({"action":"list"})))
+            }
+            2 => {
+                assert!(!r[1].is_error, "{}", r[1].content);
+                assert!(
+                    !r[1].content.contains("OWNER_ONLY_999")
+                        && !r[1].content.contains("owner-secret"),
+                    "{}",
+                    r[1].content
+                );
+                None
+            }
+            _ => unreachable!(),
+        }
+    }
+
     async fn edge_step(&self, lane: &str, base: &str, r: &[&ToolResult]) -> Option<ToolCall> {
+        if lane == "S" {
+            return self.shared_edge_step(base, r).await;
+        }
+        let idx = usize::from(lane == "B");
         let marker = if lane == "A" {
             "EDGE_ALPHA_101"
         } else {
@@ -116,11 +208,15 @@ impl Probe {
         }
         if r.is_empty() {
             return Some(browser(
+                "edge",
                 "tabs",
                 json!({"action":"new","url":format!("{base}/pad?lane={lane}")}),
             ));
         }
         let tab = tab_id(&r[0].content);
+        if r.len() == 1 {
+            self.tabs.lock().unwrap()[idx] = tab.to_owned();
+        }
         for result in r {
             for row in result
                 .content
@@ -130,7 +226,7 @@ impl Probe {
                 assert!(row.starts_with(&format!("- {tab}: ")), "foreign row: {row}");
             }
         }
-        let invoke = |name, args| Some(browser(name, args));
+        let invoke = |name, args| Some(browser("edge", name, args));
         match r.len() {
             1 => {
                 self.sync.wait().await;
@@ -172,10 +268,8 @@ impl Probe {
                     report.contains(&format!("- {tab}:"))
                         && report.lines().filter(|s| s.starts_with("- t")).count() == 1
                 );
-                invoke(
-                    "snapshot",
-                    json!({"tabId":self.parent.lock().unwrap().clone()}),
-                )
+                let sibling_tab = self.tabs.lock().unwrap()[1 - idx].clone();
+                invoke("snapshot", json!({"tabId": sibling_tab}))
             }
             7 => invoke(
                 "evaluate",
@@ -196,18 +290,85 @@ impl Probe {
             _ => unreachable!(),
         }
     }
+
+    async fn multi_window_same_pid_step(&self, r: &[&ToolResult]) -> Option<ToolCall> {
+        for result in r {
+            assert!(
+                !result.is_error,
+                "lane=C call_id={} err={}",
+                result.call_id, result.content
+            );
+        }
+        let ui = |args| Some(call("macos_ui", args));
+        let (w1, w2) = (self.windows[2], self.windows[3]);
+        match r.len() {
+            0 => ui(json!({"action": "list_windows"})),
+            1 => {
+                let listed: Value = serde_json::from_str(&r[0].content).unwrap();
+                let ids: Vec<u32> = listed["windows"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|w| w["window_id"].as_u64().unwrap() as u32)
+                    .collect();
+                assert_eq!(ids.len(), 2, "must list only assigned windows: {listed}");
+                assert!(ids.contains(&w1) && ids.contains(&w2), "{listed}");
+                ui(json!({"action":"inspect_window","window_id":w1}))
+            }
+            2 => {
+                let view: Value = serde_json::from_str(&r[1].content).unwrap();
+                ui(json!({
+                    "action": "type",
+                    "window_id": w1,
+                    "snapshot_id": view["snapshot_id"],
+                    "ref": find_ref(&view, "MarkerInput"),
+                    "text": "MAC_WIN1_501"
+                }))
+            }
+            3 => ui(json!({"action":"inspect_window","window_id":w2})),
+            4 => {
+                let view: Value = serde_json::from_str(&r[3].content).unwrap();
+                ui(json!({
+                    "action": "type",
+                    "window_id": w2,
+                    "snapshot_id": view["snapshot_id"],
+                    "ref": find_ref(&view, "MarkerInput"),
+                    "text": "MAC_WIN2_502X"
+                }))
+            }
+            5 => {
+                let view: Value = serde_json::from_str(&r[4].content).unwrap();
+                ui(json!({
+                    "action": "press_key",
+                    "window_id": w2,
+                    "snapshot_id": view["snapshot_id"],
+                    "ref": find_ref(&view, "MarkerInput"),
+                    "key": "Backspace"
+                }))
+            }
+            6 => None,
+            _ => unreachable!(),
+        }
+    }
+
     async fn native_step(&self, lane: &str, r: &[&ToolResult]) -> Option<ToolCall> {
+        if lane == "C" {
+            return self.multi_window_same_pid_step(r).await;
+        }
+        if lane == "D" {
+            return None;
+        }
         let i = usize::from(lane == "B");
         let wid = self.windows[i];
         let other = if i == 0 { "B" } else { "A" };
         for result in r {
             match result.call_id.as_str() {
-                "3" => assert!(
-                    result.is_error && result.content.contains("ProcessBusy:"),
+                "4" => assert!(
+                    result.is_error && result.content.contains("WindowNotInSubagentScope"),
                     "{}",
                     result.content
                 ),
-                "4" => assert!(
+                "5" => assert!(
                     result.is_error && result.content.contains("FileBusy:"),
                     "{}",
                     result.content
@@ -221,24 +382,32 @@ impl Probe {
         }
         let ui = |args| Some(call("macos_ui", args));
         match r.len() {
-            0 => ui(json!({"action":"inspect_window","window_id":wid})),
-            1 => Some(call(
+            0 => ui(json!({"action": "list_windows"})),
+            1 => {
+                // Scoped list_windows MUST leak zero sibling or unrelated desktop window titles.
+                let listed: Value = serde_json::from_str(&r[0].content).unwrap();
+                let wins = listed["windows"].as_array().unwrap();
+                assert_eq!(wins.len(), 1, "foreign window leaked: {listed}");
+                assert_eq!(wins[0]["window_id"], wid, "{listed}");
+                ui(json!({"action":"inspect_window","window_id":wid}))
+            }
+            2 => Some(call(
                 "file_write",
                 json!({"path":self.work.join(lane),"content":lane}),
             )),
-            2 => {
+            3 => {
                 self.sync.wait().await;
                 ui(json!({"action":"inspect_window","window_id":self.windows[1-i]}))
             }
-            3 => Some(call(
+            4 => Some(call(
                 "file_write",
                 json!({"path":self.work.join(other),"content":"must fail"}),
             )),
-            4..=7 => {
-                let index = if r.len() == 4 { 0 } else { r.len() - 1 };
+            5..=8 => {
+                let index = if r.len() == 5 { 1 } else { r.len() - 1 };
                 let view: Value = serde_json::from_str(&r[index].content).unwrap();
                 let mut args = json!({"window_id":wid,"snapshot_id":view["snapshot_id"]});
-                if r.len() == 4 {
+                if r.len() == 5 {
                     self.sync.wait().await;
                     args["action"] = json!("drag");
                     args["x"] = json!(60);
@@ -247,16 +416,8 @@ impl Probe {
                     args["end_y"] = json!(140);
                     args["steps"] = json!(48);
                 } else {
-                    let name = ["BtnOne", "BtnTwo", "MarkerInput"][r.len() - 5];
-                    let elem = view["elements"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .find(|v| {
-                            v["identifier"] == name || v["title"] == name || v["label"] == name
-                        })
-                        .expect("synthetic element");
-                    args["ref"] = elem["ref"].clone();
+                    let name = ["BtnOne", "BtnTwo", "MarkerInput"][r.len() - 6];
+                    args["ref"] = find_ref(&view, name);
                     if name == "MarkerInput" {
                         args["action"] = json!("type");
                         args["text"] = json!(if i == 0 {
@@ -270,7 +431,7 @@ impl Probe {
                 }
                 ui(args)
             }
-            8 => {
+            9 => {
                 assert_eq!(fs::read_to_string(self.work.join(lane)).unwrap(), lane);
                 self.sync.wait().await;
                 None
@@ -279,6 +440,7 @@ impl Probe {
         }
     }
 }
+
 #[async_trait]
 impl Model for Probe {
     async fn complete(
@@ -310,10 +472,17 @@ impl Model for Probe {
                     }
                 })
                 .unwrap();
-            assert!(matches!(lane, "A" | "B"));
+            if lane == "D" {
+                assert!(
+                    !req.tools.iter().any(|t| t.name == "macos_ui"),
+                    "unassigned subagent must not see macos_ui"
+                );
+            }
             if let Some(base) = self.url.as_deref() {
+                assert!(matches!(lane, "A" | "B" | "S"));
                 self.edge_step(lane, base, &results).await
             } else {
+                assert!(matches!(lane, "A" | "B" | "C" | "D"));
                 self.native_step(lane, &results).await
             }
         } else {
@@ -338,18 +507,46 @@ fn edge(dir: &Path, owners: Arc<Owners>) -> Mcp {
         .join("../../tools/browser-mcp/dist/cli.js")
         .canonicalize()
         .unwrap();
-    let mut server = ServerConfig::new(
+    let audit = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../scripts/browser-context-audit.mjs")
+        .canonicalize()
+        .unwrap();
+    let node: PathBuf = std::env::var("PROBE_NODE").unwrap().into();
+
+    // Owner-like primary `--extension --background` server with a canary extension token.
+    // Production `isolated_browser::attach` derives a clean headless Edge companion from it.
+    let mut extension_edge = ServerConfig::new(
         "edge".parse().unwrap(),
         Transport::Stdio {
-            command: std::env::var("PROBE_NODE").unwrap().into(),
+            command: node.clone(),
             args: vec![
                 "--import".into(),
-                Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("../../scripts/browser-context-audit.mjs")
-                    .canonicalize()
-                    .unwrap()
-                    .to_string_lossy()
-                    .into_owned(),
+                audit.to_string_lossy().into_owned(),
+                cli.to_string_lossy().into_owned(),
+                "--extension".into(),
+                "--background".into(),
+            ],
+            env: BTreeMap::from([
+                (
+                    "PLAYWRIGHT_MCP_EXTENSION_TOKEN".into(),
+                    "canary-config-token".into(),
+                ),
+                ("PLAYWRIGHT_MCP_EXTENSION".into(), "1".into()),
+            ]),
+            cwd: Some(dir.into()),
+        },
+    );
+    extension_edge.sites = true;
+    extension_edge.policy.approval = ApprovalDefault::Allow;
+    extension_edge.call_timeout = Duration::from_secs(15);
+
+    // Local headless server used to exercise explicit `browser_mode = "shared"` `SiteBusy`
+    // without ever touching the owner's real Edge session.
+    let mut shared_edge = ServerConfig::new(
+        "shared_edge".parse().unwrap(),
+        Transport::Stdio {
+            command: node,
+            args: vec![
                 cli.to_string_lossy().into_owned(),
                 "--headless".into(),
                 "--isolated-profile".into(),
@@ -360,22 +557,29 @@ fn edge(dir: &Path, owners: Arc<Owners>) -> Mcp {
             cwd: Some(dir.into()),
         },
     );
-    server.sites = true;
-    server.policy.approval = ApprovalDefault::Allow;
-    server.call_timeout = Duration::from_secs(15);
-    Mcp::open(
-        McpConfig {
-            servers: vec![server],
-            catalog_path: dir.join("catalog"),
-            approvals_path: dir.join("approvals"),
-            credentials_path: dir.join("credentials"),
-            resources_dir: dir.join("resources"),
-            images_dir: dir.join("images"),
-            ..Default::default()
-        },
-        owners,
-    )
-    .unwrap()
+    shared_edge.sites = true;
+    shared_edge.policy.approval = ApprovalDefault::Allow;
+    shared_edge.call_timeout = Duration::from_secs(15);
+
+    let mut config = McpConfig {
+        servers: vec![extension_edge, shared_edge],
+        catalog_path: dir.join("catalog"),
+        approvals_path: dir.join("approvals"),
+        credentials_path: dir.join("credentials"),
+        resources_dir: dir.join("resources"),
+        images_dir: dir.join("images"),
+        ..Default::default()
+    };
+    crate::isolated_browser::attach(&mut config);
+    assert!(
+        matches!(
+            config.servers[0].isolated_browser,
+            IsolatedBrowser::Companion(_)
+        ),
+        "expected isolated companion for edge, got {:?}",
+        config.servers[0].isolated_browser
+    );
+    Mcp::open(config, owners).unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -404,9 +608,9 @@ async fn real_lanes() {
     let tmp = Temp(stage.join("app"));
     fs::create_dir(&tmp.0).unwrap();
     let windows = if url.is_some() {
-        [0, 0]
+        [0, 0, 0, 0]
     } else {
-        ["A", "B"].map(|id| {
+        ["A", "B", "C1", "C2"].map(|id| {
             std::env::var(format!("PROBE_WID_{id}"))
                 .unwrap()
                 .parse()
@@ -417,8 +621,9 @@ async fn real_lanes() {
         url,
         windows,
         work,
+        app_dir: tmp.0.clone(),
         sync: Barrier::new(2),
-        parent: Mutex::default(),
+        tabs: Mutex::default(),
     });
     let owners = Arc::new(Owners::default());
     let mut settings = tmp.settings(model.clone());
@@ -453,12 +658,13 @@ async fn real_lanes() {
     );
     owners.bind_app(&app);
     if model.url.is_none() {
-        for (i, lane) in ["A", "B"].iter().enumerate() {
-            let pid = std::env::var(format!("PROBE_PID_{lane}"))
-                .unwrap()
-                .parse()
-                .unwrap();
-            let app_name = crate::window::fixture(pid, windows[i]).unwrap();
+        for (pid_key, wid) in [
+            ("PROBE_PID_A", windows[0]),
+            ("PROBE_PID_B", windows[1]),
+            ("PROBE_PID_C", windows[2]),
+        ] {
+            let pid = std::env::var(pid_key).unwrap().parse().unwrap();
+            let app_name = crate::window::fixture(pid, wid).unwrap();
             app.approvals.grant_topic_in_scope(
                 "cli",
                 "cli",
@@ -470,10 +676,10 @@ async fn real_lanes() {
     let runner = app.clone();
     let mut turn = tokio::spawn(async move {
         runner
-            .respond("cli", "Verify the two synthetic targets", None, None)
+            .respond("cli", "Verify the synthetic targets", None, None)
             .await
     });
-    let result = tokio::time::timeout(Duration::from_secs(35), &mut turn).await;
+    let result = tokio::time::timeout(Duration::from_secs(45), &mut turn).await;
     if result.is_err() {
         turn.abort();
         let _ = turn.await;

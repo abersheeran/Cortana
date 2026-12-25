@@ -65,7 +65,7 @@ pub(crate) struct ServerEntry {
 
 /// The catalog cache: read once on open, edited in memory, written on [`CatalogStore::flush`].
 pub(crate) struct CatalogStore {
-    path: PathBuf,
+    path: Option<PathBuf>,
     inner: RwLock<Catalog>,
     /// Serializes flushes so they write the temporary file one at a time, in call order.
     writing: Arc<Mutex<()>>,
@@ -78,10 +78,19 @@ impl CatalogStore {
         files::create_parent(&path)?;
         let catalog = read(&path)?;
         Ok(Self {
-            path,
+            path: Some(path),
             inner: RwLock::new(catalog),
             writing: Arc::default(),
         })
+    }
+
+    /// Pure in-memory catalog that never reads or writes `mcp-catalog.json`.
+    pub(crate) fn ephemeral() -> Self {
+        Self {
+            path: None,
+            inner: RwLock::new(Catalog::default()),
+            writing: Arc::default(),
+        }
     }
 
     /// The cached entry of one server.
@@ -116,6 +125,9 @@ impl CatalogStore {
 
     /// Publishes this server's entry without replacing other processes' entries.
     pub(crate) async fn flush(&self, server: &str) -> io::Result<()> {
+        let Some(path) = self.path.clone() else {
+            return Ok(());
+        };
         // The guard moves into the blocking task, so a cancelled flush still holds it until
         // its write finishes.
         let guard = self.writing.clone().lock_owned().await;
@@ -123,7 +135,6 @@ impl CatalogStore {
             return Ok(());
         };
         let server = server.to_owned();
-        let path = self.path.clone();
         task::spawn_blocking(move || {
             let _guard = guard;
             let _lock = files::lock(&path)?;
@@ -143,12 +154,67 @@ impl CatalogStore {
     }
 }
 
-/// Stable hash of the transport's shape: command and arguments for stdio, the URL for HTTP.
-/// Never includes environment or header values, which may be secrets.
+fn file_stamp(path: &Path) -> Option<(u64, u128)> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let modified = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    Some((meta.len(), modified))
+}
+
+type FileStamp = (u64, u128);
+type ScriptStamp = (usize, u64, u128, Option<FileStamp>);
+
+fn script_stamps(args: &[String], cwd: Option<&Path>) -> Vec<ScriptStamp> {
+    args.iter()
+        .enumerate()
+        .filter_map(|(idx, arg)| {
+            let path = Path::new(arg);
+            let ext = path.extension()?.to_str()?;
+            if !ext.eq_ignore_ascii_case("js")
+                && !ext.eq_ignore_ascii_case("mjs")
+                && !ext.eq_ignore_ascii_case("cjs")
+            {
+                return None;
+            }
+            let full = if path.is_relative() {
+                cwd.map_or_else(|| path.to_path_buf(), |base| base.join(path))
+            } else {
+                path.to_path_buf()
+            };
+            let (len, modified) = file_stamp(&full)?;
+            // Multi-file TypeScript builds (like browser-mcp dist/cli.js + dist/tools.js)
+            // may update sibling modules without changing cli.js itself.
+            let sibling_tools = full
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("cli.js"))
+                .then(|| file_stamp(&full.with_file_name("tools.js")))
+                .flatten();
+            Some((idx, len, modified, sibling_tools))
+        })
+        .collect()
+}
+
+/// Stable hash of the transport's shape: command, arguments (plus local JS entrypoint file
+/// metadata when present) for stdio, and the URL for HTTP. Never includes environment or
+/// header values, which may be secrets.
 pub(crate) fn config_hash(transport: &Transport) -> String {
     let shape = match transport {
-        Transport::Stdio { command, args, .. } => {
-            json!(["stdio", command.to_string_lossy(), args])
+        Transport::Stdio {
+            command, args, cwd, ..
+        } => {
+            let stamps = script_stamps(args, cwd.as_deref());
+            if stamps.is_empty() {
+                json!(["stdio", command.to_string_lossy(), args])
+            } else {
+                json!(["stdio", command.to_string_lossy(), args, stamps])
+            }
         }
         Transport::Http { url, .. } => json!(["http", url]),
     };

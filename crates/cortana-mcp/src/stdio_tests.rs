@@ -350,6 +350,57 @@ async fn stdio_connect_passes_wrapped_paths_and_falls_back_on_io_errors() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn companion_scrubs_extension_env_inherited_from_parent_process() {
+    // Use `env` wrapper via a direct child script that prints PLAYWRIGHT_MCP_EXTENSION_TOKEN
+    // if inherited; start_with(..., true) must remove it even without touching the server's env map.
+    let dir = TempDir::new();
+    let probe = dir.path("probe.sh");
+    fs::create_dir_all(probe.parent().unwrap()).unwrap();
+    fs::write(
+        &probe,
+        "#!/bin/sh\nprintf 'tok=%s;ext=%s' \"${PLAYWRIGHT_MCP_EXTENSION_TOKEN:-}\" \"${PLAYWRIGHT_MCP_EXTENSION:-}\" >&2\nexit 1\n",
+    )
+    .unwrap();
+    fs::set_permissions(&probe, fs::Permissions::from_mode(0o700)).unwrap();
+
+    // Inject a canary in this test's env (unique to Playwright extension vars, not used by other tests).
+    // SAFETY: test-only env check, restored immediately after spawn attempt.
+    unsafe {
+        std::env::set_var("PLAYWRIGHT_MCP_EXTENSION_TOKEN", "canary-parent-token");
+        std::env::set_var("PLAYWRIGHT_MCP_EXTENSION", "1");
+    }
+    let server: ServerName = "edge".parse().unwrap();
+    let transport = Transport::Stdio {
+        command: probe,
+        args: Vec::new(),
+        env: BTreeMap::new(),
+        cwd: None,
+    };
+    let scrubbed = time::timeout(
+        Duration::from_secs(10),
+        StdioProcess::start_with(&server, &transport, Watcher::default(), true),
+    )
+    .await
+    .unwrap();
+    let inherited = time::timeout(
+        Duration::from_secs(10),
+        StdioProcess::start_with(&server, &transport, Watcher::default(), false),
+    )
+    .await
+    .unwrap();
+    unsafe {
+        std::env::remove_var("PLAYWRIGHT_MCP_EXTENSION_TOKEN");
+        std::env::remove_var("PLAYWRIGHT_MCP_EXTENSION");
+    }
+    assert_eq!(scrubbed.err().unwrap().stderr, "tok=;ext=");
+    assert_eq!(
+        inherited.err().unwrap().stderr,
+        "tok=canary-parent-token;ext=1"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn a_legacy_server_negotiates_lists_calls_and_terminates() {
     let (server, transport) = ("legacy".parse().unwrap(), sh(LEGACY_SERVER));
     let started = time::timeout(

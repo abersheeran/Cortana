@@ -33,6 +33,7 @@ pub(crate) const SHUTDOWN_TAB_CLEANUP_TIMEOUT: Duration = Duration::from_secs(1)
 pub(crate) struct TabOwner {
     pub(crate) tape: String,
     pub(crate) child: bool,
+    pub(crate) isolated_browser: bool,
     pub(crate) thread: Option<String>,
 }
 
@@ -42,6 +43,7 @@ impl TabOwner {
         Self {
             tape: run.tape.name().to_owned(),
             child,
+            isolated_browser: child && inner.owner.use_isolated_browser(run),
             thread: if child {
                 None
             } else {
@@ -53,6 +55,7 @@ impl TabOwner {
         Self {
             tape: tape.to_owned(),
             child: false,
+            isolated_browser: false,
             thread,
         }
     }
@@ -1289,7 +1292,7 @@ pub(crate) fn transfer_tabs(inner: &Arc<Inner>, from: &str, to: &str, holds: &[T
         }
     }
     if from != to && state.idle(from) {
-        for server in &inner.servers {
+        for server in inner.all_servers() {
             server.transfer_tabs(from, to);
         }
     }
@@ -1396,7 +1399,7 @@ pub(crate) async fn cleanup_tape(inner: &Inner, tape: &str) {
     if !inner.tab_runs.idle(tape) {
         return;
     }
-    for server in &inner.servers {
+    for server in inner.all_servers() {
         cleanup(inner, server, Cleanup::Tape(tape), CLEANUP_TIMEOUT).await;
     }
 }
@@ -1428,9 +1431,9 @@ impl Cleanup<'_> {
     }
 }
 
-fn visible(inner: &Inner, server: &Server) -> bool {
+fn visible(_inner: &Inner, server: &Server) -> bool {
     server.config.sites
-        && inner.entry(&server.config).is_some_and(|entry| {
+        && server.entry().is_some_and(|entry| {
             listing(&server.config, &entry)
                 .tools
                 .iter()

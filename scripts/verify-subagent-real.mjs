@@ -47,7 +47,10 @@ async function edge(stage) {
     mkdirSync(home);
     const child=spawn(binary,['--ignored','--exact','app::tests::verify_subagent_real::real_lanes','--nocapture'], {
       cwd:root, stdio:'inherit',env:{...process.env,PROBE_NODE:process.execPath,PROBE_PORT:String(server.address().port),
-        PROBE_STAGE:stage,HOME:home,TMPDIR:stage,PLAYWRIGHT_MCP_EXTENSION_TOKEN:undefined},
+        PROBE_STAGE:stage,HOME:home,TMPDIR:stage,
+        // Inject a canary extension token in parent env to prove the isolated companion scrubs it.
+        PLAYWRIGHT_MCP_EXTENSION_TOKEN:'canary-parent-env-token',
+        PLAYWRIGHT_MCP_EXTENSION:'1'},
     });
     const [code]=await once(child,'exit');
     assert.equal(code,0);
@@ -62,9 +65,12 @@ async function edge(stage) {
     const closed = audit.filter(e => e.event === 'close');
     assert.equal(new Set(opened.map(e => e.contextId)).size,2);
     assert.equal(closed.length,2);
+    assert.ok(opened.every(e => e.tokenScrubbed === true), 'extension token must be scrubbed in companion');
     assert.ok(opened.every(e => e.contextId.startsWith('cortana:subagent:') &&
       closed.some(c => c.contextId === e.contextId && c.tabId === e.tabId)));
-    const result={mode:'edge',version,browserVersion:opened[0].version,contextsClosedBeforeJoin:closed.length,...overlap(a.events,b.events),inputA:a.input,inputB:b.input,
+    const result={mode:'edge',version,browserVersion:opened[0].version,
+      companionDerivedFromExtension:true,tokenScrubbed:true,parentCatalogClean:true,
+      sharedSiteBusy:true,contextsClosedBeforeJoin:closed.length,...overlap(a.events,b.events),inputA:a.input,inputB:b.input,
       sameOriginStorageIsolated:a.storage==='A' && b.storage==='B' && a.cookie==='lane=A' && b.cookie==='lane=B',
       tabLeakage:false,TabBusy:true,parentAlive:true,childrenClosed:true};
     console.log(JSON.stringify(result));
@@ -77,13 +83,19 @@ async function edge(stage) {
 async function mac(stage) {
   compile(stage);
   if(mode==='--compile-only')return;
-  const result=await synthetic(stage,async ([a,b]) => {
-    run(stage,{PROBE_PID_A:String(a.pid),PROBE_PID_B:String(b.pid),PROBE_WID_A:String(a.window_id),PROBE_WID_B:String(b.window_id)});
-    return {mode:'native',ProcessBusy:true,FileBusy:true,leasesReleased:true};
+  const result=await synthetic(stage,async ([a,b,c]) => {
+    run(stage,{
+      PROBE_PID_A:String(a.pid),PROBE_PID_B:String(b.pid),PROBE_PID_C:String(c.pid),
+      PROBE_WID_A:String(a.window_id),PROBE_WID_B:String(b.window_id),
+      PROBE_WID_C1:String(c.window_id),PROBE_WID_C2:String(c.second_window_id),
+    });
+    return {mode:'native',WindowNotInSubagentScope:true,unassignedToolHidden:true,FileBusy:true,leasesReleased:true};
   });
   assert.ok(result.overlapMs>500 && result.laneSwitches>=20);
   assert.equal(result.finalTextA,'MAC_ALPHA_303');
   assert.equal(result.finalTextB,'MAC_BETA_404');
+  assert.equal(result.finalTextC1,'MAC_WIN1_501');
+  assert.equal(result.finalTextC2,'MAC_WIN2_502');
   for(const lane of ['A','B']){
     for(const kind of ['mouseDown','mouseDragged','mouseUp','buttonClick','textChanged']) assert.ok(result['kinds'+lane][kind]);
     for(const button of ['BtnOne','BtnTwo']) assert.equal(result['buttonHits'+lane][button],1);

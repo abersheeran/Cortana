@@ -121,17 +121,22 @@ final class InstrumentedTextField: NSTextField, NSTextFieldDelegate {
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let titleText: String
+    let secondTitleText: String?
     let logPath: String
     let xPos: CGFloat
     let yPos: CGFloat
     let ttlSec: Double
     var window: NSWindow!
+    var window2: NSWindow?
     var logger: EventLogger!
     var textField: InstrumentedTextField!
+    var textField2: InstrumentedTextField?
     var buttonHits = [String: Int]()
+    var buttonHits2 = [String: Int]()
 
-    init(titleText: String, logPath: String, xPos: CGFloat, yPos: CGFloat, ttlSec: Double) {
+    init(titleText: String, secondTitleText: String?, logPath: String, xPos: CGFloat, yPos: CGFloat, ttlSec: Double) {
         self.titleText = titleText
+        self.secondTitleText = secondTitleText
         self.logPath = logPath
         self.xPos = xPos
         self.yPos = yPos
@@ -140,38 +145,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc func onTargetButton(_ sender: NSButton) {
         let id = sender.identifier?.rawValue ?? sender.title
-        buttonHits[id, default: 0] += 1
-        logger.log("buttonClick", windowId: window.windowNumber, extra: [
-            "button": id,
-            "hits": buttonHits[id] ?? 1,
-        ])
+        let wid = sender.window?.windowNumber ?? window.windowNumber
+        if let w2 = window2, wid == w2.windowNumber {
+            buttonHits2[id, default: 0] += 1
+            logger.log("buttonClick", windowId: wid, extra: [
+                "button": id,
+                "hits": buttonHits2[id] ?? 1,
+            ])
+        } else {
+            buttonHits[id, default: 0] += 1
+            logger.log("buttonClick", windowId: wid, extra: [
+                "button": id,
+                "hits": buttonHits[id] ?? 1,
+            ])
+        }
     }
 
-    func applicationDidFinishLaunching(_ notification: Notification) {
-        do {
-            logger = try EventLogger(path: logPath)
-        } catch {
-            fputs("Logger error: \(error)\n", stderr)
-            exit(1)
-        }
-
-        let rect = NSRect(x: xPos, y: yPos, width: 420, height: 300)
-        window = NSWindow(
+    private func buildWindow(title: String, x: CGFloat, y: CGFloat) -> (NSWindow, InstrumentedTextField) {
+        let rect = NSRect(x: x, y: y, width: 420, height: 300)
+        let win = NSWindow(
             contentRect: rect,
             styleMask: [.titled, .closable],
             backing: .buffered,
             defer: false
         )
-        window.title = titleText
-        window.animationBehavior = .none
-        window.isReleasedWhenClosed = false
+        win.title = title
+        win.animationBehavior = .none
+        win.isReleasedWhenClosed = false
 
         let content = NSView(frame: NSRect(x: 0, y: 0, width: 420, height: 300))
-        window.contentView = content
+        win.contentView = content
 
         let pad = DragPadView(frame: NSRect(x: 20, y: 120, width: 380, height: 150))
         pad.logger = logger
-        pad.labelText = "\(titleText) DragPad"
+        pad.labelText = "\(title) DragPad"
         content.addSubview(pad)
 
         let btnNames = ["BtnOne", "BtnTwo", "BtnThree"]
@@ -184,29 +191,57 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             content.addSubview(btn)
         }
 
-        textField = InstrumentedTextField(frame: NSRect(x: 20, y: 20, width: 380, height: 32))
-        textField.placeholderString = "MarkerInput"
-        textField.delegate = textField
-        textField.logger = logger
-        textField.setAccessibilityLabel("MarkerInput")
-        textField.setAccessibilityIdentifier("MarkerInput")
-        content.addSubview(textField)
+        let field = InstrumentedTextField(frame: NSRect(x: 20, y: 20, width: 380, height: 32))
+        field.placeholderString = "MarkerInput"
+        field.delegate = field
+        field.logger = logger
+        field.setAccessibilityLabel("MarkerInput")
+        field.setAccessibilityIdentifier("MarkerInput")
+        content.addSubview(field)
 
         // Order to the BACK without ever activating the app or stealing key/frontmost focus!
-        window.orderBack(nil)
-        window.displayIfNeeded()
+        win.orderBack(nil)
+        win.displayIfNeeded()
         for _ in 0..<50 {
             if let list = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]],
                list.contains(where: {
-                   ($0[kCGWindowNumber as String] as? Int) == window.windowNumber &&
+                   ($0[kCGWindowNumber as String] as? Int) == win.windowNumber &&
                    !(($0[kCGWindowOwnerName as String] as? String) ?? "").isEmpty
                }) {
                 break
             }
             Thread.sleep(forTimeInterval: 0.01)
         }
+        return (win, field)
+    }
 
-        let ready: [String: Any] = [
+    func shutdownPayload() -> [String: Any] {
+        var extra: [String: Any] = [
+            "final_text": textField?.stringValue ?? "",
+            "button_hits": buttonHits,
+        ]
+        if let w2 = window2 {
+            extra["second_window_id"] = w2.windowNumber
+            extra["second_final_text"] = textField2?.stringValue ?? ""
+            extra["second_button_hits"] = buttonHits2
+        }
+        return extra
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        do {
+            logger = try EventLogger(path: logPath)
+        } catch {
+            fputs("Logger error: \(error)\n", stderr)
+            exit(1)
+        }
+
+        let (win1, field1) = buildWindow(title: titleText, x: xPos, y: yPos)
+        window = win1
+        textField = field1
+        logger.log("ready", windowId: window.windowNumber, extra: ["title": titleText])
+
+        var ready: [String: Any] = [
             "ts_ms": Date().timeIntervalSince1970 * 1000.0,
             "pid": ProcessInfo.processInfo.processIdentifier,
             "window_id": window.windowNumber,
@@ -219,7 +254,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             ],
             "kind": "ready",
         ]
-        logger.log("ready", windowId: window.windowNumber, extra: ["title": titleText])
+        if let second = secondTitleText {
+            let (win2, field2) = buildWindow(title: second, x: xPos, y: yPos + 340)
+            window2 = win2
+            textField2 = field2
+            logger.log("ready", windowId: win2.windowNumber, extra: ["title": second])
+            ready["second_window_id"] = win2.windowNumber
+            ready["second_title"] = second
+        }
         if let data = try? JSONSerialization.data(withJSONObject: ready),
            let s = String(data: data, encoding: .utf8) {
             print(s)
@@ -228,16 +270,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         DispatchQueue.main.asyncAfter(deadline: .now() + ttlSec) { [weak self] in
             guard let self else { exit(0) }
-            self.logger.log("shutdown", windowId: self.window.windowNumber, extra: [
-                "final_text": self.textField.stringValue,
-                "button_hits": self.buttonHits,
-            ])
+            self.logger.log("shutdown", windowId: self.window.windowNumber, extra: self.shutdownPayload())
             NSApp.terminate(nil)
         }
     }
 }
 
 var titleArg = "CortanaSynthWindow"
+var secondTitleArg: String? = nil
 var logArg = ""
 var xArg: CGFloat = 80
 var yArg: CGFloat = 80
@@ -248,6 +288,7 @@ let args = CommandLine.arguments
 while i < args.count {
     switch args[i] {
     case "--title": i += 1; if i < args.count { titleArg = args[i] }
+    case "--second-title": i += 1; if i < args.count { secondTitleArg = args[i] }
     case "--log": i += 1; if i < args.count { logArg = args[i] }
     case "--x": i += 1; if i < args.count { xArg = CGFloat(Double(args[i]) ?? 80) }
     case "--y": i += 1; if i < args.count { yArg = CGFloat(Double(args[i]) ?? 80) }
@@ -260,15 +301,12 @@ while i < args.count {
 guard !logArg.isEmpty else { exit(2) }
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
-let delegate = AppDelegate(titleText: titleArg, logPath: logArg, xPos: xArg, yPos: yArg, ttlSec: ttlArg)
+let delegate = AppDelegate(titleText: titleArg, secondTitleText: secondTitleArg, logPath: logArg, xPos: xArg, yPos: yArg, ttlSec: ttlArg)
 app.delegate = delegate
 signal(SIGTERM, SIG_IGN)
 let sigSrc = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
 sigSrc.setEventHandler {
-    delegate.logger?.log("shutdown", windowId: delegate.window?.windowNumber ?? -1, extra: [
-        "final_text": delegate.textField?.stringValue ?? "",
-        "button_hits": delegate.buttonHits,
-    ])
+    delegate.logger?.log("shutdown", windowId: delegate.window?.windowNumber ?? -1, extra: delegate.shutdownPayload())
     exit(0)
 }
 sigSrc.resume()

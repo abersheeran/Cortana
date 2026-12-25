@@ -108,6 +108,18 @@ impl Action {
     }
 }
 
+fn subagent_scope(run: &RunContext) -> Result<Option<HashSet<u32>>, String> {
+    if !cortana_subagent::is_subagent(run) {
+        return Ok(None);
+    }
+    let windows = cortana_subagent::subagent_allowed_windows(run)
+        .filter(|list| !list.is_empty())
+        .ok_or_else(|| {
+            "WindowNotInSubagentScope: no windows assigned to this subagent.".to_owned()
+        })?;
+    Ok(Some(windows.into_iter().collect()))
+}
+
 async fn execute(owners: &Owners, run: &RunContext, args: Value) -> Result<String, String> {
     let action: Action = serde_json::from_value(args).map_err(|e| e.to_string())?;
     let id = action.window_id;
@@ -115,17 +127,41 @@ async fn execute(owners: &Owners, run: &RunContext, args: Value) -> Result<Strin
     if !owners.is_run_authorized(run).await {
         return Err("Authorization revoked.".into());
     }
+    let allowed = subagent_scope(run)?;
     ffi::trusted()?;
     if action.action == "list_windows" {
+        let reg = DESKTOP.lock().unwrap();
         let windows = ffi::windows()?
             .into_iter()
-            .filter(|w| !w.protected())
+            .filter(|w| {
+                !w.protected()
+                    && allowed.as_ref().is_none_or(|set| {
+                        set.contains(&w.window_id) && !reg.leased_by_other(owner, w.pid)
+                    })
+            })
             .collect::<Vec<_>>();
+        drop(reg);
         return Ok(json!({"windows":windows}).to_string());
     }
     if action.action == "release_window" {
-        DESKTOP.lock().unwrap().release(owner, Some(id));
+        if let Some(set) = &allowed
+            && id != 0
+            && !set.contains(&id)
+        {
+            return Err(
+                "WindowNotInSubagentScope: window_id is not assigned to this subagent.".into(),
+            );
+        }
+        DESKTOP
+            .lock()
+            .unwrap()
+            .release(owner, (id != 0).then_some(id));
         return Ok(json!({"released":id}).to_string());
+    }
+    if let Some(set) = &allowed
+        && !set.contains(&id)
+    {
+        return Err("WindowNotInSubagentScope: window_id is not assigned to this subagent.".into());
     }
     let mut window = live(id)?;
     let previous = match action.action.as_str() {
@@ -135,6 +171,7 @@ async fn execute(owners: &Owners, run: &RunContext, args: Value) -> Result<Strin
         }
         "move" | "click" | "drag" | "scroll" | "set_value" | "type" | "press_key" => {
             action.validate(&window)?;
+            ffi::check_not_frontmost(&window)?;
             DESKTOP
                 .lock()
                 .unwrap()
@@ -142,6 +179,7 @@ async fn execute(owners: &Owners, run: &RunContext, args: Value) -> Result<Strin
             super::approval::authorize(owners, run, &window, &action.action).await?;
             window = live(id)?;
             action.validate(&window)?;
+            ffi::check_not_frontmost(&window)?;
             Some(
                 DESKTOP
                     .lock()

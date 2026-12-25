@@ -16,7 +16,7 @@ use tokio::{task::JoinSet, time::Instant};
 
 use crate::{
     catalog::ServerEntry,
-    config::ServerConfig,
+    config::{IsolatedBrowser, ServerConfig},
     connect,
     gateway::{self, Inner},
     glob, images, inspect, mount,
@@ -471,23 +471,41 @@ async fn search(inner: &Arc<Inner>, ctx: &ToolContext, args: Value) -> Result<St
         let (query, server) = (args.query.as_deref(), args.server.as_deref());
         return resources::search(inner, query, server, limit).await;
     }
+    let mut unavailable = Vec::new();
     let mut scope = match args.server.as_deref() {
-        Some(name) => vec![inner.server(name).ok_or_else(|| {
-            if child {
-                "Server unavailable.".into()
-            } else {
-                inner.unknown_server(name)
+        Some(name) => vec![inner.resolve_server_for_run(name, &ctx.run)?],
+        None if child => {
+            let mut list = Vec::new();
+            for primary in &inner.servers {
+                if let Some(target) = inner.child_target_server(primary, &ctx.run) {
+                    list.push(target);
+                } else if primary.config.sites
+                    && inner.owner.use_isolated_browser(&ctx.run)
+                    && let IsolatedBrowser::Unavailable(reason) = &primary.config.isolated_browser
+                {
+                    unavailable.push(format!(
+                        "server '{}' is unavailable: IsolatedBrowserUnavailable: {reason}",
+                        primary.config.name
+                    ));
+                }
             }
-        })?],
+            list
+        }
         None => inner.servers.iter().collect(),
     };
-    if child {
-        scope.retain(|s| {
-            s.config.sites || inner.owner.allows_subagent_server(s.config.name.as_ref())
-        });
-    }
     discover(inner, &scope).await;
     if child {
+        if let Some(name) = args.server.as_deref()
+            && let [server] = scope.as_slice()
+            && server.is_companion()
+            && !server.supports_isolated_context()
+        {
+            return Err(format!(
+                "IsolatedBrowserUnavailable: isolated browser companion for '{name}' does not \
+                 support isolatedContext; rebuild tools/browser-mcp or pass browser_mode=\"shared\"."
+            )
+            .into());
+        }
         scope.retain(|s| inner.child_server(s));
     }
 
@@ -498,7 +516,7 @@ async fn search(inner: &Arc<Inner>, ctx: &ToolContext, args: Value) -> Result<St
         .filter(|q| !q.is_empty());
     let entries = scope
         .iter()
-        .map(|server| inner.entry(&server.config))
+        .map(|server| server.entry())
         .collect::<Vec<_>>();
     let listings = scope
         .iter()
@@ -592,6 +610,7 @@ async fn search(inner: &Arc<Inner>, ctx: &ToolContext, args: Value) -> Result<St
             ));
         }
     }
+    out.extend(unavailable);
     Ok(out.join("\n\n"))
 }
 
@@ -603,7 +622,7 @@ pub(crate) async fn discover(inner: &Arc<Inner>, scope: &[&Arc<Server>]) {
     let mut connecting = JoinSet::new();
     for &server in scope {
         let server = server.clone();
-        if !inner.is_discovered(&server.config) {
+        if !server.is_discovered() {
             connecting.spawn(async move {
                 // Connecting lists the tools into the catalog; the connection is not needed.
                 let _ = server.ensure_ready().await;
@@ -794,25 +813,28 @@ async fn run(
 ) -> Result<String, BoxError> {
     let call = parse_call(id)?;
     let child = inner.owner.is_subagent(&ctx.run);
-    if child
-        && !inner
-            .server(&call.server)
-            .is_some_and(|s| s.config.sites || inner.owner.allows_subagent_server(&call.server))
-    {
-        return Err("Server unavailable.".into());
-    }
-    let server = inner
-        .server(&call.server)
-        .ok_or_else(|| inner.unknown_server(&call.server))?;
+    let server = inner.resolve_server_for_run(&call.server, &ctx.run)?;
     // Resolving may connect, so the reaper must run even when the owner then refuses.
     gateway::start_reaper(inner);
-    if child && server.config.sites && !server.supports_tab_id() {
+    if child
+        && server.config.sites
+        && (!server.supports_tab_id()
+            || (server.is_companion() && !server.supports_isolated_context()))
+    {
         server.ensure_ready().await?;
+    }
+    if child && server.is_companion() && !server.supports_isolated_context() {
+        return Err(format!(
+            "IsolatedBrowserUnavailable: isolated browser companion for '{}' does not \
+             support isolatedContext; rebuild tools/browser-mcp or pass browser_mode=\"shared\".",
+            server.config.name
+        )
+        .into());
     }
     if child && !inner.child_server(server) {
         return Err("Server unavailable.".into());
     }
-    let tool = resolve(inner, server, id, via).await?;
+    let tool = resolve(server, id, via).await?;
     let mut arguments = arguments;
     if child && !inner.child_server(server) {
         return Err("Server unavailable.".into());
@@ -836,7 +858,9 @@ async fn run(
                     Some("new") => {
                         arguments.insert("background".into(), Value::Bool(true));
                         arguments.remove("isolatedContext");
-                        if server.supports_isolated_context() {
+                        if inner.owner.use_isolated_browser(&ctx.run)
+                            && server.supports_isolated_context()
+                        {
                             arguments.insert("isolatedContext".into(), json!(ctx.run.tape.name()));
                         }
                     }
@@ -1118,7 +1142,7 @@ async fn run(
                 true,
             )
             .await;
-            return Err(missing(inner, server, &tool.id, via).into());
+            return Err(missing(server, &tool.id, via).into());
         }
         Decision::Ask { can_remember } => {
             drop(serial);
@@ -1483,9 +1507,9 @@ impl Invocation {
 /// Finds a visible tool by identifier, listing the catalog again first when a list-changed
 /// notification or `ttlMs` made it out of date. A name missing from the cache gets one fresh
 /// listing when the server is not connected.
-async fn resolve(inner: &Inner, server: &Server, id: &str, via: Via) -> Result<Resolved, String> {
+async fn resolve(server: &Server, id: &str, via: Via) -> Result<Resolved, String> {
     server.refresh().await;
-    if let Some(tool) = find(inner, server, id) {
+    if let Some(tool) = find(server, id) {
         return Ok(tool);
     }
     if server.status().state != "ready" {
@@ -1495,28 +1519,28 @@ async fn resolve(inner: &Inner, server: &Server, id: &str, via: Via) -> Result<R
                 .await
                 .map_err(|error| error.to_string())?,
         );
-        if let Some(tool) = find(inner, server, id) {
+        if let Some(tool) = find(server, id) {
             return Ok(tool);
         }
     }
-    Err(missing(inner, server, id, via))
+    Err(missing(server, id, via))
 }
 
 /// The error for a tool that is not visible. A mounted tool stays in the table until its run
 /// ends, so its error says it left; any other reads as unknown.
-fn missing(inner: &Inner, server: &Server, id: &str, via: Via) -> String {
+fn missing(server: &Server, id: &str, via: Via) -> String {
     match via {
         Via::Mounted => format!(
             "tool no longer available: MCP server '{}' no longer offers {id}. Do not call it \
              again; find tools with mcp_search.",
             server.config.name
         ),
-        Via::Gateway | Via::Pinned => unknown_tool(inner, server, id),
+        Via::Gateway | Via::Pinned => unknown_tool(server, id),
     }
 }
 
-fn find(inner: &Inner, server: &Server, id: &str) -> Option<Resolved> {
-    let entry = inner.entry(&server.config)?;
+fn find(server: &Server, id: &str) -> Option<Resolved> {
+    let entry = server.entry()?;
     let listing = listing(&server.config, &entry);
     let tool = listing.tools.into_iter().find(|tool| tool.id == id)?;
     Some(Resolved {
@@ -1527,9 +1551,9 @@ fn find(inner: &Inner, server: &Server, id: &str) -> Option<Resolved> {
 }
 
 /// Names only visible tools, so a filtered-out tool reads as unknown.
-fn unknown_tool(inner: &Inner, server: &Server, id: &str) -> String {
-    let ids = inner
-        .entry(&server.config)
+fn unknown_tool(server: &Server, id: &str) -> String {
+    let ids = server
+        .entry()
         .map(|entry| {
             let listing = listing(&server.config, &entry);
             listing

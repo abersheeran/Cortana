@@ -27,7 +27,7 @@ use crate::{
     approvals::Approvals,
     auth::{self, Authorization},
     catalog::{self, CatalogStore, ServerEntry},
-    config::{HttpAuth, McpConfig, ServerConfig, Transport},
+    config::{HttpAuth, IsolatedBrowser, McpConfig, ServerConfig, Transport},
     connect::{Connector, Transports},
     credentials::Credentials,
     glob, http, images,
@@ -61,6 +61,9 @@ pub struct Mcp(Arc<Inner>);
 pub(crate) struct Inner {
     /// Enabled servers in config order.
     pub(crate) servers: Vec<Arc<Server>>,
+    /// Dedicated isolated browser companion servers, keyed by primary server name.
+    /// Each companion owns a pure in-memory catalog and scrubbed extension environment.
+    pub(crate) companions: HashMap<String, Arc<Server>>,
     catalog: Arc<CatalogStore>,
     pub(crate) approvals: Approvals,
     /// OAuth logins of HTTP servers.
@@ -94,6 +97,74 @@ impl Inner {
         self.servers
             .iter()
             .find(|server| server.config.name.as_ref() == name)
+    }
+
+    /// Every primary server plus every isolated browser companion, for lifecycle management
+    /// (idle reaping, tab cleanup, and shutdown).
+    pub(crate) fn all_servers(&self) -> impl Iterator<Item = &Arc<Server>> {
+        self.servers.iter().chain(self.companions.values())
+    }
+
+    /// Resolves which server handles `name` for `run`, routing subagents in `isolated` browser
+    /// mode to the dedicated companion (or failing closed when unavailable).
+    pub(crate) fn resolve_server_for_run(
+        &self,
+        name: &str,
+        run: &RunContext,
+    ) -> Result<&Arc<Server>, String> {
+        let child = self.owner.is_subagent(run);
+        let Some(primary) = self.server(name) else {
+            return Err(if child {
+                "Server unavailable.".into()
+            } else {
+                self.unknown_server(name)
+            });
+        };
+        if !child {
+            return Ok(primary);
+        }
+        if !primary.config.sites {
+            return if self.owner.allows_subagent_server(name) {
+                Ok(primary)
+            } else {
+                Err("Server unavailable.".into())
+            };
+        }
+        if self.owner.use_isolated_browser(run) {
+            match &primary.config.isolated_browser {
+                IsolatedBrowser::Companion(_) => Ok(self
+                    .companions
+                    .get(name)
+                    .expect("companion server created on open")),
+                IsolatedBrowser::Unavailable(reason) => {
+                    Err(format!("IsolatedBrowserUnavailable: {reason}"))
+                }
+                IsolatedBrowser::Inherit => Ok(primary),
+            }
+        } else {
+            Ok(primary)
+        }
+    }
+
+    /// Target server a child run sees for `primary`, or `None` when disallowed or unavailable.
+    pub(crate) fn child_target_server<'a>(
+        &'a self,
+        primary: &'a Arc<Server>,
+        run: &RunContext,
+    ) -> Option<&'a Arc<Server>> {
+        let name = primary.config.name.as_ref();
+        if !primary.config.sites {
+            return self.owner.allows_subagent_server(name).then_some(primary);
+        }
+        if self.owner.use_isolated_browser(run) {
+            match &primary.config.isolated_browser {
+                IsolatedBrowser::Companion(_) => self.companions.get(name),
+                IsolatedBrowser::Unavailable(_) => None,
+                IsolatedBrowser::Inherit => Some(primary),
+            }
+        } else {
+            Some(primary)
+        }
     }
 
     /// The error for a server name that is not configured, listing the ones that are.
@@ -139,24 +210,35 @@ impl Inner {
 
     /// The `## MCP servers` section, built only from config and the catalog cache.
     pub(crate) fn child_server(&self, server: &Server) -> bool {
-        (server.config.sites && server.supports_tab_id())
+        (server.config.sites
+            && server.supports_tab_id()
+            && (!server.is_companion() || server.supports_isolated_context()))
             || self
                 .owner
                 .allows_subagent_server(server.config.name.as_ref())
     }
 
-    fn catalog_section(&self, child: bool) -> Option<String> {
+    fn catalog_section(&self, run: &RunContext) -> Option<String> {
+        let child = self.owner.is_subagent(run);
         struct Row {
             discovered: bool,
             has_resources: bool,
             names: Vec<String>,
         }
-        let rows = self
-            .servers
+        let targets: Vec<&Arc<Server>> = if child {
+            self.servers
+                .iter()
+                .filter_map(|primary| self.child_target_server(primary, run))
+                .filter(|server| self.child_server(server))
+                .collect()
+        } else {
+            self.servers.iter().collect()
+        };
+        let rows = targets
             .iter()
             .map(|server| {
                 let config = &server.config;
-                let entry = self.entry(config);
+                let entry = server.entry();
                 let names = entry.as_ref().map_or_else(Vec::new, |entry| {
                     listing(config, entry)
                         .tools
@@ -172,11 +254,9 @@ impl Inner {
                 }
             })
             .collect::<Vec<_>>();
-        let lines = self
-            .servers
+        let lines = targets
             .iter()
             .zip(&rows)
-            .filter(|(server, _)| !child || self.child_server(server))
             .map(|(server, row)| CatalogLine {
                 name: server.config.name.as_ref(),
                 // Only the owner's words reach the system prompt. Server instructions are
@@ -246,7 +326,7 @@ pub(crate) fn start_reaper(inner: &Arc<Inner>) {
             let Some(inner) = weak.upgrade() else {
                 return;
             };
-            for server in &inner.servers {
+            for server in inner.all_servers() {
                 if server.is_idle_due(Instant::now()) {
                     tabs::cleanup_idle(&inner, server, tabs::CLEANUP_TIMEOUT).await;
                 }
@@ -308,10 +388,31 @@ impl Mcp {
         let catalog = Arc::new(CatalogStore::open(config.catalog_path)?);
         let approvals = Approvals::open(config.approvals_path)?;
         let tab_runs = Runs::default();
+        let mut companions = HashMap::new();
         let servers = config
             .servers
             .into_iter()
             .map(|config| {
+                if config.sites
+                    && let IsolatedBrowser::Companion(companion_transport) =
+                        &config.isolated_browser
+                {
+                    let mut companion_cfg = config.clone();
+                    companion_cfg.transport = companion_transport.clone();
+                    companion_cfg.mount = false;
+                    companion_cfg.always_load.clear();
+                    companion_cfg.resources = false;
+                    companion_cfg.prompts = false;
+                    companion_cfg.isolated_browser = IsolatedBrowser::Inherit;
+                    companion_cfg.scrub_extension_env = true;
+                    let mut companion = Server::new(
+                        companion_cfg,
+                        Arc::new(CatalogStore::ephemeral()),
+                        connector.clone(),
+                    );
+                    companion.tab_runs = tab_runs.clone();
+                    companions.insert(config.name.to_string(), Arc::new(companion));
+                }
                 let mut server = Server::new(config, catalog.clone(), connector.clone());
                 server.tab_runs = tab_runs.clone();
                 Arc::new(server)
@@ -319,6 +420,7 @@ impl Mcp {
             .collect();
         Ok(Self(Arc::new(Inner {
             servers,
+            companions,
             catalog,
             approvals,
             credentials: Arc::new(Credentials::new(config.credentials_path)),
@@ -626,7 +728,7 @@ impl Mcp {
 
     /// Clears debugger-detach warnings for a new owner instruction on this tape or thread.
     pub fn clear_detached_tabs(&self, tape: &str, thread: Option<&str>) {
-        for server in &self.0.servers {
+        for server in self.0.all_servers() {
             server.clear_detached_tabs(tape, thread);
         }
     }
@@ -656,7 +758,7 @@ impl Mcp {
             reaper.abort();
         }
         let mut closing = JoinSet::new();
-        for server in &self.0.servers {
+        for server in self.0.all_servers() {
             let server = server.clone();
             let inner = self.0.clone();
             closing.spawn(async move {
@@ -690,10 +792,11 @@ impl Hook for CatalogHook {
                 .servers
                 .iter()
                 .filter(|s| s.config.sites)
+                .filter_map(|s| self.0.child_target_server(s, run))
                 .collect::<Vec<_>>();
             tools::discover(&self.0, &candidates).await;
         }
-        if let Some(section) = self.0.catalog_section(child) {
+        if let Some(section) = self.0.catalog_section(run) {
             request.system.push_str("\n\n");
             request.system.push_str(&section);
         }

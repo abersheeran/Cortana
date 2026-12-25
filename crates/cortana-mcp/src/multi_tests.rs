@@ -1043,3 +1043,140 @@ async fn shared_profile_reserves_a_site_before_navigation_completes() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn isolated_companion_routes_separately_keeps_parent_catalog_clean_and_shared_uses_primary() {
+    use crate::IsolatedBrowser;
+    use serde_json::Map;
+
+    let companion_transport = transport(&["--headless", "--isolated-profile"]);
+    let b = Browser::with_contexts(true, |cfg| {
+        cfg.transport = transport(&["--extension", "--background"]);
+        cfg.isolated_browser = IsolatedBrowser::Companion(companion_transport.clone());
+    });
+    // Record initial disk catalog state (empty / not created).
+    let catalog_path = b.h.dir.path("catalog.json");
+    assert!(!catalog_path.exists());
+
+    // Default subagent (isolated mode) discovers and calls the companion server (link 0),
+    // NEVER connecting the primary `--extension` server or writing parent's `mcp-catalog.json`.
+    let iso_ctx = child(&b);
+    let tools = b.h.mcp.subagent_tools();
+    let search_out = tools[0]
+        .call(&iso_ctx, json!({"server": "edge"}))
+        .await
+        .unwrap();
+    assert!(search_out.contains("edge__browser_tabs"), "{search_out}");
+    assert_eq!(b.server().status().state, "idle");
+    assert!(
+        !catalog_path.exists(),
+        "companion must not pollute parent catalog"
+    );
+
+    let rows = listing(&[("t1", A)]);
+    b.reply(
+        TABS,
+        json!({"action":"new","url":A,"background":true,"isolatedContext":iso_ctx.run.tape.name()}),
+        page("t1", A, &rows),
+    );
+    let open_out = tools[1].call(&iso_ctx, args(TABS, new(A))).await.unwrap();
+    assert!(open_out.contains("Tab ID: t1"), "{open_out}");
+    assert_eq!(b.server().status().state, "idle");
+    assert!(!catalog_path.exists());
+
+    // Cleanup on companion closes companion tabs without touching primary.
+    b.reply(TABS, close("t1"), EMPTY);
+    b.h.mcp.cleanup_tabs(iso_ctx.run.tape.name()).await;
+    assert_eq!(b.server().status().state, "idle");
+
+    // Explicit `shared` subagent connects to primary server (link 1) instead of companion,
+    // does NOT inject `isolatedContext`, and gets `SiteBusy` on same-origin conflicts.
+    let mut shared_ctx_1 = child(&b);
+    let mut state = Map::new();
+    state.insert("browser_mode".into(), json!("shared"));
+    shared_ctx_1.run.state = Arc::new(state.clone());
+    b.reply(TABS, list(), EMPTY);
+    let shared_rows = listing(&[("t2", A)]);
+    b.reply(
+        TABS,
+        json!({"action":"new","url":A,"background":true}),
+        page("t2", A, &shared_rows),
+    );
+    let _ = tools[1]
+        .call(&shared_ctx_1, args(TABS, new(A)))
+        .await
+        .unwrap();
+    assert_eq!(b.server().status().state, "ready");
+    assert!(catalog_path.exists());
+    assert_eq!(b.fake.link_count(), 2);
+
+    // Second explicit `shared` subagent hitting the same site is rejected with `SiteBusy:`.
+    let mut shared_ctx_2 = child(&b);
+    shared_ctx_2.run.tape = Tape::new(
+        "cortana:subagent:two",
+        Arc::new(InMemoryTapeStore::default()),
+    );
+    shared_ctx_2.run.state = Arc::new(state);
+    let site_err = tools[1]
+        .call(&shared_ctx_2, args(TABS, new(A)))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(site_err.starts_with("SiteBusy:"), "{site_err}");
+
+    b.h.mcp.shutdown().await;
+    assert!(b.fake.link(0).terminated());
+    assert!(b.fake.link(1).terminated());
+}
+
+#[tokio::test]
+async fn unavailable_isolated_browser_fails_closed_without_touching_primary() {
+    use crate::IsolatedBrowser;
+
+    let b = Browser::new(|cfg| {
+        cfg.transport = transport(&["--extension"]);
+        cfg.isolated_browser = IsolatedBrowser::Unavailable("stale external dist/cli.js".into());
+    });
+    let ctx = child(&b);
+    let tools = b.h.mcp.subagent_tools();
+    let search_err = tools[0]
+        .call(&ctx, json!({"server": "edge"}))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        search_err.contains("IsolatedBrowserUnavailable"),
+        "{search_err}"
+    );
+    let call_err = tools[1]
+        .call(&ctx, args(TABS, new(A)))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        call_err.contains("IsolatedBrowserUnavailable"),
+        "{call_err}"
+    );
+    assert_eq!(b.server().status().state, "idle");
+    assert_eq!(b.fake.link_count(), 0);
+}
+
+#[tokio::test]
+async fn companion_lacking_isolated_context_fails_closed() {
+    use crate::IsolatedBrowser;
+
+    let b = Browser::with_contexts(false, |cfg| {
+        cfg.transport = transport(&["--extension"]);
+        cfg.isolated_browser =
+            IsolatedBrowser::Companion(transport(&["--headless", "--isolated-profile"]));
+    });
+    let ctx = child(&b);
+    let tools = b.h.mcp.subagent_tools();
+    let err = tools[1]
+        .call(&ctx, args(TABS, new(A)))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("IsolatedBrowserUnavailable"), "{err}");
+    assert_eq!(b.server().status().state, "idle");
+}

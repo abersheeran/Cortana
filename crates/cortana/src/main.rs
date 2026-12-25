@@ -12,6 +12,7 @@ mod desktop;
 mod expand;
 mod file_prompts;
 mod hub;
+mod isolated_browser;
 mod lark;
 mod learn;
 mod loop_guard;
@@ -334,7 +335,10 @@ async fn run_command(
     }
     let mcp = config
         .mcp
-        .map(|settings| Mcp::open(settings, owners.clone()))
+        .map(|mut settings| {
+            isolated_browser::attach(&mut settings);
+            Mcp::open(settings, owners.clone())
+        })
         .transpose()?;
     let skills = Skills::open(
         SkillsConfig {

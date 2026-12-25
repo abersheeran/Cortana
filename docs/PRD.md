@@ -310,21 +310,23 @@ Cortana 把编码、多步修改和耗时较长的本机工作交给 Claude Code
 Cortana 可以在前台对话轮次或 `cortana-live` 后台任务中，通过单一工具 `subagent` 同轮并发派出多个通用子代理（fan-out）并在同一次工具调用内结构化回收对应结果（join），用于并行操作多个浏览器页面、多个本机应用窗口或彼此独立的本机文件整理与核对工作。无需额外配置段或异步查询接口；Dreaming、主动学习与子代理自身不提供 `subagent`。
 
 - **同轮并发、独立上下文与取消清理**：
-  - 单次 `subagent` 调用接收一组自成一体的子任务（各自包含稳定的 `id` / `label`、独立任务说明 `prompt`、可选显式文件路径白名单 `allowed_paths` 与可选 `max_steps`），按任务顺序返回一一对应的结构化结果（`id`、`label`、`status`、`output`、`steps`、错误信息），单子任务失败或被拒不影响兄弟子代理继续完成。单次调用并发数与全进程活跃子代理总数均有硬上限保护。
+  - 单次 `subagent` 调用接收一组自成一体的子任务（各自包含稳定的 `id` / `label`、独立任务说明 `prompt`、可选显式文件路径白名单 `allowed_paths`、可选浏览器隔离模式 `browser_mode`（默认 `"isolated"`，按需显式指定 `"shared"`）、可选分配的 macOS 窗口列表 `allowed_windows` 与可选 `max_steps`），按任务顺序返回一一对应的结构化结果（`id`、`label`、`status`、`output`、`steps`、错误信息），单子任务失败或被拒不影响兄弟子代理继续完成。单次调用并发数与全进程活跃子代理总数均有硬上限保护；涉及 `allowed_windows` 时在派生任何子代理前原子完成整批窗口去重、校验与进程租约预占。
   - 每个子代理运行在独立的内存 `Tape`（`InMemoryTapeStore`）上，只看到自己的任务说明与工具调用记录，不写入 `transcripts.db`，不进入 `transcript_search` / `transcript_read` 或 dreaming 记忆整理，避免临时中间过程污染对话历史或跨子代理串读。
   - 父轮次被中断、后台任务被取消或 `subagent` 调用提前结束时，所有未完成的子代理立即级联取消，触发清理钩子关闭该子代理新建的浏览器标签页与独立上下文、释放其持有的全部文件/浏览器/桌面窗口租约、撤销未作答审批卡片，并删除其私有临时工作目录（启动时亦自动清理异常退出遗留的子代理临时目录）。
 - **收紧工具面与阻断旁路**：
-  - 子代理从装配层硬性排除可能突破目标隔离或造成递归放大的工具：不注册 `subagent`（禁止递归派生）、不注册编码代理（`claude_code`、`claude_code_sessions`、`codex`、`codex_sessions`）、不注册任意 `shell`、不注册跨话题记忆与原始记录（`memory`、`memory_search`、`memory_learn`、`transcript_search`、`transcript_read`）、不注册会话外发与调度工具（`task_*`、`reply`、`send_file`、`lark_*`、`skill`），也不暴露未经目标隔离中介的任意 MCP 服务器或 `mcp_read`。
-  - 子代理仅可使用受应用层租约与边界硬约束保护的能力：受作用域限制的文件工具（`file_read`/`file_write`/`file_edit`）、支持稳定 `tabId` 的网站隔离浏览器 MCP 工具，以及后台定向投递的 macOS 窗口观察与交互能力（原生 `macos_ui` 工具及经前置租约网关中介的 Peekaboo MCP 工具）。
+  - 子代理从装配层硬性排除可能突破目标隔离或造成递归放大的工具：不注册 `subagent`（禁止递归派生）、不注册编码代理（`claude_code`、`claude_code_sessions`、`codex`、`codex_sessions`）、不注册任意 `shell`、不注册跨话题记忆与原始记录（`memory`、`memory_search`、`memory_learn`、`transcript_search`、`transcript_read`）、不注册会话外发与调度工具（`task_*`、`reply`、`send_file`、`lark_*`、`skill`），停用子代理对 Peekaboo MCP 的访问，也不暴露未经目标隔离中介的任意 MCP 服务器或 `mcp_read`。
+  - 子代理仅可使用受应用层租约与边界硬约束保护的能力：受作用域限制的文件工具（`file_read`/`file_write`/`file_edit`）、支持稳定 `tabId` 的网站隔离浏览器 MCP 工具，以及仅在显式分配 `allowed_windows` 时开放的原生后台 macOS 窗口工具 `macos_ui`。
 - **跨运行零争抢与多鼠标并行操作**（所有租约与所有权校验均在实际操作执行前由代码硬拦截，同时约束子代理之间、以及子代理与父轮次/后台任务/其他话题之间，绝不依赖提示词约定）：
   - **文件读写锁与作用域隔离**：每个子代理拥有权限为 `0700` 的私有临时目录（`data_dir/subagent-work/<id>`），仅允许访问该私有目录及父调用显式声明的 `allowed_paths`（同时校验字面路径与解析符号链接后的真实路径）；代码硬性拒绝访问 Cortana 自身配置与数据目录（自身私有临时目录除外）、真实敏感凭据与私密库、编码代理目录及浏览器用户数据目录，且子代理工具图片仅保存在自身私有临时目录内随运行清理。全进程维护共享读/独占写文件租约表（`FileLeaseRegistry`），覆盖父对话、后台任务与全部子代理的文件工具调用：写改期间拒绝其他运行读写同一真实路径，读取期间拒绝其他运行并发写入（返回明确的 `FileBusy` 错误），运行结束或取消时自动释放。
-  - **浏览器多标签多指针并行、同源存储隔离与输出防泄露**：
+  - **浏览器默认独立隔离伴随进程、显式共享模式与输出防泄露**：
     - 子代理仅可发现和调用开启 `sites = true` 且支持稳定 `tabId` 的浏览器服务器；新建标签页强制后台打开（`background = true`），禁止调用 `focus` 抢夺前台焦点或关闭整个浏览器，且永不复用主人原有未归属标签页或其他运行持有的标签页。
-    - 跨运行标签互斥：任何运行（父对话、后台任务或子代理）尝试读取、操作或关闭其他活跃运行持有的 `tabId` 时，在派发前直接拒绝（`TabBusy`）；子代理仅能读取、操作和关闭自己新建（及由其自建页弹出的子窗口）的 `tabId`。浏览器工具返回给子代理的 `### Open tabs` 列表在记录内部状态后按子代理自有标签过滤，不向子代理泄露主人、父任务或兄弟子代理的标签页标题、网址或 ID。
-    - 同源存储（`localStorage` / `Cookie` / `IndexedDB`）防串改：当浏览器服务器支持按上下文隔离（如独立/无头浏览器会话支持 `isolatedContext`）时，应用自动为每个子代理分配独立的 `BrowserContext`，即使并发访问完全相同的同源站点也拥有互不相干的存储与虚拟指针（支持按 `tabId` 并发点击、悬停移动与坐标拖拽），并在子代理结束关闭标签时一并销毁该上下文；当接入共享真实 profile 的扩展模式（不支持新建独立 `BrowserContext`）且涉及子代理并发时，应用在全进程范围对同一服务器上的同一站点施加共享上下文站点互斥租约（含重定向后的站点复核，冲突返回 `SiteBusy`），不同站点仍按各自 `tabId` 真并行操作。
-  - **macOS 原生后台多窗口多鼠标/键盘并行与前置快照租约校验**：
-    - 在 macOS 上提供零全局锁的原生后台窗口交互工具 `macos_ui`（同时对已配置的 Peekaboo MCP 服务器施加同一前置网关），全程在后台按目标进程 `PID` 与窗口 `window_id` 定向投递指针移动、按下/拖拽/释放、点击、滚轮、控件动作与文本输入事件，**不激活目标窗口到前台、不移动主人物理鼠标光标、不占用或污染系统剪贴板**，使多个子代理可同时在不同应用窗口内重叠完成各自的指针轨迹与文本输入。
-    - **操作前硬校验**：执行观察前校验目标 `PID` 与 `window_id` 非 Cortana 自身且非系统界面/安全进程（如 `WindowServer`、`Dock`、`SystemUIServer`、`ControlCenter`、`NotificationCenter`、`Spotlight`、`SecurityAgent`、`System Settings`、`Keychain Access` 等），并在全进程桌面租约表（`DesktopLeaseRegistry`）中为当前运行申请该 **`PID` 的独占租约**（同一 macOS 进程内多窗口共享 AppKit 响应链状态，因此其他子代理、父轮次或后台任务并发操作同一 `PID` 的任意窗口均在执行前立即拒绝并返回 `ProcessBusy`，不同 `PID` 则完全并行）；每次点击、拖拽、滚轮或输入动作在执行前必须校验当前运行持有的有效 `snapshot_id`、核实实时窗口归属与位置未漂移，并硬性拒绝一切前台激活参数（如 `foreground`）、全局鼠标/全局快捷键、剪贴板读写及应用/桌面空间切换工具。
+    - **默认独立隔离（`browser_mode = "isolated"`）**：即使主人主配置为 `--extension --background` 共享真实 Edge，Cortana 自动为 `browser-mcp` 派生独立的无头隔离伴随进程（`--headless --isolated-profile --close-tabs-on-disconnect`），不修改主人已有登录和正常 Edge MCP 用法；伴随进程严格剥离配置及父进程环境中的 `PLAYWRIGHT_MCP_EXTENSION_TOKEN` 等扩展变量，使用纯内存目录缓存（不污染父级 `mcp-catalog.json`），并为每个子代理分配独立 `BrowserContext`（`isolatedContext`）以隔离同源 `localStorage` / `Cookie` / `IndexedDB` 并支持同站真并发虚拟指针操作，结束或取消时自动销毁上下文。解析伴随入口时按「打包应用内置 `browser-mcp` → 配置路径 → 开发工作树兜底」校验 `--isolated-profile` 与 `isolatedContext` 能力；若均缺失（含配置指向包外旧版 `dist/cli.js`），硬失败返回明确修复提示（`IsolatedBrowserUnavailable`），绝不悄悄回退到主人共享扩展浏览器。
+    - **显式共享模式（`browser_mode = "shared"`）**：仅在父调用显式声明需要复用主人登录态时路由至主浏览器服务器，沿用主服务器的网站授权与审批边界（卡片标明独立隔离或共享已登录浏览器）；全进程对共享 profile 内的同一站点施加站点互斥租约（含重定向后复核，冲突返回 `SiteBusy`），不同站点仍按各自 `tabId` 并行操作。
+    - **跨运行标签互斥与防泄露**：任何运行（父对话、后台任务或子代理）尝试读取、操作或关闭其他活跃运行持有的 `tabId` 时，在派发前直接拒绝（`TabBusy`）；子代理仅能读取、操作和关闭自己新建（及由其自建页弹出的子窗口）的 `tabId`。浏览器工具返回给子代理的 `### Open tabs` 列表按子代理自有标签过滤，不向子代理泄露主人、父任务或兄弟子代理的标签页标题、网址或 ID。
+  - **macOS 窗口作用域隔离、前台保护、同 PID 多窗输入与父级 Peekaboo 兼容**：
+    - 仅当子任务显式传入非空 `allowed_windows` 时向该子代理注册原生 `macos_ui` 工具，并关闭子代理的 Peekaboo MCP；子代理调用 `list_windows` 仅返回已分配且未被其他运行租用的窗口（不泄露无关或兄弟窗口标题），任何未分配窗口在 AX 读取和审批前即以 `WindowNotInSubagentScope` 拒绝。
+    - `macos_ui` 全程在后台按目标进程 `PID` 与窗口 `window_id` 定向投递指针移动、按下/拖拽/释放、点击、滚轮、控件动作与文本/按键事件（合成事件清空修饰键掩码），**不激活目标窗口到前台、不移动主人物理鼠标光标、不占用或污染系统剪贴板**；操作前与每步输入前通过实时前台进程检测（`ForegroundBusy`）阻断一切落向主人当前前台应用的鼠标与键盘注入（拖拽中途若目标升至前台立即中止且不补发释放事件）。针对同 `PID` 多窗口后台应用，`type` / `press_key` 先通过后台定向窗口点击与 `AXFocused` 切换目标窗口并在每次按键前经 AX 回读校验主窗口与焦点归属，不符时硬拒绝（`KeyboardTargetMismatch`），确保按键只进入指定窗口。
+    - **操作前租约校验与父级 Peekaboo 兼容**：观察与动作前排除 Cortana 自身及系统界面/安全进程，全进程桌面租约表（`DesktopLeaseRegistry`）按 `PID` 独占租约保护并发操作（冲突返回 `ProcessBusy`）；父轮次与后台任务完整保留主人已配置的 Peekaboo MCP 工具、快捷操作与非阻塞挂起审批，仅在存在活跃桌面租约且目标窗口/`PID`/应用或坐标命中已租用窗口时安全拦截冲突。
 - **保留授权与审批边界**：
   - 子代理完全受原会话通道授权、硬红线、拒绝账本、`[files]` 与 `[mcp]` 审批策略及 `macos_ui` 审批策略约束。
   - 自动审批（如网站敏感操作审查）与拒绝记录统一绑定**父话题的真实主人消息历史**，子代理的内存临时 tape 与父模型自拟的子任务说明绝不能自授权限或冲掉已有拒绝记录。
@@ -415,7 +417,7 @@ Cortana 通过主人配置的 MCP 服务器使用外部工具和资源。对话�
 
 主人现有的 Edge 浏览器也由 Cortana 控制：通过浏览器扩展接入主人正在使用的 Edge，沿用真实的 profile 和登录状态，不另起干净的浏览器，也不需要主人改变 Edge 的启动方式或重启它。配置了浏览器可执行文件路径的扩展模式服务器会自动以独立浏览器窗口（`--new-window`）打开 Cortana 的标签组，避免把标签页插进主人当前正在使用的窗口；当该窗口内所有标签页都关闭后，Cortana 会断开空的扩展会话，确保下一次打开网页仍落入独立窗口。Cortana 只操作它自己标签组里的标签和主人拖进这个组的标签。在支持稳定 `tabId` 的多标签浏览器服务器下，多个并发任务/话题可按各自的 `tabId` 并行操作独立标签页而互不抢焦点、互不阻塞；浏览网页时应优先复用已打开的标签页（同地址直接复用，仅有空白启动页时直接复用，同归属已有同站点自建标签页时默认就地复用而非叠开重复页；不同并发后台任务各自隔离自建标签页，互不覆盖；若 Edge 因受保护页面或冲突扩展脱离调试器导致某个标签页从视图消失，仅对该页及对应站点阻止循环新开重复标签页而不干扰其他并发标签页），按需再开新标签页，用完即关闭自己打开的标签页；即使模型未主动关闭或本轮因错误、步数上限等结束，Cortana 也会在轮次与挂起审批续做彻底完成后自动关闭该话题/任务自己打开的对应标签页，但绝不会在活跃运行、等待审批或续做交接途中误关，也不会关闭主人原有/拖入或其他并发任务打开的标签页。
 
-Cortana 可以通过主人配置的 macOS Computer Use MCP 服务器（如 Peekaboo）以及内置 macOS 后台窗口工具 `macos_ui` 观察和控制 Mac 桌面；所有桌面窗口观察与交互均受全进程 `PID` 独占租约、运行级前置 `snapshot_id` 校验与非前台/非全局输入边界约束（见「Sub Agent 模块」），MCP 工具同时沿用 MCP 的发现、挂载、审批和审计规则。
+Cortana 可以通过主人配置的 macOS Computer Use MCP 服务器（如 Peekaboo）以及内置 macOS 后台窗口工具 `macos_ui` 观察和控制 Mac 桌面；`macos_ui` 受全进程 `PID` 独占租约、运行级前置 `snapshot_id` 校验与实时前台保护约束，父对话与后台任务的 Peekaboo 保持完整工具能力与非阻塞审批并仅在命中活跃窗口租约时拦截冲突，子代理停用 Peekaboo 并仅在获分配 `allowed_windows` 时使用 `macos_ui`（见「Sub Agent 模块」），MCP 工具同时沿用 MCP 的发现、挂载、审批和审计规则。
 
 **服务器只来自主人配置**：服务器全部写在主人的配置文件里（见「应用」）。不读取 `~/.claude.json`、`.mcp.json`，也不从插件发现服务器。服务器可以是本机 stdio 进程，也可以是远程 Streamable HTTP 服务器。需要认证的 HTTP 服务器可以使用配置里的请求头（例如 bearer token）或 OAuth。OAuth 由主人登录，Cortana 保存并自动刷新 token（见下文「登录」）。不支持旧版 SSE 和 WebSocket。
 
