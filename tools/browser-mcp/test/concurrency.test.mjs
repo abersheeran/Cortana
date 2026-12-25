@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync, spawn } from 'node:child_process';
 import { existsSync, readdirSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
@@ -7,7 +8,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { withClient } from './client.mjs';
+import { cli, withClient } from './client.mjs';
 
 function cachedChromium() {
   const cache = process.env.PLAYWRIGHT_BROWSERS_PATH || (process.platform === 'darwin'
@@ -253,4 +254,73 @@ test('same-origin isolated contexts separate cookies, storage and pointer gestur
       }
     });
   } finally { http.close(); }
+});
+
+function processesMatching(needle) {
+  if (process.platform === 'win32') return [];
+  const out = execFileSync('ps', ['-axo', 'pid=,command='], { encoding: 'utf8' });
+  return out.split('\n').map(line => line.trim()).filter(line => line.includes(needle));
+}
+
+test('headless stdio teardown survives repeated SIGTERM and leaves no orphan browser process', { timeout: 25000 }, async () => {
+  const stage = fileURLToPath(new URL('../.stage/', import.meta.url));
+  await mkdir(stage, { recursive: true });
+  const dir = await mkdtemp(join(stage, 'teardown-'));
+  const home = join(dir, 'home');
+  const tmp = join(dir, 'tmp');
+  await Promise.all([mkdir(home, { recursive: true }), mkdir(tmp, { recursive: true })]);
+  const child = spawn(process.execPath, [cli, '--headless', '--executable-path', cachedChromium()], {
+    stdio: ['pipe', 'pipe', 'pipe'],
+    env: { ...process.env, HOME: home, TMPDIR: tmp, TMP: tmp, TEMP: tmp },
+  });
+  let buf = '';
+  const replies = new Map();
+  child.stdout.setEncoding('utf8').on('data', chunk => {
+    buf += chunk;
+    for (;;) {
+      const idx = buf.indexOf('\n');
+      if (idx < 0) break;
+      const line = buf.slice(0, idx).trim();
+      buf = buf.slice(idx + 1);
+      if (!line) continue;
+      const msg = JSON.parse(line);
+      if (msg.id != null && replies.has(msg.id)) {
+        replies.get(msg.id)(msg);
+        replies.delete(msg.id);
+      }
+    }
+  });
+  child.stderr.resume();
+  const rpc = (id, method, params) => new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`RPC timeout: ${method}`)), 10000);
+    replies.set(id, msg => { clearTimeout(timer); resolve(msg); });
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+  });
+  try {
+    await rpc(1, 'initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 't', version: '1' } });
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
+    const created = await rpc(2, 'tools/call', { name: 'browser_tabs', arguments: { action: 'new', url: 'about:blank' } });
+    assert.ok(!created.error && !created.result?.isError);
+    if (process.platform !== 'win32') {
+      assert.ok(processesMatching(tmp).length > 0, 'expected headless browser running with isolated TMPDIR');
+    }
+    const exit = new Promise(resolve => child.once('exit', (code, signal) => resolve({ code, signal })));
+    child.stdin.end();
+    if (process.platform !== 'win32') {
+      child.kill('SIGTERM');
+      await delay(10);
+      child.kill('SIGTERM');
+    }
+    const result = await Promise.race([
+      exit,
+      delay(6000).then(() => { throw new Error('browser-mcp did not exit promptly'); }),
+    ]);
+    assert.equal(result.signal, null, `expected graceful exit, got signal ${result.signal}`);
+    assert.equal(result.code, 0, `expected exit code 0, got ${result.code}`);
+    await delay(150);
+    assert.deepEqual(processesMatching(tmp), [], 'expected zero orphaned browser processes after teardown');
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    await rm(dir, { recursive: true, force: true });
+  }
 });

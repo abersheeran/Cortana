@@ -202,15 +202,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Order to the BACK without ever activating the app or stealing key/frontmost focus!
         win.orderBack(nil)
         win.displayIfNeeded()
-        for _ in 0..<50 {
+        let selfPid = Int(ProcessInfo.processInfo.processIdentifier)
+        var registered = false
+        for _ in 0..<250 {
             if let list = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]],
-               list.contains(where: {
-                   ($0[kCGWindowNumber as String] as? Int) == win.windowNumber &&
-                   !(($0[kCGWindowOwnerName as String] as? String) ?? "").isEmpty
+               list.contains(where: { entry in
+                   guard (entry[kCGWindowNumber as String] as? Int) == win.windowNumber,
+                         (entry[kCGWindowOwnerPID as String] as? Int) == selfPid,
+                         let owner = entry[kCGWindowOwnerName as String] as? String, !owner.isEmpty,
+                         (entry[kCGWindowLayer as String] as? Int) == 0,
+                         let alpha = (entry[kCGWindowAlpha as String] as? NSNumber)?.doubleValue, alpha > 0,
+                         let boundsDict = entry[kCGWindowBounds as String] as? NSDictionary,
+                         let rect = CGRect(dictionaryRepresentation: boundsDict),
+                         rect.width >= 40, rect.height >= 40
+                   else { return false }
+                   return true
                }) {
+                registered = true
                 break
             }
-            Thread.sleep(forTimeInterval: 0.01)
+            // Pump the main RunLoop so AppKit flushes the off-focus window transaction to WindowServer.
+            RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.02))
+        }
+        if !registered {
+            fputs("Synthetic window \(win.windowNumber) did not appear in CGWindowList within 5s\n", stderr)
+            exit(1)
         }
         return (win, field)
     }

@@ -418,3 +418,103 @@ test('coordinate gestures use only the specified page and always release the but
   assert.deepEqual(calls, [['move', 0, 1, { steps: 5 }], ['click', 5, 3, { button: undefined, clickCount: 1 }],
     ['move', 3, 4], ['down'], ['move', 99, 5, { steps: 12 }], ['up']]);
 });
+
+function mockHeadlessBrowser({ hangClose = false } = {}) {
+  const browser = new EventEmitter();
+  const proc = Object.assign(new EventEmitter(), { pid: 999999, exitCode: null, signalCode: null });
+  let connected = true;
+  let kills = 0;
+  let closeResolve;
+  browser.newContext = async () => new Context();
+  browser.isConnected = () => connected;
+  browser._connection = {
+    toImpl: () => ({
+      options: {
+        browserProcess: {
+          process: proc,
+          kill: async () => {
+            kills++;
+            proc.exitCode = 0;
+            proc.emit('exit', 0, 'SIGKILL');
+            closeResolve?.();
+          },
+        },
+      },
+    }),
+  };
+  browser.close = async () => {
+    connected = false;
+    browser.emit('disconnected');
+    if (hangClose) {
+      await new Promise(resolve => { closeResolve = resolve; });
+      return;
+    }
+    proc.exitCode = 0;
+    proc.emit('exit', 0, null);
+  };
+  return { browser, getKills: () => kills };
+}
+
+test('headless close escalates to browserProcess.kill when browser.close hangs after CDP disconnect', async () => {
+  const mock = mockHeadlessBrowser({ hangClose: true });
+  const session = new BrowserSession(
+    parseOptions(['--headless'], {}),
+    { launch: async () => mock.browser },
+    undefined,
+    { closeGraceMs: 250, postDisconnectGraceMs: 25 },
+  );
+  await session.getTabs();
+  const started = performance.now();
+  await Promise.all([session.close(), session.close()]);
+  assert.equal(mock.getKills(), 1);
+  assert.ok(performance.now() - started < 1000);
+});
+
+test('headless close reaps browser launched while shutdown races with connect', async () => {
+  const gate = Promise.withResolvers();
+  const mock = mockHeadlessBrowser({ hangClose: true });
+  const session = new BrowserSession(
+    parseOptions(['--headless'], {}),
+    { launch: async () => { await gate.promise; return mock.browser; } },
+    undefined,
+    { closeGraceMs: 250, postDisconnectGraceMs: 25 },
+  );
+  const connecting = session.getTabs();
+  const closing = session.close();
+  gate.resolve();
+  await assert.rejects(connecting, /stopping/);
+  await closing;
+  assert.equal(mock.getKills(), 1);
+});
+
+test('extension mode never inspects browser process handles or kills external browsers', async () => {
+  let kills = 0;
+  let cdpInspected = false;
+  const browser = new EventEmitter();
+  const context = new Context(new Page());
+  browser.contexts = () => [context];
+  browser.isConnected = () => true;
+  browser.newBrowserCDPSession = async () => { cdpInspected = true; throw new Error('must not inspect'); };
+  browser._connection = {
+    toImpl: () => ({
+      options: {
+        browserProcess: {
+          process: { pid: process.pid + 100000, exitCode: null, signalCode: null, once() {} },
+          kill: async () => { kills++; },
+        },
+      },
+    }),
+  };
+  browser.close = async () => { browser.emit('disconnected'); };
+  const session = new BrowserSession(
+    parseOptions(['--extension'], {}),
+    { connectOverCDP: async () => browser },
+    undefined,
+    { closeGraceMs: 20, postDisconnectGraceMs: 10 },
+  );
+  await session.getTabs();
+  session.forceKillSync();
+  await session.close();
+  assert.equal(cdpInspected, false);
+  assert.equal(kills, 0);
+});

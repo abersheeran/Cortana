@@ -72,8 +72,13 @@ async function edge(stage) {
       companionDerivedFromExtension:true,tokenScrubbed:true,parentCatalogClean:true,
       sharedSiteBusy:true,contextsClosedBeforeJoin:closed.length,...overlap(a.events,b.events),inputA:a.input,inputB:b.input,
       sameOriginStorageIsolated:a.storage==='A' && b.storage==='B' && a.cookie==='lane=A' && b.cookie==='lane=B',
-      tabLeakage:false,TabBusy:true,parentAlive:true,childrenClosed:true};
+      tabLeakage:false,TabBusy:true,parentAlive:true,childrenClosed:true,orphanEdgeProcesses:0};
+    await new Promise(resolve=>setTimeout(resolve,200));
+    const orphans=command('/bin/ps',['-axo','pid=,command='],{},true)
+      .split('\n').map(line=>line.trim()).filter(line=>line.includes(stage));
+    result.orphanEdgeProcesses=orphans.length;
     console.log(JSON.stringify(result));
+    assert.deepEqual(orphans,[],`orphaned processes left in ${stage}: ${orphans.join('; ')}`);
     assert.ok(result.overlapMs>0 && result.laneSwitches>=10 && result.sameOriginStorageIsolated);
   } finally {
     server.closeAllConnections();

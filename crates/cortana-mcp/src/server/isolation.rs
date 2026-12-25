@@ -7,6 +7,12 @@ pub(super) struct Flights {
     active: HashMap<u64, (TabOwner, Option<String>, bool)>,
 }
 
+impl Flights {
+    pub(super) fn is_empty(&self) -> bool {
+        self.active.is_empty()
+    }
+}
+
 struct Reservation(Arc<StdMutex<Usage>>, u64);
 impl Drop for Reservation {
     fn drop(&mut self) {

@@ -1419,7 +1419,7 @@ impl Invocation {
             && matches!(tabs::Call::new(&tool.name, &arguments), tabs::Call::New)
             && !inner.tab_runs.idle(&caller.tape)
         {
-            let hold = tabs::TabHold::new(inner, &caller.tape);
+            let hold = tabs::TabHold::new_child(inner, &caller.tape);
             let (server, caller, args) = (server.clone(), caller.clone(), arguments.clone());
             tokio::spawn(async move {
                 let _hold = hold;

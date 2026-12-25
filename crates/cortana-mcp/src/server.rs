@@ -38,7 +38,9 @@ pub(crate) const DETACH_NOTE: &str = "\n### Note\nEdge 扩展调试器已脱离�
 /// Longest wait between connection attempts.
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
 /// How long an idle or lost connection has to close cleanly.
-const CLOSE_GRACE: Duration = Duration::from_secs(2);
+/// Exceeds `rmcp`'s 3 s child-drop grace so graceful stdio teardown completes
+/// before process-group fallback termination fires.
+const CLOSE_GRACE: Duration = Duration::from_secs(4);
 /// Most resources taken from one server's `resources/list`, across pages.
 pub(crate) const MAX_RESOURCES: usize = 200;
 
@@ -1507,8 +1509,53 @@ impl Server {
         ready.conn.terminate(grace).await;
     }
 
+    /// Whether live runs or holds still require this server to stay open.
+    /// Isolated companions serve subagents only, so unrelated parent topic work
+    /// does not pin an idle companion browser.
+    fn has_live_runs(&self) -> bool {
+        if self.is_companion() {
+            self.tab_runs.has_live_child_work()
+        } else {
+            self.tab_runs.has_live_work()
+        }
+    }
+
+    /// Terminates an isolated headless browser companion once no subagent runs,
+    /// holds, in-flight calls, or creation flights remain on it.
+    pub(crate) async fn close_companion_if_idle(&self, force_on_error: bool) {
+        if !self.is_companion() || self.tab_runs.has_live_child_work() {
+            return;
+        }
+        let ready = {
+            let mut state = self.state.lock().await;
+            if self.tab_runs.has_live_child_work() {
+                return;
+            }
+            let idle = matches!(&*state, State::Ready(ready) if {
+                let usage = ready.usage.lock().unwrap();
+                usage.in_flight == 0
+                    && usage.flights.is_empty()
+                    && (force_on_error || !usage.tabs.has_tracked_tabs())
+            });
+            if !idle {
+                return;
+            }
+            let Some(ready) = take_ready(&mut state) else {
+                return;
+            };
+            self.show_idle();
+            ready
+        };
+        tracing::debug!(server = %self.config.name, "closing idle isolated browser companion");
+        ready.conn.terminate(CLOSE_GRACE).await;
+    }
+
     /// Defer disconnect until the last real call, run and approval have released the session.
     pub(crate) async fn close_empty_if_idle(&self) {
+        if self.is_companion() {
+            self.close_companion_if_idle(false).await;
+            return;
+        }
         if !self.uses_extension_window() || self.tab_runs.has_live_work() {
             return;
         }
@@ -1591,7 +1638,7 @@ impl Server {
         let Ok(mut state) = self.state.try_lock() else {
             return false;
         };
-        if !self.idle_due(&state, now) || self.config.sites && self.tab_runs.has_live_work() {
+        if !self.idle_due(&state, now) || self.config.sites && self.has_live_runs() {
             return false;
         }
         let Some(ready) = take_ready(&mut state) else {

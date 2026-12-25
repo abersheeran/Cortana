@@ -996,6 +996,14 @@ impl TabState {
         self.tabs.as_deref() == Some(&[])
     }
 
+    /// Whether any tabs are currently tracked on this connection.
+    pub(crate) fn has_tracked_tabs(&self) -> bool {
+        if let Some(multi) = &self.multi {
+            return !multi.tabs_by_id.is_empty();
+        }
+        self.tabs.as_ref().is_some_and(|tabs| !tabs.is_empty())
+    }
+
     /// The current tab index reported by the browser, if known.
     pub(crate) fn current_index(&self) -> Option<usize> {
         self.current_index
@@ -1232,10 +1240,21 @@ pub(crate) struct Runs(Arc<Mutex<RunState>>);
 
 #[derive(Default)]
 struct RunState {
-    active_runs: HashMap<String, String>,
+    active_runs: HashMap<String, ActiveRun>,
     holds: HashMap<String, usize>,
+    child_holds: usize,
     next_hold_id: u64,
-    hold_tapes: HashMap<u64, String>,
+    hold_tapes: HashMap<u64, HoldEntry>,
+}
+
+struct ActiveRun {
+    run_id: String,
+    child: bool,
+}
+
+struct HoldEntry {
+    tape: String,
+    child: bool,
 }
 
 impl RunState {
@@ -1246,19 +1265,35 @@ impl RunState {
 
 impl Runs {
     /// Marks the beginning of a run on this tape.
+    #[cfg(test)]
     pub(crate) fn start(&self, run: &RunContext) {
+        self.start_run(run, false);
+    }
+
+    /// Marks the beginning of a parent or subagent run on this tape.
+    pub(crate) fn start_run(&self, run: &RunContext, child: bool) {
         self.0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .active_runs
-            .insert(run.tape.name().into(), run.run_id.clone());
+            .insert(
+                run.tape.name().into(),
+                ActiveRun {
+                    run_id: run.run_id.clone(),
+                    child,
+                },
+            );
     }
 
     /// Ends the matching run and reports whether its tape can be cleaned up.
     pub(crate) fn finish(&self, run: &RunContext) -> bool {
         let tape = run.tape.name();
         let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if state.active_runs.get(tape) == Some(&run.run_id) {
+        if state
+            .active_runs
+            .get(tape)
+            .is_some_and(|active| active.run_id == run.run_id)
+        {
             state.active_runs.remove(tape);
         }
         state.idle(tape)
@@ -1274,6 +1309,12 @@ impl Runs {
     pub(crate) fn has_live_work(&self) -> bool {
         let state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         !state.active_runs.is_empty() || !state.holds.is_empty()
+    }
+
+    /// Whether any subagent run or subagent tab hold is still active.
+    pub(crate) fn has_live_child_work(&self) -> bool {
+        let state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        state.child_holds > 0 || state.active_runs.values().any(|active| active.child)
     }
 }
 
@@ -1325,10 +1366,10 @@ impl RunState {
     }
 
     fn transfer(&mut self, id: u64, to: &str) {
-        if let Some(tape) = self.hold_tapes.get_mut(&id)
-            && tape != to
+        if let Some(entry) = self.hold_tapes.get_mut(&id)
+            && entry.tape != to
         {
-            let from = std::mem::replace(tape, to.into());
+            let from = std::mem::replace(&mut entry.tape, to.into());
             self.release(&from);
             *self.holds.entry(to.into()).or_default() += 1;
         }
@@ -1337,6 +1378,14 @@ impl RunState {
 
 impl TabHold {
     pub(crate) fn new(inner: &Arc<Inner>, tape: &str) -> Self {
+        Self::create(inner, tape, false)
+    }
+
+    pub(crate) fn new_child(inner: &Arc<Inner>, tape: &str) -> Self {
+        Self::create(inner, tape, true)
+    }
+
+    fn create(inner: &Arc<Inner>, tape: &str, child: bool) -> Self {
         let mut state = inner
             .tab_runs
             .0
@@ -1344,8 +1393,17 @@ impl TabHold {
             .unwrap_or_else(PoisonError::into_inner);
         state.next_hold_id += 1;
         let id = state.next_hold_id;
-        state.hold_tapes.insert(id, tape.into());
+        state.hold_tapes.insert(
+            id,
+            HoldEntry {
+                tape: tape.into(),
+                child,
+            },
+        );
         *state.holds.entry(tape.into()).or_default() += 1;
+        if child {
+            state.child_holds += 1;
+        }
         Self {
             inner: Arc::downgrade(inner),
             id,
@@ -1377,14 +1435,17 @@ impl Drop for TabHold {
                 .0
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            let Some(tape) = state.hold_tapes.remove(&self.id) else {
+            let Some(entry) = state.hold_tapes.remove(&self.id) else {
                 return;
             };
-            state.release(&tape);
-            if !state.idle(&tape) {
+            if entry.child {
+                state.child_holds = state.child_holds.saturating_sub(1);
+            }
+            state.release(&entry.tape);
+            if !state.idle(&entry.tape) {
                 return;
             }
-            tape
+            entry.tape
         };
         // Also cover a dropped receipt, aborted delivery or cancelled task. Cleanup
         // rechecks idleness and ownership under the server's serial lock.
@@ -1458,19 +1519,31 @@ async fn cleanup(inner: &Inner, server: &Server, mode: Cleanup<'_>, timeout: Dur
     if server.supports_tab_id() {
         if mode.due(inner, server) {
             let limit = timeout.min(server.config.call_timeout);
-            if time::timeout(limit, cleanup_multi(inner, server, mode))
-                .await
-                .is_err()
+            let close_failed = match time::timeout(limit, cleanup_multi(inner, server, mode)).await
             {
-                tracing::warn!(server = %server.config.name, ?target, "timed out cleaning up browser tabs");
-            }
+                Ok(failed) => failed,
+                Err(_) => {
+                    tracing::warn!(server = %server.config.name, ?target, "timed out cleaning up browser tabs");
+                    true
+                }
+            };
             if !matches!(mode, Cleanup::Shutdown) {
-                server.close_empty_if_idle().await;
+                if server.is_companion() {
+                    server.close_companion_if_idle(close_failed).await;
+                } else {
+                    server.close_empty_if_idle().await;
+                }
             }
         }
         return;
     }
-    if !mode.due(inner, server) || !server.has_owned_tabs(target) || !visible(inner, server) {
+    if !mode.due(inner, server) {
+        return;
+    }
+    if !server.has_owned_tabs(target) || !visible(inner, server) {
+        if !matches!(mode, Cleanup::Shutdown) && server.is_companion() {
+            server.close_companion_if_idle(false).await;
+        }
         return;
     }
 
@@ -1589,17 +1662,18 @@ async fn cleanup(inner: &Inner, server: &Server, mode: Cleanup<'_>, timeout: Dur
 
 /// Each idle tape may clean its own tabs while other tapes are still using
 /// the same connection. Never wait for a sibling's live stripe.
-async fn cleanup_multi(inner: &Inner, server: &Server, mode: Cleanup<'_>) {
+/// Returns `true` if any close request failed.
+async fn cleanup_multi(inner: &Inner, server: &Server, mode: Cleanup<'_>) -> bool {
     let target = match mode {
         Cleanup::Tape(tape) => Some(tape),
         _ => None,
     };
     let shutdown = matches!(mode, Cleanup::Shutdown);
     if !server.has_owned_tabs(target) || !visible(inner, server) {
-        return;
+        return false;
     }
     let Some(conn) = server.ready_with_owned_tabs(target).await else {
-        return;
+        return false;
     };
     if !conn.tabs().last_reported() && conn.supports_tab_id() {
         let _ = cleanup_call(&conn, Call::List, json!({"action":"list"})).await;
@@ -1607,9 +1681,10 @@ async fn cleanup_multi(inner: &Inner, server: &Server, mode: Cleanup<'_>) {
     // A close report can itself reveal one last popup. Drain newly inherited
     // IDs without retrying a failed close or touching a sibling's tab.
     let mut attempted = std::collections::HashSet::new();
+    let mut had_error = false;
     loop {
         let Some(tabs) = conn.tabs().multi else {
-            return;
+            return had_error;
         };
         let mut eligible: Vec<_> = tabs
             .tabs_by_id
@@ -1654,10 +1729,12 @@ async fn cleanup_multi(inner: &Inner, server: &Server, mode: Cleanup<'_>) {
             )
             .await
             {
+                had_error = true;
                 tracing::warn!(server = %server.config.name, %id, %error, "cannot close browser tab");
             }
         }
     }
+    had_error
 }
 
 async fn cleanup_call(

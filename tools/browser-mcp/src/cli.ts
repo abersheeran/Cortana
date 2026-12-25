@@ -83,15 +83,25 @@ async function main(secret?: string) {
   const server = new McpServer({ name: 'cortana-browser-mcp', version: '0.1.0' });
   registerTools(server, browser, options.outputDir, text => redact(text, secret));
 
-  let stopping = false;
-  const shutdown = async () => {
-    if (stopping) return;
-    stopping = true;
-    const results = await Promise.allSettled([server.close(), browser.close()]);
-    if (results.some(result => result.status === 'rejected')) process.exitCode = 1;
+  let shutdownPromise: Promise<void> | undefined;
+  const shutdown = () => {
+    if (shutdownPromise) return;
+    const hardStop = setTimeout(() => {
+      browser.forceKillSync();
+      process.exit(process.exitCode ?? 0);
+    }, 2500);
+    hardStop.unref();
+    shutdownPromise = Promise.allSettled([server.close(), browser.close()]).then(results => {
+      clearTimeout(hardStop);
+      if (results.some(result => result.status === 'rejected')) process.exitCode = 1;
+      process.exit(process.exitCode ?? 0);
+    });
   };
-  process.once('SIGINT', shutdown);
-  process.once('SIGTERM', shutdown);
+  // Keep signal listeners installed throughout teardown so a follow-up SIGTERM/SIGINT
+  // cannot kill Node before the headless browser process group is reaped.
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
+  process.once('exit', () => browser.forceKillSync());
   process.stdin.once('end', shutdown);
   process.stdin.once('close', shutdown);
   server.server.onclose = shutdown;

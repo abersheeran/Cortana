@@ -1180,3 +1180,163 @@ async fn companion_lacking_isolated_context_fails_closed() {
     assert!(err.contains("IsolatedBrowserUnavailable"), "{err}");
     assert_eq!(b.server().status().state, "idle");
 }
+
+fn child_named(b: &Browser, tape: &str, run_id: &str) -> ToolContext {
+    let mut ctx = child(b);
+    ctx.run.tape = Tape::new(tape, Arc::new(InMemoryTapeStore::default()));
+    ctx.run.run_id = run_id.into();
+    ctx
+}
+
+#[tokio::test]
+async fn isolated_companion_reuses_concurrently_and_closes_when_last_finishes() {
+    use crate::IsolatedBrowser;
+    use cortana_core::{RunOutput, Usage};
+
+    let b = Browser::with_contexts(true, |cfg| {
+        cfg.transport = transport(&["--extension", "--background"]);
+        cfg.isolated_browser =
+            IsolatedBrowser::Companion(transport(&["--headless", "--isolated-profile"]));
+    });
+    let hook = b.h.mcp.hook();
+
+    // Parent topic opens a tab on the primary `--extension` server (link 0) and stays active.
+    hook.on_run_start(&b.h.ctx.run, "parent").await.unwrap();
+    b.reply(TABS, list(), EMPTY);
+    b.reply(TABS, new(A), page("p1", A, &listing(&[("p1", A)])));
+    b.call(TABS, new(A)).await;
+    assert_eq!(b.fake.link_count(), 1);
+    assert!(!b.fake.link(0).terminated());
+
+    // Two concurrent subagents share ONE isolated companion connection (link 1).
+    let sub_a = child_named(&b, "cortana:subagent:a", "run-a");
+    let sub_b = child_named(&b, "cortana:subagent:b", "run-b");
+    let sub_tools = b.h.mcp.subagent_tools();
+    hook.on_run_start(&sub_a.run, "a").await.unwrap();
+    hook.on_run_start(&sub_b.run, "b").await.unwrap();
+
+    b.reply(
+        TABS,
+        json!({"action":"new","url":A,"background":true,"isolatedContext":sub_a.run.tape.name()}),
+        page("c1", A, &listing(&[("c1", A)])),
+    );
+    sub_tools[1].call(&sub_a, args(TABS, new(A))).await.unwrap();
+    assert_eq!(b.fake.link_count(), 2);
+
+    b.reply(
+        TABS,
+        json!({"action":"new","url":B,"background":true,"isolatedContext":sub_b.run.tape.name()}),
+        page("c2", B, &listing(&[("c1", A), ("c2", B)])),
+    );
+    sub_tools[1].call(&sub_b, args(TABS, new(B))).await.unwrap();
+    assert_eq!(
+        b.fake.link_count(),
+        2,
+        "concurrent subagents must reuse one companion"
+    );
+
+    let done = RunOutput {
+        run_id: String::new(),
+        text: String::new(),
+        steps: 1,
+        usage: Usage::default(),
+    };
+
+    // Subagent A finishes: only A's tab closes; companion stays open for Subagent B.
+    b.reply(TABS, close("c1"), listing(&[("c2", B)]));
+    hook.on_run_end(&sub_a.run, Ok(&done)).await.unwrap();
+    assert!(
+        !b.fake.link(1).terminated(),
+        "companion must stay alive while sibling subagent B is active"
+    );
+    assert!(!b.fake.link(0).terminated());
+
+    // Subagent B finishes: B's tab closes and companion closes immediately,
+    // even while the parent topic run and primary `--extension` tab remain active.
+    b.reply(TABS, close("c2"), EMPTY);
+    hook.on_run_end(&sub_b.run, Ok(&done)).await.unwrap();
+    assert!(
+        b.fake.link(1).terminated(),
+        "companion must terminate immediately when the last subagent completes"
+    );
+    assert!(
+        !b.fake.link(0).terminated(),
+        "closing companion must never touch primary extension browser"
+    );
+    assert_eq!(b.server().status().state, "ready");
+
+    // Clean up parent run and shut down.
+    b.reply(TABS, close("p1"), EMPTY);
+    hook.on_run_end(&b.h.ctx.run, Ok(&done)).await.unwrap();
+    b.h.mcp.shutdown().await;
+    assert!(b.fake.link(0).terminated());
+}
+
+#[tokio::test]
+async fn isolated_companion_cancel_respects_child_hold_and_closes_zero_tab_or_failed_close() {
+    use crate::IsolatedBrowser;
+
+    let b = Browser::with_contexts(true, |cfg| {
+        cfg.transport = transport(&["--extension", "--background"]);
+        cfg.isolated_browser =
+            IsolatedBrowser::Companion(transport(&["--headless", "--isolated-profile"]));
+    });
+    let hook = b.h.mcp.hook();
+    let sub_tools = b.h.mcp.subagent_tools();
+
+    // Case 1: Subagent C connects via discovery (opens 0 tabs) while Subagent D has an in-flight child TabHold.
+    let sub_c = child_named(&b, "cortana:subagent:c", "run-c");
+    let sub_d = child_named(&b, "cortana:subagent:d", "run-d");
+    hook.on_run_start(&sub_c.run, "c").await.unwrap();
+    hook.on_run_start(&sub_d.run, "d").await.unwrap();
+    let hold_d = TabHold::new_child(&b.h.mcp.0, sub_d.run.tape.name());
+    let _ = sub_tools[0]
+        .call(&sub_c, json!({"server": "edge"}))
+        .await
+        .unwrap();
+    assert_eq!(b.fake.link_count(), 1);
+    assert!(!b.fake.link(0).terminated());
+
+    // Cancelling C and D while D's child TabHold is still alive must NOT terminate companion yet.
+    hook.on_run_cancel(&sub_c.run);
+    hook.on_run_cancel(&sub_d.run);
+    settle().await;
+    assert!(
+        !b.fake.link(0).terminated(),
+        "companion must wait for in-flight child TabHold before closing"
+    );
+
+    // Dropping D's child TabHold releases the last child work and closes the zero-tab companion immediately.
+    drop(hold_d);
+    timeout(WAIT, async {
+        while !b.fake.link(0).terminated() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("zero-tab companion should close once last child TabHold drops");
+
+    // Case 2: Subsequent subagent lazily starts a fresh companion (link 1); if cancelled and tab close fails,
+    // the companion still terminates immediately so no headless browser leaks.
+    let sub_e = child_named(&b, "cortana:subagent:e", "run-e");
+    hook.on_run_start(&sub_e.run, "e").await.unwrap();
+    b.reply(
+        TABS,
+        json!({"action":"new","url":A,"background":true,"isolatedContext":sub_e.run.tape.name()}),
+        page("c9", A, &listing(&[("c9", A)])),
+    );
+    sub_tools[1].call(&sub_e, args(TABS, new(A))).await.unwrap();
+    assert_eq!(b.fake.link_count(), 2);
+    assert!(!b.fake.link(1).terminated());
+
+    b.fail(TABS, close("c9"), "target page hung");
+    hook.on_run_cancel(&sub_e.run);
+    timeout(WAIT, async {
+        while !b.fake.link(1).terminated() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("companion should still close when final tab close fails on cancellation");
+    assert_eq!(b.server().status().state, "idle");
+}

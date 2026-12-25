@@ -42,7 +42,9 @@ use crate::{
 };
 
 /// How long [`Mcp::shutdown`] gives each connection to close cleanly.
-const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+/// Exceeds `rmcp`'s 3 s child-drop grace so graceful stdio teardown completes
+/// before process-group fallback termination fires.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(4);
 /// How often idle connections are checked against `idle_timeout`.
 const REAP_EVERY: Duration = Duration::from_secs(30);
 /// Characters of a server's last error in `/mcp`.
@@ -327,10 +329,18 @@ pub(crate) fn start_reaper(inner: &Arc<Inner>) {
                 return;
             };
             for server in inner.all_servers() {
+                if server.is_companion() {
+                    server.close_companion_if_idle(false).await;
+                }
                 if server.is_idle_due(Instant::now()) {
                     tabs::cleanup_idle(&inner, server, tabs::CLEANUP_TIMEOUT).await;
                 }
-                if !server.config.sites || !inner.tab_runs.has_live_work() {
+                let busy = if server.is_companion() {
+                    inner.tab_runs.has_live_child_work()
+                } else {
+                    inner.tab_runs.has_live_work()
+                };
+                if !server.config.sites || !busy {
                     server.reap(Instant::now()).await;
                 }
             }
@@ -776,7 +786,8 @@ struct CatalogHook(Arc<Inner>);
 #[async_trait]
 impl Hook for CatalogHook {
     async fn on_run_start(&self, run: &RunContext, _: &str) -> Result<(), BoxError> {
-        self.0.tab_runs.start(run);
+        let child = self.0.owner.is_subagent(run);
+        self.0.tab_runs.start_run(run, child);
         Ok(())
     }
 
