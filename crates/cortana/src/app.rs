@@ -31,6 +31,7 @@ use crate::{
     approvals::{PendingApprovals, RegisteredTurn},
     attachments::{self, Attachment, AttachmentStore, PublicAttachment},
     claude_prompts::Owners,
+    code_agents::{CodeAgentDispatcher, CodeAgentId},
     hub::{ActiveConversationWork, Hub},
     lark::{LarkDreamSource, LarkService, LarkToolSource},
     learn::LearnToolSource,
@@ -44,7 +45,7 @@ use crate::{
     send_file::SendFile,
     skill_commands,
     task_progress::TaskTracker,
-    tool_policy::{FileTools, ToolPolicy},
+    tool_policy::{OrderedTools, ToolPolicy},
 };
 
 /// Run-state key storing the logical topic routing space (`"owner"` or an isolated channel).
@@ -72,6 +73,7 @@ pub(super) fn run_space(run: &RunContext) -> &str {
 
 pub(super) struct App {
     pub(super) agent: Arc<Agent>,
+    pub(super) code_agents: Arc<CodeAgentDispatcher>,
     pub(super) model: Arc<dyn Model>,
     pub(super) lark: LarkService,
     pub(super) live: Live,
@@ -104,6 +106,7 @@ pub(super) struct AppSettings {
     pub max_steps: Option<usize>,
     pub persona: String,
     pub live: LiveConfig,
+    pub configured_default: Option<CodeAgentId>,
     pub claude_code: Option<ClaudeCode>,
     /// The configured Shell approval mode, if Shell is enabled.
     pub shell_approval: Option<crate::policy::ApprovalMode>,
@@ -206,7 +209,8 @@ impl App {
         settings: AppSettings,
     ) -> Result<Self, BoxError> {
         let attachments = AttachmentStore::new(&settings.data_dir)?;
-        let tool_policy = ToolPolicy::new(&settings)?;
+        let code_agents = Arc::new(CodeAgentDispatcher::new(&settings, store.clone()));
+        let tool_policy = ToolPolicy::new(&settings, code_agents.policy)?;
         let lark = LarkService::new(&settings.data_dir, settings.live.offset.as_seconds());
         let live = Live::open(
             settings.live,
@@ -338,11 +342,14 @@ impl App {
             .hook(Arc::new(ReplyContext))
             .hook(LoopGuard::wrap_up().hook())
             .hook(Arc::new(approvals.clone()));
-        if settings.claude_code.is_some() || settings.codex.is_some() {
-            builder = builder.hook(Arc::new(BackgroundClaudeCode));
+        if code_agents.policy.effective_default().is_some() {
+            // The kernel sorts static tools by name. A source preserves preference order.
+            builder = builder
+                .hook(code_agents.clone())
+                .tool_source(Arc::new(OrderedTools(code_agents.tools())));
         }
         if let Some(files) = &settings.files {
-            builder = builder.tool_source(Arc::new(FileTools::new(files)));
+            builder = builder.tool_source(Arc::new(OrderedTools(files.tools())));
         }
         if let Some(mcp) = &settings.mcp {
             // Topic mounts append to the fixed tool list so its cached prefix stays stable.
@@ -352,8 +359,6 @@ impl App {
             .transcript_tools(store.clone())
             .into_iter()
             .chain(live.tools())
-            .chain(settings.claude_code.iter().flat_map(ClaudeCode::tools))
-            .chain(settings.codex.iter().flat_map(Codex::tools))
             .chain(settings.shell.iter().map(Shell::tool))
             .chain(settings.mcp.iter().flat_map(Mcp::tools))
         {
@@ -361,6 +366,7 @@ impl App {
         }
         Ok(Self {
             agent: Arc::new(builder.build()),
+            code_agents,
             model,
             lark,
             live,
@@ -1399,31 +1405,6 @@ impl TopicHooks {
         self.topics
             .record_task_in(&space, &active_channel, topic, id, trigger)
             .await
-    }
-}
-
-/// Keeps coding agents in background tasks instead of blocking a conversation turn.
-struct BackgroundClaudeCode;
-
-const FOREGROUND_CLAUDE_CODE: &str = r#"Claude Code only runs in scheduled tasks because a turn can take many minutes and would keep the owner waiting. Before task_create in chat and before claude_code inside a task, read the multi-turn conversation. If compacted or referring to earlier turns, check transcript_search and transcript_read first. Inspect claude_code_sessions with cwd for repository work, then {"session": "<id>"} for each candidate. Compare each initial goal, prior prompts and results, cwd, context_tokens and running status. A "started" turn is interrupted if the session is idle or a newer turn exists. Decide whether to resume or start fresh using all this context. Create a background task with task_create. Give it a self-contained prompt with the owner's requirements as stated, the context they rely on, the directory or session to continue, and how to check the result. Leave the design to Claude Code. Then tell the owner the work has started."#;
-
-const FOREGROUND_CODEX: &str = r#"Codex only runs in scheduled tasks because a turn can take many minutes and would keep the owner waiting. Before task_create in chat and before codex inside a task, read the multi-turn conversation. If compacted or referring to earlier turns, check transcript_search and transcript_read first. Inspect codex_sessions with cwd for repository work, then {"session": "<id>"} for each candidate. Compare each initial goal, prior prompts and results, cwd, context_tokens and running status. A "started" turn is interrupted if the session is idle or a newer turn exists. Decide whether to resume or start fresh using all this context. Create a background task with task_create. Give it a self-contained prompt with the owner's requirements as stated, the context they rely on, the directory or session to continue, and how to check the result. Leave the design to Codex. Then tell the owner the work has started."#;
-
-#[async_trait]
-impl Hook for BackgroundClaudeCode {
-    async fn before_tool_call(
-        &self,
-        run: &RunContext,
-        call: &mut ToolCall,
-    ) -> Result<ToolDecision, BoxError> {
-        if !is_task(run) {
-            match call.name.as_str() {
-                "claude_code" => return Ok(ToolDecision::Deny(FOREGROUND_CLAUDE_CODE.into())),
-                "codex" => return Ok(ToolDecision::Deny(FOREGROUND_CODEX.into())),
-                _ => {}
-            }
-        }
-        Ok(ToolDecision::Proceed)
     }
 }
 

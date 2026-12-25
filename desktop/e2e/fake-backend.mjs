@@ -16,7 +16,7 @@ if (command === 'desktop-config') {
   const request = JSON.parse(readFileSync(0, 'utf8'));
   if (request.action === 'read') write({ ok: true, snapshot: {
     revision: 'sha256:fixture-1', issue: null, default_prompt: 'You are Cortana.',
-    settings: { model: { name: 'cortana-test-model', api_key: null }, shell: {}, claude_code: {}, mcp: {} },
+    settings: { model: { name: 'cortana-test-model', api_key: null }, shell: {}, claude_code: {}, codex: { approval: 'ask' }, code_agent: { default: 'codex' }, mcp: {} },
   } });
   else write({ ok: false, code: 'invalid', error: '测试后端仅支持读取。' });
 } else if (readFileSync(config, 'utf8').includes('invalid fixture')) {
@@ -34,7 +34,11 @@ async function run() {
   const status = {
     protocol: Number(process.env.CORTANA_FAKE_PROTOCOL ?? 4), version: '0.1.0-test', config_path: config, data_dir: data,
     timezone: '+08:00', model: 'cortana-test-model', tape: 'desktop',
-    features: { reply_to: true, claude_code: true, codex: false, files: 'auto', shell: 'auto', mcp: true, sleep_idle_minutes: 30 },
+    features: { reply_to: true, claude_code: true, codex: true,
+      code_agent: { configured_default: 'codex', default: 'codex', agents: [
+        { id: 'claude_code', label: 'Claude Code', enabled: true, approval: 'auto' },
+        { id: 'codex', label: 'Codex', enabled: true, approval: 'ask' },
+      ] }, files: 'auto', shell: 'auto', mcp: true, sleep_idle_minutes: 30 },
   };
   const desktop = {
     name: 'desktop', label: '桌面', configured: true, enabled: true, state: 'running', detail: '桌面对话可用。',
@@ -698,7 +702,12 @@ async function run() {
       announce();
       return { cancelled: true };
     },
-    claude_sessions: () => ({ enabled: true, sessions }),
+    claude_sessions: () => ({ enabled: true, sessions: sessions.slice(0, 1) }),
+    code_sessions: () => ({
+      enabled: true, default_agent: 'codex',
+      agents: status.features.code_agent.agents.map(({ id, label, enabled }) => ({ id, label, enabled })),
+      sessions: sessions.map((session, i) => ({ ...session, agent: i ? 'codex' : 'claude_code', agent_label: i ? 'Codex' : 'Claude Code' })),
+    }),
     mcp_status: (params = {}) => {
       validateParams(params, []);
       return { enabled: true, configured: servers.length, enabled_servers: servers.length, servers,

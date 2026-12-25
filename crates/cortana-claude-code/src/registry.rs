@@ -201,6 +201,15 @@ impl Registry {
         }))
     }
 
+    /// Check membership without sorting or exposing session history.
+    pub(super) async fn has_session(&self, id: &str) -> Result<bool, BoxError> {
+        Ok(self
+            .read()
+            .await?
+            .iter()
+            .any(|session| session.info.id == id))
+    }
+
     /// Return all sessions by recency with current busy flags.
     pub(super) async fn listed(&self) -> Result<Vec<(Session, bool)>, BoxError> {
         let mut sessions = self.read().await?;

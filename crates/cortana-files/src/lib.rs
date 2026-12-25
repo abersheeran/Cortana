@@ -247,13 +247,13 @@ impl Files {
                  "limit": {"type": "integer", "minimum": 1, "description": "Page size. Defaults to and is capped at 2,000 lines or 200 directory entries."}
              }})),
             (Kind::Write,
-             "Fallback tool (lowest priority) to create or overwrite one UTF-8 text file up to 10 MiB when no dedicated tool applies. Missing parent directories are created. Never use it for memory, skills, tasks, or other managed data. Use file_edit for small targeted changes, a script for programmatic or bulk generation and transforms, and Claude Code in a background task for coding or multi-step changes.",
+             "Fallback tool (lowest priority) to create or overwrite one UTF-8 text file up to 10 MiB when no dedicated tool applies. Missing parent directories are created. Never use it for memory, skills, tasks, or other managed data. Use file_edit for small targeted changes, a script for programmatic or bulk generation and transforms, and the selected Code Agent in a background task for coding or multi-step changes.",
              json!({"type": "object", "additionalProperties": false, "required": ["path", "content"], "properties": {
                  "path": path,
                  "content": {"type": "string", "maxLength": MAX_BYTES, "description": "Complete text to write, at most 10 MiB in UTF-8."}
              }})),
             (Kind::Edit,
-             "Fallback tool (lowest priority) to replace exact text in one UTF-8 file up to 10 MiB when no dedicated tool applies. Include enough context to match once or set replace_all to replace all non-overlapping matches. Never use it for memory, skills, tasks, or other managed data. Use a script for programmatic or multi-file edits and Claude Code in a background task for coding or multi-step changes.",
+             "Fallback tool (lowest priority) to replace exact text in one UTF-8 file up to 10 MiB when no dedicated tool applies. Include enough context to match once or set replace_all to replace all non-overlapping matches. Never use it for memory, skills, tasks, or other managed data. Use a script for programmatic or multi-file edits and the selected Code Agent in a background task for coding or multi-step changes.",
              json!({"type": "object", "additionalProperties": false, "required": ["path", "old_text", "new_text"], "properties": {
                  "path": path,
                  "old_text": {"type": "string", "minLength": 1},

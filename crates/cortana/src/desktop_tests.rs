@@ -9,7 +9,7 @@ use std::{
 
 use crate::policy::{ApprovalMode, AutoJudge, ShellPolicy};
 use async_trait::async_trait;
-use cortana_claude_code::{Approver as ClaudeApprover, Choice, Question, SessionInfo};
+use cortana_claude_code::{Approver as ClaudeApprover, Choice, ClaudeCode, Question, SessionInfo};
 use cortana_core::{
     AssistantMessage, Delta, EntryKind, LlmRequest, LlmResponse, Message, Model, ModelError,
     RunContext, Tape, ToolCall, ToolContext, Usage,
@@ -300,9 +300,10 @@ impl Gui {
                     max_steps: None,
                     persona: "Test persona".into(),
                     live: config.live,
-                    claude_code: claude_code.clone(),
+                    claude_code,
                     shell_approval: None,
-                    claude_code_approval: None,
+                    configured_default: config.configured_default,
+                    claude_code_approval: Some(config.claude_code_approval),
                     codex_approval: codex.as_ref().map(|_| config.codex_approval),
                     codex,
                     file_delivery: config
@@ -335,7 +336,6 @@ impl Gui {
             app,
             store,
             status,
-            claude_code,
             mcp,
             mcp_configured: config.mcp_configured,
             outbox: Arc::new(RouterOutbox(owner)),
@@ -920,6 +920,10 @@ async fn ready_status_and_request_validation() {
         ready["features"],
         json!({
             "claude_code": false, "codex": false, "files": "auto", "shell": null,
+            "code_agent":{"configured_default":null, "default":null, "agents":[
+                {"id":"claude_code","label":"Claude Code","enabled":false,"approval":null},
+                {"id":"codex","label":"Codex","enabled":false,"approval":null}
+            ]},
             "mcp": false, "sleep_idle_minutes": 0, "reply_to": true,
         })
     );
@@ -2261,8 +2265,12 @@ async fn reads_saved_claude_sessions_and_revokes_shared_mcp_approvals() {
 name = "scripted"
 [sleep]
 idle_minutes = 0
+[code_agent]
+default = "codex"
 [claude_code]
 command = "unused-test-command"
+[codex]
+approval = "ask"
 [mcp.servers.local]
 command = "unused-test-command"
 description = "Offline fixture"
@@ -2305,6 +2313,38 @@ enabled = false
     );
     assert_eq!(sessions["sessions"][1]["last_request"], "Inspect");
     assert_eq!(sessions["sessions"][1]["last_reply"], "Done");
+    assert_eq!(
+        ready["features"]["code_agent"],
+        json!({
+            "configured_default":"codex", "default":"codex", "agents":[
+                {"id":"claude_code","label":"Claude Code","enabled":true,"approval":"auto"},
+                {"id":"codex","label":"Codex","enabled":true,"approval":"ask"}
+            ]
+        })
+    );
+    fs::write(
+        temp.0.join("codex-sessions.json"),
+        json!([
+            {"id":"two", "title":"Shared ID", "cwd":temp.0, "created":1,"last_used":4,"turns":2,
+            "context_tokens":73, "last_prompt":"Check","last_result":"OK"}
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    let all = gui.result("code_sessions", None).await;
+    assert_eq!(all["default_agent"], "codex");
+    assert_eq!(all["enabled"], true);
+    assert_eq!(all["sessions"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        all["sessions"][0],
+        json!({
+            "agent":"codex","agent_label":"Codex","id":"two","title":"Shared ID","cwd":temp.0,
+            "last_used":4,"turns":2,"context_tokens":73,"last_request":"Check","last_reply":"OK","running":false
+        })
+    );
+    assert_eq!(all["sessions"][1]["agent"], "claude_code");
+    assert_eq!(all["sessions"][1]["id"], "two");
+    assert_eq!(all["sessions"][2]["id"], "one");
     let mcp = gui.result("mcp_status", None).await;
     assert_eq!(mcp["configured"], 2);
     assert_eq!(mcp["enabled_servers"], 1);
@@ -2778,6 +2818,7 @@ async fn external_lease_holder_releases_to_desktop_without_running_the_same_task
                 live: config.live,
                 claude_code: None,
                 shell_approval: None,
+                configured_default: None,
                 claude_code_approval: None,
                 codex: None,
                 codex_approval: None,

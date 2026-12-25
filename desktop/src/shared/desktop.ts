@@ -125,7 +125,7 @@ export type ConfigReply = { ok: true; snapshot: ConfigSnapshot } | { ok: false; 
 export type RevealItem =
   | { kind: 'config' | 'data' }
   | { kind: 'memory'; path?: string }
-  | { kind: 'session'; id: string };
+  | { kind: 'session'; id: string; agent?: string };
 
 export type DesktopUpdate =
   | { type: 'preview-escape' }

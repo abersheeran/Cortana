@@ -195,6 +195,11 @@ pub(super) struct Receipt<'a> {
     pub(super) before: &'a [TapeEntry],
 }
 
+/// Origin messages available to the owner when this task was created.
+pub(crate) fn before_task(entries: &[TapeEntry], id: u64) -> Option<&[TapeEntry]> {
+    receipt(entries, id).map(|receipt| receipt.before)
+}
+
 /// Match a successful scheduler receipt to its creation call in the same run.
 pub(super) fn receipt(entries: &[TapeEntry], id: u64) -> Option<Receipt<'_>> {
     let (index, result) = entries.iter().enumerate().rev().find_map(|(i, entry)| {
@@ -256,7 +261,7 @@ fn after_prompt(entries: &[TapeEntry]) -> usize {
 
 /// Start after the latest topic switch or rendered MCP prompt. Compaction
 /// only changes replay and never replaces the original authorization evidence.
-pub(super) fn boundary(entries: &[TapeEntry]) -> usize {
+pub(crate) fn boundary(entries: &[TapeEntry]) -> usize {
     let start = topic_start(entries);
     start + after_prompt(&entries[start..])
 }

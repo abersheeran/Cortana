@@ -329,7 +329,7 @@ function App() {
             taskFocus={taskFocus} approvals={approvals} onReview={(id) => desktop.setTarget({ key: promptKey(id) })}
             onCompose={composeTask}
             refreshTasks={desktop.refreshTasks} ready={ready} /></LocalFileContext>
-            : view === 'claude' ? <ClaudeScreen notify={notify} actions={headerActions} configure={() => navigate('settings', undefined, { page: 'claude_code' })} />
+            : view === 'claude' ? <ClaudeScreen notify={notify} actions={headerActions} configure={() => navigate('settings', undefined, { page: 'code_agent' })} />
               : view === 'memory' ? <MemoryScreen sleeping={sleeping} sleep={{ ...sleep, run: () => void runSleep() }}
                 notify={notify} actions={headerActions} />
                 : view === 'records' ? <RecordsScreen searchRef={recordSearch} timezone={timezone} actions={headerActions} onLocalFile={viewer.open} />

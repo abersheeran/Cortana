@@ -368,8 +368,15 @@ async function reveal(value: RevealItem) {
       break;
     }
     case 'session': {
-      const result = await backend.request('claude_sessions') as Result<'claude_sessions'>;
-      path = result.sessions.find((session) => session.id === value.id)?.cwd;
+      try {
+        const result = await backend.request('code_sessions') as Result<'code_sessions'>;
+        path = result.sessions.find((s) => s.id === value.id && (value.agent === undefined || s.agent === value.agent))?.cwd;
+      } catch (error) {
+        // Older v4 hosts only know Claude sessions. Never resolve a Codex ID there.
+        if (backend.state.status?.features.code_agent || (value.agent !== undefined && value.agent !== 'claude_code')) throw error;
+        const legacy = await backend.request('claude_sessions') as Result<'claude_sessions'>;
+        path = legacy.sessions.find((s) => s.id === value.id)?.cwd;
+      }
       break;
     }
   }

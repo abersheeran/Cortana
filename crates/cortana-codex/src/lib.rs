@@ -71,6 +71,26 @@ pub struct SessionInfo {
     pub cwd: PathBuf,
 }
 
+/// A saved Codex session and its latest activity.
+#[derive(Debug, serde::Serialize)]
+pub struct SessionSnapshot {
+    /// Session identifier, title, and working directory.
+    #[serde(flatten)]
+    pub info: SessionInfo,
+    /// Time last used, in Unix milliseconds.
+    pub last_used: u64,
+    /// Number of recorded turns.
+    pub turns: u64,
+    /// Latest context size if usage was reported.
+    pub context_tokens: Option<u64>,
+    /// Short preview of the last request.
+    pub last_request: Option<String>,
+    /// Short preview of the last reply.
+    pub last_reply: Option<String>,
+    /// Whether a process is currently driving the session.
+    pub running: bool,
+}
+
 /// A Codex tool call awaiting permission.
 #[derive(Clone, Debug)]
 pub struct Permission {
@@ -222,6 +242,8 @@ pub trait Observer: Send + Sync {
     fn on_activity(&self, ctx: &ToolContext, activity: Activity);
 }
 
+const SESSION_GUIDANCE: &str = r#"Before task_create in chat and before codex inside a task, read the multi-turn conversation. If compacted or referring to earlier turns, check transcript_search and transcript_read first. Inspect codex_sessions with cwd for repository work, then {"session": "<id>"} for each candidate. Compare each initial goal, prior prompts and results, cwd, context_tokens and running status. A "started" turn is interrupted if the session is idle or a newer turn exists. Decide whether to resume or start fresh using all this context."#;
+
 /// A cheap-to-clone handle to the Codex tools and their session registry.
 #[derive(Clone)]
 pub struct Codex(Arc<Inner>);
@@ -253,6 +275,31 @@ impl Codex {
         let _ = self.0.observer.set(observer);
     }
 
+    /// Whether the local registry contains this session ID.
+    pub async fn has_session(&self, id: &str) -> Result<bool, BoxError> {
+        self.0.sessions.has_session(id).await
+    }
+
+    /// List saved sessions in most recently used order.
+    pub async fn sessions(&self) -> Result<Vec<SessionSnapshot>, BoxError> {
+        Ok(self
+            .0
+            .sessions
+            .listed()
+            .await?
+            .into_iter()
+            .map(|(session, running)| SessionSnapshot {
+                info: session.info,
+                last_used: session.last_used,
+                turns: session.turns,
+                context_tokens: (session.context_tokens > 0).then_some(session.context_tokens),
+                last_request: Some(session.last_prompt).filter(|text| !text.is_empty()),
+                last_reply: Some(session.last_result).filter(|text| !text.is_empty()),
+                running,
+            })
+            .collect())
+    }
+
     /// Return the tools that list and drive Codex sessions.
     pub fn tools(&self) -> Vec<Arc<dyn Tool>> {
         let code = self.clone();
@@ -260,7 +307,9 @@ impl Codex {
         vec![
             tool(
                 "codex",
-                "Send one turn to a local Codex session in a background task. Start a new session with `cwd` and `title`, or continue an existing session with `session` (check `codex_sessions` first). The prompt must stand on its own when starting a new session. Cortana reviews permissions and questions according to its policy and forwards unresolved items to the owner.",
+                format!(
+                    "Send one prompt to Codex and wait for its reply. A turn can take many minutes, so call this only inside a scheduled task. In a conversation, create a background task with task_create instead. Give it a self-contained prompt with the owner's requirements as stated, the context they rely on, the directory or session to continue, and how to check the result. Then tell the owner the work has started. Pass on the owner's requirements, context and constraints. When design is needed, ask Codex to propose it, clarify open points and check the plan and results against the owner's requirements. {SESSION_GUIDANCE} Continue a session for follow-ups, fixes, reviews, or the next step of the same plan in the same directory. If a turn was interrupted, including by a restart, resume the same session and ask Codex to check what it already did before proceeding. Start a new session for unrelated work, another directory, or when the old context would confuse it, and give it a self-contained prompt. Use separate sessions for independent work (they can run concurrently) and one session for dependent steps. Review each reply and follow up until the work is done. Cortana reviews permissions for each action and answers questions within scope. Secret questions go directly to the owner. If a turn reports denied actions that need owner confirmation, ask the owner in conversation before proceeding. Unresolved questions may be forwarded to the owner."
+                ),
                 json!({"type":"object", "additionalProperties":false, "required":["prompt"], "properties":{
                     "prompt":{"type":"string", "description":"Instructions for this Codex turn."},
                     "session":{"type":"string", "description":"Existing session ID. Omit to start a new session."},
@@ -274,7 +323,9 @@ impl Codex {
             ),
             tool(
                 "codex_sessions",
-                "Inspect recent Codex sessions with multi-turn prompt/reply history so you can resume the right session instead of starting blind. Pass `cwd` to find sessions for a specific directory or repository, or `session` to inspect one session's full stored turn history.",
+                format!(
+                    "List recent Codex sessions with compact history. Use session to inspect the full stored history when history_omitted_turns indicates a gap. {SESSION_GUIDANCE}"
+                ),
                 json!({"type":"object", "additionalProperties":false, "properties":{
                     "session":{"type":"string","minLength":1,"description":"Return one session with full stored turn excerpts."},
                     "cwd":{"type":"string","description":"List sessions in this directory, its parents or descendants."},

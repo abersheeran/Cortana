@@ -134,7 +134,7 @@ fn file_tools_describe_themselves_as_fallbacks() {
     for spec in [write, edit] {
         assert!(
             spec.description
-                .contains("Claude Code in a background task")
+                .contains("the selected Code Agent in a background task")
         );
     }
 }

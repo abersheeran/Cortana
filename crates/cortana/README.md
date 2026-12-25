@@ -4,7 +4,7 @@ Run `cargo run -p cortana -- --help` for command usage. `chat` reads messages fr
 
 Cortana automatically routes related messages, runs independent work in parallel, and summarizes long contexts. It can search notes and transcripts across conversations and tasks. The model's `transcript_search` tool accepts a `conversation` filter.
 
-The app starts `cortana [--config PATH] desktop` and uses Desktop Protocol v4 for its own conversation. It shares memory, transcripts, tasks, Claude Code sessions, and MCP state with the terminal and Telegram. Each data directory allows one desktop backend and one host for each enabled channel. [Desktop protocol](../../desktop/PROTOCOL.md)
+The app starts `cortana [--config PATH] desktop` and uses Desktop Protocol v4 for its own conversation. It shares memory, transcripts, tasks, Code Agent sessions, and MCP state with the terminal and Telegram. Each data directory allows one desktop backend and one host for each enabled channel. [Desktop protocol](../../desktop/PROTOCOL.md)
 
 ## Configuration
 
@@ -81,6 +81,9 @@ allowed_users = []                      # Add the owner's numeric Telegram user 
 [sleep]                                 # Optional.
 idle_minutes = 30                       # Default 30. Use 0 to disable automatic sleep.
 
+[code_agent]                            # Optional preference for new sessions.
+default = "claude_code"                # "claude_code" or "codex". Omit for automatic selection.
+
 [claude_code]                           # Optional. Omit the section to disable.
 command = "claude"                      # Optional. Defaults to claude on PATH.
 args = ["--model", "haiku"]              # Optional arguments appended to each turn.
@@ -133,7 +136,7 @@ When tool steps repeat without progress, Cortana first tries to change approach.
 
 Set `max_steps` to an integer of at least 2 to give conversation replies and tasks a hard cap. The final permitted step asks for a text wrap-up. If the model still requests tools, the run ends with a step-limit error.
 
-Ask Cortana in conversation to schedule work for a local time, after a delay, or right away in the background. Tasks persist in `tasks.json` with their source conversation and internal context. Cortana adds results to the original conversation and delivers them through its channel. Subtasks inherit the same destination. Legacy tasks use their original conversation. Restarting a process or re-enabling a channel resumes interrupted tasks and retries saved results awaiting delivery. Failed delivery keeps a result pending and resending adds no second transcript entry. Tasks can repeat at fixed minute intervals. Each process runs the tasks it can deliver. Claude Code runs through tasks, including when requested from a foreground conversation.
+Ask Cortana in conversation to schedule work for a local time, after a delay, or right away in the background. Tasks persist in `tasks.json` with their source conversation and internal context. Cortana adds results to the original conversation and delivers them through its channel. Subtasks inherit the same destination. Legacy tasks use their original conversation. Restarting a process or re-enabling a channel resumes interrupted tasks and retries saved results awaiting delivery. Failed delivery keeps a result pending and resending adds no second transcript entry. Tasks can repeat at fixed minute intervals. Each process runs the tasks it can deliver. Code Agents run through tasks, including when requested from a foreground conversation.
 
 ## Telegram
 
@@ -146,6 +149,10 @@ Quote a message to continue where it left off. Send `/stop` as a quoted reply to
 An active webhook or rejected token stops the bot. The CLI exits with status 1 and explains what to check. When another poller repeatedly causes a Bot API 409, the desktop releases its lease and waits for a config change or a retry from the Channels page. The standalone command logs the conflict and keeps retrying.
 
 The Channels page can enable or disable the bot, check a new token with `getMe`, apply hand-edited settings and update the allowlist during polling. Applying a new token or API root restarts the slot. Pending tasks resume when their origin is available again.
+
+## Code Agent selection
+
+Set `[code_agent].default` to `"claude_code"` or `"codex"` for new coding sessions. An omitted preference favors Claude Code. When the preferred agent is disabled, Cortana uses the first enabled agent in registry order. Existing sessions always stay with their owning agent. Explicitly naming an agent overrides the default for new work. Cortana reports disabled requests and execution errors without switching agents.
 
 ## Claude Code
 
@@ -163,7 +170,7 @@ Live consolidates memory once you have been idle for the configured time and no 
 
 ## Codex
 
-Add `[codex]` to enable local Codex background tasks. Cortana checks `codex_sessions` before starting or resuming a thread with `codex`. The data directory holds recent turn summaries in `codex-sessions.json`. Codex keeps the full thread. With both agents enabled, Claude Code remains the default. Ask for Codex by name for an independent implementation, review or diagnosis, or continue an existing Codex session.
+Add `[codex]` to enable local Codex background tasks. Cortana checks `codex_sessions` before starting or resuming a thread with `codex`. The data directory holds recent turn summaries in `codex-sessions.json`. Codex keeps the full thread.
 
 Cortana launches `codex app-server` with a read-only, no-network base sandbox and disables configured Codex MCP servers and direct host integrations for the thread. Cortana reviews commands and every file in a patch for single use. It never saves Codex allow rules. With `approval = "auto"` it answers questions from verified context when possible. With `"ask"` it forwards questions and permissions that need review to you. Only you can answer secret questions.
 
@@ -201,7 +208,7 @@ Telegram’s `send_file` uses the same path policy. In `auto` mode, it sends ord
 
 ## Shell commands
 
-Add `[shell]` to let Cortana run quick checks and small actions on your Mac from a conversation or task. For work it can solve programmatically, Cortana uses code mode to run a script or CLI, processes data locally, and prints only the concise result. Coding, multistep edits, and longer work go to Claude Code in a background task. The shell starts with `/bin/zsh -f -c`, which skips your shell startup files. It runs with empty stdin and without a terminal connected to its standard streams. `cwd` defaults to your home directory and can be any existing absolute directory. The command has 60 seconds by default, with a range of 1 to 600 seconds. Cortana stops the process group on timeout and cleans up background processes in the group when the command finishes. Use `launchd` or `brew services` for persistent services.
+Add `[shell]` to let Cortana run quick checks and small actions on your Mac from a conversation or task. For work it can solve programmatically, Cortana uses code mode to run a script or CLI, processes data locally, and prints only the concise result. Coding, multistep edits, and longer work go to the selected Code Agent in a background task. The shell starts with `/bin/zsh -f -c`, which skips your shell startup files. It runs with empty stdin and without a terminal connected to its standard streams. `cwd` defaults to your home directory and can be any existing absolute directory. The command has 60 seconds by default, with a range of 1 to 600 seconds. Cortana stops the process group on timeout and cleans up background processes in the group when the command finishes. Use `launchd` or `brew services` for persistent services.
 
 When a command needs your approval, Cortana asks in the originating conversation, including for commands that come from a task. Each card shows the full command, its directory and timeout, whether it came from a background task, and any escalation reason from automatic approval. Allow or deny with the buttons or numbered terminal choices. A text reply denies and gives Cortana your instructions. In Desktop and Telegram `auto` mode, the tool returns an approval ID immediately after opening the card so Cortana can continue independent work; approving runs the captured command in the background and delivers its outcome to the active run or back to the originating topic, while explicit stop, task cancellation, or disconnect closes unanswered cards. In `ask` mode and the terminal, Cortana waits synchronously for your answer. Commands are denied immediately if the full command cannot be shown or the originating conversation cannot receive the prompt.
 

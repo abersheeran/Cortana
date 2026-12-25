@@ -1,7 +1,33 @@
 import { isWindows } from './platform';
 import type { ConfigEdit, ConfigTable, ConfigValue } from '../shared/desktop.js';
-import type { Channels } from '../shared/protocol.js';
+import type { Channels, CodeAgentId, Status } from '../shared/protocol.js';
 import type { IconName } from './components';
+
+export const codeAgents = [
+  { id: 'claude_code', label: 'Claude Code', command: 'claude', resume: 'claude --resume',
+    approvalHelp: '自动时，Cortana 审批权限和计划，并将需要你决定的问题转交给你。' },
+  { id: 'codex', label: 'Codex', command: 'codex', resume: 'codex resume',
+    approvalHelp: '权限仅对单次请求生效。自动时，Cortana 按本机路径与命令规则审核，并将需要你决定的问题转交给你。' },
+] as const satisfies readonly { id: CodeAgentId; label: string; command: string; resume: string; approvalHelp: string }[];
+type AgentSpec = typeof codeAgents[number];
+
+export function agentSelection(data: ConfigTable) {
+  const configured = valueAt(data, ['code_agent', 'default']);
+  const preferred = codeAgents.find((item) => item.id === configured) ?? codeAgents[0];
+  const effective = isTable(data[preferred.id]) ? preferred : codeAgents.find((item) => isTable(data[item.id]));
+  const detail = !effective ? '尚未启用编码代理。启用后才能创建编程会话。'
+    : preferred !== effective ? preferred.label + ' 未启用，自动回退到 ' + effective.label + '。'
+    : '当前默认使用 ' + effective.label + '。';
+  return { effective, detail };
+}
+
+export function codeAgentSummary(features: Status['features']) {
+  const active = features.code_agent;
+  const enabled = active ? active.agents.filter((a) => a.enabled) : codeAgents.filter((a) => features[a.id]);
+  const selected = active ? active.default : enabled[0]?.id;
+  return enabled.toSorted((a, b) => Number(b.id === selected) - Number(a.id === selected))
+    .map((a) => a.label + (a.id === selected ? '（默认）' : '')).join('、') || '未启用';
+}
 
 export const categories = [
   { key: 'general', title: '通用', icon: 'desktop', keywords: '外观 主题 桌面通知 快捷键 登录 退出 状态 日志 配置文件' },
@@ -11,15 +37,14 @@ export const categories = [
   { key: 'topic', title: '话题与压缩', icon: 'layers', keywords: '上下文 话题判断 摘要 TypeSafe 预算 token' },
   { key: 'files', title: '文件读写', icon: 'folder', keywords: '权限 审批 允许 询问 图片' },
   { key: 'shell', title: 'Shell', icon: 'terminal', keywords: '命令 终端 权限 执行 环境变量 自动审批' },
-  { key: 'claude_code', title: 'Claude Code', icon: 'code', keywords: '编程 命令 启动参数 审批' },
-  { key: 'codex', title: 'Codex', icon: 'code', keywords: '编程 命令 启动参数 审批' },
+  { key: 'code_agent', title: 'Code Agent', icon: 'code', keywords: '编程 编码 代理 默认 Claude Code Codex 命令 启动参数 审批' },
   { key: 'mcp', title: 'MCP 服务器', icon: 'mcp', keywords: '工具 接入 授权 OAuth 连接 服务器' },
   { key: 'channels', title: 'Telegram 与飞书', icon: 'channels', keywords: '通道 机器人 token 白名单 lark 轮询 代答 附件' },
 ] as const satisfies readonly { key: string; title: string; icon: IconName; keywords: string }[];
 
 export type Category = typeof categories[number]['key'];
 export type SettingsPage = Exclude<Category, 'channels'>;
-export type SettingsTarget = { page: Category; server?: string; field?: string };
+export type SettingsTarget = { page: Category; agent?: string; server?: string; field?: string };
 export type Field = {
   key: string; label: string;
   kind: 'text' | 'prompt' | 'number' | 'switch' | 'select' | 'secret' | 'list' | 'pairs' | 'extra';
@@ -102,18 +127,10 @@ export const groups: Record<Exclude<SettingsPage, 'general' | 'permissions'>, Gr
     { title: '自动审批模型', path: ['shell'], detail: '用于自动判断命令能否执行，默认复用主模型。', fields: judge },
     { title: '执行环境', path: ['shell'], fields: [env] },
   ],
-  claude_code: [
-    { title: '本机 Claude Code', path: ['claude_code'], detail: '使用本机已登录的 Claude Code 会话处理编程任务。', fields: [
-      text('command', '启动命令', 'claude'), args,
-      select('approval', '审批方式', [['', '自动（由 Cortana 审批）'], ['ask', '每次询问我']],
-        '自动时，Cortana 审批权限和计划，只把无法代答的问题交给你。每次询问时，所有审批和提问都交给你。'),
-    ] },
-  ],
-  codex: [
-    { title: '本机 Codex', path: ['codex'], detail: '使用本机已登录的 Codex 会话处理点名交给 Codex 的编程、审查与排查任务（同时启用时默认编程代理仍为 Claude Code）。', fields: [
-      text('command', '启动命令', 'codex', '留空时默认使用 PATH 中的 codex。'), args,
-      select('approval', '审批方式', [['', '自动（由 Cortana 审批）'], ['ask', '每次询问我']],
-        '单次生效。自动时，Cortana 先按本机路径与命令规则审核，仅将超界操作、动态权限或无法代答的问题交给你；每次询问时，所有写操作、提权命令和提问都交给你。'),
+  code_agent: [
+    { title: '默认 Code Agent', path: ['code_agent'], fields: [
+      select('default', '默认 Code Agent', [['', '自动（默认 Claude Code）'], ...codeAgents.map((a): [string, string] => [a.id, a.label])],
+        '用于未点名代理的新编程会话。已有会话继续使用原代理。'),
     ] },
   ],
   mcp: [
@@ -126,6 +143,16 @@ export const groups: Record<Exclude<SettingsPage, 'general' | 'permissions'>, Gr
     ] },
   ],
 };
+
+export function agentGroups(item: AgentSpec): Group[] {
+  return [{
+    title: '本机 ' + item.label, path: [item.id], detail: '使用本机已登录的 ' + item.label + ' 处理后台编程任务。',
+    fields: [
+      text('command', '启动命令', item.command, '留空时使用 PATH 中的 ' + item.command + '。'), args,
+      select('approval', '审批方式', [['', '自动（由 Cortana 审批）'], ['ask', '每次询问我']], item.approvalHelp),
+    ],
+  }];
+}
 
 export function serverGroups(name: string, server: ConfigTable): Group[] {
   const path = ['mcp', 'servers', name];
@@ -199,7 +226,7 @@ export function fieldPath(group: Group, field: Field, original: ConfigTable) {
 }
 
 /** An empty table enables these tools. Removing the table disables them. */
-export const isOptionalSection = (name: string) => ['shell', 'claude_code', 'codex', 'mcp'].includes(name);
+export const isOptionalSection = (name: string) => ['shell', 'mcp'].includes(name) || codeAgents.some((a) => a.id === name);
 
 /** Compare literal fields, never fill missing values from effective defaults.
  * Per-key patches let the Rust editor keep secret values out of the renderer. */
@@ -232,8 +259,9 @@ export function nameIssue(name: string, servers: ConfigTable) {
 export function fieldIssue(field: Field, value: ConfigValue | undefined): string | undefined {
   if (field.key === 'name' && (typeof value !== 'string' || !value.trim())) return '请填写主模型名称。';
   if (value === undefined || value === null) return;
+  if (field.key === 'default' && !codeAgents.some((a) => a.id === value)) return '请选择有效的 Code Agent。';
   if (field.key === 'command' && typeof value === 'string' && !value.trim()) {
-    return field.hint === 'claude' || field.hint === 'codex'
+    return codeAgents.some((a) => a.command === field.hint)
       ? '请填写启动命令，或清空以使用默认命令。'
       : '请填写启动命令。';
   }
@@ -261,18 +289,23 @@ export function fieldIssue(field: Field, value: ConfigValue | undefined): string
 }
 
 export function firstIssue(draft: ConfigTable, original: ConfigTable) {
-  const check = (page: SettingsPage, items: Group[], server?: string) => {
+  const check = (page: SettingsPage, items: Group[], server?: string, agent?: string) => {
     for (const group of items) {
       for (const field of group.fields) {
         const path = fieldPath(group, field, original);
         const value = valueAt(draft, path);
         const issue = fieldIssue(field, value);
-        if (issue) return { page, server, path, issue: field.label + ' · ' + issue };
+        if (issue) return { page, server, agent, path, issue: field.label + ' · ' + issue };
       }
     }
   };
   for (const [page, entries] of Object.entries(groups)) {
     const issue = check(page as SettingsPage, entries);
+    if (issue) return issue;
+  }
+  for (const item of codeAgents) {
+    if (!isTable(draft[item.id])) continue;
+    const issue = check('code_agent', agentGroups(item), undefined, item.id);
     if (issue) return issue;
   }
   for (const [server, data] of Object.entries(tableAt(draft, ['mcp', 'servers']))) {
@@ -294,6 +327,19 @@ export function matchingSettings(query: string, data: ConfigTable, channels?: Ch
   const hits: (SettingsTarget & { title: string; section?: string })[] = [];
   if (!needle) return hits;
   const matches = (text: string) => text.toLowerCase().includes(needle);
+  // Agent targets remain searchable before their optional sections exist.
+  for (const item of codeAgents) {
+    const target = { page: 'code_agent', agent: item.id } as const;
+    if (matches(item.label) || matches(item.id)) hits.push({ ...target, title: item.label });
+    for (const group of agentGroups(item)) {
+      for (const field of group.fields) {
+        const path = fieldPath(group, field, data).join('.');
+        if (matches(path) || matches(field.label) || matches(item.label + ' ' + field.label)) {
+          hits.push({ ...target, title: field.label, field: path, section: item.label });
+        }
+      }
+    }
+  }
   for (const channel of channels?.channels ?? []) {
     for (const field of channel.fields) {
       const key = channel.name + '.' + field.key;
@@ -328,6 +374,9 @@ export function matchingSettings(query: string, data: ConfigTable, channels?: Ch
         }
       }
     }
+  }
+  if (['默认', 'default', '默认 code agent'].includes(needle)) {
+    hits.sort((a, b) => Number(b.field === 'code_agent.default') - Number(a.field === 'code_agent.default'));
   }
   return hits;
 }

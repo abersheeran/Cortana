@@ -11,7 +11,9 @@ function assertPrivateAcl(path) {
 }
 
 import { existsSync } from 'node:fs';
-import { access, readFile, readdir, stat, writeFile } from 'node:fs/promises';
+import { access, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { editConfiguration } from '../dist/main/configuration.js';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -70,10 +72,19 @@ test('real backend speaks NDJSON through Backend and shuts down cleanly', {
   assert.equal(ready.timezone, '+08:00');
   assert.deepEqual(ready.features, {
     reply_to: true, shell: 'ask', files: 'auto', claude_code: false, codex: false, mcp: false, sleep_idle_minutes: 0,
+    code_agent: { configured_default: null, default: null, agents: [
+      { id: 'claude_code', label: 'Claude Code', enabled: false, approval: null },
+      { id: 'codex', label: 'Codex', enabled: false, approval: null },
+    ] },
   });
   assert.ok(channels.channels.some(({ name }) => name === 'desktop'));
   const { channels: summaries, ...status } = await backend.request('status');
   assert.deepEqual(status, ready);
+  assert.deepEqual(await backend.request('code_sessions'), {
+    enabled: false, default_agent: null, sessions: [],
+    agents: ready.features.code_agent.agents.map(({ id, label, enabled }) => ({ id, label, enabled })),
+  });
+  assert.deepEqual(await backend.request('claude_sessions'), { enabled: false, sessions: [] });
   assert.ok(summaries.some(({ name }) => name === 'desktop'));
 
   await send('plain', turns.plain);
@@ -351,4 +362,61 @@ test('real backend accepts Desktop files, hydrates images, and replays attachmen
   const replay = await backend.request('history');
   assert.deepEqual(replay.items.find(({ id }) => id === images.id)?.attachments, attachments);
   assert.deepEqual(replay.items.find(({ id }) => id === noCaption.id)?.attachments, fileOnly);
+});
+
+test('Code Agent preference and session RPCs work offline across backend restarts', {
+  skip: !existsSync(releaseBinary) && releaseMissing,
+  timeout: 30_000,
+}, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'cortana-code-agent-'));
+  const config = join(root, 'config.toml');
+  const env = { ...process.env, HOME: root, USERPROFILE: root, CORTANA_CONFIG: config, TMPDIR: root };
+  const edit = (request) => editConfiguration(releaseBinary, config, root, env, request);
+  const backend = new Backend(config, new DiagnosticLog(join(root, 'backend.log')), () => {});
+  t.after(async () => {
+    try { await backend.stop(); }
+    finally { await rm(root, { recursive: true, force: true }); }
+  });
+  const start = async () => {
+    backend.start(releaseBinary, config, root, env);
+    const state = await waitFor('offline backend', () => backend.state.phase !== 'starting' && backend.state);
+    assert.equal(state.phase, 'ready', state.error ?? undefined);
+    return (await backend.request('status')).features.code_agent;
+  };
+  await writeFile(config, '# keep\n[model]\nname="offline"\n[sleep]\nidle_minutes=0\n[claude_code]\nargs=[]\napproval="auto"\n[codex]\nargs=["--token", "private-fixture"]\napproval="ask"\n');
+  const session = { id: 'shared', title: 'fix', cwd: root, created: 1, turns: 1, context_tokens: 123, last_prompt: 'task', last_result: 'done' };
+  for (const [path, last_used] of [['claude-code-sessions.json', 12], ['codex-sessions.json', 34]]) {
+    await writeFile(join(root, path), JSON.stringify([{ ...session, last_used }]));
+  }
+  const initial = await edit({ action: 'read' });
+  assert.equal(initial.snapshot.settings.codex.args, null);
+  const path = ['code_agent', 'default'];
+  const save = async (base, edits) => {
+    const result = await edit({ action: 'save', revision: base.snapshot.revision, edits });
+    assert.equal(result.ok, true, result.error);
+    return result;
+  };
+  const selected = await save(initial, [{ path, value: 'codex' }]);
+  assert.equal(selected.snapshot.settings.code_agent.default, 'codex');
+  assert.match(await readFile(config, 'utf8'), /args=\["--token", "private-fixture"\]/);
+  assert.deepEqual(await start(), { configured_default: 'codex', default: 'codex', agents: [
+    { id: 'claude_code', label: 'Claude Code', enabled: true, approval: 'auto' },
+    { id: 'codex', label: 'Codex', enabled: true, approval: 'ask' },
+  ] });
+  const all = await backend.request('code_sessions');
+  assert.equal(all.default_agent, 'codex');
+  assert.deepEqual(all.sessions.map((s) => [s.agent, s.agent_label, s.id, s.last_used]), [
+    ['codex', 'Codex', 'shared', 34], ['claude_code', 'Claude Code', 'shared', 12],
+  ]);
+  assert.equal((await backend.request('claude_sessions')).sessions.length, 1);
+  const disabled = await save(selected, [{ path: ['codex'], value: null }]);
+  assert.equal((await backend.request('code_sessions')).default_agent, 'codex');
+  await backend.stop();
+  assert.partialDeepStrictEqual(await start(), { configured_default: 'codex', default: 'claude_code' });
+  assert.deepEqual((await backend.request('code_sessions')).sessions.map((s) => s.agent), ['claude_code']);
+  await backend.stop();
+  await save(disabled, [{ path, value: null }]);
+  const saved = await readFile(config, 'utf8');
+  assert.doesNotMatch(saved, /\[code_agent\]/);
+  assert.match(saved, /# keep[\s\S]*args=\[\]\napproval="auto"/);
 });

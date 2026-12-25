@@ -320,3 +320,92 @@ fn codex_survives_settings_saves_and_removal_of_last_dotted_key() {
         .is_err()
     );
 }
+
+#[test]
+fn code_agent_preference_round_trips_without_editing_agent_settings() {
+    let dir = Temp::new();
+    let path = dir.0.join("config.toml");
+    let rest = r#"[model]
+name = "offline"
+[claude_code]
+approval = "auto"
+args = []
+[codex]
+args = ["--token", "fixture-secret"] # hidden
+[telegram]
+enabled = false
+"#;
+    fs::write(
+        &path,
+        format!("# header\n[code_agent] # preferred\n# note\ndefault = 'codex' # chosen\n{rest}"),
+    )
+    .unwrap();
+    let initial = handle(&path, Request::Read).unwrap();
+    assert_eq!(initial["settings"]["code_agent"]["default"], "codex");
+    for value in [json!("unknown"), json!(true)] {
+        let error = change(
+            &path,
+            &initial,
+            json!([{"path":["code_agent","default"],"value":value}]),
+        )
+        .unwrap_err();
+        assert!(error.message.contains("code_agent"), "{}", error.message);
+    }
+    let mut current = initial;
+    for (edit, expected) in [
+        (
+            json!({"path":["code_agent","default"],"value":"claude_code"}),
+            Some("claude_code"),
+        ),
+        (json!({"path":["code_agent","default"],"value":null}), None),
+        (
+            json!({"path":["code_agent"],"value":{"default":"codex"}}),
+            Some("codex"),
+        ),
+        (json!({"path":["code_agent"],"value":null}), None),
+        (
+            json!({"path":["code_agent","default"],"value":"codex"}),
+            Some("codex"),
+        ),
+    ] {
+        current = change(&path, &current, json!([edit])).unwrap();
+        let settings = &current["settings"];
+        assert_eq!(settings["code_agent"]["default"].as_str(), expected);
+        assert_eq!(settings.get("code_agent").is_some(), expected.is_some());
+        assert_eq!(settings["claude_code"]["approval"], "auto");
+        assert_eq!(settings["claude_code"]["args"], json!([]));
+        assert_eq!(settings["codex"].get("args"), Some(&Json::Null));
+        assert!(!current.to_string().contains("fixture-secret"));
+        let saved = fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            saved.contains("[code_agent]"),
+            expected.is_some(),
+            "{saved}"
+        );
+        for item in [rest, "# header", "# preferred", "# note", "# chosen"] {
+            assert!(saved.contains(item), "{saved}");
+        }
+    }
+}
+
+#[test]
+fn reset_preference_cleans_up_inline_dotted_and_empty_sections() {
+    let dir = Temp::new();
+    let path = dir.0.join("config.toml");
+    for syntax in [
+        "code_agent = {default='codex'}",
+        "code_agent.default='codex'",
+        "[code_agent]",
+        "[code_agent]\ndefault='codex'",
+    ] {
+        fs::write(&path, format!("model.name='local'\n{syntax}\n")).unwrap();
+        let initial = handle(&path, Request::Read).unwrap();
+        let after = change(
+            &path,
+            &initial,
+            json!([{"path":["code_agent","default"],"value":null}]),
+        )
+        .unwrap();
+        assert!(after["settings"].get("code_agent").is_none(), "{syntax}");
+    }
+}

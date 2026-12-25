@@ -212,7 +212,7 @@ async fn managed_paths_redirect_before_file_access_or_approval() {
 
         // Directly exercise the hook for virtual paths so a regression cannot
         // attempt a real write to /memories on a host where it exists.
-        let policy = ToolPolicy::new(&settings).unwrap();
+        let policy = ToolPolicy::new(&settings, Default::default()).unwrap();
         let run = RunContext {
             run_id: "file-guard".into(),
             tape: Tape::new("cli", Arc::new(InMemoryTapeStore::default())),

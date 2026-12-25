@@ -6,6 +6,7 @@ mod approvals;
 mod attachments;
 mod channels;
 mod claude_prompts;
+mod code_agents;
 mod config;
 mod config_write;
 mod desktop;
@@ -341,7 +342,8 @@ async fn run_command(
                     max_steps: config.max_steps,
                     persona: config.persona,
                     live: config.live,
-                    claude_code: claude_code.clone(),
+                    configured_default: config.configured_default,
+                    claude_code,
                     codex_approval: codex.as_ref().map(|_| config.codex_approval),
                     codex,
                     shell_approval: configured_shell_mode,
@@ -381,7 +383,6 @@ async fn run_command(
                 app,
                 store,
                 status: desktop_status.expect("desktop has status"),
-                claude_code,
                 mcp: mcp.clone(),
                 mcp_configured: config.mcp_configured,
                 outbox,

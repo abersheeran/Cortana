@@ -55,7 +55,12 @@ After the backend loads the config and builds the app, it emits `ready` once. Th
  "timezone": "+08:00",
  "model": "gpt-4.1",
  "tape": "desktop",
- "features": {"reply_to": true, "claude_code": true, "codex": true, "files": "auto", "shell": "auto", "mcp": true, "sleep_idle_minutes": 30},
+ "features": {"reply_to": true, "claude_code": true, "codex": true,
+              "code_agent": {"configured_default": "codex", "default": "codex", "agents": [
+                {"id": "claude_code", "label": "Claude Code", "enabled": true, "approval": "auto"},
+                {"id": "codex", "label": "Codex", "enabled": true, "approval": "ask"}
+              ]},
+              "files": "auto", "shell": "auto", "mcp": true, "sleep_idle_minutes": 30},
  "channels": [
    {"name": "desktop", "label": "桌面", "configured": true, "enabled": true, "state": "running"},
    {"name": "telegram", "label": "Telegram", "configured": true, "enabled": true, "state": "starting"}
@@ -63,7 +68,9 @@ After the backend loads the config and builds the app, it emits `ready` once. Th
 ```
 
 - `model` is the main model name only. No base URL, key, or header appears in any message.
-- `features.claude_code` and `features.codex` report whether the running backend loaded `[claude_code]` and `[codex]`, respectively. Both `ready` and `status` use these booleans. Clients treat an omitted flag as `false`. Claude Code remains the default coding agent when both are enabled.
+- `features.claude_code` and `features.codex` report whether the running backend loaded `[claude_code]` and `[codex]`, respectively. Both `ready` and `status` use these booleans. Clients treat an omitted flag as `false`.
+- `features.code_agent` reports the running configuration. `configured_default` is the literal `[code_agent].default`, either `"claude_code"`, `"codex"` or `null` when omitted. `default` is the effective ID or `null` when all agents are disabled. `agents` lists every registered agent in canonical order. Each entry contains `id`, `label`, `enabled` and `approval` (`"auto"` or `"ask"` when enabled, otherwise `null`). No commands or arguments are exposed.
+- An omitted preference starts with Claude Code. If the preferred agent is disabled, the first enabled agent in registry order is used. Existing sessions keep their owner. An explicitly requested disabled agent or a launch or authentication error is reported to the owner. Changes take effect on backend restart.
 - `features.files` reports `"auto"` (default), `"ask"`, or `"allow"` for file tools, or `null` when disabled. Clients also treat an omitted field from an older backend as `null`.
 - `features.shell` is `"auto"`, `"ask"`, `"allow"`, or `null` when `[shell]` is absent.
 - `channels` summarizes each slot at startup. Query `channels` for settings and follow the `channel` events for state changes.
@@ -350,7 +357,23 @@ Reconstructs persisted execution steps from `cortana:task:{id}` using `Anchor("t
 
 Params: `id`. Result: `{"cancelled": bool}`. Cancelling a running task stops it. A task whose origin is unavailable returns an error that says to ask Cortana there.
 
-## Claude Code
+## Code Agent
+
+### `code_sessions`
+
+This method accepts no parameters. It lists all registered agents and merges sessions from enabled agents by descending `last_used` in Unix milliseconds. The session key is the pair `(agent, id)`. `enabled` is true when any agent is enabled. `default_agent` matches `features.code_agent.default`. Each session extends the compatibility response below with `agent` and `agent_label`.
+
+```json
+{"enabled": true, "default_agent": "codex",
+ "agents": [{"id": "claude_code", "label": "Claude Code", "enabled": false},
+            {"id": "codex", "label": "Codex", "enabled": true}],
+ "sessions": [{"agent": "codex", "agent_label": "Codex", "id": "thread-1",
+               "title": "Review changes", "cwd": "/work/app", "last_used": 1700000000000,
+               "turns": 2, "context_tokens": null, "last_request": "Review", "last_reply": "Done",
+               "running": false}]}
+```
+
+The desktop uses the owning agent for resume commands and directory lookup. Legacy v4 hosts can still resolve Claude Code sessions through `claude_sessions`.
 
 ### `claude_sessions`
 

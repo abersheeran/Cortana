@@ -3,7 +3,7 @@ import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { claudeResumeCommand, formatDuration, formatJsonDisplay, formatTokens, highlightPattern, localClockTime, localTime, mcpPromptCommand, noteLink, originLabel, repeatInterval, shellQuote, tapeLabel } from '../src/renderer/format';
+import { claudeResumeCommand, codeAgentResumeCommand, formatDuration, formatJsonDisplay, formatTokens, highlightPattern, localClockTime, localTime, mcpPromptCommand, noteLink, originLabel, repeatInterval, shellQuote, tapeLabel } from '../src/renderer/format';
 
 const sample = `owner's "q" ‘左’ ‚右‛ $env:PATH %TEMP% \` [1]; & 中文`;
 
@@ -65,6 +65,12 @@ describe('desktop formatting', () => {
   it('resumes Claude only after changing directories in the selected shell', () => {
     expect(claudeResumeCommand("/tmp/owner's [1]", "a'b’", false))
       .toBe("cd '/tmp/owner'\\''s [1]' && claude --resume 'a'\\''b’'");
+    expect(codeAgentResumeCommand('future', '/repo', 'a')).toBe('');
+    expect(codeAgentResumeCommand('claude_code', '/repo', 'a', false)).toBe(claudeResumeCommand('/repo', 'a', false));
+    expect(codeAgentResumeCommand('codex', "/tmp/owner's", "a'b", false))
+      .toBe("cd '/tmp/owner'\\''s' && codex resume 'a'\\''b'");
+    expect(codeAgentResumeCommand('codex', "C:\\owner's [1]", "a'b’", true))
+      .toBe("Set-Location -LiteralPath 'C:\\owner''s [1]'; if ($?) { codex resume 'a''b’’' }");
     const command = claudeResumeCommand("C:\\owner's [1]", "a'b’", true);
     expect(command).toBe("Set-Location -LiteralPath 'C:\\owner''s [1]'; if ($?) { claude --resume 'a''b’’' }");
     expect(command).not.toContain('&&');

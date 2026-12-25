@@ -194,3 +194,18 @@ it('shows Lark display names, polling settings, and the external host note', () 
   expect(running).toContain('30 秒');
   expect(render('external')).toContain('飞书当前由另一个进程轮询');
 });
+
+it('decodes only public agent fields on both status and ready', () => {
+  const code_agent = { configured_default: 'future_agent', default: 'claude_code', agents: [
+    { id: 'claude_code', label: 'Claude Code', enabled: true, approval: 'ask' },
+    { id: 'codex', label: 'Codex', enabled: false, approval: null },
+    { id: 'future_agent', label: 'Future Agent', enabled: false, approval: null },
+  ] };
+  const features = { code_agent: { ...code_agent, agents: [
+    { ...code_agent.agents[0], args: 'hidden' }, { ...code_agent.agents[1], approval: 'auto' },
+    { ...code_agent.agents[2], approval: 'ask' }, {}, null,
+  ] } };
+  const status = { protocol: 4, features };
+  expect(readStatus(status).features.code_agent).toEqual(code_agent);
+  expect(readEvent({ ...status, event: 'ready', channels: [] }, redactDiagnostic)).toMatchObject({ features: { code_agent } });
+});

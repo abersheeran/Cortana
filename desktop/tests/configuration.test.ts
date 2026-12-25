@@ -5,7 +5,7 @@ import { flushSync } from 'react-dom';
 import { createRoot } from 'react-dom/client';
 import { FieldGroups } from '../src/renderer/screens/setting-fields';
 import { expect, it } from 'vitest';
-import { fieldPath, firstIssue, groups, matchingSettings, nameIssue, serverGroups,
+import { agentGroups, agentSelection, codeAgents, codeAgentSummary, fieldPath, firstIssue, groups, matchingSettings, nameIssue, serverGroups,
   settingsChanges, tableAt, valueAt, withField } from '../src/renderer/configuration';
 import type { ConfigTable } from '../src/shared/desktop';
 
@@ -54,7 +54,7 @@ it('validates the configuration across pages, including unselected servers', () 
   expect(firstIssue({ ...valid, max_steps: 0, timezone: '-14:00' }, valid)).toBeUndefined();
   expect(firstIssue({ ...valid, codex: {} }, valid)).toBeUndefined();
   expect(firstIssue({ ...valid, codex: { command: '  ' } }, valid)).toMatchObject({
-    page: 'codex', path: ['codex', 'command'], issue: '启动命令 · 请填写启动命令，或清空以使用默认命令。',
+    page: 'code_agent', agent: 'codex', path: ['codex', 'command'], issue: '启动命令 · 请填写启动命令，或清空以使用默认命令。',
   });
   expect(firstIssue({ ...valid, mcp: { servers: { local: { command: '' } } } }, valid)).toMatchObject({
     page: 'mcp', server: 'local', path: ['mcp', 'servers', 'local', 'command'], issue: '请填写启动命令。',
@@ -93,9 +93,9 @@ it('covers both transports and locates Chinese labels, literal keys, server name
 });
 
 it('finds Codex and its fields before enabling it and edits only the selected path', () => {
-  expect(matchingSettings('Codex', {})).toContainEqual({ page: 'codex', title: 'Codex' });
+  expect(matchingSettings('Codex', {})).toContainEqual({ page: 'code_agent', agent: 'codex', title: 'Codex' });
   for (const field of ['codex.command', 'codex.args', 'codex.approval']) {
-    expect(matchingSettings(field, {})[0]).toMatchObject({ page: 'codex', field });
+    expect(matchingSettings(field, {})[0]).toMatchObject({ page: 'code_agent', agent: 'codex', field });
   }
   const original = {
     model: { name: 'offline', api_key: null },
@@ -118,7 +118,7 @@ it.each([{ args: null }, { args: [] }])('echoes Codex and restores explicit auto
   const container = document.createElement('div');
   const root = createRoot(container);
   const render = () => flushSync(() => root.render(createElement(FieldGroups, {
-    groups: groups.codex, original, data, defaultPrompt: '',
+    groups: agentGroups(codeAgents[1]), original, data, defaultPrompt: '',
     change: (path, value) => { data = withField(data, path, value); },
   })));
   try {
@@ -187,13 +187,13 @@ it('lets Windows owners select or reset PowerShell without changing approvals', 
 });
 
 it('offers only automatic and manual Claude Code approval and preserves the enabled section', () => {
-  expect(matchingSettings('审批', {})).toContainEqual({ page: 'claude_code', title: 'Claude Code' });
+  expect(matchingSettings('审批', {})).toContainEqual({ page: 'code_agent', agent: 'claude_code', title: '审批方式', section: 'Claude Code', field: 'claude_code.approval' });
   const container = document.createElement('div');
   const root = createRoot(container);
   const original = { claude_code: {} };
   let data: ConfigTable = original;
   const render = () => flushSync(() => root.render(createElement(FieldGroups, {
-    groups: groups.claude_code, original, data, defaultPrompt: '',
+    groups: agentGroups(codeAgents[0]), original, data, defaultPrompt: '',
     change: (path, value) => { data = withField(data, path, value); },
   })));
   try {
@@ -216,4 +216,52 @@ it('offers only automatic and manual Claude Code approval and preserves the enab
   } finally {
     root.unmount();
   }
+});
+
+it('routes Code Agent searches to the preference and to disabled agents', () => {
+  for (const term of ['Code Agent', '默认', 'code_agent.default']) {
+    expect(matchingSettings(term, {})[0].page).toBe('code_agent');
+  }
+  expect(matchingSettings('默认', {})[0].field).toBe('code_agent.default');
+  for (const agent of codeAgents) {
+    for (const query of [agent.id, agent.label]) {
+      expect(matchingSettings(query, {})[0]).toMatchObject({ page: 'code_agent', agent: agent.id, title: agent.label });
+    }
+    for (const key of ['command', 'args', 'approval']) {
+      const field = agent.id + '.' + key;
+      expect(matchingSettings(field, {})[0]).toMatchObject({ page: 'code_agent', agent: agent.id, field });
+    }
+  }
+  expect(firstIssue({ model: { name: 'm' }, code_agent: { default: 'other' } }, {}))
+    .toMatchObject({ page: 'code_agent', path: ['code_agent', 'default'] });
+});
+
+it('keeps the selected preference when the draft falls back and on restore', () => {
+  const enabled = { claude_code: { args: [], approval: 'auto' }, codex: { args: null } };
+  const preferred = { ...enabled, code_agent: { default: 'codex' } };
+  expect(agentSelection({}).effective).toBeUndefined();
+  expect(agentSelection(enabled).effective?.id).toBe('claude_code');
+  expect(agentSelection(preferred).effective?.id).toBe('codex');
+  const removed = withField(preferred, ['codex'], undefined);
+  expect(agentSelection(removed).detail).toContain('Codex 未启用，自动回退到 Claude Code');
+  expect(settingsChanges(preferred, removed)).toEqual([{ path: ['codex'], value: null }]);
+  expect(settingsChanges(preferred, withField(removed, ['codex'], preferred.codex))).toEqual([]);
+  for (const id of ['claude_code', 'codex']) {
+    const path = ['code_agent', 'default'];
+    const draft = withField(enabled, path, id);
+    expect(settingsChanges(enabled, draft)).toEqual([{ path, value: id }]);
+    expect(settingsChanges(draft, withField(draft, path, undefined))).toEqual([{ path, value: null }]);
+  }
+});
+
+it('summarizes the active backend independently of the saved preference or legacy flags', () => {
+  const flags = { claude_code: false, codex: false, files: null, shell: null, mcp: false, sleep_idle_minutes: 0 };
+  expect(codeAgentSummary(flags)).toBe('未启用');
+  expect(codeAgentSummary({ ...flags, codex: true })).toBe('Codex（默认）');
+  const agents = codeAgents.map(({ id, label }) => ({ id, label, enabled: true, approval: null }));
+  expect(codeAgentSummary({ ...flags, code_agent: { agents, configured_default: 'codex', default: 'codex' } }))
+    .toBe('Codex（默认）、Claude Code');
+  agents[1].enabled = false;
+  expect(codeAgentSummary({ ...flags, code_agent: { agents, configured_default: 'codex', default: 'claude_code' } }))
+    .toBe('Claude Code（默认）');
 });

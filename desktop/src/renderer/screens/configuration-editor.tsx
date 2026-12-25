@@ -7,7 +7,7 @@ import type { Channels } from '../../shared/protocol.js';
 import { api } from '../api';
 import { Badge, Confirm, ErrorLine, HeaderActions, Icon, type Notify } from '../components';
 import {
-  categories, firstIssue, groups, isOptionalSection, isTable, matchingSettings, nameIssue, serverGroups,
+  agentGroups, agentSelection, categories, codeAgents, firstIssue, groups, isOptionalSection, isTable, matchingSettings, nameIssue, serverGroups,
   settingsChanges, tableAt, valueAt, withField, type SettingsPage, type SettingsTarget,
 } from '../configuration';
 import { GeneralSettings } from './settings';
@@ -68,6 +68,28 @@ function ServerList({ servers, open, add }: { servers: ConfigTable; open: (name:
   </section>;
 }
 
+function CodeAgentList({ draft, original, open }: {
+  draft: ConfigTable; original: ConfigTable; open: (id: string) => void;
+}) {
+  const { effective } = agentSelection(draft);
+  return <section className="surface config-group" aria-label="编码代理">
+    <header><h3>编码代理</h3></header>
+    {codeAgents.map((item) => {
+      const enabled = isTable(draft[item.id]);
+      const settings = tableAt(enabled ? draft : original, [item.id]);
+      const command = typeof settings.command === 'string' && settings.command || item.command;
+      const approval = settings.approval === 'ask' ? '每次询问我' : '自动审批';
+      return <button className="config-server" key={item.id} onClick={() => open(item.id)} aria-label={'配置 ' + item.label}>
+        <span className="item-icon"><Icon name="code" /></span>
+        <span className="grow"><strong>{item.label}</strong><span className="meta">{command} · {approval}</span></span>
+        {effective === item && <Badge tone="accent">默认</Badge>}
+        <Badge>{enabled ? '已启用' : isTable(original[item.id]) ? '待停用' : '未启用'}</Badge>
+        <Icon name="down" />
+      </button>;
+    })}
+  </section>;
+}
+
 function SettingsNav({ page, data, navigate, channels, modified }: {
   page: SettingsPage; data: ConfigTable; navigate: (destination: SettingsTarget) => void;
   channels: Channels | null; modified: Set<string>;
@@ -125,6 +147,8 @@ export function SettingsScreen({ actions, entry, restart, restarting, needsResta
   const { backend, notify } = general;
   const [page, setPage] = useState<SettingsPage>(entry.page === 'channels' ? 'general' : entry.page);
   const [server, setServer] = useState(entry.server);
+  const [agent, setAgent] = useState(entry.agent);
+  const [requestedField, setRequestedField] = useState(entry.field);
   const [naming, setNaming] = useState(false);
   const [snapshot, setSnapshot] = useState<ConfigSnapshot>();
   const [original, setOriginal] = useState<ConfigTable>({});
@@ -142,11 +166,19 @@ export function SettingsScreen({ actions, entry, restart, restarting, needsResta
   const dirty = !!edits.length;
   const modified = new Set(edits.map((edit) => {
     if ('rename_server' in edit) return 'mcp';
+    if (codeAgents.some((item) => edit.path[0] === item.id)) return 'code_agent';
     return ['system_prompt', 'timezone', 'max_steps', 'sleep', 'data_dir'].includes(edit.path[0]) ? 'assistant' : edit.path[0];
   }));
-  const title = categories.find((item) => item.key === page)!.title;
-  const optional = isOptionalSection(page);
-  const absent = optional && !isTable(draft[page]);
+  const agentSpec = page === 'code_agent' ? codeAgents.find((item) => item.id === agent) : undefined;
+  const sectionKey = agentSpec?.id ?? page;
+  const title = agentSpec?.label ?? categories.find((item) => item.key === page)!.title;
+  const optional = isOptionalSection(sectionKey);
+  const absent = optional && !isTable(draft[sectionKey]);
+  const selection = agentSelection(draft);
+  const removeMessage = agentSpec
+    ? '保存时将删除配置文件中的 [' + agentSpec.id + ']，重启后端后停用 ' + title + '。' +
+      (selection.effective === agentSpec ? '默认选择会保留。' + agentSelection(withField(draft, [agentSpec.id], undefined)).detail : '')
+    : '保存更改并重启后端后将停用 ' + title + '，并从配置文件中删除本组全部设置' + (page === 'mcp' ? '（包括所有服务器）' : '') + '。';
   const servers = tableAt(draft, serverPath);
   const reset = useCallback((base: ConfigSnapshot) => {
     setSnapshot(base);
@@ -187,6 +219,8 @@ export function SettingsScreen({ actions, entry, restart, restarting, needsResta
     const { page, server, field } = target;
     setPage(page);
     setServer(server);
+    setAgent(target.agent);
+    setRequestedField(field);
     if (body.current) body.current.scrollTop = 0;
     if (field) focusFrame.current = requestAnimationFrame(() => {
       const row = body.current?.querySelector<HTMLElement>('[data-field="' + CSS.escape(field) + '"]');
@@ -308,7 +342,7 @@ export function SettingsScreen({ actions, entry, restart, restarting, needsResta
           title: '重新载入设置？', message: '将读取外部修改并放弃当前草稿。', action: '重新载入', proceed: () => void load(),
         }) : void load()}>重新载入</button>}
       </div>}
-      <div className="config-body" ref={body} key={page + ':' + (server ?? '')}>
+      <div className="config-body" ref={body} key={sectionKey + ':' + (server ?? '')}>
         {page === 'general' ? <GeneralSettings {...general} editDirectory={() => navigate({ page: 'assistant', field: 'data_dir' })} />
           : page === 'permissions' ? <div className="surface config-group"><PermissionGuide key={backend.generation} /></div>
           : loading ? <p className="meta" role="status">正在读取设置…</p>
@@ -323,35 +357,41 @@ export function SettingsScreen({ actions, entry, restart, restarting, needsResta
                   proceed: () => { change([...serverPath, server], undefined); navigate({ page: 'mcp' }); },
                 })}>移除</button>
               </> : <>
+                {agentSpec && <button className="button quiet" onClick={() => navigate({ page: 'code_agent' })}><Icon name="back" />Code Agent</button>}
                 <h2 className="grow">{title}</h2>
                 {!absent && <button className="button quiet danger" onClick={() => setConfirm({
                   title: '停用并移除 ' + title + '？',
-                  message: '保存更改并重启后端后将停用 ' + title + '，并从配置文件中删除本组全部设置' +
-                    (page === 'mcp' ? '（包括所有服务器）' : '') + '。',
-                  action: '停用并移除', proceed: () => change([page], undefined),
+                  message: removeMessage,
+                  action: '停用并移除', proceed: () => change([sectionKey], undefined),
                 })}>停用并移除配置</button>}
               </>}
             </div>}
             {absent ? <section className="surface config-disabled">
               <span className="item-icon"><Icon name={categories.find((item) => item.key === page)!.icon} /></span>
-              {isTable(original[page]) ? <>
+              {isTable(original[sectionKey]) ? <>
                 <h3>待停用 {title}</h3>
                 <p>点击「保存更改」并重启后端后将停用 {title}，并从配置文件中删除本组已保存的设置。</p>
-                <button className="button primary" onClick={() => change([page], original[page])}>恢复配置</button>
+                <button className="button primary" onClick={() => change([sectionKey], original[sectionKey])}>恢复配置</button>
               </> : <>
                 <h3>{title} 尚未启用</h3>
                 <p>{page === 'mcp' ? '接入本机或远程工具，按服务器管理权限。' :
                   page === 'shell' ? '允许 Cortana 在本机运行命令，可设置审批规则。' :
-                  page === 'codex' ? '把点名交给 Codex 的编程、审查与排查任务交给本机已登录的 Codex（默认编程代理仍为 Claude Code）。' :
-                  '把编程任务交给本机已登录的 Claude Code。'}</p>
-                <button className="button primary" onClick={() => change([page], {})}>
+                  '使用本机已登录的 ' + title + ' 处理后台编程任务。'}</p>
+                <button className="button primary" onClick={() => {
+                  change([sectionKey], {});
+                  if (agentSpec && requestedField) navigate({ page: 'code_agent', agent: agentSpec.id, field: requestedField });
+                }}>
                   启用 {page === 'mcp' ? 'MCP' : title}
                 </button>
               </>}
             </section> : <>
               {page === 'mcp' && !server && <ServerList servers={servers} add={() => setNaming(true)}
                 open={(name) => navigate({ page, server: name })} />}
-              <FieldGroups {...section} groups={server ? serverGroups(server, tableAt(servers, [server])) : groups[page]} />
+              <FieldGroups {...section} groups={agentSpec ? agentGroups(agentSpec)
+                : server ? serverGroups(server, tableAt(servers, [server]))
+                : page === 'code_agent' ? [{ ...groups.code_agent[0], detail: selection.detail }] : groups[page]} />
+              {page === 'code_agent' && !agentSpec && <CodeAgentList draft={draft} original={original}
+                open={(id) => navigate({ page, agent: id })} />}
             </>}
           </fieldset>}
       </div>

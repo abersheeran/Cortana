@@ -1,15 +1,15 @@
 import { revealLabel } from '../platform';
-import { useEffect, useMemo, useRef, useState } from 'react';
-import type { Task } from '../../shared/protocol.js';
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
+import type { CodeSession, Task } from '../../shared/protocol.js';
 import { api } from '../api';
 import { Badge, Confirm, CopyButton, Empty, ErrorLine, Fields, HeaderActions, Icon, Markdown, useResource, type Notify } from '../components';
-import { claudeResumeCommand, dateTime, errorText, originLabel, relativeTime, repeatInterval } from '../format';
+import { codeAgentResumeCommand, dateTime, errorText, originLabel, relativeTime, repeatInterval } from '../format';
 import type { TasksState } from '../tasks';
 import { TaskTraceLoader, TurnProgress } from './progress';
 
 export const taskKind = { at: '定时', delay: '延时', now: '后台' };
 export const loadTasks = () => api.request('tasks');
-const loadSessions = () => api.request('claude_sessions');
+const loadSessions = () => api.request('code_sessions');
 
 const taskFilters = { all: '全部', attention: '需关注', active: '进行中', planned: '已安排' };
 type Filter = keyof typeof taskFilters;
@@ -202,33 +202,47 @@ export function TasksScreen({
   </section>;
 }
 
+function ResumeCommand({ session }: { session: CodeSession }) {
+  const text = codeAgentResumeCommand(session.agent, session.cwd, session.id);
+  return text ? <CopyButton label="复制继续命令" text={text} /> : null;
+}
+
 export function ClaudeScreen({ notify, actions, configure }: { notify: Notify; actions: HTMLElement | null; configure: () => void }) {
   const { data, error, loading, refresh } = useResource(loadSessions, 10_000);
   const [query, setQuery] = useState('');
   const [limit, setLimit] = useState(pageSize);
+  const [filter, setFilter] = useState('');
   const term = query.trim().toLocaleLowerCase();
-  const sessions = data?.sessions.filter(({ title, cwd, id }) => !term ||
-    [title, cwd, id].some((field) => field?.toLocaleLowerCase().includes(term))) ?? [];
-  return <section className="pane-scroll session-list" aria-label="Claude Code 会话">
+  const agents = data?.agents.filter((a) => a.enabled) ?? [];
+  const active = agents.some((a) => a.id === filter) ? filter : '';
+  const sessions = data?.sessions.filter(({ title, cwd, id, agent, agent_label }) => (!active || agent === active)
+    && (!term || [title, cwd, id, agent_label, agent].some((field) => field.toLocaleLowerCase().includes(term)))) ?? [];
+  return <section className="pane-scroll session-list" aria-label="Code Agent 会话">
     <HeaderActions target={actions}>
-      <button className="button quiet icon-button" title="配置 Claude Code" aria-label="配置 Claude Code" onClick={configure}><Icon name="settings" /></button>
+      <button className="button quiet icon-button" title="配置 Code Agent" aria-label="配置 Code Agent" onClick={configure}><Icon name="settings" /></button>
       <button className="button" disabled={loading} onClick={() => void refresh()}><Icon name="refresh" />刷新</button>
     </HeaderActions>
     <ErrorLine>{error}</ErrorLine>
     {!data && loading && <Empty>载入会话…</Empty>}
-    {data && !data.enabled && <div className="work-empty"><Icon name="code" /><h2>Claude Code 尚未启用</h2>
+    {data && !data.enabled && <div className="work-empty"><Icon name="code" /><h2>Code Agent 尚未启用</h2>
       <button className="button primary" onClick={configure}>前往设置</button></div>}
-    {data?.enabled && !data.sessions.length && <Empty>还没有 Claude Code 会话。</Empty>}
+    {data?.enabled && !data.sessions.length && <Empty>还没有 Code Agent 会话。</Empty>}
     {!!data?.sessions.length && <div className="work-toolbar">
+      {agents.length > 1 && <div className="task-filters" role="group" aria-label="按代理筛选"
+        style={{ '--segments': agents.length + 1, '--index': agents.findIndex((a) => a.id === active) + 1 } as CSSProperties}>
+        {[{ id: '', label: '全部' }, ...agents].map(({ id, label }) => <button key={id} type="button"
+          aria-pressed={active === id} onClick={() => { setFilter(id); setLimit(pageSize); }}>{label}</button>)}
+      </div>}
       <span className="meta">{data.sessions.length} 个会话 · {data.sessions.filter((session) => session.running).length} 个运行中</span>
       <label className="search-input"><Icon name="search" /><input type="search" aria-label="搜索会话"
-        placeholder="搜索标题、目录或会话 ID" value={query} onChange={(event) => { setQuery(event.target.value); setLimit(pageSize); }} /></label>
+        placeholder="搜索标题、目录、代理或会话 ID" value={query} onChange={(event) => { setQuery(event.target.value); setLimit(pageSize); }} /></label>
     </div>}
     {!!data?.sessions.length && !sessions.length && <Empty>没有匹配的会话。</Empty>}
-    {sessions.slice(0, limit).map((session) => <details className="surface session-card" key={session.id} open={(data?.sessions.length ?? 0) <= 2}>
+    {sessions.slice(0, limit).map((session) => <details className="surface session-card" key={session.agent + ':' + session.id} open={(data?.sessions.length ?? 0) <= 2}>
       <summary className="row-heading card-header">
         <span className="item-icon"><Icon name="code" /></span>
         <div className="grow"><h2>{session.title || '未命名会话'}</h2><p className="meta path">{session.cwd}</p></div>
+        <Badge>{session.agent_label}</Badge>
         <Badge tone={session.running ? 'accent' : ''}>{session.running ? '运行中' : '空闲'}</Badge>
         <Icon name="down" />
       </summary>
@@ -242,8 +256,8 @@ export function ClaudeScreen({ notify, actions, configure }: { notify: Notify; a
       </dl>}
       <div className="actions">
         <CopyButton label="复制会话 ID" text={session.id} />
-        <CopyButton label="复制继续命令" text={claudeResumeCommand(session.cwd, session.id)} />
-        <button className="button quiet" onClick={() => void api.reveal({ kind: 'session', id: session.id })
+        <ResumeCommand session={session} />
+        <button className="button quiet" onClick={() => void api.reveal({ kind: 'session', id: session.id, agent: session.agent })
           .catch((reason) => notify(errorText(reason), true))}><Icon name="folder" /> {revealLabel}</button>
       </div>
     </details>)}

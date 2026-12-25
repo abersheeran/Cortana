@@ -643,6 +643,46 @@ test('restores open prompts after reload, applies updates, and stops a turn', as
   await expect(page.getByRole('alert')).toHaveText('测试回复失败。');
 });
 
+test('Code Agent combines sessions and opens one searchable settings category', async ({ launch }) => {
+  const { page } = await launch();
+  await expect(composer(page)).toBeEnabled();
+  await openView(page, 'Code Agent');
+  const list = page.getByRole('region', { name: 'Code Agent 会话' });
+  const cards = list.locator('.session-card');
+  await expect(cards).toHaveCount(2);
+  await expect(cards.first()).toContainText('Claude Code');
+  await expect(cards.last()).toContainText('Codex');
+  const filters = list.getByRole('group', { name: '按代理筛选' });
+  await filters.getByRole('button', { name: 'Codex' }).click();
+  await expect(cards).toHaveCount(1);
+  await expect(cards).toContainText('修复导出文件命名');
+  const search = list.getByPlaceholder('搜索标题、目录、代理或会话 ID');
+  await search.fill('claude_code');
+  await expect(list).toContainText('没有匹配的会话');
+  await filters.getByRole('button', { name: '全部' }).click();
+  await expect(cards).toHaveCount(1);
+  await expect(cards).toContainText('整理读书笔记索引');
+  for (const query of ['Codex', '示例工具', 'session-sample-02', '导出']) {
+    await search.fill(query);
+    await expect(cards).toHaveCount(1);
+    await expect(cards).toContainText('Codex');
+  }
+  await page.getByRole('button', { name: '配置 Code Agent' }).click();
+  const preference = page.getByRole('combobox', { name: '默认 Code Agent' });
+  await expect(preference).toHaveValue('codex');
+  await expect(page.getByRole('button', { name: '配置 Codex' })).toContainText('默认');
+  await preference.selectOption('claude_code');
+  await expect(page.getByRole('button', { name: '配置 Claude Code' })).toContainText('默认');
+  await preference.selectOption('');
+  await expect(page.getByRole('button', { name: '配置 Claude Code' })).toContainText('默认');
+  await page.getByLabel('搜索设置').fill('codex.approval');
+  await page.keyboard.press('Enter');
+  await expect(page.getByLabel('审批方式')).toBeFocused();
+  await expect(page.getByLabel('审批方式')).toHaveValue('ask');
+  await page.locator('.config-body').getByRole('button', { name: 'Code Agent', exact: true }).click();
+  await expect(preference).toHaveValue('');
+});
+
 test('fits all eight views with wide navigation and compact chat in both themes', async ({ launch }, info) => {
   test.setTimeout(process.platform === 'win32' ? 240_000 : 90_000);
   const { app, page } = await launch();
@@ -659,7 +699,7 @@ test('fits all eight views with wide navigation and compact chat in both themes'
   const examples = [
     ['chat', '对话', '一切正常'],
     ['tasks', '任务', '任务 #7'],
-    ['claude', 'Claude Code', '整理读书笔记索引'],
+    ['claude', 'Code Agent', '整理读书笔记索引'],
     ['memory', '记忆', '记忆索引'],
     ['records', '记录', 'Telegram 会话'],
     ['mcp', 'MCP', '当前对话已加载的工具'],
@@ -959,12 +999,12 @@ test('opens the feature menu with click or Command+K and navigates with focus, s
   await openMenu(page);
   await page.keyboard.press('ArrowDown');
   await page.keyboard.press('ArrowDown');
-  await expect(nav(page, 'Claude Code')).toBeFocused();
+  await expect(nav(page, 'Code Agent')).toBeFocused();
   await page.keyboard.press('Space');
-  await expect(page.locator('.view-header').getByRole('heading', { name: 'Claude Code', exact: true })).toBeVisible();
+  await expect(page.locator('.view-header').getByRole('heading', { name: 'Code Agent', exact: true })).toBeVisible();
   await expect(featureNav(page)).toHaveCount(0);
   await page.keyboard.press('ControlOrMeta+k');
-  await expect(nav(page, 'Claude Code')).toBeFocused();
+  await expect(nav(page, 'Code Agent')).toBeFocused();
   await page.keyboard.press('ControlOrMeta+k');
   await expect(featureNav(page)).toHaveCount(0);
   await expect(trigger).toBeFocused();

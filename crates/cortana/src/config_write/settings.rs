@@ -171,6 +171,7 @@ fn editable(key: &str) -> bool {
             | "sleep"
             | "files"
             | "shell"
+            | "code_agent"
             | "claude_code"
             | "codex"
             | "mcp"
@@ -291,7 +292,10 @@ fn remove_assignment(doc: &mut DocumentMut, path: &[String]) -> Result<bool, Err
         };
         item = next;
     }
-    let Some(span) = item.as_value().and_then(Value::span) else {
+    // The Code Agent preference has no enablement semantics. Removing its
+    // empty header like an assignment also preserves the header comments.
+    let empty_preference = path == ["code_agent"] && item.as_table().is_some_and(Table::is_empty);
+    let Some(span) = item.span().filter(|_| item.is_value() || empty_preference) else {
         return Ok(false);
     };
     let start = rendered[..span.start].rfind('\n').map_or(0, |at| at + 1);
@@ -319,6 +323,42 @@ fn apply(doc: &mut DocumentMut, edit: Edit) -> Result<(), Error> {
             return Ok(());
         }
     };
+    // A whole-table edit and a single-field edit have the same semantics.
+    // Apply both through the field path to retain any existing decorations.
+    let (path, value) = match value {
+        Json::Object(mut fields)
+            if path == ["code_agent"] && fields.len() == 1 && fields.contains_key("default") =>
+        {
+            (
+                vec!["code_agent".into(), "default".into()],
+                fields.remove("default").unwrap(),
+            )
+        }
+        Json::Null
+            if path == ["code_agent"]
+                && doc
+                    .get("code_agent")
+                    .and_then(Item::as_table_like)
+                    .is_some_and(|table| table.iter().all(|(k, _)| k == "default")) =>
+        {
+            (vec!["code_agent".into(), "default".into()], Json::Null)
+        }
+        value => (path, value),
+    };
+    let clear_preference = path == ["code_agent", "default"] && value.is_null();
+    set_field(doc, &path, value)?;
+    if clear_preference
+        && doc
+            .get("code_agent")
+            .and_then(Item::as_table_like)
+            .is_some_and(|table| table.is_empty())
+    {
+        remove_assignment(doc, &["code_agent".into()])?;
+    }
+    Ok(())
+}
+
+fn set_field(doc: &mut DocumentMut, path: &[String], value: Json) -> Result<(), Error> {
     let (key, parents) = path.split_last().ok_or_else(malformed)?;
     if !editable(&path[0])
         || path.len() > 5
@@ -328,7 +368,7 @@ fn apply(doc: &mut DocumentMut, edit: Edit) -> Result<(), Error> {
     {
         return Err(malformed());
     }
-    if value.is_null() && remove_assignment(doc, &path)? {
+    if value.is_null() && remove_assignment(doc, path)? {
         return Ok(());
     }
     let mut item = doc.as_item_mut();

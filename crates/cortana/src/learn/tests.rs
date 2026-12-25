@@ -166,6 +166,7 @@ impl Fixture {
                 },
                 claude_code: None,
                 shell_approval: None,
+                configured_default: None,
                 claude_code_approval: None,
                 codex: None,
                 codex_approval: None,

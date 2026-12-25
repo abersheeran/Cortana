@@ -1,3 +1,4 @@
+import { codeAgents } from './configuration';
 import { isWindows } from './platform';
 import type { TokenUsage } from '../shared/protocol.js';
 
@@ -93,10 +94,16 @@ export function shellQuote(value: string, windows = isWindows): string {
   return "'" + value.replaceAll("'", "'\\''") + "'";
 }
 
-/** Resume Claude only if the shell enters the session's working directory. */
+// Enter the session's original directory before invoking its owning CLI.
+export function codeAgentResumeCommand(agent: string, cwd: string, id: string, windows = isWindows): string {
+  const command = codeAgents.find((item) => item.id === agent)?.resume;
+  if (!command) return '';
+  if (windows) return `Set-Location -LiteralPath ${shellQuote(cwd, true)}; if ($?) { ${command} ${shellQuote(id, true)} }`;
+  return `cd ${shellQuote(cwd, false)} && ${command} ${shellQuote(id, false)}`;
+}
+
 export function claudeResumeCommand(cwd: string, id: string, windows = isWindows): string {
-  if (windows) return `Set-Location -LiteralPath ${shellQuote(cwd, true)}; if ($?) { claude --resume ${shellQuote(id, true)} }`;
-  return `cd ${shellQuote(cwd, false)} && claude --resume ${shellQuote(id, false)}`;
+  return codeAgentResumeCommand('claude_code', cwd, id, windows);
 }
 
 export function errorText(error: unknown): string {

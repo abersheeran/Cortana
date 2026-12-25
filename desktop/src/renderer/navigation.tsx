@@ -12,7 +12,7 @@ import { localTime } from './format';
 export const views = [
   { key: 'chat', label: '对话', icon: 'chat' },
   { key: 'tasks', label: '任务', icon: 'tasks' },
-  { key: 'claude', label: 'Claude Code', icon: 'code' },
+  { key: 'claude', label: 'Code Agent', icon: 'code' },
   { key: 'memory', label: '记忆', icon: 'memory' },
   { key: 'records', label: '记录', icon: 'records' },
   { key: 'mcp', label: 'MCP', icon: 'mcp' },
@@ -177,7 +177,7 @@ export function Sidebar({
 }) {
   const results = useMemo(() => recentResults(chat), [chat]);
   const tools: View[] = [];
-  if (features?.claude_code || links.view === 'claude') tools.push('claude');
+  if (features?.code_agent?.agents.some((agent) => agent.enabled) || features?.claude_code || features?.codex || links.view === 'claude') tools.push('claude');
   if (features?.mcp || links.view === 'mcp') tools.push('mcp');
   tools.push('channels');
   return <nav className="sidebar" aria-label="侧栏导航">

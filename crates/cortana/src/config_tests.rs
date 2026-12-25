@@ -1949,3 +1949,56 @@ fn codex_is_optional_independent_and_rejects_sandbox_bypasses() {
         );
     }
 }
+
+#[test]
+fn code_agent_preference_is_optional_and_only_falls_back_on_disable() {
+    use CodeAgentId::{ClaudeCode, Codex};
+    for (sections, configured, effective) in [
+        ("", None, None),
+        (
+            "[code_agent]\n[claude_code]\n[codex]",
+            None,
+            Some(ClaudeCode),
+        ),
+        ("[codex]", None, Some(Codex)),
+        ("[code_agent]\ndefault='codex'", Some(Codex), None),
+        (
+            "[code_agent]\ndefault='codex'\n[claude_code]",
+            Some(Codex),
+            Some(ClaudeCode),
+        ),
+        (
+            "[code_agent]\ndefault='claude_code'\n[codex]",
+            Some(ClaudeCode),
+            Some(Codex),
+        ),
+        (
+            "[code_agent]\ndefault='codex'\n[claude_code]\n[codex]\ncommand='missing-codex'",
+            Some(Codex),
+            Some(Codex),
+        ),
+    ] {
+        let config = parse(&format!("{MINIMAL}{sections}"), false).unwrap();
+        assert_eq!(config.configured_default, configured, "{sections}");
+        assert_eq!(
+            config.code_agent_policy().effective_default(),
+            effective,
+            "{sections}"
+        );
+    }
+    for invalid in [
+        "default='claude'",
+        "default='Codex'",
+        "default=42",
+        "other='codex'",
+    ] {
+        let error = parse_error(&format!("{MINIMAL}[code_agent]\n{invalid}"), false);
+        assert!(error.contains("code_agent"), "{error}");
+        if invalid.starts_with("default='") {
+            assert!(
+                error.contains("claude_code") && error.contains("codex"),
+                "{error}"
+            );
+        }
+    }
+}

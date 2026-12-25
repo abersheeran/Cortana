@@ -283,6 +283,9 @@ fn parse(path: &Path, bytes: &[u8]) -> Result<Config, ChannelError> {
                 s if s.starts_with("Invalid timezone") => {
                     "请按 +08:00 或 -05:00 的格式填写 UTC 偏移。"
                 }
+                s if s.contains("in `code_agent") => {
+                    "请检查 [code_agent]，default 只能是 claude_code 或 codex。"
+                }
                 s if s.starts_with("files.") => "请检查文件读写规则中的路径和匹配方式。",
                 s if s.starts_with("shell.") || s.starts_with("[shell]") => {
                     "请检查 Shell 的命令规则、环境变量和审批模型。"

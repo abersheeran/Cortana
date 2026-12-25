@@ -5,7 +5,8 @@ import { fileURLToPath } from 'node:url';
 import { modelName, startMockOpenAi } from './mock-openai.mjs';
 import { ownerId, startMockTelegram, token } from './mock-telegram.mjs';
 
-export const releaseBinary = process.env.CORTANA_RELEASE_BIN ? resolve(process.env.CORTANA_RELEASE_BIN)
+const binary = process.env.CORTANA_BACKEND_BIN || process.env.CORTANA_RELEASE_BIN;
+export const releaseBinary = binary ? resolve(binary)
   : fileURLToPath(new URL('../../target/desktop/release/cortana' + (process.platform === 'win32' ? '.exe' : ''), import.meta.url));
 export const releaseMissing = `Release backend missing at ${releaseBinary}. Run cargo build --release -p cortana with CARGO_TARGET_DIR=target/desktop from the repo root.`;
 export const memoryTitle = '桌面端测试记忆';

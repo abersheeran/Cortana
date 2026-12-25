@@ -6,6 +6,18 @@ export const maxRequestBytes = maxAttachments * Math.ceil(maxInlineBytes / 3) * 
 
 export const turnKey = (turn: string) => 'turn:' + turn;
 
+export type CodeAgentId = 'claude_code' | 'codex';
+export interface CodeAgent {
+  id: string;
+  label: string;
+  enabled: boolean;
+}
+export interface CodeAgentStatus {
+  configured_default: string | null;
+  default: string | null;
+  agents: (CodeAgent & { approval: 'auto' | 'ask' | null })[];
+}
+
 export interface Status {
   protocol: typeof protocolVersion;
   version: string;
@@ -18,6 +30,7 @@ export interface Status {
     reply_to?: boolean;
     claude_code: boolean;
     codex: boolean;
+    code_agent?: CodeAgentStatus;
     files: 'auto' | 'ask' | 'allow' | null;
     shell: 'auto' | 'ask' | 'allow' | null;
     mcp: boolean;
@@ -416,6 +429,11 @@ export interface ClaudeSession {
   running: boolean;
 }
 
+export interface CodeSession extends ClaudeSession {
+  agent: string;
+  agent_label: string;
+}
+
 export interface McpServer {
   name: string;
   description: string | null;
@@ -531,6 +549,7 @@ type Methods = {
   tasks: [undefined, { seq?: number; tasks: Task[] }];
   task_cancel: [{ id: number }, { cancelled: boolean }];
   task_trace: [{ id: number; reply_id?: number; only_if_single?: boolean }, { trace: TaskTrace | null }];
+  code_sessions: [undefined, { enabled: boolean; default_agent: string | null; agents: CodeAgent[]; sessions: CodeSession[] }];
   claude_sessions: [undefined, { enabled: boolean; sessions: ClaudeSession[] }];
   mcp_status: [undefined, McpStatus];
   mcp_revoke: [{ key: string; all?: never } | { all: true; key?: never }, { removed: string[] }];
@@ -549,7 +568,7 @@ export type RequestArgs<M extends Method> = Params<M> extends undefined ? []
 export const methods = {
   send: true, stop: true, history: true, answer: true, prompts: true, state: true,
   status: true, channels: true, channel_update: true, channel_restart: true,
-  sleep: true, tasks: true, task_cancel: true, task_trace: true, claude_sessions: true,
+  sleep: true, tasks: true, task_cancel: true, task_trace: true, claude_sessions: true, code_sessions: true,
   mcp_status: true, mcp_revoke: true, mcp_prompts: true, tapes: true,
   transcript_search: true, transcript_read: true,
 } satisfies Record<Method, true>;
@@ -593,12 +612,30 @@ function approvalMode(value: unknown) {
   return value === 'auto' || value === 'ask' || value === 'allow' ? value : null;
 }
 
+function readCodeAgents(value: unknown): CodeAgentStatus | undefined {
+  const data = record(value);
+  if (!Array.isArray(data?.agents)) return;
+  const id = (value: unknown) => typeof value === 'string' && value ? value : null;
+  const agents: CodeAgentStatus['agents'] = [];
+  for (const item of data.agents) {
+    const agent = record(item);
+    const key = asText(agent?.id);
+    const label = asText(agent?.label);
+    if (!agent || !key || !label || agents.some((a) => a.id === key)) continue;
+    const enabled = agent.enabled === true;
+    const approval = enabled && (agent.approval === 'ask' || agent.approval === 'auto') ? agent.approval : null;
+    agents.push({ id: key, label, enabled, approval });
+  }
+  return { configured_default: id(data.configured_default), default: id(data.default), agents };
+}
+
 export function readStatus(value: unknown): Status {
   const data = record(value);
   if (data?.protocol !== protocolVersion) {
     throw new RpcError(`后端协议版本不兼容，需要版本 ${protocolVersion}。`);
   }
   const features = record(data.features);
+  const codeAgent = readCodeAgents(features?.code_agent);
   const peekaboo = record(features?.peekaboo);
   const server = asText(peekaboo?.server);
   const command = peekaboo?.command;
@@ -614,6 +651,7 @@ export function readStatus(value: unknown): Status {
       ...(features?.reply_to === true ? { reply_to: true } : {}),
       claude_code: features?.claude_code === true,
       codex: features?.codex === true,
+      ...(codeAgent && { code_agent: codeAgent }),
       files: approvalMode(features?.files),
       shell: approvalMode(features?.shell),
       mcp: features?.mcp === true,

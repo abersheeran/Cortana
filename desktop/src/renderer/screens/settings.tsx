@@ -3,6 +3,7 @@ import { useCallback, useState } from 'react';
 import type { BackendState, Preferences } from '../../shared/desktop.js';
 import { api } from '../api';
 import { Badge, CopyButton, ErrorLine, Fields, Icon, PresenceMark, useResource, type Notify } from '../components';
+import { codeAgentSummary } from '../configuration';
 import { errorText, secondsUntil } from '../format';
 
 const loadLogs = () => api.logs();
@@ -70,8 +71,7 @@ export function GeneralSettings({ backend, prefs, save, notify, loginItemAvailab
       <ErrorLine>{backend.error || reported.error}</ErrorLine>
       {status && <Fields rows={[
         ['版本', status.version + ' · 协议 ' + status.protocol], ['模型', status.model], ['时区', 'UTC' + status.timezone],
-        ['Claude Code', status.features.claude_code ? '已启用' : '未启用'],
-        ['Codex', status.features.codex ? '已启用' : '未启用'],
+        ['Code Agent', codeAgentSummary(status.features)],
         ['文件读写', status.features.files ? fileModes[status.features.files] : '未启用'],
         ['Shell', status.features.shell ? shellModes[status.features.shell] : '未启用'],
         ['MCP', status.features.mcp ? '已启用' : '未启用'],

@@ -245,6 +245,11 @@ impl ClaudeCode {
         let _ = self.0.observer.set(observer);
     }
 
+    /// Whether the local registry contains this session ID.
+    pub async fn has_session(&self, id: &str) -> Result<bool, BoxError> {
+        self.0.sessions.has_session(id).await
+    }
+
     /// List saved sessions in most recently used order.
     pub async fn sessions(&self) -> Result<Vec<SessionSnapshot>, BoxError> {
         Ok(self
@@ -273,7 +278,7 @@ impl ClaudeCode {
             tool(
                 "claude_code",
                 format!(
-                    "Send one prompt to Claude Code and wait for its reply. A turn can take many minutes, so call this only inside a scheduled task. In a conversation, create a background task with task_create instead. Give it a self-contained prompt with the owner's requirements as stated, the context they rely on, the directory or session to continue, and how to check the result. Then tell the owner the work has started. Claude Code is a far stronger engineer than you. Give it the owner's requirements, context, and constraints, and do not design the solution or dictate the implementation yourself. When the work needs a design, ask Claude Code to propose one and discuss it before it implements: question unclear points and check the design against the owner's requirements. Judge its work by the owner's requirements, not by your own idea of the solution. {SESSION_GUIDANCE} Continue a session for follow-ups, fixes, reviews, or the next step of the same plan in the same directory. If a turn was interrupted, including by a restart, resume the same session and ask Claude Code to check what it already did before proceeding. Start a new session for unrelated work, another directory, or when the old context would confuse it, and give it a self-contained prompt. Use separate sessions for independent work (they can run concurrently) and one session for dependent steps. Review each reply and follow up until the work is done. Cortana handles Claude Code permission approvals and reviews plans. If a turn reports denied actions that need owner confirmation, ask the owner in conversation before proceeding. Unresolved questions may be forwarded to the owner."
+                    "Send one prompt to Claude Code and wait for its reply. A turn can take many minutes, so call this only inside a scheduled task. In a conversation, create a background task with task_create instead. Give it a self-contained prompt with the owner's requirements as stated, the context they rely on, the directory or session to continue, and how to check the result. Then tell the owner the work has started. Pass on the owner's requirements, context and constraints. When design is needed, ask Claude Code to propose it, clarify open points and check the plan and results against the owner's requirements. {SESSION_GUIDANCE} Continue a session for follow-ups, fixes, reviews, or the next step of the same plan in the same directory. If a turn was interrupted, including by a restart, resume the same session and ask Claude Code to check what it already did before proceeding. Start a new session for unrelated work, another directory, or when the old context would confuse it, and give it a self-contained prompt. Use separate sessions for independent work (they can run concurrently) and one session for dependent steps. Review each reply and follow up until the work is done. Cortana handles Claude Code permission approvals and reviews plans. If a turn reports denied actions that need owner confirmation, ask the owner in conversation before proceeding. Unresolved questions may be forwarded to the owner."
                 ),
                 json!({"type":"object", "additionalProperties":false, "required":["prompt"], "properties":{
                     "prompt":{"type":"string", "description":"Instructions for this Claude Code turn."},

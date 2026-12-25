@@ -238,16 +238,47 @@ impl Registry {
         .await?
     }
 
-    /// Return recent sessions or the full stored history for one thread.
-    pub(super) async fn list(&self, query: List) -> Result<String, BoxError> {
+    async fn inspect<T: Send + 'static>(
+        &self,
+        inspect: impl FnOnce(&Path, Vec<Session>) -> Result<T, BoxError> + Send + 'static,
+    ) -> Result<T, BoxError> {
         let path = self.path.clone();
         task::spawn_blocking(move || {
+            let lock = lock_file(&side_path(&path, ".lock"))?;
+            lock.lock_shared()?;
+            inspect(&path, read(&path)?)
+        })
+        .await?
+    }
+
+    /// Check membership without opening flight locks or rendering history.
+    pub(super) async fn has_session(&self, id: &str) -> Result<bool, BoxError> {
+        let id = id.to_owned();
+        self.inspect(move |_, sessions| Ok(sessions.iter().any(|s| s.info.id == id)))
+            .await
+    }
+
+    /// Return all sessions by recency, including busy flags across processes.
+    pub(super) async fn listed(&self) -> Result<Vec<(Session, bool)>, BoxError> {
+        self.inspect(|path, mut sessions| {
+            newest_first(&mut sessions);
+            sessions
+                .into_iter()
+                .map(|session| {
+                    let busy = running(path, &session)?;
+                    Ok((session, busy))
+                })
+                .collect()
+        })
+        .await
+    }
+
+    /// Return recent sessions or the full stored history for one thread.
+    pub(super) async fn list(&self, query: List) -> Result<String, BoxError> {
+        self.inspect(move |path, mut sessions| {
             if !(1..=50).contains(&query.limit) {
                 return Err("limit must be an integer from 1 to 50".into());
             }
-            let lock = lock_file(&side_path(&path, ".lock"))?;
-            lock.lock_shared()?;
-            let mut sessions = read(&path)?;
             if let Some(id) = query.session {
                 let id = id.trim();
                 if id.is_empty() {
@@ -255,12 +286,10 @@ impl Registry {
                 }
                 let session =
                     take(&mut sessions, id).ok_or_else(|| format!("Unknown Codex session {id}"))?;
-                let busy = running(&path, &session)?;
+                let busy = running(path, &session)?;
                 return Ok(session.view(busy, false)?.to_string());
             }
-            // Preserve write order on timestamp ties. Filter before limiting.
-            sessions.reverse();
-            sessions.sort_by_key(|session| Reverse(session.last_used));
+            newest_first(&mut sessions);
             let mut listed = Vec::new();
             for session in sessions
                 .into_iter()
@@ -272,12 +301,12 @@ impl Registry {
                 })
                 .take(query.limit)
             {
-                let busy = running(&path, &session)?;
+                let busy = running(path, &session)?;
                 listed.push(session.view(busy, true)?);
             }
             Ok(serde_json::to_string(&listed)?)
         })
-        .await?
+        .await
     }
 
     /// Complete only the attempt recorded by this turn, leaving earlier interruptions intact.
@@ -317,6 +346,12 @@ impl Registry {
         })
         .await?
     }
+}
+
+fn newest_first(sessions: &mut [Session]) {
+    // Prefer the last write on timestamp ties.
+    sessions.reverse();
+    sessions.sort_by_key(|session| Reverse(session.last_used));
 }
 
 fn take(sessions: &mut Vec<Session>, id: &str) -> Option<Session> {

@@ -92,6 +92,7 @@ impl Temp {
             live: self.live_config(),
             claude_code: None,
             shell_approval: None,
+            configured_default: None,
             claude_code_approval: None,
             codex: None,
             codex_approval: None,
@@ -391,6 +392,7 @@ async fn respond_returns_and_records_the_wrap_up_at_the_configured_step_limit() 
             live: dir.live_config(),
             claude_code: None,
             shell_approval: None,
+            configured_default: None,
             claude_code_approval: None,
             codex: None,
             codex_approval: None,
@@ -804,6 +806,7 @@ async fn conversations_hand_claude_code_to_background_tasks() {
             live: dir.live_config(),
             claude_code: Some(claude_code),
             shell_approval: None,
+            configured_default: None,
             claude_code_approval: None,
             codex: None,
             codex_approval: None,
@@ -833,21 +836,27 @@ async fn conversations_hand_claude_code_to_background_tasks() {
         .collect::<Vec<_>>();
     assert_eq!(results.len(), 1);
     assert!(results[0].is_error);
-    assert_eq!(results[0].content, FOREGROUND_CLAUDE_CODE);
+    assert!(
+        results[0]
+            .content
+            .contains("Claude Code only runs in scheduled tasks")
+    );
 }
 
 #[tokio::test]
 async fn topic_tape_names_do_not_make_foreground_turns_background_tasks() {
+    let dir = Temp::new();
+    let dispatcher = CodeAgentDispatcher::new(
+        &dir.settings(Arc::new(Script::default())),
+        Arc::new(InMemoryTapeStore::default()),
+    );
     let decide = async |run: &RunContext, name: &str| {
         let mut call = ToolCall {
             id: "call".into(),
             name: name.into(),
             arguments: json!({}),
         };
-        BackgroundClaudeCode
-            .before_tool_call(run, &mut call)
-            .await
-            .unwrap()
+        dispatcher.before_tool_call(run, &mut call).await.unwrap()
     };
     let legacy = RunContext {
         run_id: "test".into(),
@@ -874,14 +883,11 @@ async fn topic_tape_names_do_not_make_foreground_turns_background_tasks() {
         ])),
         step: 1,
     };
-    assert_eq!(
-        decide(&legacy, "claude_code").await,
-        ToolDecision::Deny(FOREGROUND_CLAUDE_CODE.into())
-    );
-    assert_eq!(
-        decide(&topic_turn, "claude_code").await,
-        ToolDecision::Deny(FOREGROUND_CLAUDE_CODE.into())
-    );
+    for run in [&legacy, &topic_turn] {
+        assert!(
+            matches!(decide(run, "claude_code").await, ToolDecision::Deny(reason) if reason.contains("Claude Code only runs"))
+        );
+    }
     assert_eq!(
         decide(&topic_turn, "claude_code_sessions").await,
         ToolDecision::Proceed
@@ -928,6 +934,7 @@ async fn exposes_claude_code_tools_when_enabled() {
             live: dir.live_config(),
             claude_code: Some(claude_code),
             shell_approval: None,
+            configured_default: None,
             claude_code_approval: None,
             codex: None,
             codex_approval: None,
@@ -952,9 +959,7 @@ async fn exposes_claude_code_tools_when_enabled() {
     assert!(names.contains(&"claude_code_sessions"));
     let system = &requests[0].system;
     assert!(system.contains("\n\n## Tools\n"));
-    assert!(
-        system.contains("to `claude_code` inside a background task created with `task_create`")
-    );
+    assert!(system.contains("configured default Code Agent is `claude_code`"));
     assert!(!system.contains("`shell`"));
     assert!(!system.contains("`file_read`"));
 }
@@ -1056,6 +1061,7 @@ impl Temp {
                 live: self.live_config(),
                 claude_code: None,
                 shell_approval: None,
+                configured_default: None,
                 claude_code_approval: None,
                 codex: None,
                 codex_approval: None,
@@ -1100,6 +1106,7 @@ async fn only_apps_with_shell_settings_offer_the_shell_tool() {
                 live: dir.live_config(),
                 claude_code: None,
                 shell_approval: None,
+                configured_default: None,
                 claude_code_approval: None,
                 codex: None,
                 codex_approval: None,
@@ -2878,3 +2885,7 @@ async fn coding_agents_appear_together_before_fallback_files() {
         ]));
     assert!(names.ends_with(&["file_read", "file_write", "file_edit"]));
 }
+
+#[cfg(unix)]
+#[path = "code_agent_tests.rs"]
+mod code_agent;

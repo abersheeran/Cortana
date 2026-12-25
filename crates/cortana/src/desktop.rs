@@ -18,8 +18,8 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use crate::code_agents::{CODE_AGENTS, CodeAgentId};
 use cortana_channel_telegram::Reply;
-use cortana_claude_code::ClaudeCode;
 use cortana_core::{BoxError, EntryKind, Message, TapeStore};
 use cortana_mcp::Mcp;
 use cortana_store_sqlite::{SequencedEntry, SqliteTapeStore, TapeSummary};
@@ -197,6 +197,7 @@ pub(super) fn status(config_path: &Path, config: &Config) -> Result<Value, BoxEr
     } else {
         &config.data_dir
     })?;
+    let policy = config.code_agent_policy();
     let mut status = json!({
         "protocol": PROTOCOL,
         "version": env!("CARGO_PKG_VERSION"),
@@ -209,6 +210,14 @@ pub(super) fn status(config_path: &Path, config: &Config) -> Result<Value, BoxEr
             "reply_to": true,
             "claude_code": config.claude_code.is_some(),
             "codex": config.codex.is_some(),
+            "code_agent": {
+                "configured_default": policy.configured_default,
+                "default": policy.effective_default(),
+                "agents": CODE_AGENTS.iter().map(|agent| {
+                    let approval = policy.approval(agent.id);
+                    json!({"id":agent.id, "label":agent.label, "enabled":approval.is_some(), "approval":approval})
+                }).collect::<Vec<_>>()
+            },
             "files": config.files.as_ref().map(|_| config.local_policy.file_mode.name()),
             "shell": config.shell.as_ref().map(|shell| shell.approval.mode().name()),
             "mcp": config.mcp.is_some(),
@@ -247,7 +256,6 @@ pub(super) struct Server {
     pub app: Arc<App>,
     pub store: Arc<SqliteTapeStore>,
     pub status: Value,
-    pub claude_code: Option<ClaudeCode>,
     pub mcp: Option<Mcp>,
     pub mcp_configured: usize,
     /// Routes for task scheduling, delivery and cancellation.
@@ -596,13 +604,37 @@ impl Server {
                     .await?;
                 Ok(json!({"cancelled": cancelled}))
             }
+            "code_sessions" => {
+                no_params(params)?;
+                let dispatcher = &self.app.code_agents;
+                let mut sessions = Vec::new();
+                let mut agents = Vec::new();
+                for agent in CODE_AGENTS {
+                    let enabled = dispatcher.policy.approval(agent.id).is_some();
+                    agents.push(json!({"id":agent.id, "label":agent.label, "enabled":enabled}));
+                    if enabled {
+                        for mut session in dispatcher.sessions(agent.id).await? {
+                            session["agent"] = json!(agent.id);
+                            session["agent_label"] = json!(agent.label);
+                            sessions.push(session);
+                        }
+                    }
+                }
+                sessions.sort_by_key(|s| std::cmp::Reverse(s["last_used"].as_u64()));
+                let default = dispatcher.policy.effective_default();
+                Ok(
+                    json!({"enabled":default.is_some(), "default_agent":default, "agents":agents, "sessions":sessions}),
+                )
+            }
             "claude_sessions" => {
                 no_params(params)?;
-                let sessions = match &self.claude_code {
-                    Some(code) => code.sessions().await?,
-                    None => Vec::new(),
-                };
-                Ok(json!({"enabled": self.claude_code.is_some(), "sessions": sessions}))
+                let dispatcher = &self.app.code_agents;
+                let enabled = dispatcher
+                    .policy
+                    .approval(CodeAgentId::ClaudeCode)
+                    .is_some();
+                let sessions = dispatcher.sessions(CodeAgentId::ClaudeCode).await?;
+                Ok(json!({"enabled": enabled, "sessions": sessions}))
             }
             "mcp_status" => {
                 no_params(params)?;

@@ -379,7 +379,7 @@ test('uses the real release backend from conversation through restart', async ({
 
   const navigation = page.getByRole('navigation', { name: '侧栏导航' });
   await expect(navigation).toBeVisible();
-  await expect(navigation.getByRole('button', { name: 'Claude Code', exact: true })).toHaveCount(0);
+  await expect(navigation.getByRole('button', { name: 'Code Agent', exact: true })).toHaveCount(0);
   await expect(navigation.getByRole('button', { name: 'MCP', exact: true })).toHaveCount(0);
   await expect(page.locator('.chat-tools')).toHaveCount(0);
 
@@ -428,7 +428,7 @@ test('uses the real release backend from conversation through restart', async ({
   const views = [
     ['chat', '对话', turns.queuedReply],
     ['tasks', '任务', taskPrompt],
-    ['claude', 'Claude Code', 'Claude Code 尚未启用'],
+    ['claude', 'Code Agent', 'Code Agent 尚未启用'],
     ['memory', '记忆', memoryTitle],
     ['records', '记录', plaintextReply],
     ['mcp', 'MCP', 'MCP 尚未启用'],
@@ -697,25 +697,35 @@ test('finds, saves and removes Codex settings independently of Claude Code', asy
     await expect.poll(async () => (await state()).status?.features).toMatchObject({ claude_code: true, codex: enabled });
     pids.add((await state()).pid!);
     await category('通用').click();
-    await expect(status('Codex')).toHaveText(enabled ? '已启用' : '未启用');
-    await expect(status('Claude Code')).toHaveText('已启用');
+    await expect(status('Code Agent')).toHaveText(enabled ? 'Codex（默认）、Claude Code' : 'Claude Code（默认）');
+    expect((await state()).status?.features.code_agent).toMatchObject({
+      configured_default: 'codex', default: enabled ? 'codex' : 'claude_code',
+    });
   };
   const remove = async () => {
     await button('停用并移除配置').click();
     const dialog = page.getByRole('dialog', { name: '停用并移除 Codex？' });
-    await expect(dialog).toContainText('从配置文件中删除本组全部设置');
+    await expect(dialog).toContainText('保存时将删除配置文件中的 [codex]');
+    await expect(dialog).toContainText('自动回退到 Claude Code');
     await dialog.getByRole('button', { name: '停用并移除', exact: true }).click();
     await expect(page.getByRole('heading', { name: '待停用 Codex' })).toBeVisible();
   };
 
   pids.add(await readyInSettings(page, fixture));
-  await expect(status('Codex')).toHaveText('未启用');
-  await category('Claude Code').click();
+  await expect(status('Code Agent')).toHaveText('未启用');
+  await category('Code Agent').click();
+  await button('配置 Claude Code').click();
   await button('启用 Claude Code').click();
   await field('启动命令').fill('fixture-claude');
+  await category('Code Agent').click();
+  await expect(category('Code Agent').locator('[aria-label="未保存"]')).toBeVisible();
+  const preference = page.getByRole('combobox', { name: '默认 Code Agent' });
+  await preference.selectOption('codex');
+  await expect(page.locator('.config-body')).toContainText('Codex 未启用，自动回退到 Claude Code');
   await field('搜索设置').fill('codex.command');
   await page.keyboard.press('Enter');
   await button('启用 Codex').click();
+  await expect(field('启动命令')).toBeFocused();
   await expect(field('启动命令')).toHaveAttribute('placeholder', 'codex');
   await expect(field('启动命令')).toHaveValue('');
   await expect(field('审批方式')).toHaveValue('');
@@ -726,7 +736,8 @@ test('finds, saves and removes Codex settings independently of Claude Code', asy
   await page.keyboard.press('ControlOrMeta+1');
   await expect(composer(page)).toBeEnabled();
   await page.keyboard.press('ControlOrMeta+,');
-  await category('Codex').click();
+  await category('Code Agent').click();
+  await button('配置 Codex').click();
   await expect(field('启动命令')).toHaveValue('');
   await expect(field('审批方式')).toHaveValue('');
 
@@ -743,7 +754,8 @@ test('finds, saves and removes Codex settings independently of Claude Code', asy
   await page.reload();
   await expect(composer(page)).toBeEnabled();
   await page.keyboard.press('ControlOrMeta+,');
-  await category('Codex').click();
+  await category('Code Agent').click();
+  await button('配置 Codex').click();
   await expect(field('启动命令')).toHaveValue('fixture-codex');
   await expect(field('命令行参数 1')).toHaveValue('--model');
   await expect(field('命令行参数 2')).toHaveValue('offline');
@@ -757,7 +769,8 @@ test('finds, saves and removes Codex settings independently of Claude Code', asy
   await writeFile(fixture.config, withRedacted, { mode: 0o600 });
   await page.keyboard.press('ControlOrMeta+1');
   await page.keyboard.press('ControlOrMeta+,');
-  await category('Codex').click();
+  await category('Code Agent').click();
+  await button('配置 Codex').click();
   await expect(field('启动命令')).toHaveValue('fixture-codex');
   await expect(field('审批方式')).toHaveValue('');
   await expect(page.getByText('参数可能包含凭据，已隐藏整组内容。')).toBeVisible();
@@ -772,6 +785,7 @@ test('finds, saves and removes Codex settings independently of Claude Code', asy
   expect(afterApprovalEdit).toContain('args = ["--api-key", "fixture-private-codex"]');
   expect(afterApprovalEdit).toContain('approval = "ask"');
   expect(afterApprovalEdit).toContain('[claude_code]');
+  expect(afterApprovalEdit).toMatch(/\[code_agent\]\s+default = "codex"/);
   expect(afterApprovalEdit).toContain('fixture-claude');
   expect(afterApprovalEdit).toContain('api_key = "placeholder"');
   await restart(true);
@@ -782,12 +796,15 @@ test('finds, saves and removes Codex settings independently of Claude Code', asy
   await expect.poll(() => fixture.mock.conversationTurns.length).toBeGreaterThan(turnsBefore);
   const activeTurn = fixture.mock.conversationTurns.at(-1)!;
   expect(activeTurn.tools).toEqual(expect.arrayContaining(['claude_code', 'claude_code_sessions', 'codex', 'codex_sessions']));
-  expect(activeTurn.system).toContain('`[claude_code].approval = "auto"`, `[codex].approval = "ask"`');
-  expect(activeTurn.system).toContain('Keep `claude_code` as the default coding agent');
-  expect(activeTurn.system).toContain('Use `codex` when the owner names or requests Codex');
+  expect(activeTurn.tools.indexOf('codex')).toBeLessThan(activeTurn.tools.indexOf('claude_code'));
+  expect(activeTurn.system).toContain('`[claude_code].approval = "auto"`');
+  expect(activeTurn.system).toContain('`[codex].approval = "ask"`');
+  expect(activeTurn.system).toContain('configured default Code Agent is `codex`');
+  expect(activeTurn.system).toContain("honor the owner's explicit choice");
 
   await page.keyboard.press('ControlOrMeta+,');
-  await category('Codex').click();
+  await category('Code Agent').click();
+  await button('配置 Codex').click();
   await remove();
   await button('恢复配置').click();
   await expect(field('启动命令')).toHaveValue('fixture-codex');
@@ -811,6 +828,18 @@ test('finds, saves and removes Codex settings independently of Claude Code', asy
   expect(disabledTurn.tools).toEqual(expect.arrayContaining(['claude_code', 'claude_code_sessions']));
   expect(disabledTurn.tools).not.toContain('codex');
   expect(disabledTurn.tools).not.toContain('codex_sessions');
+  await page.keyboard.press('ControlOrMeta+,');
+  await category('Code Agent').click();
+  await expect(preference).toHaveValue('codex');
+  await expect(button('配置 Claude Code')).toContainText('默认');
+  await preference.selectOption('claude_code');
+  await button('保存更改').click();
+  await expect(page.locator('.config-notice')).toContainText('重启后端后生效');
+  expect(await readFile(fixture.config, 'utf8')).toMatch(/\[code_agent\]\s+default = "claude_code"/);
+  await preference.selectOption('');
+  await button('保存更改').click();
+  await expect(button('重启后端')).toBeEnabled();
+  expect(await readFile(fixture.config, 'utf8')).not.toContain('[code_agent]');
 });
 
 test('edits local settings, validates drafts and restarts with the saved model without exposing credentials', async ({ launch }) => {
@@ -870,7 +899,8 @@ test('edits local settings, validates drafts and restarts with the saved model w
   await dialog.getByLabel('环境变量名称').fill('OFFLINE_TOKEN');
   await dialog.getByLabel('环境变量值').fill('fixture-value-private');
   await dialog.getByRole('button', { name: '完成' }).click();
-  await category('Claude Code').click();
+  await category('Code Agent').click();
+  await button('配置 Claude Code').click();
   await button('启用 Claude Code').click();
   await field('启动命令').fill('/usr/bin/false');
   await category('MCP 服务器').click();

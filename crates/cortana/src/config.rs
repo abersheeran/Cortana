@@ -5,6 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::code_agents::{CodeAgentId, CodeAgentPolicy};
 use crate::policy::{
     ApprovalMode, FilePattern, FileRules, JUDGE_CHOICES, LocalPaths, LocalPolicy, ShellRules,
     hides_command_text,
@@ -114,6 +115,8 @@ pub(super) struct Config {
     /// Resolved Lark settings, including a configured but disabled section.
     pub lark: Option<LarkSetup>,
     pub claude_code: Option<ClaudeCodeConfig>,
+    /// Explicit preference, even when disabled.
+    pub configured_default: Option<CodeAgentId>,
     /// How Cortana handles Claude Code permissions and questions.
     pub claude_code_approval: ClaudeCodeApproval,
     /// Optional local Codex app-server settings.
@@ -178,6 +181,14 @@ impl ShellApproval {
 }
 
 impl Config {
+    pub(super) fn code_agent_policy(&self) -> CodeAgentPolicy {
+        CodeAgentPolicy {
+            configured_default: self.configured_default,
+            claude_code: self.claude_code.as_ref().map(|_| self.claude_code_approval),
+            codex: self.codex.as_ref().map(|_| self.codex_approval),
+        }
+    }
+
     pub(super) fn load(path: &Path, telegram: bool) -> Result<Self, BoxError> {
         let text = fs::read_to_string(path).map_err(|error| {
             if error.kind() == io::ErrorKind::NotFound {
@@ -323,7 +334,7 @@ impl Config {
         let claude_code = file.claude_code.map(|settings| ClaudeCodeConfig {
             command: settings
                 .command
-                .unwrap_or_else(|| ClaudeCodeConfig::default().command),
+                .unwrap_or_else(|| CodeAgentId::ClaudeCode.spec().default_command.into()),
             args: settings.args,
             sessions_path: data_dir.join("claude-code-sessions.json"),
         });
@@ -337,7 +348,7 @@ impl Config {
                 CodexConfig {
                     command: settings
                         .command
-                        .unwrap_or_else(|| CodexConfig::default().command),
+                        .unwrap_or_else(|| CodeAgentId::Codex.spec().default_command.into()),
                     args: settings.args,
                     sessions_path: data_dir.join("codex-sessions.json"),
                 }
@@ -387,6 +398,7 @@ impl Config {
             max_steps,
             telegram: settings,
             lark,
+            configured_default: file.code_agent.and_then(|settings| settings.default),
             claude_code,
             claude_code_approval,
             codex,
@@ -413,6 +425,7 @@ struct ConfigFile {
     topic: Option<TopicSettings>,
     telegram: Option<TelegramSettings>,
     lark: Option<LarkSettings>,
+    code_agent: Option<CodeAgentSettings>,
     claude_code: Option<CodingSettings>,
     codex: Option<CodingSettings>,
     files: Option<FilesSettings>,
@@ -829,7 +842,7 @@ impl LarkSettings {
 }
 
 /// Permission handling for a local coding agent.
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, serde::Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum ClaudeCodeApproval {
     /// Decide permissions and try to answer questions on the owner’s behalf.
@@ -837,6 +850,12 @@ pub(crate) enum ClaudeCodeApproval {
     Auto,
     /// Forward each request to the owner.
     Ask,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CodeAgentSettings {
+    default: Option<CodeAgentId>,
 }
 
 #[derive(Deserialize)]
