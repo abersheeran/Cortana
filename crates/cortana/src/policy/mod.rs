@@ -24,7 +24,7 @@ pub(crate) use judge::{
 pub(crate) use owner_context::LarkReplyTarget;
 #[cfg(windows)]
 pub(crate) use paths::strip_root;
-pub(crate) use paths::{LocalPaths, hidden_path, hides_command_text, same, under};
+pub(crate) use paths::{LocalPaths, hidden_path, hides_command_text, invisible, same, under};
 pub(crate) use rules::{FilePattern, FileRules, ShellRules};
 pub(crate) use secrets::{contains_secret, redact_secrets};
 

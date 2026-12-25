@@ -1441,6 +1441,74 @@ fn is_local_timestamp(value: &str) -> bool {
         && bytes[14..16].iter().all(u8::is_ascii_digit)
 }
 
+/// Attach only fixed lifecycle and registered tool names to the parent's active call.
+pub(crate) struct ChildProgress<'a> {
+    tracker: &'a TaskTracker,
+    ctx: &'a ToolContext,
+    id: String,
+    finished: bool,
+}
+impl TaskTracker {
+    pub(crate) fn child<'a>(&'a self, ctx: &'a ToolContext, id: &str) -> ChildProgress<'a> {
+        let child = ChildProgress {
+            tracker: self,
+            ctx,
+            id: id.into(),
+            finished: false,
+        };
+        child.tool("subagent");
+        child
+    }
+}
+impl ChildProgress<'_> {
+    pub(crate) fn tool(&self, name: &str) {
+        let name = match name {
+            "subagent" | "file_read" | "file_edit" | "file_write" | "mcp_search" | "mcp_call"
+            | "macos_ui" => name,
+            _ => "unknown",
+        };
+        ClaudeObserver::on_activity(
+            self.tracker,
+            self.ctx,
+            ClaudeActivity::ToolStarted {
+                tool_id: self.id.clone(),
+                name: name.to_string(),
+                summary: None,
+            },
+        );
+        self.emit(name, false);
+    }
+    fn emit(&self, name: &str, error: bool) {
+        if task_id(&self.ctx.run).is_none()
+            && cortana_live::origin(&self.ctx.run) == crate::desktop::DESKTOP_TAPE
+            && let Some(turn) = self.ctx.run.state.get(crate::hub::TURN_STATE_KEY)
+            && let Some(desktop) = &self.tracker.0.lock().unwrap().desktop
+        {
+            let _=desktop.emit(json!({"event":"subagent_progress","turn":turn,"call_id":self.ctx.call.id,
+                    "id":self.id,"name":name,"phase":if self.finished{"finished"}else if name=="subagent"{"started"}else{"tool"},"is_error":error}));
+        }
+    }
+    pub(crate) fn finish(&mut self, error: bool) {
+        self.finished = true;
+        ClaudeObserver::on_activity(
+            self.tracker,
+            self.ctx,
+            ClaudeActivity::ToolFinished {
+                tool_id: self.id.clone(),
+                is_error: error,
+            },
+        );
+        self.emit("subagent", error);
+    }
+}
+impl Drop for ChildProgress<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.finish(true);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;

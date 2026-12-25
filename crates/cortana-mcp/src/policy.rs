@@ -323,6 +323,55 @@ pub struct ApprovalRequest<'a> {
 /// Reaches the owner of a run's origin conversation.
 #[async_trait]
 pub trait Owner: Send + Sync {
+    /// Whether this run must use only mediated child targets.
+    fn is_subagent(&self, _run: &RunContext) -> bool {
+        false
+    }
+
+    /// Additional server names mediated by the host's desktop gate.
+    fn allows_subagent_server(&self, _server: &str) -> bool {
+        false
+    }
+
+    /// Optional private image directory for an isolated run.
+    fn image_dir(&self, _run: &RunContext) -> Option<std::path::PathBuf> {
+        None
+    }
+
+    /// Validate arguments, snapshots and leases before owner review or approval prompts.
+    async fn pre_authorize_gate(
+        &self,
+        _ctx: &ToolContext,
+        _server: &str,
+        _tool: &str,
+        _args: &Map<String, Value>,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Check the live target immediately before dispatch, including approved retries.
+    async fn pre_call_gate(
+        &self,
+        _ctx: &ToolContext,
+        _server: &str,
+        _tool: &str,
+        _args: &mut Map<String, Value>,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Observe target snapshots before rendering, or `None` when the call failed.
+    fn post_call_observe(
+        &self,
+        _ctx: &ToolContext,
+        _server: &str,
+        _tool: &str,
+        _args: &Map<String, Value>,
+        _text: Option<&str>,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Return the logical conversation thread used to share assistant-created tabs.
     fn tab_thread(&self, _run: &RunContext) -> Option<String> {
         None

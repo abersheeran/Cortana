@@ -138,7 +138,14 @@ impl Inner {
     }
 
     /// The `## MCP servers` section, built only from config and the catalog cache.
-    fn catalog_section(&self) -> Option<String> {
+    pub(crate) fn child_server(&self, server: &Server) -> bool {
+        (server.config.sites && server.supports_tab_id())
+            || self
+                .owner
+                .allows_subagent_server(server.config.name.as_ref())
+    }
+
+    fn catalog_section(&self, child: bool) -> Option<String> {
         struct Row {
             discovered: bool,
             has_resources: bool,
@@ -169,6 +176,7 @@ impl Inner {
             .servers
             .iter()
             .zip(&rows)
+            .filter(|(server, _)| !child || self.child_server(server))
             .map(|(server, row)| CatalogLine {
                 name: server.config.name.as_ref(),
                 // Only the owner's words reach the system prompt. Server instructions are
@@ -176,7 +184,7 @@ impl Inner {
                 description: server.config.description.as_deref(),
                 tool_count: row.names.len(),
                 tool_names: &row.names,
-                has_resources: row.has_resources,
+                has_resources: !child && row.has_resources,
                 discovered: row.discovered,
             })
             .collect::<Vec<_>>();
@@ -342,6 +350,11 @@ impl Mcp {
     /// approved and recorded like `mcp_call`.
     pub fn tools(&self) -> Vec<Arc<dyn Tool>> {
         tools::tools(&self.0)
+    }
+
+    /// Child access is limited to discovery and calls. No resources or native mounts.
+    pub fn subagent_tools(&self) -> Vec<Arc<dyn Tool>> {
+        self.tools().into_iter().take(2).collect()
     }
 
     /// Connects, in parallel, the servers that set `always_load` but have no cached catalog
@@ -670,7 +683,17 @@ impl Hook for CatalogHook {
         run: &RunContext,
         request: &mut LlmRequest,
     ) -> Result<Option<String>, BoxError> {
-        if let Some(section) = self.0.catalog_section() {
+        let child = self.0.owner.is_subagent(run);
+        if child && run.step == 1 {
+            let candidates = self
+                .0
+                .servers
+                .iter()
+                .filter(|s| s.config.sites)
+                .collect::<Vec<_>>();
+            tools::discover(&self.0, &candidates).await;
+        }
+        if let Some(section) = self.0.catalog_section(child) {
             request.system.push_str("\n\n");
             request.system.push_str(&section);
         }

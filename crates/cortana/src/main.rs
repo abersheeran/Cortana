@@ -25,10 +25,12 @@ mod reply_context;
 mod send_file;
 mod shell_prompts;
 mod skill_commands;
+mod subagents;
 mod task_progress;
 mod terminal;
 mod tool_policy;
 mod transcripts;
+mod window;
 
 use std::{
     env,
@@ -308,6 +310,28 @@ async fn run_command(
     } else {
         None
     };
+    if let Some(settings) = &config.mcp {
+        let names = settings
+            .servers
+            .iter()
+            .filter(|s| match &s.transport {
+                cortana_mcp::Transport::Stdio { command, args, .. } => {
+                    command
+                        .to_string_lossy()
+                        .to_ascii_lowercase()
+                        .contains("peekaboo")
+                        || args
+                            .iter()
+                            .any(|arg| arg.to_ascii_lowercase().contains("peekaboo"))
+                }
+                cortana_mcp::Transport::Http { url, .. } => {
+                    url.to_ascii_lowercase().contains("peekaboo")
+                }
+            })
+            .map(|s| s.name.as_ref().to_owned())
+            .collect();
+        let _ = owners.peekaboo.set(names);
+    }
     let mcp = config
         .mcp
         .map(|settings| Mcp::open(settings, owners.clone()))

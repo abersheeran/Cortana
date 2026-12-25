@@ -1,5 +1,7 @@
 //! Per-server connection state: lazy connect, backoff, idle close, and a status for `/mcp`.
 
+mod isolation;
+
 use std::{
     collections::HashMap,
     future::Future,
@@ -90,6 +92,7 @@ struct Failure {
 /// Uses of one connection, shared with its guards so they can release it without the state
 /// lock.
 struct Usage {
+    flights: isolation::Flights,
     in_flight: usize,
     last_used: Instant,
     /// The last page reported by this connection, for servers with site approvals.
@@ -542,6 +545,7 @@ impl Server {
                 let ready = Ready {
                     conn: Arc::from(conn),
                     usage: Arc::new(StdMutex::new(Usage {
+                        flights: Default::default(),
                         in_flight: 0,
                         last_used: Instant::now(),
                         page: None,
@@ -909,20 +913,10 @@ impl Server {
             return Err("Browser tab protocol changed. Check the current tools with mcp_search before retrying.".into());
         }
         if stable_ids {
-            if matches!(Call::new(name, &arguments), Call::New)
-                && tabs::url_argument(&arguments).is_none_or(Value::is_string)
-                && let Some(owner) = owner_tape
-            {
-                let url = tabs::url_argument(&arguments).and_then(Value::as_str);
-                if tabs::has_isolated_context(&arguments) {
-                    if url.is_some_and(|url| conn.tabs().blocked(url, Some(owner))) {
-                        return Err(DETACH_NOTE.into());
-                    }
-                } else if let Some(reused) = self.reuse_by_id(&conn, url, owner).await? {
-                    return Ok(reused);
-                }
+            if let Some(owner) = owner_tape {
+                return self.dispatch_tabs(&conn, name, arguments, owner).await;
             }
-            return self.call_by_id(&conn, name, arguments, owner_tape).await;
+            return self.call_by_id(&conn, name, arguments, None).await;
         }
         let call = Call::new(name, &arguments);
         let url = tabs::url_argument(&arguments);

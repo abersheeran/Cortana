@@ -215,6 +215,18 @@ pub trait Approver: Send + Sync {
     async fn authorize(&self, run: &RunContext, request: &ApprovalRequest<'_>) -> Authorization;
 }
 
+/// Application-supplied target isolation, independent of the owner's approval mode.
+pub trait FileAccess: Send + Sync {
+    /// Validate scope and pin a target through approval or disk I/O. Only authorized
+    /// executions on a still active run retain a lease after the returned guard is dropped.
+    fn acquire(
+        &self,
+        run: &RunContext,
+        request: &ApprovalRequest<'_>,
+        retain: bool,
+    ) -> Result<Box<dyn Send>, ToolError>;
+}
+
 /// A cheap-to-clone handle to the file tools and the image hook.
 #[derive(Clone)]
 pub struct Files(Arc<Inner>);
@@ -222,7 +234,8 @@ pub struct Files(Arc<Inner>);
 struct Inner {
     config: FilesConfig,
     approver: Arc<dyn Approver>,
-    writes: Mutex<()>,
+    writes: Arc<Mutex<()>>,
+    access: Option<Arc<dyn FileAccess>>,
 }
 
 impl Files {
@@ -231,7 +244,22 @@ impl Files {
         Self(Arc::new(Inner {
             config,
             approver,
-            writes: Mutex::new(()),
+            writes: Arc::default(),
+            access: None,
+        }))
+    }
+
+    /// Share the approver and mutation lock while isolating access and optional image storage.
+    pub fn with_access(&self, access: Arc<dyn FileAccess>, images_dir: Option<PathBuf>) -> Self {
+        let mut config = self.0.config.clone();
+        if let Some(dir) = images_dir {
+            config.images_dir = dir;
+        }
+        Self(Arc::new(Inner {
+            config,
+            access: Some(access),
+            approver: self.0.approver.clone(),
+            writes: self.0.writes.clone(),
         }))
     }
 
@@ -305,22 +333,34 @@ impl Files {
                 return Err(error.into());
             }
         };
-        let request = ApprovalRequest {
-            path: operation.args.path(),
-            display_path: &operation.display,
-            resolved_path: operation.resolved.as_deref().unwrap_or(&operation.display),
-            path_resolved: operation.resolved.is_ok(),
-            action: operation.args.action(),
+        let request = operation.request();
+        // Policy may itself need to read a snapshot. Pending cards keep no reservation.
+        let reservation = match self
+            .0
+            .access
+            .as_ref()
+            .map(|a| a.acquire(&ctx.run, &request, false))
+            .transpose()
+        {
+            Ok(pin) => pin,
+            Err(error) => {
+                audit.finish().await;
+                return Err(error);
+            }
         };
-        let result = match self.0.approver.authorize(&ctx.run, &request).await {
+        let decision = self.0.approver.authorize(&ctx.run, &request).await;
+        let result = match decision {
             Authorization::Allow { basis, snapshot } => {
                 audit.data()["basis"] = json!(basis);
-                self.execute(operation, &mut audit, None, snapshot).await
+                self.execute(&ctx.run, operation, &mut audit, None, snapshot)
+                    .await
             }
             Authorization::Deny(note) => Err(denied(note.as_deref()).into()),
             Authorization::Pending { deferred, snapshot } => {
                 let message = operation.pending_message(&deferred.id, kind, false);
-                self.clone().defer(operation, audit, deferred, snapshot);
+                drop(reservation);
+                self.clone()
+                    .defer(ctx.run.clone(), operation, audit, deferred, snapshot);
                 return Ok(message);
             }
             Authorization::AlreadyPending(id) => {
@@ -334,11 +374,18 @@ impl Files {
 
     async fn execute(
         &self,
+        run: &RunContext,
         operation: Operation,
         audit: &mut Audit,
         approval_id: Option<&str>,
         snapshot: Option<FileSnapshot>,
     ) -> Result<String, ToolError> {
+        let pin = self
+            .0
+            .access
+            .as_ref()
+            .map(|a| a.acquire(run, &operation.request(), true))
+            .transpose()?;
         let Operation {
             args,
             display,
@@ -346,6 +393,7 @@ impl Files {
         } = operation;
         let inner = self.0.clone();
         let result = tokio::task::spawn_blocking(move || {
+            let _pin = pin;
             // Serialize mutations from this handle so concurrent edits read the latest file.
             let _write = if matches!(args, Arguments::Read(_)) {
                 None
@@ -399,6 +447,7 @@ impl Files {
 
     fn defer(
         self,
+        run: RunContext,
         operation: Operation,
         mut audit: Audit,
         deferred: DeferredApproval,
@@ -411,7 +460,7 @@ impl Files {
                     (
                         true,
                         None,
-                        self.execute(operation, &mut audit, Some(&deferred.id), snapshot)
+                        self.execute(&run, operation, &mut audit, Some(&deferred.id), snapshot)
                             .await,
                     )
                 }
@@ -451,6 +500,16 @@ struct Operation {
 }
 
 impl Operation {
+    fn request(&self) -> ApprovalRequest<'_> {
+        ApprovalRequest {
+            path: self.args.path(),
+            display_path: &self.display,
+            resolved_path: self.resolved.as_deref().unwrap_or(&self.display),
+            path_resolved: self.resolved.is_ok(),
+            action: self.args.action(),
+        }
+    }
+
     fn pending_message(&self, id: &str, kind: Kind, duplicate: bool) -> String {
         let path = paths::shown(&self.display);
         let path = &path[..path.floor_char_boundary(600)];

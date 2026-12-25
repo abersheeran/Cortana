@@ -15,6 +15,20 @@ const started = (turn: string) => event({ event: 'turn_started', turn });
 const cancelled = (turn: string) => event({ event: 'turn_finished', turn, cancelled: true, text: null, error: null });
 
 describe('conversation reducer', () => {
+  it('keeps concurrent children on their own parent call and ignores late events', () => {
+    const progress = (id: string, phase: 'started' | 'tool' | 'finished', name = 'subagent') =>
+      event({ event: 'subagent_progress', turn: 't', call_id: 'fan', id, name, phase, is_error: false });
+    const state = reduce(started('t'),
+      event({ event: 'tool_started', turn: 't', call_id: 'fan', name: 'subagent', arguments: '{}' }),
+      progress('one', 'started'), progress('two', 'started'), progress('two', 'tool', 'file_read'),
+      progress('one', 'finished'));
+    expect(state.items[0]).toMatchObject({ steps: [{ tools: [{ activities: [
+      { id: 'one', status: 'done' }, { id: 'two', name: 'file_read', status: 'running' },
+    ] }] }] });
+    const stopped = conversationReducer(state, cancelled('t'));
+    expect(conversationReducer(stopped, progress('two', 'finished'))).toBe(stopped);
+  });
+
   it('keeps exact owner and reply identities across overlapping live and history delivery', () => {
     const state = reduce(enqueue('a'), started('a'),
       event({ event: 'message_saved', message_id: 'a', role: 'owner', history_id: 11 }),

@@ -152,11 +152,20 @@ pub(crate) async fn process_call_result(
     }
 
     if !pending.is_empty() {
-        let dir = inner.images_dir.clone();
-        let saved = tokio::task::spawn_blocking(move || persist(&dir, pending))
-            .await
-            .map_err(io::Error::other)
-            .flatten();
+        let dir = match inner.owner.image_dir(&ctx.run) {
+            Some(dir) => dir,
+            None if inner.owner.is_subagent(&ctx.run) => return render::render_call_result(result),
+            None => inner.images_dir.clone(),
+        };
+        // Do not detach a pending create_dir_all from a child's scratch lifetime.
+        let saved = if inner.owner.is_subagent(&ctx.run) {
+            persist(&dir, pending)
+        } else {
+            tokio::task::spawn_blocking(move || persist(&dir, pending))
+                .await
+                .map_err(io::Error::other)
+                .flatten()
+        };
         match saved {
             Ok(saved) if !saved.is_empty() => {
                 let mut images = Vec::with_capacity(saved.len());
@@ -382,7 +391,11 @@ pub(crate) async fn hydrate(inner: &Inner, run: &RunContext, request: &mut LlmRe
         return;
     }
 
-    let dir = inner.images_dir.clone();
+    let dir = match inner.owner.image_dir(run) {
+        Some(dir) => dir,
+        None if inner.owner.is_subagent(run) => return,
+        None => inner.images_dir.clone(),
+    };
     let limit = inner.max_images;
     let loaded = tokio::task::spawn_blocking(move || load(&dir, candidates, limit)).await;
     match loaded {

@@ -3,7 +3,7 @@ use std::path::{Component, Path, PathBuf};
 use cortana_core::BoxError;
 use cortana_files::resolve;
 
-pub(super) fn invisible(ch: char) -> bool {
+pub(crate) fn invisible(ch: char) -> bool {
     ch.is_control()
         || matches!(ch,
             '\u{00AD}' | '\u{034F}' | '\u{0600}'..='\u{0605}' | '\u{061C}' | '\u{06DD}'
@@ -231,6 +231,44 @@ impl LocalPaths {
         #[cfg(windows)]
         let homes = homes.chain(self.windows.profile.iter().flatten().map(PathBuf::as_path));
         homes
+    }
+
+    /// Check both forms independently. OwnData takes precedence over credential names
+    /// in the ordinary classifier, so check those names even in private scratch.
+    pub(crate) fn forbidden_child_path(&self, path: &Path, scratch: bool) -> bool {
+        let path = lexical(path);
+        hidden_path(&path)
+            || path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(credential_name)
+            || matches!(
+                self.classify_one(&path),
+                PathClass::OwnConfig | PathClass::OwnCredentials | PathClass::SensitiveCredential
+            )
+            || (!scratch
+                && (self.data.iter().any(|root| under(&path, root))
+                    || self.home_roots().any(|home| {
+                        in_paths(
+                            &path,
+                            home,
+                            &[
+                                ".cortana",
+                                ".peekaboo",
+                                ".claude",
+                                ".codex",
+                                "Library/Application Support/Microsoft Edge",
+                                "Library/Application Support/Google/Chrome",
+                                "Library/Application Support/Chromium",
+                                "Library/Application Support/BraveSoftware",
+                                "Library/Application Support/Arc",
+                                "Library/Application Support/Firefox",
+                                "Library/Safari",
+                                "Library/Cookies",
+                                "Library/Keychains",
+                            ],
+                        )
+                    })))
     }
 
     fn classify_one(&self, path: &Path) -> PathClass {

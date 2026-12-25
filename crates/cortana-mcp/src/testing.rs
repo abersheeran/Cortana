@@ -555,6 +555,9 @@ impl FakeOwner {
 
 #[async_trait]
 impl Owner for FakeOwner {
+    fn is_subagent(&self, run: &RunContext) -> bool {
+        run.tape.name().starts_with("cortana:subagent:")
+    }
     fn is_site_allowed(&self, run: &RunContext, server: &str, site: &str) -> bool {
         self.topic_sites
             .lock()

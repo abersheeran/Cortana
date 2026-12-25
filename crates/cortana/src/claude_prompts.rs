@@ -45,6 +45,7 @@ pub(super) struct Owners {
     telegram: RwLock<Option<Arc<dyn Channel>>>,
     topics: OnceLock<(Topics, Hub)>,
     app: OnceLock<Weak<App>>,
+    pub(crate) peekaboo: OnceLock<Vec<String>>,
     browser_judge: OnceLock<AutoJudge>,
     lark_judge: OnceLock<AutoJudge>,
     claude_code: OnceLock<ClaudeCodePolicy>,
@@ -239,7 +240,7 @@ impl Owners {
             return true;
         };
         if !is_task(run)
-            && let Some(conv) = app.conversations.get(run.tape.name())
+            && let Some(conv) = app.conversations.get(thread(run))
             && !conv.is_surface_authorized()
         {
             return false;
@@ -274,7 +275,7 @@ impl Owners {
             return true;
         };
         if !is_task(run)
-            && let Some(conv) = app.conversations.get(run.tape.name())
+            && let Some(conv) = app.conversations.get(thread(run))
             && !conv.is_surface_authorized()
         {
             return false;
@@ -820,6 +821,8 @@ pub(super) fn button(label: impl Into<String>, data: impl Into<String>) -> Butto
 
 /// Approval choices shared by owner prompts.
 pub(super) enum ApprovalOptions {
+    #[cfg(target_os = "macos")]
+    Application,
     Once,
     Topic,
     Always,
@@ -840,6 +843,8 @@ impl ApprovalOptions {
         let allow = button("允许", "allow");
         let deny = button("拒绝", "deny");
         match self {
+            #[cfg(target_os = "macos")]
+            Self::Application => vec![vec![allow, button("本话题允许此应用", "session"), deny]],
             Self::Once => vec![vec![allow, deny]],
             Self::Topic => vec![vec![allow, button("暂时允许", "session"), deny]],
             Self::Always => vec![vec![allow, button("始终允许", "always"), deny]],
@@ -857,6 +862,8 @@ impl ApprovalOptions {
                     Some(ApprovalChoice::AllowTopic)
                 }
                 "allow" => Some(ApprovalChoice::Allow),
+                #[cfg(target_os = "macos")]
+                "session" if matches!(self, Self::Application) => Some(ApprovalChoice::AllowTopic),
                 "session" | "topic" if matches!(self, Self::Topic) => {
                     Some(ApprovalChoice::AllowTopic)
                 }

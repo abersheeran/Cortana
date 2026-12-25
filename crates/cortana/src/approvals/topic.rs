@@ -23,6 +23,8 @@ pub(super) struct TopicAllows {
 
 #[derive(PartialEq, Eq)]
 pub(crate) enum TopicScope {
+    #[cfg(target_os = "macos")]
+    Application(i32, String),
     Shell(ShellTopicScope),
     File(FileTopicScope),
     SendFile(FileTopicScope),

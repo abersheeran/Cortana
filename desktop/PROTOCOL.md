@@ -106,6 +106,7 @@ Version 4 removed the `topics` and `retopic` methods, the `routed` and `topic` e
 | `step_reset` | `turn`, optional `step` | Discard previously streamed text and reasoning for the current step before retrying the model call. |
 | `step_updated` | `turn`, `step`, optional `llm_duration_ms`, `usage` | Model latency and token counts for a step with tool calls, available before the first tool starts. |
 | `tool_started` | `turn`, `call_id`, `name`, `arguments`, optional `step`, `at`, `arguments_truncated` | A tool call. `arguments` is compact JSON text limited to 4,000 Unicode characters. |
+| `subagent_progress` | `turn`, `call_id`, `id`, `phase`, `name`, `is_error` | One child of an active delegation started, invoked a tool or finished. Only allowlisted tool names and lifecycle state are emitted. |
 | `tool_finished` | `turn`, `call_id`, `name`, `is_error`, `output`, optional `step`, `at`, `duration_ms`, `output_truncated` | Its result. `output` is limited to 8,000 Unicode characters. |
 | `step_finished` | `turn`, `step`, `at`, `duration_ms`, `status`, optional `llm_duration_ms`, `usage`, `error` | The step ended with `done`, `error`, or `interrupted`. A failed tool is recorded on its own result. `usage` contains `input_tokens` and `output_tokens` when reported. |
 | `turn_finished` | `turn`, `text`, `error`, `cancelled` | The turn ended. `text` is the final reply or command reply, or `null`. `error` is a message or `null`. `cancelled` marks a stopped turn. |

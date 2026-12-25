@@ -576,8 +576,11 @@ impl TurnDelivery {
                     RunEvent::ToolStart(call) => {
                         let at = now();
                         progress.tools.insert(call.id.clone(), time::Instant::now());
-                        let (arguments, truncated) =
-                            trace_excerpt(&call.arguments.to_string(), TRACE_ARGUMENT_CHARS);
+                        let (arguments, truncated) = if call.name == "subagent" {
+                            ("{}".into(), false)
+                        } else {
+                            trace_excerpt(&call.arguments.to_string(), TRACE_ARGUMENT_CHARS)
+                        };
                         let mut frame = json!({"event": "tool_started", "turn": turn, "call_id": call.id,
                             "name": call.name, "arguments": arguments, "at": at});
                         if truncated {
@@ -591,8 +594,11 @@ impl TurnDelivery {
                     RunEvent::ToolEnd(result) => {
                         let at = now();
                         let duration = progress.tools.remove(&result.call_id).map(elapsed_ms);
-                        let (output, truncated) =
-                            trace_excerpt(&result.content, TRACE_OUTPUT_CHARS);
+                        let (output, truncated) = if result.name == "subagent" {
+                            (String::new(), false)
+                        } else {
+                            trace_excerpt(&result.content, TRACE_OUTPUT_CHARS)
+                        };
                         let mut frame = json!({"event": "tool_finished", "turn": turn, "call_id": result.call_id,
                             "name": result.name, "is_error": result.is_error, "output": output, "at": at});
                         if let Some(ms) = duration {

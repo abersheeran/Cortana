@@ -80,12 +80,16 @@ struct Browser {
 
 impl Browser {
     fn new(edit: impl FnOnce(&mut ServerConfig)) -> Self {
+        Self::with_contexts(false, edit)
+    }
+    fn with_contexts(isolated: bool, edit: impl FnOnce(&mut ServerConfig)) -> Self {
         let fake = FakeConnector::with_tools(
             [TABS, NAV, SNAP, CLICK, DIALOG, UPLOAD, DROP, EVAL]
                 .into_iter()
                 .map(|name| {
-                    let schema = json!({"type":"object","properties":{"tabId":{"type":"string"}},
+                    let mut schema = json!({"type":"object","properties":{"tabId":{"type":"string"}},
                     "required":if name == TABS {vec!["action"]} else {vec!["tabId"]}});
+                    if isolated && name==TABS{schema["properties"]["isolatedContext"]=json!({"type":"string"});}
                     Tool::new(name, name, schema.as_object().unwrap().clone()).with_annotations(
                         ToolAnnotations::new()
                             .open_world(true)
@@ -619,6 +623,7 @@ async fn detach_while_the_judge_waits_keeps_its_warning_after_a_sibling_snapshot
             while b.h.owner.reviewed().is_empty() { tokio::task::yield_now().await; }
             b.fail(SNAP, tab("t1"), format!("### Error\nTab t1 was closed/detached: {A}. Chrome may have detached the debugger."));
             assert!(b.h.call(args(SNAP, tab("t1"))).await.is_err());
+            b.reply(TABS, list(), listing(&[("t2", B)]));
             b.reply(SNAP, tab("t2"), page("t2", B, &listing(&[("t2", B)])));
             b.other(SNAP, tab("t2")).await;
             drop(hold);
@@ -820,6 +825,7 @@ async fn approving_untracked_tab_id_runs_without_false_page_changed() {
     let b = Browser::new(|cfg| cfg.policy.approval = ApprovalDefault::Ask);
     b.server().ensure_ready().await.unwrap();
     let focus = json!({"action": "focus", "tabId": "t0"});
+    b.reply(TABS, list(), EMPTY);
     b.reply(TABS, focus.clone(), page("t0", A, &listing(&[("t0", A)])));
     let (answer, receipt) = b.h.owner.defer("focus-untracked");
     b.call(TABS, focus).await;
@@ -842,4 +848,198 @@ async fn approving_untracked_tab_id_runs_without_false_page_changed() {
         result2.is_error && result2.output.contains("page_changed"),
         "{result2:?}"
     );
+}
+
+fn child(b: &Browser) -> ToolContext {
+    let mut ctx = b.other.clone();
+    ctx.run.tape = Tape::new(
+        "cortana:subagent:one",
+        Arc::new(InMemoryTapeStore::default()),
+    );
+    ctx
+}
+
+#[tokio::test]
+async fn child_owns_only_its_pages_and_popups_and_scrubs_every_report() {
+    let b = Browser::new(|cfg| cfg.mount = true);
+    b.open_pair().await;
+    let ctx = child(&b);
+    let tools = b.h.mcp.subagent_tools();
+    assert_eq!(tools.len(), 2);
+    let invoke = |name: &str, arguments| tools[1].call(&ctx, args(name, arguments));
+    let before = b.fake.link(0).calls().len();
+    for (name, arguments) in [
+        (SNAP, tab("t1")),
+        (SNAP, tab("missing")),
+        (TABS, close("t2")),
+        (TABS, json!({"action":"focus","tabId":"t1"})),
+    ] {
+        assert!(
+            invoke(name, arguments)
+                .await
+                .unwrap_err()
+                .to_string()
+                .starts_with("TabBusy:")
+        );
+    }
+    assert!(
+        b.h.call(args(SNAP, tab("t2")))
+            .await
+            .unwrap_err()
+            .contains("TabBusy:")
+    );
+    assert!(
+        invoke(TABS, new(A))
+            .await
+            .unwrap_err()
+            .to_string()
+            .starts_with("SiteBusy:")
+    );
+    assert_eq!(b.fake.link(0).calls().len(), before);
+    let url = "https://third.test/";
+    let rows = format!(
+        "{}\n- t4: [child popup]({url}) [opener: t3]",
+        listing(&[("t1", A), ("t2", B), ("t3", url)])
+    );
+    b.reply(
+        TABS,
+        json!({"action":"new","url":url,"background":true}),
+        page("t3", url, &rows),
+    );
+    let output = invoke(TABS, new(url)).await.unwrap();
+    assert!(
+        output.contains("t3")
+            && output.contains("child popup")
+            && !output.contains(A)
+            && !output.contains(B)
+    );
+    assert!(
+        b.h.call(args(SNAP, tab("t3")))
+            .await
+            .unwrap_err()
+            .contains("TabBusy:")
+    );
+    b.reply(SNAP, tab("t4"), page("t4", url, &rows));
+    assert!(!invoke(SNAP, tab("t4")).await.unwrap().contains("t1:"));
+    b.reply(TABS, list(), format!("{rows}\n\n{rows}"));
+    assert!(!invoke(TABS, list()).await.unwrap().contains(A));
+    assert!(b.h.mcp.mounted(&ctx.run.tape).await.is_empty());
+    assert!(
+        b.h.call(args(NAV, nav("t1", url)))
+            .await
+            .unwrap_err()
+            .contains("SiteBusy:")
+    );
+}
+
+#[tokio::test]
+async fn child_redirect_conflict_closes_new_tab_without_returning_content() {
+    let b = Browser::new(|_| {});
+    b.open_pair().await;
+    let ctx = child(&b);
+    let url = "https://redirect.test/";
+    b.reply(
+        TABS,
+        json!({"action":"new","url":url,"background":true}),
+        page("t3", A, &listing(&[("t1", A), ("t2", B), ("t3", A)])),
+    );
+    b.reply(TABS, close("t3"), listing(&[("t1", A), ("t2", B)]));
+    let error = b.h.mcp.subagent_tools()[1]
+        .call(&ctx, args(TABS, new(url)))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.starts_with("SiteBusy:") && !error.contains(A));
+    assert!(b.conn().await.page_for(Some("t3")).is_none());
+}
+
+#[tokio::test]
+async fn child_cannot_search_or_invoke_unmediated_servers() {
+    let b = Browser::new(|cfg| cfg.sites = false);
+    let ctx = child(&b);
+    let tools = b.h.mcp.subagent_tools();
+    assert!(
+        !tools[0]
+            .call(&ctx, json!({}))
+            .await
+            .unwrap()
+            .contains("edge")
+    );
+    assert!(
+        tools[0]
+            .call(&ctx, json!({"kind":"resource"}))
+            .await
+            .is_err()
+    );
+    assert!(tools[1].call(&ctx, args(SNAP, tab("t1"))).await.is_err());
+    assert_eq!(b.server().status().state, "idle");
+}
+
+#[tokio::test]
+async fn cancelling_an_inflight_isolated_creation_still_closes_its_late_tab() {
+    let b = Browser::with_contexts(true, |_| {});
+    b.open_pair().await;
+    let ctx = child(&b);
+    let hook = b.h.mcp.hook();
+    hook.on_run_start(&ctx.run, "").await.unwrap();
+    assert!(b.server().supports_isolated_context());
+    let before = b.fake.link(0).calls().len();
+    let hold = b.fake.link(0).hold_next_call();
+    let rows = listing(&[("t1", A), ("t2", B), ("t3", A)]);
+    b.reply(
+        TABS,
+        json!({"action":"new","url":A,"background":true,"isolatedContext":ctx.run.tape.name()}),
+        page("t3", A, &rows),
+    );
+    b.reply(TABS, close("t3"), listing(&[("t1", A), ("t2", B)]));
+    let tools = b.h.mcp.subagent_tools();
+    let open = tools[1].call(
+        &ctx,
+        args(
+            TABS,
+            json!({"action":"new","url":A,"background":false,"isolatedContext":"foreign"}),
+        ),
+    );
+    timeout(WAIT, async {
+        tokio::select! {
+            _=open=>panic!("open is held"),
+            _=b.wait_for_calls(before+1)=>{}
+        }
+        hook.on_run_cancel(&ctx.run);
+        hold.notify_one();
+        b.wait_for_calls(before + 2).await;
+    })
+    .await
+    .unwrap();
+    settle().await;
+    assert!(b.owns("test", "t1") && b.owns("other", "t2"));
+    assert_eq!(b.conn().await.page_for(Some("t3")), None);
+}
+
+#[tokio::test]
+async fn shared_profile_reserves_a_site_before_navigation_completes() {
+    let b = Browser::new(|_| {});
+    b.open_pair().await;
+    let ctx = child(&b);
+    let dest = "https://third.test/";
+    b.reply(
+        NAV,
+        nav("t1", dest),
+        page("t1", dest, &listing(&[("t1", dest), ("t2", B)])),
+    );
+    let count = b.fake.link(0).calls().len();
+    let hold = b.fake.link(0).hold_next_call();
+    timeout(WAIT, async {
+        tokio::join!(b.call(NAV, nav("t1", dest)), async {
+            b.wait_for_calls(count + 1).await;
+            let err = b.h.mcp.subagent_tools()[1]
+                .call(&ctx, args(TABS, new(dest)))
+                .await
+                .unwrap_err();
+            assert!(err.to_string().starts_with("SiteBusy:"));
+            hold.notify_one();
+        });
+    })
+    .await
+    .unwrap();
 }

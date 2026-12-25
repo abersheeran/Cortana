@@ -361,3 +361,60 @@ test('creation lock covers registration only and idle listing has a title deadli
     await busy;
   }
 });
+
+test('isolated contexts share only within a lane and are retired on last close', async () => {
+  const created = [];
+  let id = 0;
+  const tabs = new TabManager(new Context(), () => 't' + ++id, async () => {
+    const context = new Context();
+    context.close = async () => { context.closed = true; context.emit('close'); };
+    created.push(context);
+    return context;
+  });
+  const [a, b, c] = await Promise.all(['a', 'b', 'a'].map(id => tabs.create(true, id)));
+  assert.equal(created.length, 2);
+  assert.deepEqual([a.contextId, b.contextId, c.contextId], ['a', 'b', 'a']);
+  await tabs.close(a);
+  assert.ok(!created[0].closed);
+  await tabs.close(c);
+  assert.ok(created[0].closed && !created[1].closed);
+  await tabs.disconnect();
+  assert.ok(created[1].closed);
+  await assert.rejects(manager().create(true, 'a'), /unavailable/);
+});
+
+test('Edge requires isolated headless launch and the extension wrapper is always forbidden', async () => {
+  assert.throws(() => parseOptions(['--extension', '--isolated-profile'], {}));
+  const chromium = { launch: async options => { assert.equal(options.headless, true); throw Error('mock launch'); } };
+  for (const [path, flags, expected] of [
+    ['Microsoft Edge', [], /isolated Chromium/],
+    ['Microsoft Edge', ['--isolated-profile'], /mock launch/],
+    ['edge-browser-window', ['--isolated-profile'], /isolated Chromium/],
+  ]) {
+    const session = new BrowserSession(parseOptions(['--headless', '--executable-path', path, ...flags], {}), chromium);
+    await assert.rejects(session.getTabs(), expected);
+  }
+  for (const flag of ['--extension', '--headless']) {
+    const browser = new BrowserSession(parseOptions([flag], {}), {});
+    let schema;
+    registerTools({ registerTool(name, spec) { if (name === 'browser_tabs') schema = spec.inputSchema; } }, browser, '', redact);
+    assert.equal(Boolean(schema.isolatedContext), flag === '--headless');
+  }
+});
+
+test('coordinate gestures use only the specified page and always release the button', async () => {
+  const page = new Page();
+  page.ariaSnapshot = async () => '';
+  const calls = [];
+  page.mouse = Object.fromEntries(['click', 'move', 'down', 'up'].map(name =>
+    [name, async (...args) => { calls.push([name, ...args]); if (args[0] === 99) throw Error('lost'); }]));
+  const tabs = manager(new Page(), page);
+  const handlers = {};
+  registerTools({ registerTool(name, _, handler) { handlers[name] = handler; } }, { getTabs: async () => tabs }, '', redact);
+  await handlers.browser_hover({ tabId: 't2', x: 0, y: 1 });
+  await handlers.browser_click({ tabId: 't2', x: 5, y: 3 });
+  const result = await handlers.browser_drag({ tabId: 't2', startX: 3, startY: 4, endX: 99, endY: 5 });
+  assert.ok(result.isError);
+  assert.deepEqual(calls, [['move', 0, 1, { steps: 5 }], ['click', 5, 3, { button: undefined, clickCount: 1 }],
+    ['move', 3, 4], ['down'], ['move', 99, 5, { steps: 12 }], ['up']]);
+});

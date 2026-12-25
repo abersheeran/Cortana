@@ -14,6 +14,8 @@ import type { TabEntry } from './tabState.js';
 const string = z.string().min(1);
 const target = { target: string.optional(), ref: string.optional() };
 const element = { ...target, element: z.string().optional() };
+const point = { x: z.number().optional(), y: z.number().optional() };
+const steps = z.int().positive().max(60).optional();
 const filename = string.optional();
 const levels = ['error', 'warning', 'info', 'debug'] as const;
 
@@ -91,6 +93,7 @@ export function registerTools(server: McpServer, browser: BrowserSession, output
   server.registerTool('browser_tabs', {
     description: 'List, create, close or explicitly focus a tab. Use a stable tabId for close and focus.',
     inputSchema: {
+      ...(browser.supportsIsolatedContexts ? { isolatedContext: string.optional() } : {}),
       action: z.enum(['list', 'new', 'close', 'focus']),
       tabId: string.optional(), url: string.optional(), background: z.boolean().optional(),
     },
@@ -102,7 +105,7 @@ export function registerTools(server: McpServer, browser: BrowserSession, output
     const tabs = await browser.getTabs();
     if (action === 'list') return { text: openTabs(await tabs.list(true)) };
     if (action === 'new') {
-      const created = await tabs.create(args.background ?? true);
+      const created = await tabs.create(args.background ?? true, args.isolatedContext);
       return tabs.run(created.tabId, async tab => {
         try {
           return await report(tabs, tab, action, async ({ page }, signal) => {
@@ -157,10 +160,14 @@ export function registerTools(server: McpServer, browser: BrowserSession, output
     const snap = await snapshot(tab, signal, args);
     return { snapshot: snap, result: args.filename && await save(args.filename, snap.yaml) };
   }, true);
-  pageTool('click', 'Click the referenced element.', {
-    ...element, doubleClick: z.boolean().optional(), button: z.enum(['left', 'right', 'middle']).optional(),
+  pageTool('click', 'Click an element or viewport coordinates x, y.', {
+    ...element, ...point, doubleClick: z.boolean().optional(), button: z.enum(['left', 'right', 'middle']).optional(),
     modifiers: z.array(z.enum(['Alt', 'Control', 'ControlOrMeta', 'Meta', 'Shift'])).optional(),
   }, async (tab, args, signal) => {
+    if (!reference(args) && args.x !== undefined && args.y !== undefined) {
+      if (args.modifiers?.length) throw new Error('Coordinate clicks do not support modifiers.');
+      return tab.page.mouse.click(args.x, args.y, { button: args.button, clickCount: args.doubleClick ? 2 : 1 });
+    }
     const control = locator(tab, args);
     const options = { button: args.button, modifiers: args.modifiers, signal };
     if (args.doubleClick) await control.dblclick(options);
@@ -198,13 +205,27 @@ export function registerTools(server: McpServer, browser: BrowserSession, output
   }, async (tab, args, signal) => {
     await locator(tab, args).selectOption(args.values, { signal });
   });
-  pageTool('hover', 'Hover over a referenced element.', element, async (tab, args, signal) => {
+  pageTool('hover', 'Hover over an element or move to x, y.', { ...element, ...point, steps }, async (tab, args, signal) => {
+    if (!reference(args) && args.x !== undefined && args.y !== undefined)
+      return tab.page.mouse.move(args.x, args.y, { steps: args.steps ?? 5 });
     await locator(tab, args).hover({ signal });
   });
-  pageTool('drag', 'Drag from the start reference to the end reference.', {
+  pageTool('drag', 'Drag between two references or viewport points.', {
+    startX: z.number().optional(), startY: z.number().optional(),
+    endX: z.number().optional(), endY: z.number().optional(), steps,
     startTarget: string.optional(), startRef: string.optional(), startElement: z.string().optional(),
     endTarget: string.optional(), endRef: string.optional(), endElement: z.string().optional(),
   }, async (tab, args, signal) => {
+    const { startX, startY, endX, endY } = args;
+    if (!(args.startTarget || args.startRef || args.endTarget || args.endRef) &&
+        startX !== undefined && startY !== undefined && endX !== undefined && endY !== undefined) {
+      const mouse = tab.page.mouse;
+      await mouse.move(startX, startY);
+      await mouse.down();
+      try { await mouse.move(endX, endY, { steps: args.steps ?? 12 }); }
+      finally { await mouse.up(); }
+      return;
+    }
     const start = locator(tab, { target: args.startTarget, ref: args.startRef });
     const end = locator(tab, { target: args.endTarget, ref: args.endRef });
     await start.dragTo(end, { signal });
