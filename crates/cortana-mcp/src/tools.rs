@@ -16,7 +16,7 @@ use tokio::{task::JoinSet, time::Instant};
 
 use crate::{
     catalog::ServerEntry,
-    config::ServerConfig,
+    config::{IsolatedBrowser, ServerConfig},
     connect,
     gateway::{self, Inner},
     glob, images, inspect, mount,
@@ -90,9 +90,9 @@ pub(crate) fn tools(inner: &Arc<Inner>) -> Vec<Arc<dyn Tool>> {
             SEARCH,
             SEARCH_DESCRIPTION,
             search_schema(),
-            move |_, args| {
+            move |ctx, args| {
                 let inner = searching.clone();
-                async move { search(&inner, args).await }
+                async move { search(&inner, &ctx, args).await }
             },
         ),
         tool(
@@ -459,23 +459,55 @@ struct Hit<'a> {
     score: u32,
 }
 
-async fn search(inner: &Arc<Inner>, args: Value) -> Result<String, BoxError> {
+async fn search(inner: &Arc<Inner>, ctx: &ToolContext, args: Value) -> Result<String, BoxError> {
     let args = serde_json::from_value::<SearchArgs>(args)?;
     // Bounded to 1..=20, so the cast is lossless.
     let limit = args.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT) as usize;
+    let child = inner.owner.is_subagent(&ctx.run);
     if let Kind::Resource = args.kind.unwrap_or_default() {
+        if child {
+            return Err("Resources unavailable.".into());
+        }
         let (query, server) = (args.query.as_deref(), args.server.as_deref());
         return resources::search(inner, query, server, limit).await;
     }
-    let scope = match args.server.as_deref() {
-        Some(name) => vec![
-            inner
-                .server(name)
-                .ok_or_else(|| inner.unknown_server(name))?,
-        ],
+    let mut unavailable = Vec::new();
+    let mut scope = match args.server.as_deref() {
+        Some(name) => vec![inner.resolve_server_for_run(name, &ctx.run)?],
+        None if child => {
+            let mut list = Vec::new();
+            for primary in &inner.servers {
+                if let Some(target) = inner.child_target_server(primary, &ctx.run) {
+                    list.push(target);
+                } else if primary.config.sites
+                    && inner.owner.use_isolated_browser(&ctx.run)
+                    && let IsolatedBrowser::Unavailable(reason) = &primary.config.isolated_browser
+                {
+                    unavailable.push(format!(
+                        "server '{}' is unavailable: IsolatedBrowserUnavailable: {reason}",
+                        primary.config.name
+                    ));
+                }
+            }
+            list
+        }
         None => inner.servers.iter().collect(),
     };
     discover(inner, &scope).await;
+    if child {
+        if let Some(name) = args.server.as_deref()
+            && let [server] = scope.as_slice()
+            && server.is_companion()
+            && !server.supports_isolated_context()
+        {
+            return Err(format!(
+                "IsolatedBrowserUnavailable: isolated browser companion for '{name}' does not \
+                 support isolatedContext; rebuild tools/browser-mcp or pass browser_mode=\"shared\"."
+            )
+            .into());
+        }
+        scope.retain(|s| inner.child_server(s));
+    }
 
     let query = args
         .query
@@ -484,7 +516,7 @@ async fn search(inner: &Arc<Inner>, args: Value) -> Result<String, BoxError> {
         .filter(|q| !q.is_empty());
     let entries = scope
         .iter()
-        .map(|server| inner.entry(&server.config))
+        .map(|server| server.entry())
         .collect::<Vec<_>>();
     let listings = scope
         .iter()
@@ -578,6 +610,7 @@ async fn search(inner: &Arc<Inner>, args: Value) -> Result<String, BoxError> {
             ));
         }
     }
+    out.extend(unavailable);
     Ok(out.join("\n\n"))
 }
 
@@ -589,7 +622,7 @@ pub(crate) async fn discover(inner: &Arc<Inner>, scope: &[&Arc<Server>]) {
     let mut connecting = JoinSet::new();
     for &server in scope {
         let server = server.clone();
-        if !inner.is_discovered(&server.config) {
+        if !server.is_discovered() {
             connecting.spawn(async move {
                 // Connecting lists the tools into the catalog; the connection is not needed.
                 let _ = server.ensure_ready().await;
@@ -779,19 +812,90 @@ async fn run(
     via: Via,
 ) -> Result<String, BoxError> {
     let call = parse_call(id)?;
-    let server = inner
-        .server(&call.server)
-        .ok_or_else(|| inner.unknown_server(&call.server))?;
+    let child = inner.owner.is_subagent(&ctx.run);
+    let server = inner.resolve_server_for_run(&call.server, &ctx.run)?;
     // Resolving may connect, so the reaper must run even when the owner then refuses.
     gateway::start_reaper(inner);
-    let tool = resolve(inner, server, id, via).await?;
+    if child
+        && server.config.sites
+        && (!server.supports_tab_id()
+            || (server.is_companion() && !server.supports_isolated_context()))
+    {
+        server.ensure_ready().await?;
+    }
+    if child && server.is_companion() && !server.supports_isolated_context() {
+        return Err(format!(
+            "IsolatedBrowserUnavailable: isolated browser companion for '{}' does not \
+             support isolatedContext; rebuild tools/browser-mcp or pass browser_mode=\"shared\".",
+            server.config.name
+        )
+        .into());
+    }
+    if child && !inner.child_server(server) {
+        return Err("Server unavailable.".into());
+    }
+    let tool = resolve(server, id, via).await?;
+    let mut arguments = arguments;
+    if child && !inner.child_server(server) {
+        return Err("Server unavailable.".into());
+    }
+    if server.config.sites {
+        if child {
+            if !tool.name.starts_with("browser_")
+                || matches!(
+                    tool.name.as_str(),
+                    "browser_file_upload"
+                        | "browser_drop"
+                        | "browser_close"
+                        | "browser_run_code_unsafe"
+                )
+                || arguments.contains_key("filename")
+            {
+                return Err("Browser operation unavailable to children.".into());
+            }
+            if tool.name == tabs::BROWSER_TABS {
+                match arguments.get("action").and_then(Value::as_str) {
+                    Some("new") => {
+                        arguments.insert("background".into(), Value::Bool(true));
+                        arguments.remove("isolatedContext");
+                        if inner.owner.use_isolated_browser(&ctx.run)
+                            && server.supports_isolated_context()
+                        {
+                            arguments.insert("isolatedContext".into(), json!(ctx.run.tape.name()));
+                        }
+                    }
+                    Some("list") => {}
+                    Some("close") if tabs::target_tab_id(&tool.name, &arguments).is_some() => {}
+                    _ => return Err("TabBusy: only list, new and close are available.".into()),
+                }
+            } else if tabs::target_tab_id(&tool.name, &arguments).is_none()
+                || ToolDef(&tool.raw).schema()["properties"]
+                    .get("tabId")
+                    .is_none()
+            {
+                return Err("TabBusy: explicit tabId required.".into());
+            }
+        } else if arguments
+            .get("isolatedContext")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.starts_with("cortana:subagent:"))
+        {
+            return Err("TabBusy: reserved context.".into());
+        }
+    }
     let config = &server.config;
+    inner
+        .owner
+        .pre_authorize_gate(ctx, config.name.as_ref(), &tool.name, &arguments)
+        .await?;
     // Serialize only the page on which this decision depends.
     let serial = server.serialize_tool_call_for(&tool.name, &arguments).await;
     let multi = server.supports_tab_id();
     let tab_id = tabs::target_tab_id(&tool.name, &arguments).filter(|_| multi);
-    let tape = ctx.run.tape.name();
-    let tab_owner = tabs::TabOwner::new(tape, inner.owner.tab_thread(&ctx.run));
+    let tab_owner = tabs::TabOwner::caller(inner, &ctx.run);
+    if multi && let Some(id) = tab_id {
+        server.check_target(id, &tab_owner).await?;
+    }
     if config.sites
         && !multi
         && tool.name != tabs::BROWSER_TABS
@@ -1038,7 +1142,7 @@ async fn run(
                 true,
             )
             .await;
-            return Err(missing(inner, server, &tool.id, via).into());
+            return Err(missing(server, &tool.id, via).into());
         }
         Decision::Ask { can_remember } => {
             drop(serial);
@@ -1076,6 +1180,9 @@ async fn run(
         via,
     };
     match response {
+        Approval::AlreadyPending { .. } | Approval::Pending(_) if child => {
+            Err("Subagent approvals must be answered inline.".into())
+        }
         Approval::AlreadyPending { id } => Ok(pending_message(&id, &operation.tool.id, true)),
         Approval::Pending(deferred) => {
             let message = pending_message(&deferred.id, &operation.tool.id, false);
@@ -1159,9 +1266,9 @@ struct ApprovalSnapshot {
 impl Invocation {
     async fn after_approval(
         self,
-        inner: &Inner,
+        inner: &Arc<Inner>,
         ctx: &ToolContext,
-        server: &Server,
+        server: &Arc<Server>,
         snapshot: ApprovalSnapshot,
         decision: DeferredDecision,
         approval_id: Option<&str>,
@@ -1200,7 +1307,7 @@ impl Invocation {
         // The card may have been open while a sibling task took focus, even
         // on a page at the very same URL.
         if config.sites && !server.supports_tab_id() && self.tool.name != tabs::BROWSER_TABS {
-            let caller = tabs::TabOwner::new(ctx.run.tape.name(), inner.owner.tab_thread(&ctx.run));
+            let caller = tabs::TabOwner::caller(inner, &ctx.run);
             if let Err(error) = server.switch_back(&caller).await {
                 drop(serial);
                 audit(
@@ -1269,9 +1376,9 @@ impl Invocation {
 
     async fn execute(
         self,
-        inner: &Inner,
+        inner: &Arc<Inner>,
         ctx: &ToolContext,
-        server: &Server,
+        server: &Arc<Server>,
         place: Place,
         (approval, approval_id): (&str, Option<&str>),
         serial: Option<SiteCall<'_>>,
@@ -1294,17 +1401,71 @@ impl Invocation {
                 tabs::Call::Close(_)
             );
         let started = Instant::now();
-        let response = server
-            .call_tool(
-                &tool.name,
-                arguments,
-                connection,
-                Some(&tabs::TabOwner::new(
-                    ctx.run.tape.name(),
-                    inner.owner.tab_thread(&ctx.run),
-                )),
-            )
-            .await;
+        let mut arguments = arguments;
+        let caller = tabs::TabOwner::caller(inner, &ctx.run);
+        let name = config.name.as_ref();
+        if caller.child && !inner.child_server(server) {
+            return Err("Server unavailable.".into());
+        }
+        inner
+            .owner
+            .pre_call_gate(ctx, name, &tool.name, &mut arguments)
+            .await?;
+        // An accepted creation can succeed after cancellation. Drain its reply so
+        // the tab is attributed before the final hold schedules cleanup. No model
+        // or follow-up tools are kept alive by this transport-only task.
+        let response = if caller.child
+            && config.sites
+            && matches!(tabs::Call::new(&tool.name, &arguments), tabs::Call::New)
+            && !inner.tab_runs.idle(&caller.tape)
+        {
+            let hold = tabs::TabHold::new(inner, &caller.tape);
+            let (server, caller, args) = (server.clone(), caller.clone(), arguments.clone());
+            tokio::spawn(async move {
+                let _hold = hold;
+                server
+                    .call_tool(tabs::BROWSER_TABS, args, connection, Some(&caller))
+                    .await
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        } else {
+            server
+                .call_tool(&tool.name, arguments.clone(), connection, Some(&caller))
+                .await
+        };
+        if let Ok(CallToolResponse::Complete(result)) = &response
+            && result.is_error != Some(true)
+        {
+            let text = result
+                .content
+                .iter()
+                .filter_map(|c| {
+                    if let rmcp::model::ContentBlock::Text(t) = c {
+                        Some(t.text.as_str())
+                    } else {
+                        None
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            let text = if text.is_empty() {
+                result
+                    .structured_content
+                    .as_ref()
+                    .map(Value::to_string)
+                    .unwrap_or_default()
+            } else {
+                text
+            };
+            inner
+                .owner
+                .post_call_observe(ctx, name, &tool.name, &arguments, Some(&text))?;
+        } else {
+            let _ = inner
+                .owner
+                .post_call_observe(ctx, name, &tool.name, &arguments, None);
+        }
         let duration = started.elapsed();
         drop(serial);
         if closing_tab {
@@ -1329,7 +1490,8 @@ impl Invocation {
             result.is_err(),
         )
         .await;
-        if via == Via::Gateway
+        if !caller.child
+            && via == Via::Gateway
             && answered
             && config.mount
             && !inner.is_pinned(&tool.id)
@@ -1345,9 +1507,9 @@ impl Invocation {
 /// Finds a visible tool by identifier, listing the catalog again first when a list-changed
 /// notification or `ttlMs` made it out of date. A name missing from the cache gets one fresh
 /// listing when the server is not connected.
-async fn resolve(inner: &Inner, server: &Server, id: &str, via: Via) -> Result<Resolved, String> {
+async fn resolve(server: &Server, id: &str, via: Via) -> Result<Resolved, String> {
     server.refresh().await;
-    if let Some(tool) = find(inner, server, id) {
+    if let Some(tool) = find(server, id) {
         return Ok(tool);
     }
     if server.status().state != "ready" {
@@ -1357,28 +1519,28 @@ async fn resolve(inner: &Inner, server: &Server, id: &str, via: Via) -> Result<R
                 .await
                 .map_err(|error| error.to_string())?,
         );
-        if let Some(tool) = find(inner, server, id) {
+        if let Some(tool) = find(server, id) {
             return Ok(tool);
         }
     }
-    Err(missing(inner, server, id, via))
+    Err(missing(server, id, via))
 }
 
 /// The error for a tool that is not visible. A mounted tool stays in the table until its run
 /// ends, so its error says it left; any other reads as unknown.
-fn missing(inner: &Inner, server: &Server, id: &str, via: Via) -> String {
+fn missing(server: &Server, id: &str, via: Via) -> String {
     match via {
         Via::Mounted => format!(
             "tool no longer available: MCP server '{}' no longer offers {id}. Do not call it \
              again; find tools with mcp_search.",
             server.config.name
         ),
-        Via::Gateway | Via::Pinned => unknown_tool(inner, server, id),
+        Via::Gateway | Via::Pinned => unknown_tool(server, id),
     }
 }
 
-fn find(inner: &Inner, server: &Server, id: &str) -> Option<Resolved> {
-    let entry = inner.entry(&server.config)?;
+fn find(server: &Server, id: &str) -> Option<Resolved> {
+    let entry = server.entry()?;
     let listing = listing(&server.config, &entry);
     let tool = listing.tools.into_iter().find(|tool| tool.id == id)?;
     Some(Resolved {
@@ -1389,9 +1551,9 @@ fn find(inner: &Inner, server: &Server, id: &str) -> Option<Resolved> {
 }
 
 /// Names only visible tools, so a filtered-out tool reads as unknown.
-fn unknown_tool(inner: &Inner, server: &Server, id: &str) -> String {
-    let ids = inner
-        .entry(&server.config)
+fn unknown_tool(server: &Server, id: &str) -> String {
+    let ids = server
+        .entry()
         .map(|entry| {
             let listing = listing(&server.config, &entry);
             listing

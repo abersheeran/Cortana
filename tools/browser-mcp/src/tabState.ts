@@ -56,7 +56,7 @@ export class TabEntry {
   readonly openerReady: Promise<void>;
   private readingTitle?: Promise<void>;
 
-  constructor(readonly tabId: string, readonly page: Page, byPage: WeakMap<Page, TabEntry>) {
+  constructor(readonly tabId: string, readonly page: Page, byPage: WeakMap<Page, TabEntry>, readonly contextId?: string) {
     this.lastUrl = page.url();
     this.openerReady = page.opener().then(opener => {
       if (opener) this.openerTabId = byPage.get(opener)?.tabId;

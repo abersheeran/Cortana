@@ -65,7 +65,9 @@ const _: () = assert!(OWNER_CHARS >= 2 * MESSAGE_CHARS);
 
 /// Background work can only inherit requests from its distinct, scheduler-bound thread.
 pub(crate) fn task_origin(owners: &Owners, run: &RunContext) -> Option<Tape> {
-    cortana_live::task_id(run)?;
+    if !cortana_subagent::is_subagent(run) {
+        cortana_live::task_id(run)?;
+    }
     let thread = cortana_live::thread(run);
     if thread == run.tape.name() {
         return None;
@@ -513,6 +515,27 @@ impl OwnerContext {
 }
 
 async fn collect(ctx: &ToolContext, task_origin: Option<&Tape>) -> Result<OwnerContext, BoxError> {
+    if cortana_subagent::is_subagent(&ctx.run) {
+        let origin = task_origin
+            .filter(|t| {
+                t.name() == cortana_live::thread(&ctx.run) && t.name() != ctx.run.tape.name()
+            })
+            .ok_or("Missing parent tape")?;
+        let entries = origin.entries().await?;
+        let history = &entries[boundary(&entries)..];
+        let mut context = OwnerContext::default();
+        let created = if let Some(id) = cortana_live::task_id(&ctx.run) {
+            context.is_background_task = Some(true);
+            let Some(receipt) = receipt(history, id) else {
+                return Ok(context);
+            };
+            Some(receipt.id)
+        } else {
+            None
+        };
+        context.instructions(history, created, &[], None, !has_mcp_prompt(&entries));
+        return Ok(context);
+    }
     let entries = ctx.run.tape.entries().await?;
     let mut context = OwnerContext::default();
     let history = history_before_call(&mut context, &entries, &ctx.call.id);

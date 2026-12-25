@@ -84,6 +84,22 @@ pub struct ServerConfig {
     pub call_timeout: Duration,
     /// How long an unused connection stays open. `None` keeps it open. Defaults to 10 minutes.
     pub idle_timeout: Option<Duration>,
+    /// Dedicated isolated browser routing for subagent runs in `isolated` browser mode.
+    pub isolated_browser: IsolatedBrowser,
+    /// Strip Playwright extension environment variables when spawning this stdio server.
+    pub(crate) scrub_extension_env: bool,
+}
+
+/// Companion browser transport used when an isolated run accesses a site-enabled server.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum IsolatedBrowser {
+    /// Reuse the server's own transport.
+    #[default]
+    Inherit,
+    /// Spawn a dedicated companion server with an ephemeral catalog and scrubbed extension env.
+    Companion(Transport),
+    /// Fail closed with an actionable diagnostic; never fall back to the shared primary server.
+    Unavailable(String),
 }
 
 impl ServerConfig {
@@ -103,6 +119,8 @@ impl ServerConfig {
             startup_timeout: Duration::from_secs(30),
             call_timeout: Duration::from_secs(300),
             idle_timeout: Some(Duration::from_secs(10 * 60)),
+            isolated_browser: IsolatedBrowser::Inherit,
+            scrub_extension_env: false,
         }
     }
 

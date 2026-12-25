@@ -29,10 +29,96 @@ const ARGUMENT_CHARS: usize = 1_500;
 const TELEGRAM_HINT: &str = "回复这条消息：拒绝，并告诉 Cortana 应该怎么做。";
 const TERMINAL_HINT: &str = "输入选项编号；或者输入文字，表示拒绝并告诉 Cortana 应该怎么做。";
 
+impl Owners {
+    fn is_peekaboo_server(&self, name: &str) -> bool {
+        name.to_ascii_lowercase().contains("peekaboo")
+            || self
+                .peekaboo
+                .get()
+                .is_some_and(|names| names.iter().any(|n| n == name))
+    }
+}
+
 #[async_trait]
 impl Owner for Owners {
+    fn is_subagent(&self, run: &RunContext) -> bool {
+        cortana_subagent::is_subagent(run)
+    }
+    fn use_isolated_browser(&self, run: &RunContext) -> bool {
+        cortana_subagent::is_subagent(run)
+            && cortana_subagent::subagent_browser_mode(run)
+                == cortana_subagent::BrowserMode::Isolated
+    }
+    fn allows_subagent_server(&self, _name: &str) -> bool {
+        // Subagents use scoped `macos_ui` (when assigned `allowed_windows`), never Peekaboo MCP.
+        false
+    }
+    fn image_dir(&self, run: &RunContext) -> Option<std::path::PathBuf> {
+        self.is_subagent(run)
+            .then(|| {
+                run.state
+                    .get(cortana_subagent::SUBAGENT_SCRATCH_KEY)?
+                    .as_str()
+                    .map(|dir| std::path::Path::new(dir).join("mcp-images"))
+            })
+            .flatten()
+    }
+    async fn pre_authorize_gate(
+        &self,
+        ctx: &ToolContext,
+        server: &str,
+        _tool: &str,
+        args: &serde_json::Map<String, Value>,
+    ) -> Result<(), String> {
+        if !self.is_run_authorized(&ctx.run).await {
+            return Err("Authorization revoked.".into());
+        }
+        if !self.is_subagent(&ctx.run) && self.is_peekaboo_server(server) {
+            crate::window::check_parent_peekaboo_conflict(&ctx.run, args)?;
+        }
+        Ok(())
+    }
+    async fn pre_call_gate(
+        &self,
+        ctx: &ToolContext,
+        server: &str,
+        tool: &str,
+        args: &mut serde_json::Map<String, Value>,
+    ) -> Result<(), String> {
+        if !self.is_run_authorized(&ctx.run).await {
+            return Err("Authorization revoked.".into());
+        }
+        let key = mcp_tool_key(
+            server,
+            tool,
+            &Value::Object(args.clone()),
+            None,
+            None,
+            false,
+        )
+        .denial_key();
+        if let Some(reason) = self.active_denial(&ctx.run, &key).await {
+            return Err(reason);
+        }
+        if !self.is_subagent(&ctx.run) && self.is_peekaboo_server(server) {
+            crate::window::check_parent_peekaboo_conflict(&ctx.run, args)?;
+        }
+        Ok(())
+    }
+    fn post_call_observe(
+        &self,
+        _ctx: &ToolContext,
+        _server: &str,
+        _tool: &str,
+        _args: &serde_json::Map<String, Value>,
+        _text: Option<&str>,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
     fn tab_thread(&self, run: &RunContext) -> Option<String> {
-        (!cortana_live::is_task(run)).then(|| cortana_live::thread(run).to_owned())
+        (!cortana_live::is_task(run) && !cortana_subagent::is_subagent(run))
+            .then(|| cortana_live::thread(run).to_owned())
     }
 
     fn thread_key<'a>(&self, run: &'a RunContext) -> &'a str {
@@ -72,8 +158,15 @@ impl Owner for Owners {
         let context = self.prompt_context(run).await;
         let decision = match self.resolve_destination_with_channel(run).await {
             Some((channel, Destination::Html(surface))) => {
-                let body = card(Format::Html, request, topic_scope.as_ref());
-                if let Some(app) = self.app() {
+                let body = tagged(
+                    run,
+                    request.sites,
+                    Format::Html,
+                    card(Format::Html, request, topic_scope.as_ref()),
+                );
+                if !cortana_subagent::is_subagent(run)
+                    && let Some(app) = self.app()
+                {
                     let (key, summary) = approval_key(request);
                     let card = Card {
                         key,
@@ -123,7 +216,12 @@ impl Owner for Owners {
                 self.dedup_blocking(run, denial_key.clone(), || async {
                     terminal_approval(
                         terminal,
-                        card(Format::Plain, request, topic_scope.as_ref()),
+                        tagged(
+                            run,
+                            request.sites,
+                            Format::Plain,
+                            card(Format::Plain, request, topic_scope.as_ref()),
+                        ),
                         TERMINAL_HINT,
                         options,
                     )
@@ -154,6 +252,19 @@ impl Owner for Owners {
             None => Err(unavailable(run).into()),
         }
     }
+}
+
+fn tagged(run: &RunContext, sites: bool, format: Format, body: String) -> String {
+    let prefix = if sites && cortana_subagent::is_subagent(run) {
+        let mode = match cortana_subagent::subagent_browser_mode(run) {
+            cortana_subagent::BrowserMode::Isolated => "独立隔离浏览器",
+            cortana_subagent::BrowserMode::Shared => "共享已登录浏览器",
+        };
+        crate::subagents::title(run, &format!("({mode}) "))
+    } else {
+        crate::subagents::title(run, "")
+    };
+    format!("{}{body}", format.excerpt(&prefix, 220))
 }
 
 fn approval_options(request: &ApprovalRequest<'_>) -> (ApprovalOptions, Option<TopicScope>) {
@@ -249,6 +360,42 @@ fn approval(decision: ApprovalChoice) -> Approval {
     }
 }
 
+fn mcp_tool_key(
+    server: &str,
+    tool: &str,
+    args: &Value,
+    site: Option<&str>,
+    page: Option<&str>,
+    can_remember: bool,
+) -> Key {
+    let mut args = args.clone();
+    // A new child gets a fresh context on every attempt. It cannot reset a
+    // refusal by changing only the transport-generated identity.
+    if tool == "browser_tabs"
+        && args["action"] == "new"
+        && let Some(obj) = args.as_object_mut()
+    {
+        if obj
+            .get("isolatedContext")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.starts_with("cortana:subagent:"))
+        {
+            obj.remove("isolatedContext");
+        }
+        if obj.get("background") == Some(&Value::Bool(true)) {
+            obj.remove("background");
+        }
+    }
+    Key::McpTool {
+        server: server.to_owned(),
+        tool: tool.to_owned(),
+        site: site.map(str::to_owned),
+        page: page.map(str::to_owned),
+        args_hash: Sha256::digest(authorization::canonical_json(&args).as_bytes()).into(),
+        can_remember,
+    }
+}
+
 fn approval_key(request: &ApprovalRequest<'_>) -> (Key, String) {
     let server = request.server.to_owned();
     let target = &request.target;
@@ -259,15 +406,14 @@ fn approval_key(request: &ApprovalRequest<'_>) -> (Key, String) {
     } else {
         let tool = target.name.to_owned();
         let summary = format!("MCP tool {server}__{}", clip(&tool, 240));
-        let key = Key::McpTool {
-            server,
-            tool,
-            site: target.site.map(str::to_owned),
-            page: target.page.map(str::to_owned),
-            args_hash: Sha256::digest(authorization::canonical_json(target.arguments).as_bytes())
-                .into(),
-            can_remember: request.can_remember,
-        };
+        let key = mcp_tool_key(
+            &server,
+            &tool,
+            target.arguments,
+            target.site,
+            target.page,
+            request.can_remember,
+        );
         (key, summary)
     }
 }

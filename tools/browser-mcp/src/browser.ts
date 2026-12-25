@@ -8,9 +8,11 @@ export class BrowserSession {
   private connectingPromise?: Promise<TabManager>;
   private nextId = 1;
   private stopping = false;
+  readonly supportsIsolatedContexts: boolean;
   readonly #token?: string;
 
   constructor(private options: Options, private chromium: BrowserType, token?: string) {
+    this.supportsIsolatedContexts = !options.extension;
     this.#token = token;
   }
 
@@ -25,7 +27,8 @@ export class BrowserSession {
     const { headless, executablePath, browser, profile, tabGroupTitle, tabGroupColor,
       resumeSession, background, closeTabsOnDisconnect, navigationTimeout } = this.options;
     if (headless) {
-      if (executablePath && /msedge|microsoft edge|edge-browser-window/i.test(executablePath))
+      if (executablePath && (/edge-browser-window/i.test(executablePath) ||
+          (!this.options.isolatedProfile && /msedge|microsoft edge/i.test(executablePath))))
         throw new Error('Headless mode requires an isolated Chromium executable.');
       return this.chromium.launch({
         headless: true, executablePath, handleSIGINT: false, handleSIGTERM: false,
@@ -57,7 +60,14 @@ export class BrowserSession {
         throw new Error('No connected browser context.');
       context.setDefaultTimeout(this.options.actionTimeout);
       context.setDefaultNavigationTimeout(this.options.navigationTimeout);
-      const tabs = new TabManager(context, () => `t${this.nextId++}`);
+      const createContext = async () => {
+        const extra = await browser.newContext();
+        extra.setDefaultTimeout(this.options.actionTimeout);
+        extra.setDefaultNavigationTimeout(this.options.navigationTimeout);
+        return extra;
+      };
+      const tabs = new TabManager(context, () => `t${this.nextId++}`,
+        this.supportsIsolatedContexts ? createContext : undefined);
       this.browser = browser;
       this.tabs = tabs;
       browser.once('disconnected', () => {
@@ -77,7 +87,7 @@ export class BrowserSession {
   async close() {
     this.stopping = true;
     await this.connectingPromise?.catch(() => {});
-    this.tabs?.disconnect();
+    await this.tabs?.disconnect();
     await this.browser?.close();
   }
 }

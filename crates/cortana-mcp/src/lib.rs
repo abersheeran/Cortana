@@ -29,7 +29,8 @@ mod tools;
 
 pub use auth::{Authorization, LoginError};
 pub use config::{
-    ApprovalDefault, HttpAuth, McpConfig, ServerConfig, ServerPolicy, ToolFilter, Transport,
+    ApprovalDefault, HttpAuth, IsolatedBrowser, McpConfig, ServerConfig, ServerPolicy, ToolFilter,
+    Transport,
 };
 pub use gateway::{Mcp, ServerStatus, Status};
 pub use names::{NameError, ServerName, resource_key, split_id, tool_id};

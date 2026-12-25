@@ -61,7 +61,8 @@ it('uses the Windows release filename and can launch without npm_execpath', asyn
   windows({});
   const { releaseBinary } = await import('../e2e/real-fixture.mjs');
   expect(releaseBinary.endsWith('cortana.exe')).toBe(true);
-  await import('../scripts/launch.mjs');
+  const { launch } = await import('../scripts/launch.mjs');
+  await launch();
   expect(spawnSync).toHaveBeenCalledWith('npm.cmd', ['run', 'build'], expect.objectContaining({ shell: true }));
 });
 

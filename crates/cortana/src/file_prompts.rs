@@ -36,6 +36,17 @@ impl Approver for FileAuthorizer {
                 "Telegram access is no longer authorized for this conversation.".into(),
             ));
         }
+        if cortana_subagent::is_subagent(run) {
+            if let Some(reason) = owners
+                .active_denial(run, &authorization::file_key(request))
+                .await
+            {
+                return Authorization::Deny(Some(reason));
+            }
+            if crate::subagents::files::private(run, request) {
+                return Authorization::allow("private_scratch");
+            }
+        }
         if self.policy.file_mode == ApprovalMode::Allow {
             return Authorization::Allow {
                 basis: "allow_all",
@@ -114,7 +125,7 @@ impl Owners {
         let options = topic_options(scope.as_ref());
         let topic_scope = scope.map(TopicScope::File);
         let decision = match destination {
-            Destination::Html(surface) if deferred => {
+            Destination::Html(surface) if deferred && !cortana_subagent::is_subagent(run) => {
                 let Some(app) = self.app() else {
                     return Authorization::Deny(Some(unavailable(run)));
                 };
@@ -226,7 +237,7 @@ fn card(
         FileAction::Write { .. } => "文件写入请求",
         FileAction::Edit { .. } => "文件修改请求",
     };
-    let mut body = Body::start(format, title);
+    let mut body = Body::start(format, &crate::subagents::title(run, title));
     if is_task(run) {
         body.line("来源：后台任务", 80);
     }

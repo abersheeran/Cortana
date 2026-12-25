@@ -204,6 +204,7 @@ fn guidance(
             prompt.push_str(" Codex approvals are single-use.");
         }
     }
+    prompt.push_str("\n- Use `subagent` to work on independent pages, background windows or scoped files in parallel. Give each child its own target. Use macos_ui with a fresh window snapshot for background Mac input when available.");
     if has_shell {
         prompt.push_str(
             "\n- Use code mode with `shell` for work you can solve programmatically. Run an existing \

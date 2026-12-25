@@ -18,6 +18,7 @@ const usage = `Usage: cortana-browser-mcp (--extension | --headless) [options]
   --timeout-action <ms>        Default 15000
   --timeout-navigation <ms>    Default 30000
   --headless                   Run isolated headless Chromium for testing
+  --isolated-profile           Permit Edge only with --headless and a fresh temporary profile
   --help`;
 
 function timeout(value: string): number {
@@ -32,7 +33,7 @@ export function parseOptions(args: string[], env: NodeJS.ProcessEnv) {
   const { values } = parseArgs({
     args, allowNegative: true,
     options: {
-      help: flag, headless: flag, extension: flag, browser: text, profile: text,
+      help: flag, 'isolated-profile': flag, headless: flag, extension: flag, browser: text, profile: text,
       'executable-path': text, 'tab-group-title': text, 'tab-group-color': text,
       background: flag, 'resume-session': flag, 'close-tabs-on-disconnect': flag,
       'output-dir': text, 'timeout-action': text, 'timeout-navigation': text,
@@ -40,8 +41,10 @@ export function parseOptions(args: string[], env: NodeJS.ProcessEnv) {
   });
   const headless = values.headless ?? false;
   const extension = !headless && (values.extension ?? /^(1|true|yes)$/i.test(env.PLAYWRIGHT_MCP_EXTENSION ?? ''));
+  const isolatedProfile = values['isolated-profile'] ?? false;
+  if (isolatedProfile && !headless) throw new Error('--isolated-profile requires --headless.');
   return {
-    help: values.help ?? false, headless, extension,
+    isolatedProfile, help: values.help ?? false, headless, extension,
     browser: values.browser ?? env.PLAYWRIGHT_MCP_BROWSER ?? 'msedge',
     profile: values.profile ?? env.PLAYWRIGHT_MCP_PROFILE ?? 'Default',
     executablePath: values['executable-path'] ?? env.PLAYWRIGHT_MCP_EXECUTABLE_PATH,

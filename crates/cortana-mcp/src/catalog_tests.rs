@@ -193,3 +193,32 @@ fn config_hash_covers_command_and_args_only() {
         config_hash(&stdio("server", &["a", "b"], &[]))
     );
 }
+
+#[tokio::test]
+async fn ephemeral_catalog_never_writes_to_disk() {
+    let store = CatalogStore::ephemeral();
+    assert!(store.is_stale("edge", "abc"));
+    store.put("edge", entry("abc"));
+    assert!(!store.is_stale("edge", "abc"));
+    store.flush("edge").await.unwrap();
+    assert_eq!(store.get("edge"), Some(entry("abc")));
+}
+
+#[test]
+fn config_hash_invalidates_when_local_js_entrypoint_or_sibling_tools_changes() {
+    let dir = TempDir::new();
+    let cli = dir.path("dist/cli.js");
+    let tools = dir.path("dist/tools.js");
+    fs::create_dir_all(cli.parent().unwrap()).unwrap();
+    fs::write(&cli, "console.log('v1');\n").unwrap();
+    fs::write(&tools, "export const v = 1;\n").unwrap();
+
+    let t = stdio("node", &[cli.to_str().unwrap(), "--extension"], &[]);
+    let h1 = config_hash(&t);
+    fs::write(&cli, "console.log('v2-longer');\n").unwrap();
+    let h2 = config_hash(&t);
+    assert_ne!(h1, h2);
+    fs::write(&tools, "export const v = 'isolatedContext';\n").unwrap();
+    let h3 = config_hash(&t);
+    assert_ne!(h2, h3);
+}

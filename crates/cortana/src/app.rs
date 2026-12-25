@@ -206,11 +206,18 @@ impl App {
         judge: Arc<dyn Model>,
         store: Arc<dyn TapeStore>,
         memory: Memory,
-        settings: AppSettings,
+        mut settings: AppSettings,
     ) -> Result<Self, BoxError> {
         let attachments = AttachmentStore::new(&settings.data_dir)?;
         let code_agents = Arc::new(CodeAgentDispatcher::new(&settings, store.clone()));
-        let tool_policy = ToolPolicy::new(&settings, code_agents.policy)?;
+        let tool_policy = Arc::new(ToolPolicy::new(&settings, code_agents.policy)?);
+        let task_progress = TaskTracker::default();
+        let (subagent, _owners) = crate::subagents::install(
+            &mut settings,
+            model.clone(),
+            tool_policy.clone(),
+            task_progress.clone(),
+        )?;
         let lark = LarkService::new(&settings.data_dir, settings.live.offset.as_seconds());
         let live = Live::open(
             settings.live,
@@ -253,7 +260,6 @@ impl App {
             conversations.clone(),
             topics.clone(),
         );
-        let task_progress = TaskTracker::default();
         live.on_task_cancel({
             let approvals = approvals.clone();
             move |id| approvals.cancel_task(id)
@@ -270,12 +276,18 @@ impl App {
             claude_code.on_activity(Arc::new(task_progress.clone()));
         }
         let mut builder = Agent::builder(model.clone())
+            .hook(Arc::new(crate::subagents::Cleanup))
+            .tool(subagent)
             .store(store.clone())
             .context(Arc::new(CompactContext))
             .system_prompt(settings.persona)
             .tool(memory.tool())
             .tool(memory.search_tool())
             .tool(conversations.reply_tool());
+        #[cfg(target_os = "macos")]
+        {
+            builder = builder.tool(crate::window::tool(_owners));
+        }
         if let Some(limit) = settings.max_steps {
             builder = builder.max_steps(limit);
         }
@@ -320,7 +332,7 @@ impl App {
                 lark.clone(),
                 hook_owners.clone(),
             )))
-            .hook(Arc::new(tool_policy))
+            .hook(tool_policy)
             .hook(memory.hook())
             .hook(live.hook())
             .hook(Arc::new(TopicHooks {
@@ -907,7 +919,7 @@ impl Conversations {
 
     pub(super) fn active_origin(&self, run: &RunContext) -> String {
         if !is_task(run)
-            && let Some(conv) = self.get(run.tape.name())
+            && let Some(conv) = self.get(thread(run))
             && let Some(active) = conv.active_origin()
         {
             return active;
@@ -917,7 +929,7 @@ impl Conversations {
 
     pub(super) fn active_prompt_context(&self, run: &RunContext) -> Option<PromptContext> {
         if !is_task(run)
-            && let Some(conv) = self.get(run.tape.name())
+            && let Some(conv) = self.get(thread(run))
         {
             return conv.active_prompt_context();
         }

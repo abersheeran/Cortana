@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { accessSync, constants, cpSync, existsSync, lstatSync, mkdtempSync, realpathSync, rmSync, statSync } from 'node:fs';
+import { accessSync, constants, cpSync, existsSync, lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -19,9 +19,20 @@ function requireBrowserMcpFile(path) {
   }
 }
 
-function verifyBrowserMcp(dir) {
-  requireBrowserMcpFile(join(dir, 'dist/cli.js'));
+export function verifyBrowserMcp(dir) {
+  const cliPath = join(dir, 'dist/cli.js');
+  requireBrowserMcpFile(cliPath);
   requireBrowserMcpFile(join(dir, 'node_modules/playwright-core/package.json'));
+  const cliSrc = readFileSync(cliPath, 'utf8');
+  if (!cliSrc.includes('isolated-profile')) {
+    throw new Error('browser-mcp 构建产物缺少 --isolated-profile 能力：' + cliPath);
+  }
+  const toolsPath = join(dir, 'dist/tools.js');
+  const hasContext = cliSrc.includes('isolatedContext')
+    || (existsSync(toolsPath) && readFileSync(toolsPath, 'utf8').includes('isolatedContext'));
+  if (!hasContext) {
+    throw new Error('browser-mcp 构建产物缺少 isolatedContext 能力：' + join(dir, 'dist'));
+  }
 }
 
 function runNpm(cwd, args) {

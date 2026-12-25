@@ -70,6 +70,8 @@ struct State {
 /// A request identity whose owner denial must not be escalated again.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) enum DenialKey {
+    #[cfg(target_os = "macos")]
+    Application(i32, String),
     Shell {
         cwd: PathBuf,
         command_hash: String,
@@ -157,7 +159,12 @@ impl RunSource {
         if let Some(id) = task_id(run) {
             return Some(Self::Task {
                 id,
-                run_id: run.run_id.clone(),
+                run_id: run
+                    .state
+                    .get("cortana.subagent.parent_run")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&run.run_id)
+                    .to_owned(),
             });
         }
         let turn = run.state.get(TURN_STATE_KEY)?.as_str()?;
@@ -568,7 +575,7 @@ impl PendingApprovals {
     }
 
     async fn denial_tape(&self, app: &App, run: &RunContext) -> Tape {
-        if is_task(run) {
+        if is_task(run) || cortana_subagent::is_subagent(run) {
             app.agent.tape(thread(run))
         } else {
             run.tape.clone()
@@ -753,7 +760,7 @@ impl PendingApprovals {
                     .lock()
                     .unwrap()
                     .active
-                    .get(run.tape.name())
+                    .get(crate::subagents::parent_tape(run))
                     .filter(|active| active.source == source)
             {
                 return active.conversation.clone();
@@ -789,7 +796,7 @@ impl PendingApprovals {
         let mut state = self.state.lock().unwrap();
         if let Some(active) = state
             .active
-            .get_mut(run.tape.name())
+            .get_mut(crate::subagents::parent_tape(run))
             .filter(|active| active.source == source)
         {
             active.conversation = conversation.to_owned();
@@ -1250,7 +1257,7 @@ impl PendingApprovals {
         let Some(source) = RunSource::from_run(run) else {
             return;
         };
-        let tape = run.tape.name();
+        let tape = crate::subagents::parent_tape(run);
         let auth_scope = self.auth_scope_for_channel(channel);
         let mut state = self.state.lock().unwrap();
         if state
@@ -1283,10 +1290,20 @@ impl PendingApprovals {
         })
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn app_allowed(&self, run: &RunContext, pid: i32, name: &str) -> bool {
+        let scope = self.auth_scope(run);
+        self.state.lock().unwrap().allows(
+            crate::subagents::parent_tape(run),
+            &scope,
+            |grant| matches!(grant,TopicScope::Application(p,n) if *p==pid && n==name),
+        )
+    }
+
     pub(super) fn file_allowed(&self, run: &RunContext, path: &Path) -> bool {
         let auth_scope = self.auth_scope(run);
         self.state.lock().unwrap().allows(
-            run.tape.name(),
+            crate::subagents::parent_tape(run),
             &auth_scope,
             |grant| matches!(grant, TopicScope::File(scope) if scope.matches(path)),
         )
@@ -1304,10 +1321,12 @@ impl PendingApprovals {
     /// Whether the run's tape and authorization scope have a topic grant for this MCP server and site.
     pub(super) fn mcp_site_allowed(&self, run: &RunContext, server: &str, site: &str) -> bool {
         let auth_scope = self.auth_scope(run);
-        self.state
-            .lock()
-            .unwrap()
-            .allows_mcp_site(run.tape.name(), &auth_scope, server, site)
+        self.state.lock().unwrap().allows_mcp_site(
+            crate::subagents::parent_tape(run),
+            &auth_scope,
+            server,
+            site,
+        )
     }
 
     /// Returns the unconsumed update if the destination turn has already ended.

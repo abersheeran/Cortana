@@ -220,3 +220,37 @@ test('isolated Chromium over MCP stdio: parallel tabs, FIFO, opener, modals, ref
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('same-origin isolated contexts separate cookies, storage and pointer gestures', async () => {
+  const http = createServer((_, response) => {
+    response.setHeader('Content-Type', 'text/html');
+    response.end(`<script>
+      window.events = [];
+      for (const kind of ['click','mousemove','mousedown','mouseup'])
+        addEventListener(kind, event => events.push([kind, event.clientX, event.buttons]));
+    </script>`);
+  });
+  try {
+    await new Promise((resolve, reject) => http.once('error', reject).listen(0, '127.0.0.1', resolve));
+    const url = 'http://127.0.0.1:' + http.address().port;
+    await withClient(['--executable-path', cachedChromium()], async ({ ok }) => {
+      const lanes = await Promise.all(['red', 'blue'].map(async (isolatedContext, i) => {
+        const page = await ok('tabs', { action: 'new', url, isolatedContext });
+        const tabId = page.match(/Tab ID: (t\d+)/)[1];
+        const x = 30 + 100 * i;
+        await ok('hover', { tabId, x, y: 10, steps: 8 });
+        await ok('click', { tabId, x, y: 10 });
+        await ok('drag', { tabId, startX: x, startY: 10, endX: x + 50, endY: 80, steps: 20 });
+        await ok('evaluate', { tabId, function: `() => { localStorage.lane = "${isolatedContext}"; document.cookie = "lane=${isolatedContext}"; }` });
+        return { tabId, x, isolatedContext };
+      }));
+      for (const { tabId, x, isolatedContext } of lanes) {
+        const result = await ok('evaluate', { tabId, function: `() => localStorage.lane === "${isolatedContext}" &&
+          document.cookie === "lane=${isolatedContext}" && events.some(([k,x]) => k === "click" && x === ${x}) &&
+          events.some(([k,x,b]) => k === "mousemove" && b === 1 && x > ${x})` });
+        assert.match(result, /\ntrue\n/);
+        await ok('tabs', { action: 'close', tabId });
+      }
+    });
+  } finally { http.close(); }
+});

@@ -168,9 +168,11 @@ impl MultiTabs {
 
     pub(crate) fn reuse(&self, url: Option<&str>, owner: &TabOwner) -> Option<Reuse> {
         let available = || {
-            self.tabs_by_id
-                .values()
-                .filter(|t| !t.crashed && !t.uncertain && (t.owner.is_none() || t.owned_by(owner)))
+            self.tabs_by_id.values().filter(|t| {
+                !t.crashed
+                    && !t.uncertain
+                    && ((!owner.child && t.owner.is_none()) || t.owned_by(owner))
+            })
         };
         if let Some(target) = url.and_then(sites::normalize_argument_url)
             && target != BLANK
@@ -372,14 +374,16 @@ impl MultiCall<'_> {
                     .as_ref()
                     .is_some_and(|before| before.contains(*id))
             }),
-            Call::FailedNewProbe if ok => self.before.as_ref().and_then(|before| {
-                let mut added = rows
-                    .as_ref()?
-                    .iter()
-                    .filter(|r| !before.contains(r.id) && r.opener.is_none());
-                let row = added.next()?;
-                added.next().is_none().then_some(row.id)
-            }),
+            Call::FailedNewProbe if ok && !self.owner.is_some_and(|o| o.child) => {
+                self.before.as_ref().and_then(|before| {
+                    let mut added = rows
+                        .as_ref()?
+                        .iter()
+                        .filter(|r| !before.contains(r.id) && r.opener.is_none());
+                    let row = added.next()?;
+                    added.next().is_none().then_some(row.id)
+                })
+            }
             _ => None,
         };
         let target = created.or(id);

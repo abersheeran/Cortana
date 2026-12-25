@@ -320,9 +320,12 @@ async fn owner_commands_bypass_the_model_and_support_manual_dreaming() {
                 .map(|tool| tool.name.as_str())
                 .collect::<Vec<_>>(),
             [
+                #[cfg(target_os = "macos")]
+                "macos_ui",
                 "memory",
                 "memory_search",
                 "reply",
+                "subagent",
                 "task_cancel",
                 "task_create",
                 "task_list",
@@ -357,7 +360,9 @@ async fn owner_commands_bypass_the_model_and_support_manual_dreaming() {
             dream
                 .tools
                 .iter()
-                .all(|tool| !tool.name.starts_with("file_"))
+                .all(|tool| !tool.name.starts_with("file_")
+                    && tool.name != "subagent"
+                    && tool.name != "macos_ui")
         );
     }
     assert_eq!(
@@ -2211,6 +2216,8 @@ async fn mcp_tools_mount_for_the_topic_only_on_servers_that_set_mount() {
             .collect::<Vec<_>>();
         assert_eq!(tables.len(), 3);
         assert!(tables[0].iter().map(|tool| tool.name.as_str()).eq([
+            #[cfg(target_os = "macos")]
+            "macos_ui",
             "mcp_call",
             "mcp_read",
             "mcp_search",
@@ -2218,6 +2225,7 @@ async fn mcp_tools_mount_for_the_topic_only_on_servers_that_set_mount() {
             "memory_search",
             "reply",
             "shell",
+            "subagent",
             "task_cancel",
             "task_create",
             "task_list",
@@ -2889,3 +2897,8 @@ async fn coding_agents_appear_together_before_fallback_files() {
 #[cfg(unix)]
 #[path = "code_agent_tests.rs"]
 mod code_agent;
+#[path = "subagent_tests.rs"]
+mod subagent_tests;
+#[cfg(target_os = "macos")]
+#[path = "verify_subagent_real.rs"]
+mod verify_subagent_real;

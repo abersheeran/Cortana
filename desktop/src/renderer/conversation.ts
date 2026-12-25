@@ -562,6 +562,31 @@ function handleEvent(state: Conversation, event: ProtocolEvent, sequence: number
         return turn.textStep === number ? { ...next, text: '', textStep: undefined } : next;
       });
     }
+    case 'subagent_progress': {
+      const index = state.items.findLastIndex(item =>
+        ((item.type === 'turn' && item.id === event.turn) || isTurnSegment(item, event.turn))
+        && item.state === 'running' && item.steps.some(step =>
+          step.tools.some(t => t.name === 'subagent' && t.call_id === event.call_id && t.status === 'running')));
+      if (index < 0) return state;
+      const segment = state.items[index] as (Turn | MessageEntry) & { steps: StepTrace[] };
+      const steps = segment.steps.map(step => ({ ...step, tools: step.tools.map(tool => {
+        if (tool.call_id !== event.call_id || tool.name !== 'subagent' || tool.status !== 'running') return tool;
+        const activities = tool.activities?.slice() ?? [];
+        const pos = activities.findIndex(row => row.id === event.id);
+        const previous = activities[pos];
+        const done = event.phase === 'finished';
+        const started = previous?.started_at ?? at;
+        activities[pos < 0 ? activities.length : pos] = {
+          id: event.id, kind: 'tool', name: done && previous ? previous.name : event.name,
+          started_at: started, status: done ? (event.is_error ? 'error' : 'done') : 'running',
+          ...(done ? { finished_at: at, duration_ms: elapsed(started, at), is_error: event.is_error } : {}),
+        };
+        return { ...tool, activities };
+      }) }));
+      const items = state.items.slice();
+      items[index] = syncSegment(segment, steps);
+      return { ...state, items };
+    }
     case 'tool_finished': {
       const finishedAt = event.at ?? at;
       const segIndex = findSegmentIndex(state.items, event.turn, event.step, event.call_id);

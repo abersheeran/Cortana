@@ -386,15 +386,25 @@ impl Connector for Transports {
         let watcher = Watcher::new(server, changes);
         match &server.transport {
             Transport::Stdio { .. } => {
-                let spawn = match extension_window_transport(server, &self.launchers_dir) {
-                    Ok(spawn) => spawn,
-                    Err(error) => {
-                        tracing::warn!(server = %server.name, %error, "cannot write browser window launcher");
-                        None
+                let spawn = if server.scrub_extension_env {
+                    None
+                } else {
+                    match extension_window_transport(server, &self.launchers_dir) {
+                        Ok(spawn) => spawn,
+                        Err(error) => {
+                            tracing::warn!(server = %server.name, %error, "cannot write browser window launcher");
+                            None
+                        }
                     }
                 };
                 let transport = spawn.as_ref().unwrap_or(&server.transport);
-                let process = StdioProcess::start(&server.name, transport, watcher.clone()).await?;
+                let process = StdioProcess::start_with(
+                    &server.name,
+                    transport,
+                    watcher.clone(),
+                    server.scrub_extension_env,
+                )
+                .await?;
                 subscribe(process.peer(), &server.name, &watcher);
                 Ok(Box::new(process))
             }

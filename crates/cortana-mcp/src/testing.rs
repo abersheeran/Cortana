@@ -133,6 +133,11 @@ impl FakeConnector {
     pub(crate) fn link(&self, index: usize) -> Arc<FakeLink> {
         self.links.lock().unwrap()[index].clone()
     }
+
+    /// Number of successful connections made so far.
+    pub(crate) fn link_count(&self) -> usize {
+        self.links.lock().unwrap().len()
+    }
 }
 
 #[async_trait]
@@ -555,6 +560,13 @@ impl FakeOwner {
 
 #[async_trait]
 impl Owner for FakeOwner {
+    fn is_subagent(&self, run: &RunContext) -> bool {
+        run.tape.name().starts_with("cortana:subagent:")
+    }
+    fn use_isolated_browser(&self, run: &RunContext) -> bool {
+        self.is_subagent(run)
+            && run.state.get("browser_mode").and_then(Value::as_str) != Some("shared")
+    }
     fn is_site_allowed(&self, run: &RunContext, server: &str, site: &str) -> bool {
         self.topic_sites
             .lock()

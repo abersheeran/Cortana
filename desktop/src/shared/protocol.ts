@@ -375,6 +375,8 @@ export type ProtocolEvent =
   | { event: 'step_reset'; turn: string; step?: number }
   | { event: 'tool_started'; turn: string; call_id: string; name: string; arguments: string;
         step?: number; at?: number; summary?: string; arguments_truncated?: boolean }
+  | { event: 'subagent_progress'; turn: string; call_id: string; id: string; name: string;
+        phase: 'started' | 'tool' | 'finished'; is_error: boolean }
   | { event: 'tool_finished'; turn: string; call_id: string; name: string; is_error: boolean; output: string;
         step?: number; at?: number; duration_ms?: number; output_truncated?: boolean }
   | { event: 'turn_finished'; turn: string; text: string | null; error: string | null; cancelled: boolean }
@@ -395,7 +397,7 @@ export function isTaskEvent(event: ProtocolEvent): event is TaskProtocolEvent {
 
 export const eventNames = new Set<string>([
   'ready', 'fatal', 'channel', 'activity', 'turn_started', 'message_saved', 'interjected', 'text', 'reasoning',
-  'step_started', 'step_updated', 'step_reset', 'step_finished', 'tool_started', 'tool_finished', 'turn_finished',
+  'step_started', 'step_updated', 'step_reset', 'step_finished', 'tool_started', 'subagent_progress', 'tool_finished', 'turn_finished',
   'task_started', 'task_step_started', 'task_step_updated', 'task_step_finished',
   'task_tool_started', 'task_tool_finished', 'task_tool_activity', 'task_phase', 'task_approval', 'task_finished',
   'message', 'prompt', 'prompt_updated', 'prompt_closed',

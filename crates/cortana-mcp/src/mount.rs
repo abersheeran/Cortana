@@ -124,6 +124,9 @@ impl ToolSource for Source {
     /// cache still lists. Never connects and never fails; without a server that sets
     /// `mount`, returns nothing and leaves the tape unread.
     async fn tools(&self, run: &RunContext) -> Result<Vec<Arc<dyn Tool>>, BoxError> {
+        if self.0.owner.is_subagent(run) {
+            return Ok(Vec::new());
+        }
         let inner = &self.0;
         if !inner.servers.iter().any(|server| server.config.mount) {
             return Ok(Vec::new());

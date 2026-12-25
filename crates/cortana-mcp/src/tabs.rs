@@ -32,13 +32,30 @@ pub(crate) const SHUTDOWN_TAB_CLEANUP_TIMEOUT: Duration = Duration::from_secs(1)
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct TabOwner {
     pub(crate) tape: String,
+    pub(crate) child: bool,
+    pub(crate) isolated_browser: bool,
     pub(crate) thread: Option<String>,
 }
 
 impl TabOwner {
+    pub(crate) fn caller(inner: &Inner, run: &RunContext) -> Self {
+        let child = inner.owner.is_subagent(run);
+        Self {
+            tape: run.tape.name().to_owned(),
+            child,
+            isolated_browser: child && inner.owner.use_isolated_browser(run),
+            thread: if child {
+                None
+            } else {
+                inner.owner.tab_thread(run)
+            },
+        }
+    }
     pub(crate) fn new(tape: &str, thread: Option<String>) -> Self {
         Self {
             tape: tape.to_owned(),
+            child: false,
+            isolated_browser: false,
             thread,
         }
     }
@@ -1275,7 +1292,7 @@ pub(crate) fn transfer_tabs(inner: &Arc<Inner>, from: &str, to: &str, holds: &[T
         }
     }
     if from != to && state.idle(from) {
-        for server in &inner.servers {
+        for server in inner.all_servers() {
             server.transfer_tabs(from, to);
         }
     }
@@ -1382,7 +1399,7 @@ pub(crate) async fn cleanup_tape(inner: &Inner, tape: &str) {
     if !inner.tab_runs.idle(tape) {
         return;
     }
-    for server in &inner.servers {
+    for server in inner.all_servers() {
         cleanup(inner, server, Cleanup::Tape(tape), CLEANUP_TIMEOUT).await;
     }
 }
@@ -1414,9 +1431,9 @@ impl Cleanup<'_> {
     }
 }
 
-fn visible(inner: &Inner, server: &Server) -> bool {
+fn visible(_inner: &Inner, server: &Server) -> bool {
     server.config.sites
-        && inner.entry(&server.config).is_some_and(|entry| {
+        && server.entry().is_some_and(|entry| {
             listing(&server.config, &entry)
                 .tools
                 .iter()
@@ -1587,49 +1604,58 @@ async fn cleanup_multi(inner: &Inner, server: &Server, mode: Cleanup<'_>) {
     if !conn.tabs().last_reported() && conn.supports_tab_id() {
         let _ = cleanup_call(&conn, Call::List, json!({"action":"list"})).await;
     }
-    let Some(tabs) = conn.tabs().multi else {
-        return;
-    };
-    let mut eligible: Vec<_> = tabs
-        .tabs_by_id
-        .into_values()
-        .filter_map(|tab| {
-            let owner = tab.owner?;
-            (target.is_none_or(|t| t == owner.tape)
-                && (shutdown || inner.tab_runs.idle(&owner.tape)))
-            .then_some((tab.tab_id, owner.tape))
-        })
-        .collect();
-    eligible.sort_unstable();
-    for (id, tape) in eligible {
-        let _stripe = server.lock_tab(&id).await;
-        // Handoff moves holds and ownership under this same run-state lock.
-        let still_eligible = {
-            let runs = inner
-                .tab_runs
-                .0
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            (shutdown || runs.idle(&tape))
-                && conn
-                    .tabs()
-                    .multi
-                    .as_ref()
-                    .and_then(|tabs| tabs.tabs_by_id.get(&id))
-                    .and_then(|tab| tab.owner.as_deref())
-                    == Some(tape.as_str())
+    // A close report can itself reveal one last popup. Drain newly inherited
+    // IDs without retrying a failed close or touching a sibling's tab.
+    let mut attempted = std::collections::HashSet::new();
+    loop {
+        let Some(tabs) = conn.tabs().multi else {
+            return;
         };
-        if !still_eligible || !visible(inner, server) {
-            continue;
+        let mut eligible: Vec<_> = tabs
+            .tabs_by_id
+            .into_values()
+            .filter_map(|tab| {
+                let owner = tab.owner?;
+                (target.is_none_or(|t| t == owner.tape)
+                    && (shutdown || inner.tab_runs.idle(&owner.tape)))
+                .then_some((tab.tab_id, owner.tape))
+            })
+            .collect();
+        eligible.sort_unstable();
+        eligible.retain(|(id, _)| attempted.insert(id.clone()));
+        if eligible.is_empty() {
+            break;
         }
-        if let Err(error) = cleanup_call(
-            &conn,
-            Call::Close(CloseTarget::Current),
-            json!({"action":"close","tabId":id}),
-        )
-        .await
-        {
-            tracing::warn!(server = %server.config.name, %id, %error, "cannot close browser tab");
+        for (id, tape) in eligible {
+            let _stripe = server.lock_tab(&id).await;
+            // Handoff moves holds and ownership under this same run-state lock.
+            let still_eligible = {
+                let runs = inner
+                    .tab_runs
+                    .0
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                (shutdown || runs.idle(&tape))
+                    && conn
+                        .tabs()
+                        .multi
+                        .as_ref()
+                        .and_then(|tabs| tabs.tabs_by_id.get(&id))
+                        .and_then(|tab| tab.owner.as_deref())
+                        == Some(tape.as_str())
+            };
+            if !still_eligible || !visible(inner, server) {
+                continue;
+            }
+            if let Err(error) = cleanup_call(
+                &conn,
+                Call::Close(CloseTarget::Current),
+                json!({"action":"close","tabId":id}),
+            )
+            .await
+            {
+                tracing::warn!(server = %server.config.name, %id, %error, "cannot close browser tab");
+            }
         }
     }
 }

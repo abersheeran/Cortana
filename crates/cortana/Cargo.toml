@@ -24,6 +24,7 @@ cortana-channel-telegram.workspace = true
 cortana-shell.workspace = true
 cortana-skills.workspace = true
 cortana-store-sqlite.workspace = true
+cortana-subagent.workspace = true
 cortana-topic.workspace = true
 regex = "1"
 serde.workspace = true

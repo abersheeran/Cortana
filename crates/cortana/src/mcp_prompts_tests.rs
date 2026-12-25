@@ -467,6 +467,65 @@ fn site_and_explicit_ask_cards_offer_only_the_applicable_choices() {
     );
 }
 
+#[tokio::test]
+async fn subagent_peekaboo_is_disabled_and_parent_peekaboo_passes_when_no_leases_exist() {
+    let owners = Owners::default();
+    let _ = owners.peekaboo.set(vec!["peekaboo".into()]);
+    assert!(!owners.allows_subagent_server("peekaboo"));
+
+    // Parent Peekaboo calls with hotkeys / app / clipboard pass pre-gates when no subagent holds leases.
+    let parent_ctx = ToolContext {
+        run: run("cli"),
+        call: cortana_core::ToolCall {
+            id: "c1".into(),
+            name: "mcp_call".into(),
+            arguments: json!({}),
+        },
+    };
+    let mut args: Map<String, Value> = serde_json::from_value(json!({
+        "keys": "cmd+c",
+        "app": "Safari",
+        "foreground": true
+    }))
+    .unwrap();
+    owners
+        .pre_authorize_gate(&parent_ctx, "peekaboo", "hotkey", &args)
+        .await
+        .unwrap();
+    owners
+        .pre_call_gate(&parent_ctx, "peekaboo", "hotkey", &mut args)
+        .await
+        .unwrap();
+
+    // Subagent browser mode detection & approval card tagging.
+    let mut iso_run = run("cortana:subagent:1");
+    iso_run.state = Arc::new(Map::from_iter([
+        (cortana_subagent::SUBAGENT_ID_KEY.into(), json!("1")),
+        (cortana_subagent::SUBAGENT_LABEL_KEY.into(), json!("查资料")),
+        (
+            cortana_subagent::SUBAGENT_BROWSER_MODE_KEY.into(),
+            json!("isolated"),
+        ),
+    ]));
+    assert!(owners.use_isolated_browser(&iso_run));
+    assert!(tagged(&iso_run, true, Format::Plain, "body".into()).contains("独立隔离浏览器"));
+
+    let mut shared_run = run("cortana:subagent:2");
+    shared_run.state = Arc::new(Map::from_iter([
+        (cortana_subagent::SUBAGENT_ID_KEY.into(), json!("2")),
+        (
+            cortana_subagent::SUBAGENT_LABEL_KEY.into(),
+            json!("看登录页"),
+        ),
+        (
+            cortana_subagent::SUBAGENT_BROWSER_MODE_KEY.into(),
+            json!("shared"),
+        ),
+    ]));
+    assert!(!owners.use_isolated_browser(&shared_run));
+    assert!(tagged(&shared_run, true, Format::Plain, "body".into()).contains("共享已登录浏览器"));
+}
+
 fn assert_browser_card(html: &str) {
     for generic in [
         "MCP 工具请求",

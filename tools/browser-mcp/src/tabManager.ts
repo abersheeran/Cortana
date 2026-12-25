@@ -17,29 +17,46 @@ export class TabManager {
   private readonly createLock = new AsyncMutex();
   private isDisconnecting = false;
 
-  constructor(private context: BrowserContext, private allocateId: () => string) {
+  private readonly contexts = new Map<string, BrowserContext>();
+
+  constructor(private context: BrowserContext, private allocateId: () => string,
+              private createContext?: () => Promise<BrowserContext>) {
     context.on('page', this.register);
     context.once('close', () => this.disconnect());
     for (const page of context.pages()) this.register(page);
   }
 
-  disconnect() {
+  async disconnect() {
     this.isDisconnecting = true;
     this.context.off('page', this.register);
     this.tabs.clear();
     this.byPage = new WeakMap();
     this.detachedTabs.clear();
+    const contexts = [...this.contexts.values()];
+    this.contexts.clear();
+    await Promise.allSettled(contexts.map(ctx => ctx.close()));
   }
 
-  private register = (page: Page): TabEntry => {
+  // Closing and creating the last page of a context must be ordered.
+  private async retire(id: string) {
+    if ([...this.tabs.values()].some(tab => tab.contextId === id)) return;
+    const ctx = this.contexts.get(id);
+    if (!ctx) return;
+    this.contexts.delete(id);
+    await ctx.close();
+  }
+
+  private register = (page: Page, contextId?: string): TabEntry => {
     const known = this.byPage.get(page);
     if (known) return known;
-    const entry = new TabEntry(this.allocateId(), page, this.byPage);
+    const entry = new TabEntry(this.allocateId(), page, this.byPage, contextId);
     this.byPage.set(page, entry);
     this.tabs.set(entry.tabId, entry);
     const closed = () => {
       const { tabId, lastUrl: url } = entry;
       this.tabs.delete(tabId);
+      if (contextId && !entry.closingByUs && !this.isDisconnecting)
+        void this.createLock.run(() => this.retire(contextId)).catch(() => {});
       if (entry.closingByUs || this.isDisconnecting) return;
       entry.detached = { url };
       this.detachedTabs.set(tabId, { tabId, url, at: Date.now() });
@@ -60,11 +77,32 @@ export class TabManager {
     return entries.filter(entry => this.tabs.has(entry.tabId));
   }
 
-  async create(background: boolean) {
+  async create(background: boolean, id?: string) {
+    if (id === 'default') id = undefined;
     return this.createLock.run(async () => {
-      const page = await this.context.newPage({ background });
       if (this.isDisconnecting) throw new Error('Browser disconnected.');
-      return this.register(page);
+      let context = id ? this.contexts.get(id) : this.context;
+      if (!context) {
+        if (!id || !this.createContext) throw new Error('Isolated contexts unavailable.');
+        context = await this.createContext();
+        if (this.isDisconnecting) {
+          await context.close();
+          throw new Error('Browser disconnected.');
+        }
+        this.contexts.set(id, context);
+        context.on('page', page => this.register(page, id));
+        context.once('close', () => {
+          if (this.contexts.get(id) === context) this.contexts.delete(id);
+        });
+      }
+      try {
+        const page = await context.newPage({ background });
+        if (this.isDisconnecting) throw new Error('Browser disconnected.');
+        return this.register(page, id);
+      } catch (error) {
+        if (id) await this.retire(id);
+        throw error;
+      }
     });
   }
 
@@ -102,6 +140,8 @@ export class TabManager {
       // Explicit tab teardown closes the target without answering a pending
       // prompt on the owner's behalf. Only browser_handle_dialog may answer it.
       await entry.page.close({ runBeforeUnload: false });
+      const id = entry.contextId;
+      if (id) await this.createLock.run(() => this.retire(id));
     } catch (error) {
       entry.closingByUs = false;
       throw error;
