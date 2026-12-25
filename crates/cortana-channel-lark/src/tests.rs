@@ -1285,6 +1285,189 @@ async fn send_uses_exact_prefix_and_idempotency_accounts_for_bot_and_enforces_qu
     );
 }
 
+#[test]
+fn either_replied_status_or_sent_id_is_enough_to_prevent_a_duplicate() {
+    let mut action = Action {
+        message_id: "om_done".into(),
+        chat_id: "oc_test".into(),
+        status: ActionStatus::Done,
+        assessment: Assessment::default(),
+        reply_text: Some("测试草稿".into()),
+        sent_message_id: None,
+        retry_count: 1,
+        last_error: Some("测试错误".into()),
+        updated_at: 1,
+    };
+    assert!(!action.is_replied());
+    action.sent_message_id = Some("om_sent".into());
+    assert!(action.is_replied());
+    action.sent_message_id = None;
+    action.status = ActionStatus::Replied;
+    assert!(action.is_replied());
+}
+
+#[tokio::test]
+async fn manual_followup_keeps_done_out_of_automatic_work_even_after_a_transient_failure() {
+    async fn assert_no_work(archive: &LarkArchive, chat_id: &str) {
+        assert!(archive.list_pending(10).await.unwrap().is_empty());
+        assert!(archive.latest_actionable(chat_id).await.unwrap().is_none());
+        assert!(archive.retry_chats().await.unwrap().is_empty());
+    }
+
+    for initial in [ActionStatus::Pending, ActionStatus::Failed] {
+        let fake = Fake::new();
+        let client = LarkClient::open(fake.config()).await.unwrap();
+        let archive = client.archive();
+        let chat = chat("oc_test", "p2p");
+        let id = "om_done";
+        let item = seed(&client, &chat, id).await;
+        if initial == ActionStatus::Failed {
+            archive
+                .record_failure(
+                    id,
+                    Assessment::default(),
+                    "测试草稿".into(),
+                    "首次发送失败".into(),
+                    true,
+                    true,
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                archive.retry_chats().await.unwrap(),
+                std::slice::from_ref(&chat)
+            );
+        }
+        let before = archive.action(id).await.unwrap().unwrap();
+        assert_eq!(before.status, initial);
+        assert!(archive.mark_done(id, "owner_marked_done").await.unwrap());
+        let done = archive.action(id).await.unwrap().unwrap();
+        assert_eq!(done.status, ActionStatus::Done);
+        assert!(!done.is_replied());
+        assert_eq!(done.reply_text, before.reply_text);
+        assert_eq!(done.last_error, before.last_error);
+        if initial == ActionStatus::Failed {
+            assert_eq!(done.reply_text.as_deref(), Some("测试草稿"));
+            assert_eq!(done.last_error.as_deref(), Some("首次发送失败"));
+        }
+        assert_no_work(archive, &chat.chat_id).await;
+
+        let blocked = ReplyOutcome::Blocked(PreSendDecision::AlreadyHandled);
+        for automatic in [true, false] {
+            assert_eq!(
+                client.pre_send_check(&item, automatic).await.unwrap(),
+                PreSendDecision::AlreadyHandled
+            );
+        }
+        assert_eq!(
+            client
+                .send_auto_reply(&item, "测试", Assessment::default())
+                .await
+                .unwrap(),
+            blocked
+        );
+        assert_eq!(
+            client.send_manual_reply(&item, "测试").await.unwrap(),
+            blocked
+        );
+        assert_eq!(fake.call_count("reply"), 0);
+
+        fake.error("reply", 7, json!({"type":"rate_limit"}));
+        assert!(matches!(
+            client.send_manual_followup(&item, "授权补发").await,
+            Err(PollError::Transient { .. })
+        ));
+        assert_eq!(fake.call_count("reply"), 1);
+        assert_eq!(fake.args("reply")[11], reply_key(id));
+        assert_eq!(archive.action(id).await.unwrap().unwrap(), done);
+        assert_no_work(archive, &chat.chat_id).await;
+
+        fs::remove_file(fake.0.join("reply.exit")).unwrap();
+        fs::remove_file(fake.0.join("reply.stderr")).unwrap();
+        assert_eq!(
+            client
+                .send_manual_followup(&item, "授权补发")
+                .await
+                .unwrap(),
+            ReplyOutcome::Sent("om_sent".into())
+        );
+        assert_eq!(fake.args("reply")[11], reply_key(id));
+        let sent = archive.action(id).await.unwrap().unwrap();
+        assert!(sent.is_replied());
+        assert_eq!(sent.status, ActionStatus::Replied);
+        assert_eq!(sent.sent_message_id.as_deref(), Some("om_sent"));
+        assert_eq!(sent.reply_text.as_deref(), Some("授权补发"));
+        assert_eq!(sent.assessment.category, "manual");
+        assert_eq!(sent.assessment.reason, "owner_approved");
+        assert_eq!(
+            archive
+                .recent_auto_reply_count(&chat.chat_id, 21600)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            client
+                .send_manual_followup(&item, "再次补发")
+                .await
+                .unwrap(),
+            blocked
+        );
+        assert!(!archive.mark_done(id, "again").await.unwrap());
+        assert_eq!(archive.action(id).await.unwrap().unwrap(), sent);
+        assert_eq!(fake.call_count("reply"), 2);
+    }
+}
+
+#[tokio::test]
+async fn manual_followups_sharing_an_archive_send_only_once() {
+    let fake = Fake::new();
+    let host = LarkClient::open(fake.config()).await.unwrap();
+    let terminal = LarkClient::open(fake.config()).await.unwrap();
+    let item = seed(&host, &chat("oc_test", "p2p"), "om_done").await;
+    assert!(
+        host.archive()
+            .mark_done("om_done", "owner_marked_done")
+            .await
+            .unwrap()
+    );
+    let (first, second) = tokio::join!(
+        host.send_manual_followup(&item, "授权补发"),
+        terminal.send_manual_followup(&item, "授权补发"),
+    );
+    let outcomes = [first.unwrap(), second.unwrap()];
+    assert!(outcomes.contains(&ReplyOutcome::Sent("om_sent".into())));
+    assert!(outcomes.contains(&ReplyOutcome::Blocked(PreSendDecision::AlreadyHandled)));
+    assert_eq!(fake.call_count("reply"), 1);
+}
+
+#[tokio::test]
+async fn manual_followup_still_blocks_a_grouped_message_after_a_peer_update() {
+    let fake = Fake::new();
+    let client = LarkClient::open(fake.config()).await.unwrap();
+    let chat = chat("oc_test", "p2p");
+    let item = seed(&client, &chat, "om_first").await;
+    seed(&client, &chat, "om_new").await;
+    let archive = client.archive();
+    let latest = archive
+        .latest_actionable(&chat.chat_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(latest.message.message_id, "om_new");
+    let grouped = archive.action("om_first").await.unwrap().unwrap();
+    assert_eq!(grouped.status, ActionStatus::Done);
+    assert_eq!(grouped.assessment.reason, "grouped");
+    assert_eq!(
+        client
+            .send_manual_followup(&item, "授权补发")
+            .await
+            .unwrap(),
+        ReplyOutcome::Blocked(PreSendDecision::PeerSentNewMessage)
+    );
+    assert_eq!(fake.call_count("reply"), 0);
+}
+
 #[tokio::test]
 async fn retry_and_adaptive_selection_include_only_hot_new_and_retryable_chats() {
     let fake = Fake::new();

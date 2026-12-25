@@ -1,7 +1,10 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use cortana_channel_lark::{ActionableMessage, LarkArchive, Message, ReplyOutcome, Search};
+use cortana_channel_lark::{
+    Action, ActionStatus, ActionableMessage, LarkArchive, Message, PreSendDecision, ReplyOutcome,
+    Search,
+};
 use cortana_channel_telegram::escape_html;
 use cortana_core::{BoxError, RunContext, Tool, ToolContext, ToolSource, tool};
 use cortana_live::origin;
@@ -357,6 +360,14 @@ impl Access {
         if !message.is_peer() || message.create_ts <= 0 {
             return Err("请指定一条有有效时间的飞书联系人消息。".into());
         }
+        if view.action.as_ref().is_some_and(Action::is_replied) {
+            return Err(format!("已取消飞书回复。{}", PreSendDecision::AlreadyHandled).into());
+        }
+        // A resolution during review or approval must still cancel this request.
+        let was_done = view
+            .action
+            .as_ref()
+            .is_some_and(|action| action.status == ActionStatus::Done);
         let text = args.text.trim();
         if text.is_empty() || hides_command_text(text) {
             return Err("回复正文必须非空且可在审批卡片完整显示。".into());
@@ -440,7 +451,12 @@ impl Access {
             context: Vec::new(),
         };
         // Finish recording the approved send even if the configuration reloads mid-call.
-        match client.send_manual_reply(&item, &final_text).await? {
+        let outcome = if was_done {
+            client.send_manual_followup(&item, &final_text).await?
+        } else {
+            client.send_manual_reply(&item, &final_text).await?
+        };
+        match outcome {
             ReplyOutcome::Sent(id) => Ok(format!("已发送飞书回复，消息 ID {id}。")),
             ReplyOutcome::Blocked(reason) => Err(format!("已取消飞书回复。{reason}").into()),
         }
