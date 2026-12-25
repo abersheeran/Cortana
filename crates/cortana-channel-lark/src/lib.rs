@@ -350,6 +350,13 @@ pub struct Action {
     pub updated_at: i64,
 }
 
+impl Action {
+    /// Whether an outbound reply has already been recorded for this message.
+    pub fn is_replied(&self) -> bool {
+        self.status == ActionStatus::Replied || self.sent_message_id.is_some()
+    }
+}
+
 /// Optional filters for the archive search.
 #[derive(Default, Debug)]
 pub struct Search {

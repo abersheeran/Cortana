@@ -76,6 +76,12 @@ impl Desktop {
         json!({ "prompts": cards })
     }
 
+    /// Simulate a button click on an open desktop prompt.
+    #[cfg(test)]
+    pub(crate) fn click_prompt(&self, id: &str, button: &str) {
+        self.answer(id, Reply::Button(button.into())).unwrap();
+    }
+
     pub(super) fn answer(&self, id: &str, reply: Reply) -> Result<(), BoxError> {
         let prompts = self.prompts.lock().unwrap();
         let prompt = id
