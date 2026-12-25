@@ -7,7 +7,8 @@ use std::{
 
 use async_trait::async_trait;
 use cortana_channel_lark::{
-    ActionStatus, ActionableMessage, Chat, Handler, LarkCli, LarkClient, LarkConfig, reply_key,
+    ActionStatus, ActionableMessage, Chat, Handler, LarkArchive, LarkCli, LarkClient, LarkConfig,
+    reply_key,
 };
 use cortana_core::{
     AssistantMessage, BoxError, Delta, EntryKind, InMemoryTapeStore, LlmRequest, LlmResponse,
@@ -828,7 +829,7 @@ async fn reply_context(origin: &str, id: &str, input: &str) -> ToolContext {
     }
 }
 
-async fn invoke_reply(
+async fn invoke_lark_tool(
     service: &LarkService,
     owners: &Arc<Owners>,
     ctx: &ToolContext,
@@ -838,20 +839,18 @@ async fn invoke_reply(
         .await
         .unwrap()
         .into_iter()
-        .find(|tool| tool.spec().name == "lark_reply")
+        .find(|tool| tool.spec().name == ctx.call.name)
         .unwrap()
         .call(ctx, ctx.call.arguments.clone())
         .await
 }
 
-async fn expect_reply_card(
-    service: &LarkService,
-    owners: &Arc<Owners>,
-    ctx: &ToolContext,
+async fn wait_for_reply_card(
+    reply: impl Future<Output = Result<String, ToolError>>,
     frames: &mut tokio::sync::mpsc::UnboundedReceiver<Option<Value>>,
-) {
+) -> Value {
     let prompt = tokio::select! {
-        result = invoke_reply(service, owners, ctx) => panic!("expected approval, got {result:?}"),
+        result = reply => panic!("expected approval, got {result:?}"),
         frame = frames.recv() => frame.unwrap().unwrap(),
         () = time::sleep(Duration::from_secs(70)) => panic!("missing approval"),
     };
@@ -866,10 +865,167 @@ async fn expect_reply_card(
             .unwrap()
             .starts_with("飞书回复审批\n会话")
     );
+    prompt
+}
+
+async fn expect_reply_card(
+    service: &LarkService,
+    owners: &Arc<Owners>,
+    ctx: &ToolContext,
+    frames: &mut tokio::sync::mpsc::UnboundedReceiver<Option<Value>>,
+) {
+    wait_for_reply_card(invoke_lark_tool(service, owners, ctx), frames).await;
     assert_eq!(
         frames.try_recv().unwrap().unwrap()["event"],
         "prompt_closed"
     );
+}
+
+async fn mark_done_via_tool(service: &LarkService, owners: &Arc<Owners>, id: &str) {
+    let mut ctx = reply_context(DESKTOP_TAPE, id, "标记为已处理").await;
+    ctx.call.name = "lark_mark_done".into();
+    ctx.call.arguments = json!({"message_id":id});
+    assert_eq!(
+        invoke_lark_tool(service, owners, &ctx).await.unwrap(),
+        "已标记为已处理。"
+    );
+    let archive = service.archive().await.unwrap();
+    let action = archive.action(id).await.unwrap().unwrap();
+    assert_eq!(action.status, ActionStatus::Done);
+    assert_eq!(action.reply_text, None);
+    assert_eq!(action.sent_message_id, None);
+}
+
+#[tokio::test]
+async fn lark_reply_follows_up_once_after_mark_done_with_review_or_card_approval() {
+    for verdict in ["allow", "ask"] {
+        let temp = Temp::new();
+        let fixture = LarkFixture::new(&temp);
+        let service = reply_service(&temp, &fixture, &["om_done"]).await;
+        let archive = service.archive().await.unwrap();
+        let (desktop, mut frames) = Desktop::channel();
+        let owners = Arc::new(Owners::new(Some(desktop.clone()), None));
+        let judge = Arc::new(Script::default());
+        judge.set([Ok(answer(verdict))]);
+        owners.set_lark_judge(AutoJudge::Single(judge.clone()));
+
+        mark_done_via_tool(&service, &owners, "om_done").await;
+        let ctx = reply_context(DESKTOP_TAPE, "om_done", "请补回飞书 om_done：收到").await;
+        let mut reply = std::pin::pin!(invoke_lark_tool(&service, &owners, &ctx));
+        if verdict == "ask" {
+            let card = wait_for_reply_card(&mut reply, &mut frames).await;
+            assert_eq!(fixture.calls("reply"), 0);
+            desktop.click_prompt(card["prompt_id"].as_str().unwrap(), "allow");
+        }
+        let sent = time::timeout(Duration::from_secs(10), reply)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(sent, "已发送飞书回复，消息 ID om_sent。");
+        if verdict == "ask" {
+            assert_eq!(
+                frames.try_recv().unwrap().unwrap()["event"],
+                "prompt_closed"
+            );
+        }
+        assert!(frames.try_recv().is_err());
+        assert_eq!(judge.requests.lock().unwrap().len(), 1);
+        assert_eq!(fixture.calls("reply"), 1);
+        let action = archive.action("om_done").await.unwrap().unwrap();
+        assert_eq!(action.status, ActionStatus::Replied);
+        assert_eq!(action.sent_message_id.as_deref(), Some("om_sent"));
+        assert_eq!(action.reply_text.as_deref(), Some("收到"));
+
+        let duplicate = tokio::select! {
+            frame = frames.recv() => panic!("unexpected card {frame:?}"),
+            result = invoke_lark_tool(&service, &owners, &ctx) => result,
+        };
+        assert_eq!(
+            duplicate.unwrap_err().to_string(),
+            "已取消飞书回复。该消息已经处理。"
+        );
+        assert!(frames.try_recv().is_err());
+        assert_eq!(judge.requests.lock().unwrap().len(), 1);
+        assert_eq!(fixture.calls("reply"), 1);
+    }
+}
+
+#[tokio::test]
+async fn lark_reply_cancels_when_marked_done_while_waiting_for_approval() {
+    let temp = Temp::new();
+    let fixture = LarkFixture::new(&temp);
+    let service = reply_service(&temp, &fixture, &["om_pending"]).await;
+    let archive = service.archive().await.unwrap();
+    let (desktop, mut frames) = Desktop::channel();
+    let owners = Arc::new(Owners::new(Some(desktop.clone()), None));
+    let judge = Arc::new(Script::default());
+    judge.set([Ok(answer("ask"))]);
+    owners.set_lark_judge(AutoJudge::Single(judge.clone()));
+    let ctx = reply_context(DESKTOP_TAPE, "om_pending", "请回复飞书 om_pending：收到").await;
+    let initial = archive.action("om_pending").await.unwrap().unwrap();
+    assert_eq!(initial.status, ActionStatus::Pending);
+
+    let mut reply = std::pin::pin!(invoke_lark_tool(&service, &owners, &ctx));
+    let card = wait_for_reply_card(&mut reply, &mut frames).await;
+    assert_eq!(judge.requests.lock().unwrap().len(), 1);
+    mark_done_via_tool(&service, &owners, "om_pending").await;
+    desktop.click_prompt(card["prompt_id"].as_str().unwrap(), "allow");
+    let error = time::timeout(Duration::from_secs(10), reply)
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error.to_string(), "已取消飞书回复。该消息已经处理。");
+    assert_eq!(fixture.calls("messages-oc_om_pending"), 2);
+    assert_eq!(fixture.calls("reply"), 0);
+    let action = archive.action("om_pending").await.unwrap().unwrap();
+    assert_eq!(action.status, ActionStatus::Done);
+    assert_eq!(action.sent_message_id, None);
+}
+
+#[tokio::test]
+async fn lark_reply_cancels_when_marked_done_during_blind_review() {
+    struct ResolveDuringReview(LarkArchive);
+
+    #[async_trait]
+    impl Model for ResolveDuringReview {
+        async fn complete(
+            &self,
+            _: &LlmRequest,
+            _: &mut (dyn FnMut(Delta) + Send),
+        ) -> Result<LlmResponse, BoxError> {
+            assert!(self.0.mark_done("om_pending", "owner_marked_done").await?);
+            Ok(LlmResponse {
+                message: answer("allow"),
+                ..LlmResponse::default()
+            })
+        }
+    }
+
+    let temp = Temp::new();
+    let fixture = LarkFixture::new(&temp);
+    let service = reply_service(&temp, &fixture, &["om_pending"]).await;
+    let archive = service.archive().await.unwrap();
+    let initial = archive.action("om_pending").await.unwrap().unwrap();
+    assert_eq!(initial.status, ActionStatus::Pending);
+    let (desktop, mut frames) = Desktop::channel();
+    let owners = Arc::new(Owners::new(Some(desktop), None));
+    owners.set_lark_judge(AutoJudge::Single(Arc::new(ResolveDuringReview(
+        archive.clone(),
+    ))));
+    let ctx = reply_context(DESKTOP_TAPE, "om_pending", "请回复飞书 om_pending：收到").await;
+    let result = tokio::select! {
+        frame = frames.recv() => panic!("unexpected card {frame:?}"),
+        result = invoke_lark_tool(&service, &owners, &ctx) => result,
+    };
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        "已取消飞书回复。该消息已经处理。"
+    );
+    assert_eq!(fixture.calls("messages-oc_om_pending"), 2);
+    assert_eq!(fixture.calls("reply"), 0);
+    let action = archive.action("om_pending").await.unwrap().unwrap();
+    assert_eq!(action.status, ActionStatus::Done);
+    assert_eq!(action.sent_message_id, None);
 }
 
 #[tokio::test]
@@ -893,7 +1049,7 @@ async fn lark_reply_reviewed_allow_still_refreshes_the_chat_and_blocks_peer_upda
     let ctx = reply_context(crate::CLI_TAPE, "ok", "回复飞书 ok：收到").await;
     let sent = time::timeout(
         Duration::from_secs(10),
-        invoke_reply(&service, &owners, &ctx),
+        invoke_lark_tool(&service, &owners, &ctx),
     )
     .await
     .unwrap()
@@ -913,7 +1069,7 @@ async fn lark_reply_reviewed_allow_still_refreshes_the_chat_and_blocks_peer_upda
     let ctx = reply_context(DESKTOP_TAPE, "stale", "回复飞书 stale：收到").await;
     let result = tokio::select! {
         frame = frames.recv() => panic!("unexpected card {frame:?}"),
-        result = invoke_reply(&service, &owners, &ctx) => result,
+        result = invoke_lark_tool(&service, &owners, &ctx) => result,
     };
     assert!(result.unwrap_err().to_string().contains("对方又发了消息"));
     assert_eq!(fixture.calls("reply"), 1);
@@ -1081,7 +1237,7 @@ async fn lark_reply_telegram_requires_the_live_sole_owner_and_matching_binding()
     let ctx = reply_context("telegram:43", "peer", "回复这条飞书：收到").await;
     let result = tokio::select! {
         frame = frames.recv() => panic!("unexpected card {frame:?}"),
-        result = invoke_reply(&service, &owners, &ctx) => result,
+        result = invoke_lark_tool(&service, &owners, &ctx) => result,
     };
     assert!(result.unwrap().contains("已发送飞书回复"));
     assert_eq!(model.requests.lock().unwrap().len(), 1);

@@ -160,6 +160,12 @@ pub trait Handler: Send + Sync {
     ) -> Result<(), PollError>;
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum SendMode {
+    Auto,
+    Manual { allow_done: bool },
+}
+
 #[derive(Default)]
 struct PreSendCheck {
     refreshed_at: Option<Instant>,
@@ -704,23 +710,28 @@ impl LarkClient {
         item: &ActionableMessage,
         automatic: bool,
     ) -> Result<PreSendDecision, PollError> {
+        let mode = if automatic {
+            SendMode::Auto
+        } else {
+            SendMode::Manual { allow_done: false }
+        };
         let gate = self.chat_gate(&item.message.chat_id);
         let mut check = gate.lock().await;
         let _send = self.reply_lock().await?;
-        self.check(item, automatic, &mut check).await
+        self.check(item, mode, &mut check).await
     }
 
     async fn check(
         &self,
         item: &ActionableMessage,
-        automatic: bool,
+        mode: SendMode,
         check: &mut PreSendCheck,
     ) -> Result<PreSendDecision, PollError> {
         let message = &item.message;
         let archive = self.archive();
         if !message.is_peer()
             || message.create_ts <= 0
-            || (automatic && !self.config().allows_auto_reply(message))
+            || (mode == SendMode::Auto && !self.config().allows_auto_reply(message))
         {
             return Ok(PreSendDecision::PolicyBlocked);
         }
@@ -744,8 +755,15 @@ impl LarkClient {
             .action(&message.message_id)
             .await?
             .is_some_and(|action| {
-                matches!(action.status, ActionStatus::Replied | ActionStatus::Done)
-                    || (automatic && action.status == ActionStatus::Silent)
+                action.is_replied()
+                    || match mode {
+                        SendMode::Auto => {
+                            matches!(action.status, ActionStatus::Done | ActionStatus::Silent)
+                        }
+                        SendMode::Manual { allow_done } => {
+                            action.status == ActionStatus::Done && !allow_done
+                        }
+                    }
             })
         {
             return Ok(PreSendDecision::AlreadyHandled);
@@ -756,7 +774,7 @@ impl LarkClient {
         {
             return Ok(PreSendDecision::PeerSentNewMessage);
         }
-        if automatic
+        if mode == SendMode::Auto
             && archive
                 .recent_auto_reply_count(&message.chat_id, QUOTA_WINDOW)
                 .await?
@@ -775,7 +793,8 @@ impl LarkClient {
         assessment: Assessment,
     ) -> Result<ReplyOutcome, PollError> {
         let final_text = self.config().prefixed(text);
-        self.send(item, &final_text, assessment, true).await
+        self.send(item, &final_text, assessment, SendMode::Auto)
+            .await
     }
 
     /// Recheck and send the exact owner-approved text, recording the returned message ID.
@@ -784,12 +803,29 @@ impl LarkClient {
         item: &ActionableMessage,
         approved_text: &str,
     ) -> Result<ReplyOutcome, PollError> {
-        let assessment = Assessment {
-            category: "manual".into(),
-            reason: "owner_approved".into(),
-            ..Assessment::default()
-        };
-        self.send(item, approved_text, assessment, false).await
+        self.send(
+            item,
+            approved_text,
+            manual_assessment(),
+            SendMode::Manual { allow_done: false },
+        )
+        .await
+    }
+
+    /// Recheck and send an owner-approved reply to an unreplied message that was
+    /// already marked done when the owner authorization request began.
+    pub async fn send_manual_followup(
+        &self,
+        item: &ActionableMessage,
+        approved_text: &str,
+    ) -> Result<ReplyOutcome, PollError> {
+        self.send(
+            item,
+            approved_text,
+            manual_assessment(),
+            SendMode::Manual { allow_done: true },
+        )
+        .await
     }
 
     async fn send(
@@ -797,15 +833,16 @@ impl LarkClient {
         item: &ActionableMessage,
         text: &str,
         assessment: Assessment,
-        automatic: bool,
+        mode: SendMode,
     ) -> Result<ReplyOutcome, PollError> {
         let id = &item.message.message_id;
+        let automatic = mode == SendMode::Auto;
         let gate = self.chat_gate(&item.message.chat_id);
         let mut check = gate.lock().await;
         // Desktop and terminal owner tools can use the same archive from different processes.
         let _send = self.reply_lock().await?;
         let result = async {
-            let decision = self.check(item, automatic, &mut check).await?;
+            let decision = self.check(item, mode, &mut check).await?;
             if decision != PreSendDecision::Proceed {
                 return Ok(ReplyOutcome::Blocked(decision));
             }
@@ -869,6 +906,14 @@ impl LarkClient {
             .entry(chat_id.to_owned())
             .or_default()
             .clone()
+    }
+}
+
+fn manual_assessment() -> Assessment {
+    Assessment {
+        category: "manual".into(),
+        reason: "owner_approved".into(),
+        ..Assessment::default()
     }
 }
 
