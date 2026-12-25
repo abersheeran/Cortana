@@ -385,3 +385,246 @@ async fn missing_default_binary_returns_a_real_error_and_never_runs_the_other_cl
         .unwrap();
     assert!(!dir.0.join("spawns").exists());
 }
+
+#[tokio::test]
+async fn topic_mentions_and_mixed_directives_do_not_override_true_routing() {
+    // Topic mentions follow configured default (never misread as naming Codex).
+    for owner in [
+        "帮我修 Codex 设置页面",
+        "研究 Codex 为什么报错",
+        "Fix the Codex settings page",
+    ] {
+        dispatch(&Temp::new(), Some(Claude), owner, Claude, None, false).await;
+    }
+    // Topic mention of a disabled agent still runs the enabled default without false blocking.
+    {
+        let dir = Temp::new();
+        let (app, mut requests) = fixture(&dir, Some(Claude), false);
+        let foreground = async {
+            let turn = next_work_call(&mut requests).await;
+            ask(
+                turn,
+                "task_create",
+                json!({"prompt": "修复 Codex 设置页面"}),
+            );
+            let turn = next_work_call(&mut requests).await;
+            result(&turn, false);
+            turn.finish();
+        };
+        let (reply, ()) = tokio::join!(
+            app.respond("desktop", "帮我修 Codex 设置页面", None, None),
+            foreground
+        );
+        reply.unwrap();
+        let (stop, stopping) = oneshot::channel();
+        let scheduler = tokio::spawn(app.live.clone().run_until(
+            app.agent.clone(),
+            Arc::new(WorkOutbox),
+            async {
+                let _ = stopping.await;
+            },
+        ));
+        let turn = next_work_call(&mut requests).await;
+        ask(
+            turn,
+            "claude_code",
+            json!({"prompt":"fix","cwd":dir.0,"title":"Test"}),
+        );
+        let turn = next_work_call(&mut requests).await;
+        assert!(result(&turn, false).contains("checked"));
+        turn.finish();
+        assert_eq!(
+            fs::read_to_string(dir.0.join("spawns")).unwrap(),
+            "claude\n"
+        );
+        stop.send(()).unwrap();
+        time::timeout(WORK_TIMEOUT, scheduler)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    dispatch(
+        &Temp::new(),
+        Some(CodexId),
+        "帮我修 Claude Code 设置页面",
+        CodexId,
+        None,
+        false,
+    )
+    .await;
+    // Mixed explicit directive + topic mention routes strictly to the assigned agent.
+    dispatch(
+        &Temp::new(),
+        Some(Claude),
+        "用 Codex 修 Claude Code 设置页面",
+        CodexId,
+        None,
+        false,
+    )
+    .await;
+    dispatch(
+        &Temp::new(),
+        Some(CodexId),
+        "让 Claude Code 研究 Codex 为什么报错",
+        Claude,
+        None,
+        false,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn semantic_negation_excludes_agent_instead_of_forcing_it() {
+    // Default is Codex, owner explicitly says not to use Codex -> Codex blocked, Claude Code runs.
+    {
+        let dir = Temp::new();
+        let (app, mut requests) = fixture(&dir, Some(CodexId), true);
+        let foreground = async {
+            let turn = next_work_call(&mut requests).await;
+            ask(
+                turn,
+                "task_create",
+                json!({"prompt": "Use codex to fix these issues"}),
+            );
+            let denied = next_work_call(&mut requests).await;
+            let msg = result(&denied, true);
+            assert!(msg.contains("not to use Codex"), "{msg}");
+            ask(
+                denied,
+                "task_create",
+                json!({"prompt": "Use claude_code to fix these issues"}),
+            );
+            let turn = next_work_call(&mut requests).await;
+            result(&turn, false);
+            turn.finish();
+        };
+        let (reply, ()) = tokio::join!(
+            app.respond("desktop", "不要用 Codex，修一下这几个问题", None, None),
+            foreground
+        );
+        reply.unwrap();
+
+        let (stop, stopping) = oneshot::channel();
+        let scheduler = tokio::spawn(app.live.clone().run_until(
+            app.agent.clone(),
+            Arc::new(WorkOutbox),
+            async {
+                let _ = stopping.await;
+            },
+        ));
+        let turn = next_work_call(&mut requests).await;
+        let args = json!({"prompt":"fix","cwd":dir.0,"title":"Test"});
+        ask(turn, "codex", args.clone());
+        let turn = next_work_call(&mut requests).await;
+        let denial = result(&turn, true);
+        assert!(denial.contains("not to use Codex"), "{denial}");
+        assert!(denial.contains("claude_code"), "{denial}");
+        assert!(!dir.0.join("spawns").exists());
+        ask(turn, "claude_code", args);
+        let turn = next_work_call(&mut requests).await;
+        assert!(result(&turn, false).contains("checked"));
+        turn.finish();
+        assert_eq!(
+            fs::read_to_string(dir.0.join("spawns")).unwrap(),
+            "claude\n"
+        );
+        stop.send(()).unwrap();
+        time::timeout(WORK_TIMEOUT, scheduler)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    // Contrastive directive: "别用 Claude Code，改用 Codex" blocks Claude Code and runs Codex.
+    dispatch(
+        &Temp::new(),
+        Some(Claude),
+        "别用 Claude Code，改用 Codex",
+        CodexId,
+        None,
+        false,
+    )
+    .await;
+
+    // Negation when the excluded agent is the ONLY enabled Code Agent -> denies with 0 spawns.
+    {
+        let dir = Temp::new();
+        let (app, _) = fixture(&dir, Some(Claude), false);
+        app.agent
+            .tape("desktop")
+            .append(
+                EntryKind::Message(Message::User("不要用 Claude Code，修一下这几个问题".into())),
+                Value::Null,
+            )
+            .await
+            .unwrap();
+        let run = RunContext {
+            run_id: "negate-only".into(),
+            tape: app.agent.tape("cortana:task:9"),
+            state: Arc::new(Map::from_iter([
+                (cortana_live::THREAD.into(), json!("desktop")),
+                (cortana_live::TASK_ID.into(), json!(9)),
+            ])),
+            step: 1,
+        };
+        let decision = app
+            .code_agents
+            .before_tool_call(&run, &mut call("claude_code", json!({"prompt":"fix"})))
+            .await
+            .unwrap();
+        assert!(
+            matches!(decision, ToolDecision::Deny(ref s) if s.contains("not to use Claude Code") && s.contains("no other enabled Code Agent")),
+            "{decision:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn check_task_does_not_block_ordinary_scheduled_or_topic_tasks() {
+    let dir = Temp::new();
+    let (app, _) = fixture(&dir, Some(Claude), true);
+    let tape = app.agent.tape("desktop");
+    tape.append(
+        EntryKind::Message(Message::User("帮我安排一下日常巡检和排查".into())),
+        Value::Null,
+    )
+    .await
+    .unwrap();
+    let run = RunContext {
+        run_id: "chat".into(),
+        tape,
+        state: Arc::new(Map::new()),
+        step: 1,
+    };
+    let check = async |args: Value| {
+        app.code_agents
+            .before_tool_call(&run, &mut call("task_create", args))
+            .await
+            .unwrap()
+    };
+
+    // Scheduled/delayed/recurring tasks mentioning product names or even directive phrasing are allowed upfront.
+    for args in [
+        json!({"prompt": "每天提醒主人查看 Codex 发布日志", "every_minutes": 1440}),
+        json!({"prompt": "10分钟后提醒主人检查 Claude Code 和 Codex 账单", "delay_minutes": 10}),
+        json!({"prompt": "Use codex to run weekly check", "at": "2026-12-26 09:00"}),
+        // Immediate background tasks whose prompt only mentions product names as topics are allowed.
+        json!({"prompt": "研究 Codex 为什么报错并整理排查报告"}),
+        json!({"prompt": "帮我修 Codex 设置页面的布局问题"}),
+        json!({"prompt": "Compare Claude Code and Codex approval settings"}),
+    ] {
+        assert_eq!(check(args.clone()).await, ToolDecision::Proceed, "{args}");
+    }
+
+    // Immediate background task explicitly assigning a non-default agent without owner assignment is still blocked.
+    for args in [
+        json!({"prompt": "Use codex to fix the settings page"}),
+        json!({"prompt": "Use codex to fix the settings page", "at": ""}),
+    ] {
+        let denied = check(args.clone()).await;
+        assert!(
+            matches!(denied, ToolDecision::Deny(ref s) if s.contains("configured default")),
+            "{args}: {denied:?}"
+        );
+    }
+}

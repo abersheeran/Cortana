@@ -91,16 +91,95 @@ impl CodeAgentPolicy {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum ExplicitAgent {
-    None,
-    Single(CodeAgentId),
-    Multiple,
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct AgentSet(u32);
+
+impl AgentSet {
+    fn bit(id: CodeAgentId) -> u32 {
+        let index = CODE_AGENTS
+            .iter()
+            .position(|a| a.id == id)
+            .expect("registered Code Agent");
+        1u32 << index
+    }
+
+    fn insert(&mut self, id: CodeAgentId) {
+        self.0 |= Self::bit(id);
+    }
+
+    fn remove(&mut self, id: CodeAgentId) {
+        self.0 &= !Self::bit(id);
+    }
+
+    fn contains(self, id: CodeAgentId) -> bool {
+        (self.0 & Self::bit(id)) != 0
+    }
+
+    fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    fn single(self) -> Option<CodeAgentId> {
+        if self.0.count_ones() != 1 {
+            return None;
+        }
+        CODE_AGENTS
+            .get(self.0.trailing_zeros() as usize)
+            .map(|a| a.id)
+    }
+
+    fn iter(self) -> impl Iterator<Item = CodeAgentId> {
+        CODE_AGENTS
+            .iter()
+            .filter(move |a| self.contains(a.id))
+            .map(|a| a.id)
+    }
 }
 
-fn parse_explicit_code_agent(text: &str) -> ExplicitAgent {
-    // Strip URLs, path spans, and dotted filenames before testing ASCII
-    // boundaries so CJK text directly abutting an alias or path is preserved.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct AgentIntent {
+    assigned: AgentSet,
+    excluded: AgentSet,
+}
+
+impl AgentIntent {
+    fn assign(&mut self, id: CodeAgentId) {
+        self.excluded.remove(id);
+        self.assigned.insert(id);
+    }
+
+    fn exclude(&mut self, id: CodeAgentId) {
+        self.assigned.remove(id);
+        self.excluded.insert(id);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MentionRole {
+    Assign,
+    Exclude,
+    Neutral,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Mention {
+    start: usize,
+    end: usize,
+    id: CodeAgentId,
+}
+
+const CLAUSE_SEPS: &[char] = &['。', '！', '？', '；', '，', ',', ';', '!', '?', '\n'];
+const WRAP_CHARS: &[char] = &[
+    '`', '"', '\'', '「', '」', '『', '』', '“', '”', '‘', '’', '(', ')', '（', '）', '[', ']',
+];
+
+fn is_ident_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '-')
+}
+
+fn clean_owner_text(text: &str) -> String {
+    // Strip reply-context blocks, quotes, MCP prompts, URLs, path spans, and dotted
+    // filenames before matching so CJK text directly abutting an alias or path is kept.
     static FILE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?i)[a-z0-9_@+~.-]*\.[a-z0-9_][a-z0-9_.-]*").unwrap());
     static PATH: LazyLock<Regex> = LazyLock::new(|| {
@@ -110,43 +189,599 @@ fn parse_explicit_code_agent(text: &str) -> ExplicitAgent {
     static URL: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r#"(?i)[a-z][a-z0-9+.-]*://[^\s，。！？、；「」“”`"<>]+"#).unwrap()
     });
-    let mut plain = String::new();
+
+    let mut out = String::new();
+    let mut skip_reply_block = false;
     for line in text.lines().map(str::trim) {
-        if line.starts_with('>')
-            || line.starts_with("[Desktop reply context")
-            || line.starts_with("[Telegram reply context")
-            || line.starts_with("[MCP prompt")
+        if line.starts_with("[Desktop reply context") || line.starts_with("[Telegram reply context")
         {
+            skip_reply_block = true;
+            continue;
+        }
+        if skip_reply_block {
+            if line.starts_with("[End Desktop reply context")
+                || line.starts_with("[End Telegram reply context")
+            {
+                skip_reply_block = false;
+            }
+            continue;
+        }
+        if line.starts_with('>') || line.starts_with("[MCP prompt") {
             continue;
         }
         let line = URL.replace_all(line, " ");
         let line = PATH.replace_all(&line, " ");
-        for token in line.split(|c: char| {
-            c.is_whitespace() || "，。！？、；：（）「」“”`\"'()[]{}<>,;".contains(c)
-        }) {
-            plain.push_str(&FILE.replace_all(token, " "));
-            plain.push(' ');
-        }
+        let line = FILE.replace_all(&line, " ");
+        out.push_str(&line);
+        out.push('\n');
     }
-    plain.make_ascii_lowercase();
-    let mut matches = CODE_AGENTS.iter().filter(|a| {
-        a.aliases.iter().any(|alias| {
-            plain.match_indices(alias).any(|(start, name)| {
-                !plain[..start].ends_with(|c: char| c.is_ascii_alphanumeric())
-                    && !plain[start + name.len()..].starts_with(|c: char| c.is_ascii_alphanumeric())
-            })
-        })
-    });
-    match (matches.next(), matches.next()) {
-        (None, _) => ExplicitAgent::None,
-        (Some(agent), None) => ExplicitAgent::Single(agent.id),
-        _ => ExplicitAgent::Multiple,
-    }
+    out.make_ascii_lowercase();
+    out
 }
 
-// Some(None) means a real owner turn without a mention. In that case a
+fn find_mentions(text: &str) -> Vec<Mention> {
+    let mut hits = Vec::new();
+    for agent in CODE_AGENTS {
+        for alias in agent.aliases {
+            for (start, name) in text.match_indices(alias) {
+                let end = start + name.len();
+                if !text[..start].ends_with(is_ident_char)
+                    && !text[end..].starts_with(is_ident_char)
+                {
+                    hits.push(Mention {
+                        start,
+                        end,
+                        id: agent.id,
+                    });
+                }
+            }
+        }
+    }
+    hits.sort_by(|a, b| {
+        a.start
+            .cmp(&b.start)
+            .then((b.end - b.start).cmp(&(a.end - a.start)))
+    });
+    let mut out = Vec::with_capacity(hits.len());
+    let mut cursor = 0;
+    for hit in hits {
+        if hit.start >= cursor {
+            cursor = hit.end;
+            out.push(hit);
+        }
+    }
+    out
+}
+
+fn first_ascii_word(text: &str) -> &str {
+    let trimmed = text.trim_start();
+    let end = trimmed
+        .find(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+        .unwrap_or(trimmed.len());
+    &trimmed[..end]
+}
+
+fn is_object_mention(raw_right: &str) -> bool {
+    const ZH_OBJECTS: &[&str] = &[
+        "设置",
+        "配置",
+        "页面",
+        "界面",
+        "表单",
+        "按钮",
+        "开关",
+        "选项",
+        "入口",
+        "侧边栏",
+        "侧栏",
+        "菜单",
+        "卡片",
+        "弹窗",
+        "样式",
+        "布局",
+        "文案",
+        "图标",
+        "状态",
+        "回显",
+        "文档",
+        "源码",
+        "代码",
+        "模块",
+        "插件",
+        "接口",
+        "协议",
+        "参数",
+        "环境变量",
+        "权限",
+        "审批",
+        "规则",
+        "沙盒",
+        "日志",
+        "报错",
+        "错误",
+        "异常",
+        "崩溃",
+        "问题",
+        "故障",
+        "缺陷",
+        "会话列表",
+        "历史",
+        "账单",
+        "账号",
+        "登录",
+        "认证",
+        "密钥",
+        "版本",
+        "更新",
+        "发布",
+        "默认",
+        "启用",
+        "停用",
+        "禁用",
+        "支持",
+        "兼容",
+        "显示",
+        "隐藏",
+        "放在",
+        "放进",
+        "归入",
+        "合并",
+        "区别",
+        "差异",
+        "对比",
+        "原理",
+        "机制",
+        "限制",
+        "超时",
+        "为什么",
+        "为何",
+        "为啥",
+        "怎么",
+        "如何",
+        "是否",
+        "能不能",
+        "能否",
+    ];
+    const EN_OBJECTS: &[&str] = &[
+        "setting",
+        "settings",
+        "config",
+        "configuration",
+        "page",
+        "screen",
+        "view",
+        "ui",
+        "form",
+        "button",
+        "toggle",
+        "option",
+        "options",
+        "sidebar",
+        "menu",
+        "card",
+        "modal",
+        "dialog",
+        "layout",
+        "style",
+        "styles",
+        "copy",
+        "icon",
+        "status",
+        "doc",
+        "docs",
+        "documentation",
+        "readme",
+        "source",
+        "code",
+        "module",
+        "crate",
+        "plugin",
+        "api",
+        "protocol",
+        "rpc",
+        "arg",
+        "args",
+        "env",
+        "permission",
+        "permissions",
+        "approval",
+        "approvals",
+        "rule",
+        "rules",
+        "sandbox",
+        "log",
+        "logs",
+        "error",
+        "errors",
+        "crash",
+        "crashes",
+        "failure",
+        "failures",
+        "issue",
+        "issues",
+        "bug",
+        "bugs",
+        "problem",
+        "problems",
+        "sessions",
+        "history",
+        "billing",
+        "account",
+        "login",
+        "auth",
+        "token",
+        "key",
+        "version",
+        "versions",
+        "release",
+        "releases",
+        "default",
+        "support",
+        "integration",
+        "wrapper",
+        "adapter",
+        "difference",
+        "differences",
+        "comparison",
+    ];
+
+    let possessive = raw_right
+        .trim_start()
+        .strip_prefix("'s")
+        .or_else(|| raw_right.trim_start().strip_prefix("’s"))
+        .filter(|rest| rest.is_empty() || rest.starts_with(|c: char| !c.is_ascii_alphanumeric()));
+    if let Some(rest) = possessive {
+        return EN_OBJECTS.contains(&first_ascii_word(rest));
+    }
+
+    let right =
+        raw_right.trim_start_matches(|c: char| c.is_whitespace() || WRAP_CHARS.contains(&c));
+    if let Some(rest) = right.strip_prefix('的')
+        && !rest.starts_with('话')
+    {
+        return true;
+    }
+    if ZH_OBJECTS.iter().any(|word| right.starts_with(word)) {
+        return true;
+    }
+    EN_OBJECTS.contains(&first_ascii_word(right))
+}
+
+fn is_excluded(left: &str) -> bool {
+    static ZH_EXCLUDE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?:",
+            r"(?:不要|别|不用|不必|无需|不需要|不希望|不想|禁止|避免|切勿|勿用|莫用|勿|",
+            r"而非|而不是|除了|跳过|排除|不走|不让|不叫|不派|不交给|不调用|不使用|不选|不换|不切)",
+            r"(?:再|继续|总是|一直|默认|直接|先|随便|偷偷|自动|都|也|去|来|只|仅)*",
+            r"(?:用|使用|采用|选用|改用|换用|调用|启用|启动|派给|派|交给|交由|交|转给|让|叫|请|走|由|拿|通过|切换到|切换为|切换成|切到|切回|换成|换到|跑|开)?",
+            r"|",
+            r"(?:不能|不可|不可以|不是)",
+            r"(?:再|继续|总是|一直|默认|直接|先|都|也|去|来|只|仅)*",
+            r"(?:用|使用|采用|选用|改用|换用|调用|派给|派|交给|交由|让|叫|请|走|由|拿|通过|切换到|切换为|切到|换成|跑)",
+            r"|",
+            r"^\s*不是",
+            r")$"
+        ))
+        .unwrap()
+    });
+    static EN_EXCLUDE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?:^|[^a-z0-9_-])(?:",
+            r"(?:don't|do\s+not|doesn't|never|stop|avoid|skip|without|instead\s+of|rather\s+than|other\s+than|except(?:\s+for)?)",
+            r"(?:\s+(?:always|just|still|keep|ever|by\s+default))*",
+            r"(?:\s+(?:using|use|running|run|calling|call|invoking|invoke|asking|ask|letting|let|having|have|",
+            r"delegating(?:\s+(?:this|it))?\s+to|assigning(?:\s+(?:this|it))?\s+to|routing(?:\s+(?:this|it))?\s+to|",
+            r"switching\s+to|picking|pick|choosing|choose|trying|try|via|with|by))?",
+            r"|",
+            r"(?:not|no)\s+(?:(?:always|just|still|by\s+default)\s+)*(?:using|use|running|run|calling|call|invoking|invoke|",
+            r"asking|ask|letting|let|having|have|delegating(?:\s+(?:this|it))?\s+to|assigning(?:\s+(?:this|it))?\s+to|",
+            r"routing(?:\s+(?:this|it))?\s+to|switching\s+to|picking|pick|choosing|choose|via|with|by)",
+            r"|",
+            r"^\s*(?:not|no)",
+            r")(?:\s+the)?$"
+        ))
+        .unwrap()
+    });
+    static NON_EXCLUDE_QUESTION: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?:是不是(?:用|使用|让|叫|调用)|(?:^|[^a-z0-9_-])why\s+not(?:\s+(?:use|using|try|trying|run|running))?)$")
+            .unwrap()
+    });
+
+    if NON_EXCLUDE_QUESTION.is_match(left) {
+        return false;
+    }
+    ZH_EXCLUDE.is_match(left) || EN_EXCLUDE.is_match(left)
+}
+
+fn is_assigned(left: &str, right: &str) -> bool {
+    const ZH_COMPOUND_NON_ASSIGN: &[&str] = &[
+        "启用", "停用", "禁用", "复用", "适用", "常用", "引用", "占用", "可用", "通用", "专用",
+        "申请", "邀请", "由于", "理由", "路由", "自由", "叫做", "名叫", "替换", "拿走", "移走",
+        "带走", "删走",
+    ];
+    const ZH_LEAD_IN: &[&str] = &[
+        "", "请", "这次", "这回", "现在", "先", "再", "然后", "接着", "直接", "可以", "那就",
+        "还是",
+    ];
+    const ZH_DELEGATE_RIGHT: &[&str] = &[
+        "帮我",
+        "帮咱",
+        "帮忙",
+        "给我",
+        "替我",
+        "来写",
+        "来改",
+        "来修",
+        "来做",
+        "来处理",
+        "来查",
+        "来看看",
+        "来跑",
+        "来测",
+        "来审",
+        "来 review",
+        "去写",
+        "去改",
+        "去修",
+        "去查",
+        "去跑",
+        "负责",
+        "看看",
+        "修一下",
+        "改一下",
+        "查一下",
+        "跑一下",
+        "测一下",
+        "审一下",
+    ];
+    static ZH_NON_DIRECTIVE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?:怎么|如何|怎样|为何|为什么|为啥|能不能|能否|可不可以|是否|是不是|",
+            r"平时|通常|以前|之前|原来|原本|本来|习惯|曾经|默认)",
+            r"(?:来|去|直接|先|再)?(?:用|使用|采用|让|叫|请|调用|走|启动|运行)$"
+        ))
+        .unwrap()
+    });
+    static ZH_ASSIGN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?:",
+            r"改用|换用|选用|使用|采用|调用|派给|交给|交由|转给|发给|委托给|委托|",
+            r"指定用|指定由|指定|切换到|切换为|切换成|切换至|切到|切回|切为|换成|换到|换回|",
+            r"通过|经由|借助|启动|运行|",
+            r"请用|帮我用|给我用|替我用|先用|再用|就用|只用|仅用|都用|直接用|还是用|继续用|试试用|试着用|优先用|统一用|要用|想用|",
+            r"让|叫|请|派|用|由|走|拿",
+            r")$"
+        ))
+        .unwrap()
+    });
+    static ZH_NEW_SESSION: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?:新开|新建|开|启动)一个?$").unwrap());
+    static EN_NON_DIRECTIVE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?:^|[^a-z0-9_-])(?:",
+            r"(?:how\s+to|why(?:\s+(?:does|did|do|would|should|is|are))?|can\s+(?:we|i|you)|could\s+(?:we|i|you)|whether\s+to|",
+            r"usually|normally|generally|previously|used\s+to)\s+(?:use|using|run|running|call|calling|invoke|invoking|let|ask|have)",
+            r"|",
+            r"(?:wrong|trouble|compatible|compatibility|compare|compared|comparing|integrate|integration|conflict|conflicts|help|dealing|stuck|works|working)\s+with",
+            r"|",
+            r"(?:caused|triggered|returned|thrown|reported|generated|created|produced|written|owned)\s+by",
+            r")(?:\s+the)?$"
+        ))
+        .unwrap()
+    });
+    static EN_PROBLEM_WITH: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?:^|[^a-z0-9_-])(?:issue|issues|problem|problems|bug|bugs|error|errors|crash|crashes|fail|failing|failure)\s+with(?:\s+the)?$",
+        )
+        .unwrap()
+    });
+    static EN_ACTION_VERB: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?:^|[^a-z0-9_-])(?:fix|solve|debug|patch|resolve|handle|reproduce|investigate|check|test|inspect|analyze|diagnose|refactor|implement|review|edit|write|update|run|build)(?:ing)?(?:$|[^a-z0-9_-])",
+        )
+        .unwrap()
+    });
+    static EN_ASSIGN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?:^|[^a-z0-9_-])(?:",
+            r"use|using|ask|asking|have|let|letting|run|running|invoke|invoking|call|calling|",
+            r"try|trying|pick|picking|choose|choosing|prefer|preferring|",
+            r"assign(?:ing)?(?:\s+(?:this|it))?\s+to|delegat(?:e|ing)(?:\s+(?:this|it))?\s+to|",
+            r"hand(?:ing)?(?:\s+(?:this|it))?\s+(?:off\s+)?to|send(?:ing)?(?:\s+(?:this|it))?\s+to|rout(?:e|ing)(?:\s+(?:this|it))?\s+to|",
+            r"switch(?:ing)?\s+to|via|with|by",
+            r")(?:\s+the)?$"
+        ))
+        .unwrap()
+    });
+    static EN_NEW_SESSION: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?:^|[^a-z0-9_-])(?:start|open|create|launch)(?:ing)?(?:\s+a)?(?:\s+new)?$")
+            .unwrap()
+    });
+
+    if ZH_NEW_SESSION.is_match(left)
+        && (right.starts_with("会话") || first_ascii_word(right) == "session")
+    {
+        return true;
+    }
+    if EN_NEW_SESSION.is_match(left) && first_ascii_word(right) == "session" {
+        return true;
+    }
+    let left_core = left.strip_suffix("一下").unwrap_or(left);
+    if !ZH_COMPOUND_NON_ASSIGN
+        .iter()
+        .any(|w| left_core.ends_with(w))
+        && !ZH_NON_DIRECTIVE.is_match(left_core)
+        && !(left_core.contains("默认")
+            && (left_core.ends_with("切到")
+                || left_core.ends_with("切换到")
+                || left_core.ends_with("换成")))
+        && (ZH_ASSIGN.is_match(left_core) || left_core.ends_with("试试"))
+    {
+        return true;
+    }
+    let problem_with = EN_PROBLEM_WITH.is_match(left) && !EN_ACTION_VERB.is_match(left);
+    if !EN_NON_DIRECTIVE.is_match(left) && !problem_with && EN_ASSIGN.is_match(left) {
+        return true;
+    }
+    let trimmed_left = left.trim();
+    if ZH_LEAD_IN.contains(&trimmed_left) && ZH_DELEGATE_RIGHT.iter().any(|w| right.starts_with(w))
+    {
+        return true;
+    }
+    if matches!(
+        trimmed_left,
+        "" | "please" | "now" | "then" | "first" | "just"
+    ) && matches!(first_ascii_word(right), "please" | "pls")
+    {
+        return true;
+    }
+    false
+}
+
+fn is_conjunction_bridge(raw_left: &str) -> bool {
+    let trimmed = raw_left.trim_matches(|c: char| c.is_whitespace() || WRAP_CHARS.contains(&c));
+    matches!(
+        trimmed,
+        "和" | "与"
+            | "及"
+            | "或"
+            | "或者"
+            | "跟"
+            | "以及"
+            | "、"
+            | "/"
+            | "&"
+            | "+"
+            | "and"
+            | "or"
+            | "nor"
+    )
+}
+
+fn parse_standalone_or_vocative(cleaned: &str) -> Option<CodeAgentId> {
+    let mentions = find_mentions(cleaned);
+    let first = *mentions.first()?;
+
+    // Case 1: whole message consists solely of one agent's alias(es) + optional polite suffix.
+    if mentions.iter().all(|m| m.id == first.id) {
+        let mut remainder = String::new();
+        let mut cursor = 0;
+        for m in &mentions {
+            remainder.push_str(&cleaned[cursor..m.start]);
+            remainder.push(' ');
+            cursor = m.end;
+        }
+        remainder.push_str(&cleaned[cursor..]);
+        let tokens: Vec<_> = remainder
+            .split(|c: char| {
+                c.is_whitespace()
+                    || WRAP_CHARS.contains(&c)
+                    || "，。！？、；：/.:,;!?-+&".contains(c)
+            })
+            .filter(|s| !s.is_empty())
+            .collect();
+        const POLITE: &[&str] = &[
+            "吧", "呢", "就行", "即可", "可以", "好的", "好", "行", "啊", "呀", "请", "please",
+            "pls", "thanks", "thank", "you", "ok", "okay",
+        ];
+        if tokens.iter().all(|t| POLITE.contains(t)) {
+            return Some(first.id);
+        }
+    }
+
+    // Case 2: leading vocative "<agent>, <imperative>" / "<agent>: <imperative>".
+    let prefix =
+        cleaned[..first.start].trim_matches(|c: char| c.is_whitespace() || WRAP_CHARS.contains(&c));
+    if matches!(prefix, "" | "请" | "hey" | "hi" | "please") {
+        let rest = cleaned[first.end..]
+            .trim_start_matches(|c: char| c.is_whitespace() || WRAP_CHARS.contains(&c));
+        if let Some(after_sep) = rest.strip_prefix([',', '，', ':', '：']) {
+            let body = after_sep.trim_start();
+            const ZH_IMPERATIVE: &[&str] = &[
+                "帮我", "帮咱", "帮忙", "给我", "替我", "修", "改", "查", "看", "写", "跑", "测",
+                "审", "分析", "重构", "实现", "排查", "处理", "检查", "来", "去",
+            ];
+            const EN_IMPERATIVE: &[&str] = &[
+                "fix",
+                "check",
+                "inspect",
+                "review",
+                "run",
+                "test",
+                "write",
+                "edit",
+                "update",
+                "implement",
+                "refactor",
+                "debug",
+                "investigate",
+                "analyze",
+                "please",
+                "help",
+            ];
+            if ZH_IMPERATIVE.iter().any(|w| body.starts_with(w))
+                || EN_IMPERATIVE.contains(&first_ascii_word(body))
+            {
+                return Some(first.id);
+            }
+        }
+    }
+    None
+}
+
+fn parse_agent_intent(text: &str) -> AgentIntent {
+    let cleaned = clean_owner_text(text);
+    let mut intent = AgentIntent::default();
+    for clause in cleaned.split(CLAUSE_SEPS) {
+        let mentions = find_mentions(clause);
+        if mentions.is_empty() {
+            continue;
+        }
+        let mut prev_role = MentionRole::Neutral;
+        for (i, m) in mentions.iter().enumerate() {
+            let prev_end = if i == 0 { 0 } else { mentions[i - 1].end };
+            let next_start = mentions.get(i + 1).map_or(clause.len(), |n| n.start);
+            let raw_left = &clause[prev_end..m.start];
+            let raw_right = &clause[m.end..next_start];
+            let left =
+                raw_left.trim_end_matches(|c: char| c.is_whitespace() || WRAP_CHARS.contains(&c));
+            let right = raw_right
+                .trim_start_matches(|c: char| c.is_whitespace() || WRAP_CHARS.contains(&c));
+
+            let role = if is_object_mention(raw_right) {
+                MentionRole::Neutral
+            } else if is_excluded(left) {
+                MentionRole::Exclude
+            } else if is_assigned(left, right) {
+                MentionRole::Assign
+            } else if i > 0 && prev_role != MentionRole::Neutral && is_conjunction_bridge(raw_left)
+            {
+                prev_role
+            } else {
+                MentionRole::Neutral
+            };
+
+            match role {
+                MentionRole::Assign => intent.assign(m.id),
+                MentionRole::Exclude => intent.exclude(m.id),
+                MentionRole::Neutral => {}
+            }
+            prev_role = role;
+        }
+    }
+    if intent.assigned.is_empty()
+        && let Some(id) = parse_standalone_or_vocative(&cleaned)
+        && !intent.excluded.contains(id)
+    {
+        intent.assign(id);
+    }
+    intent
+}
+
+// Some(default) means a real owner turn without a directive. In that case a
 // model-authored task prompt must never become the owner's choice.
-fn latest_owner_turn(entries: &[TapeEntry]) -> Option<ExplicitAgent> {
+fn latest_owner_turn(entries: &[TapeEntry]) -> Option<AgentIntent> {
     let entries = &entries[owner_context::boundary(entries)..];
     let owners: Vec<_> = owner_context::owner_entries(entries, false).collect();
     let &(last_entry, _) = owners.last()?;
@@ -167,10 +802,10 @@ fn latest_owner_turn(entries: &[TapeEntry]) -> Option<ExplicitAgent> {
         .filter(|(entry, _)| entry.id > turn_start)
         .map(|(_, text)| text)
         .collect();
-    Some(parse_explicit_code_agent(&messages.join("\n")))
+    Some(parse_agent_intent(&messages.join("\n")))
 }
 
-fn latest_task_turn(entries: &[TapeEntry]) -> Option<ExplicitAgent> {
+fn latest_task_turn(entries: &[TapeEntry]) -> Option<AgentIntent> {
     let last = entries
         .iter()
         .rposition(|entry| matches!(entry.kind, EntryKind::Message(Message::User(_))))?;
@@ -185,7 +820,7 @@ fn latest_task_turn(entries: &[TapeEntry]) -> Option<ExplicitAgent> {
         }
     }
     messages.reverse();
-    Some(parse_explicit_code_agent(&messages.join("\n")))
+    Some(parse_agent_intent(&messages.join("\n")))
 }
 
 pub(crate) struct CodeAgentDispatcher {
@@ -225,7 +860,7 @@ impl CodeAgentDispatcher {
             .collect()
     }
 
-    async fn owner_intent(&self, run: &RunContext) -> Result<ExplicitAgent, BoxError> {
+    async fn owner_intent(&self, run: &RunContext) -> Result<AgentIntent, BoxError> {
         if is_task(run) && thread(run) != run.tape.name() {
             let entries = self.store.read(thread(run)).await?;
             if !entries.is_empty() {
@@ -240,14 +875,32 @@ impl CodeAgentDispatcher {
                 {
                     return Ok(intent);
                 }
-                return Ok(ExplicitAgent::None);
+                return Ok(AgentIntent::default());
             }
         }
         let entries = run.tape.entries().await?;
         if is_task(run) {
-            return Ok(latest_task_turn(&entries).unwrap_or(ExplicitAgent::None));
+            return Ok(latest_task_turn(&entries).unwrap_or_default());
         }
-        Ok(latest_owner_turn(&entries).unwrap_or(ExplicitAgent::None))
+        Ok(latest_owner_turn(&entries).unwrap_or_default())
+    }
+
+    fn fallback_excluding(&self, excluded: AgentSet) -> Option<&'static CodeAgentSpec> {
+        self.policy
+            .enabled()
+            .find(|agent| !excluded.contains(agent.id))
+    }
+
+    async fn prompt_references_session(
+        &self,
+        id: CodeAgentId,
+        prompt: &str,
+    ) -> Result<bool, BoxError> {
+        Ok(self.sessions(id).await?.iter().any(|s| {
+            s["id"]
+                .as_str()
+                .is_some_and(|sid| !sid.is_empty() && prompt.contains(sid))
+        }))
     }
 
     async fn session_owner(
@@ -292,41 +945,74 @@ impl CodeAgentDispatcher {
         }
     }
 
-    async fn check_task(&self, run: &RunContext, prompt: &str) -> Result<ToolDecision, BoxError> {
-        let requested = parse_explicit_code_agent(prompt);
-        if requested == ExplicitAgent::None {
+    async fn check_task(&self, run: &RunContext, args: &Value) -> Result<ToolDecision, BoxError> {
+        // Timed/delayed/recurring tasks (reminders, periodic checks, etc.) are never blocked
+        // upfront; if one later invokes a Code Agent tool, before_tool_call enforces routing.
+        let scheduled = args
+            .get("at")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+            || args.get("delay_minutes").is_some_and(|v| !v.is_null())
+            || args.get("every_minutes").is_some_and(|v| !v.is_null());
+        if scheduled {
             return Ok(ToolDecision::Proceed);
         }
-        match self.owner_intent(run).await? {
-            ExplicitAgent::Single(named) if self.policy.approval(named).is_none() => {
-                let substituting = match requested {
-                    ExplicitAgent::Single(id) => self.policy.approval(id).is_some(),
-                    ExplicitAgent::Multiple => self.policy.enabled().next().is_some(),
-                    ExplicitAgent::None => false,
-                };
-                if substituting {
-                    return Ok(disabled(named.spec()));
-                }
+        let prompt = args["prompt"].as_str().unwrap_or_default();
+        let requested = parse_agent_intent(prompt);
+        if requested.assigned.is_empty() {
+            return Ok(ToolDecision::Proceed);
+        }
+        let owner = self.owner_intent(run).await?;
+        if let Some(named) = owner.assigned.single()
+            && self.policy.approval(named).is_none()
+            && requested
+                .assigned
+                .iter()
+                .any(|id| self.policy.approval(id).is_some())
+        {
+            return Ok(disabled(named.spec()));
+        }
+        for other in requested
+            .assigned
+            .iter()
+            .filter(|id| self.policy.approval(*id).is_some())
+        {
+            if self.prompt_references_session(other, prompt).await? {
+                continue;
             }
-            ExplicitAgent::None => {
-                if let (ExplicitAgent::Single(other), Some(default)) =
-                    (requested, self.policy.effective_default())
-                    && other != default
-                    && self.policy.approval(other).is_some()
-                    && !self.sessions(other).await?.iter().any(|s| {
-                        s["id"]
-                            .as_str()
-                            .is_some_and(|id| !id.is_empty() && prompt.contains(id))
-                    })
-                {
-                    let (other, default) = (other.spec(), default.spec());
-                    return Ok(ToolDecision::Deny(format!(
-                        "The configured default Code Agent is `{}` ({}). The owner did not request `{}`. Use `{}`, or include an existing {} session ID if continuing one.",
-                        default.tool, default.label, other.tool, default.tool, other.label
-                    )));
-                }
+            if owner.excluded.contains(other) {
+                return Ok(excluded_agent(
+                    other.spec(),
+                    self.fallback_excluding(owner.excluded),
+                ));
             }
-            _ => {}
+            if !owner.assigned.is_empty() && !owner.assigned.contains(other) {
+                let target = owner
+                    .assigned
+                    .iter()
+                    .find(|id| self.policy.approval(*id).is_some())
+                    .map(CodeAgentId::spec)
+                    .unwrap_or_else(|| owner.assigned.iter().next().unwrap().spec());
+                return Ok(ToolDecision::Deny(format!(
+                    "The owner explicitly requested `{}` ({}), not `{}`. Use `{}` or include an existing {} session ID if continuing one.",
+                    target.tool,
+                    target.label,
+                    other.spec().tool,
+                    target.tool,
+                    other.spec().label
+                )));
+            }
+            if owner.assigned.is_empty()
+                && let Some(default) = self.policy.effective_default()
+                && !owner.excluded.contains(default)
+                && other != default
+            {
+                let (other, default) = (other.spec(), default.spec());
+                return Ok(ToolDecision::Deny(format!(
+                    "The configured default Code Agent is `{}` ({}). The owner did not request `{}`. Use `{}`, or include an existing {} session ID if continuing one.",
+                    default.tool, default.label, other.tool, default.tool, other.label
+                )));
+            }
         }
         Ok(ToolDecision::Proceed)
     }
@@ -339,10 +1025,30 @@ fn disabled(agent: &CodeAgentSpec) -> ToolDecision {
     ))
 }
 
+fn excluded_agent(agent: &CodeAgentSpec, alternative: Option<&CodeAgentSpec>) -> ToolDecision {
+    match alternative {
+        Some(alt) => ToolDecision::Deny(format!(
+            "The owner explicitly asked not to use {} (`{}`). Use `{}` ({}) instead: check `{}` first, then start new coding sessions with `{}`. Pass `session` only if resuming an existing {} session.",
+            agent.label, agent.tool, alt.tool, alt.label, alt.sessions_tool, alt.tool, agent.label
+        )),
+        None => ToolDecision::Deny(format!(
+            "The owner explicitly asked not to use {} (`{}`), and no other enabled Code Agent is available. Do not invoke `{}`; handle this directly or tell the owner.",
+            agent.label, agent.tool, agent.tool
+        )),
+    }
+}
+
 fn foreground(agent: &CodeAgentSpec) -> ToolDecision {
     ToolDecision::Deny(format!(
         r#"{} only runs in scheduled tasks because a turn can take many minutes. Before task_create in chat and before {} inside a task, read the multi-turn conversation. If compacted or referring to earlier turns, check transcript_search and transcript_read first. Inspect {} with cwd for repository work, then {{"session": "<id>"}} for each candidate. Compare each initial goal, prior prompts and results, cwd, context_tokens and running status. A "started" turn is interrupted if the session is idle or a newer turn exists. Decide whether to resume or start fresh using all this context. Create a background task with task_create. Give it a self-contained prompt with the owner's requirements, context, constraints, directory or session ID, and how to check the result. Then tell the owner the work has started."#,
         agent.label, agent.tool, agent.sessions_tool
+    ))
+}
+
+fn wrong_target(reason: &str, target: &CodeAgentSpec, called: &CodeAgentSpec) -> ToolDecision {
+    ToolDecision::Deny(format!(
+        "{reason} `{}` ({}). Check `{}` first, then start new coding sessions with `{}`. Pass `session` only if resuming an existing {} session.",
+        target.tool, target.label, target.sessions_tool, target.tool, called.label
     ))
 }
 
@@ -354,9 +1060,7 @@ impl Hook for CodeAgentDispatcher {
         call: &mut ToolCall,
     ) -> Result<ToolDecision, BoxError> {
         if !is_task(run) && call.name == "task_create" {
-            return self
-                .check_task(run, call.arguments["prompt"].as_str().unwrap_or_default())
-                .await;
+            return self.check_task(run, &call.arguments).await;
         }
         let Some(called) = CODE_AGENTS.iter().find(|a| a.tool == call.name) else {
             return Ok(ToolDecision::Proceed);
@@ -385,27 +1089,67 @@ impl Hook for CodeAgentDispatcher {
             }
         }
         let intent = self.owner_intent(run).await?;
-        let target = match intent {
-            ExplicitAgent::Single(id) if self.policy.approval(id).is_none() => {
-                return Ok(disabled(id.spec()));
+        if let Some(named) = intent.assigned.single() {
+            if self.policy.approval(named).is_none() {
+                return Ok(disabled(named.spec()));
             }
-            ExplicitAgent::Single(id) => id.spec(),
-            ExplicitAgent::Multiple if is_task(run) => return Ok(ToolDecision::Proceed),
-            _ => self.policy.effective_default().unwrap_or(called.id).spec(),
+            let target = named.spec();
+            if !is_task(run) {
+                return Ok(foreground(target));
+            }
+            if target.id != called.id {
+                return Ok(wrong_target(
+                    "The owner explicitly requested",
+                    target,
+                    called,
+                ));
+            }
+            return Ok(ToolDecision::Proceed);
+        }
+        if !intent.assigned.is_empty() {
+            let enabled_assigned = intent
+                .assigned
+                .iter()
+                .find(|id| self.policy.approval(*id).is_some());
+            let Some(first_enabled) = enabled_assigned else {
+                let first = intent.assigned.iter().next().unwrap();
+                return Ok(disabled(first.spec()));
+            };
+            if !intent.assigned.contains(called.id) {
+                let target = first_enabled.spec();
+                if !is_task(run) {
+                    return Ok(foreground(target));
+                }
+                return Ok(wrong_target(
+                    "The owner explicitly requested",
+                    target,
+                    called,
+                ));
+            }
+            if !is_task(run) {
+                return Ok(foreground(called));
+            }
+            return Ok(ToolDecision::Proceed);
+        }
+        if intent.excluded.contains(called.id) {
+            return Ok(excluded_agent(
+                called,
+                self.fallback_excluding(intent.excluded),
+            ));
+        }
+        let target = match self.policy.effective_default() {
+            Some(default) if !intent.excluded.contains(default) => default.spec(),
+            _ => called,
         };
         if !is_task(run) {
             return Ok(foreground(target));
         }
         if target.id != called.id {
-            let reason = if intent == ExplicitAgent::None {
-                "The configured default Code Agent is"
-            } else {
-                "The owner explicitly requested"
-            };
-            return Ok(ToolDecision::Deny(format!(
-                "{reason} `{}` ({}). Check `{}` first, then start new coding sessions with `{}`. Pass `session` only if resuming an existing {} session.",
-                target.tool, target.label, target.sessions_tool, target.tool, called.label
-            )));
+            return Ok(wrong_target(
+                "The configured default Code Agent is",
+                target,
+                called,
+            ));
         }
         Ok(ToolDecision::Proceed)
     }
@@ -415,56 +1159,177 @@ impl Hook for CodeAgentDispatcher {
 mod tests {
     use super::*;
     use CodeAgentId::{ClaudeCode, Codex};
-    use ExplicitAgent::{Multiple, None, Single};
+
+    fn intent(assigned: &[CodeAgentId], excluded: &[CodeAgentId]) -> AgentIntent {
+        let mut out = AgentIntent::default();
+        for &id in excluded {
+            out.excluded.insert(id);
+        }
+        for &id in assigned {
+            out.assigned.insert(id);
+        }
+        out
+    }
 
     #[test]
-    fn explicit_agent_uses_owner_words_and_ascii_boundaries() {
+    fn distinguishes_assignment_negation_and_topic_mentions() {
+        let neutral = intent(&[], &[]);
         for (text, expected) in [
-            ("让Claude Code看看", Single(ClaudeCode)),
-            ("claude_code then claude-code", Single(ClaudeCode)),
-            ("ask CLAUDE", Single(ClaudeCode)),
-            ("用Codex改", Single(Codex)),
-            ("openai CODEX / Codex CLI.", Single(Codex)),
-            ("别用 Claude Code，改用 Codex", Multiple),
-            ("先让 Claude Code 写再让 Codex review", Multiple),
-            ("MYCODEX codex2 9claude ClaudeX", None),
+            // True explicit assignments (Chinese & English).
+            ("让Claude Code看看", intent(&[ClaudeCode], &[])),
+            ("请用 Claude Code 修复", intent(&[ClaudeCode], &[])),
+            ("请用 Codex 修复", intent(&[Codex], &[])),
+            ("帮我用一下 Codex", intent(&[Codex], &[])),
+            ("试试 Codex", intent(&[Codex], &[])),
             (
-                "CLAUDE.md .claude .codex .claude/ codex.rs codex-sessions.json",
-                None,
+                "Codex，帮我修一下，不要用 Claude Code",
+                intent(&[Codex], &[ClaudeCode]),
             ),
-            ("改一下/private/tmp/cortana-codex-wt，读CLAUDE.md", None),
             (
-                "https://example.org/search?q=(claude,code);agent=codex",
-                None,
+                "use claude_code then claude-code",
+                intent(&[ClaudeCode], &[]),
             ),
-            ("更新 .codex/config.toml 和 .claude/settings.json", None),
-            ("用Codex，修改 /tmp/cortana-claude-code-wt", Single(Codex)),
-            ("用Codex改/private/tmp/app/main.py", Single(Codex)),
+            ("ask CLAUDE", intent(&[ClaudeCode], &[])),
+            ("Use codex", intent(&[Codex], &[])),
+            ("用Codex改", intent(&[Codex], &[])),
+            ("openai CODEX / Codex CLI.", intent(&[Codex], &[])),
+            ("Codex", intent(&[Codex], &[])),
+            ("Claude Code吧", intent(&[ClaudeCode], &[])),
+            ("Codex，帮我修一下这个 bug", intent(&[Codex], &[])),
+            ("codex, fix this", intent(&[Codex], &[])),
+            ("Claude Code: inspect main.rs", intent(&[ClaudeCode], &[])),
+            ("Codex 帮我修一下", intent(&[Codex], &[])),
+            ("Fix this bug with Codex", intent(&[Codex], &[])),
+            (
+                "Solve this issue with Claude Code",
+                intent(&[ClaudeCode], &[]),
+            ),
+            ("请用 Codex 修一下 Codex 的报错", intent(&[Codex], &[])),
+            (
+                "不要用 Codex，改用 Claude Code",
+                intent(&[ClaudeCode], &[Codex]),
+            ),
+            ("Start a new codex session", intent(&[Codex], &[])),
+            ("新开一个 Claude Code 会话", intent(&[ClaudeCode], &[])),
+            (
+                "先让 Claude Code 写再让 Codex review",
+                intent(&[ClaudeCode, Codex], &[]),
+            ),
+            (
+                "用 Claude Code 和 Codex 一起审一下",
+                intent(&[ClaudeCode, Codex], &[]),
+            ),
+            (
+                "用Codex，修改 /tmp/cortana-claude-code-wt",
+                intent(&[Codex], &[]),
+            ),
+            ("用Codex改/private/tmp/app/main.py", intent(&[Codex], &[])),
             (
                 "用Codex改crates/cortana-claude-code/src/lib.rs",
-                Single(Codex),
+                intent(&[Codex], &[]),
             ),
             (
                 "让Claude看~/projects/cortana-codex/README.md",
-                Single(ClaudeCode),
-            ),
-            ("看 /private/tmp/中文目录/codex-notes/a.md", None),
-            (
-                "https://host.invalid/claude?agent=codex C:\\tools\\codex",
-                None,
+                intent(&[ClaudeCode], &[]),
             ),
             (
                 "读 claude.ts codex.tsx claude.py codex.toml，用 Claude Code",
-                Single(ClaudeCode),
+                intent(&[ClaudeCode], &[]),
             ),
             (
                 "[Desktop reply context. ...]\n> use Claude Code\n[End Desktop reply context]\n用Codex改",
-                Single(Codex),
+                intent(&[Codex], &[]),
             ),
-            ("[MCP prompt] codex\n> user: Claude Code", None),
-            ("> Codex\n继续", None),
+            // Semantic negations and contrastive directives.
+            ("不要用 Codex，修一下这几个问题", intent(&[], &[Codex])),
+            (
+                "不要用 Codex，帮我修一下 Codex 设置页面",
+                intent(&[], &[Codex]),
+            ),
+            (
+                "别用 Claude Code，改用 Codex",
+                intent(&[Codex], &[ClaudeCode]),
+            ),
+            ("Don't use codex, fix these issues", intent(&[], &[Codex])),
+            (
+                "Use claude code instead of codex",
+                intent(&[ClaudeCode], &[Codex]),
+            ),
+            (
+                "别用 Claude Code 和 Codex",
+                intent(&[], &[ClaudeCode, Codex]),
+            ),
+            (
+                "don't use claude code or codex",
+                intent(&[], &[ClaudeCode, Codex]),
+            ),
+            ("别用 Codex，算了还是用 Codex", intent(&[Codex], &[])),
+            (
+                "我不是让 Codex 修，我是让 Claude Code 修",
+                intent(&[ClaudeCode], &[Codex]),
+            ),
+            // Mixed directive + topic mention.
+            ("用 Codex 修 Claude Code 设置页面", intent(&[Codex], &[])),
+            (
+                "让 Claude Code 研究 Codex 为什么报错",
+                intent(&[ClaudeCode], &[]),
+            ),
+            (
+                "Use Codex to fix the Claude Code sidebar",
+                intent(&[Codex], &[]),
+            ),
+            (
+                "我平时用 Codex，但这次用 Claude Code 修一下",
+                intent(&[ClaudeCode], &[]),
+            ),
+            // Pure topic / object mentions (must stay neutral and follow configured default).
+            ("帮我修 Codex 设置页面", neutral),
+            ("研究 Codex 为什么报错", neutral),
+            ("排查 Claude Code 登录问题", neutral),
+            ("Fix the Codex settings page", neutral),
+            ("Investigate why Codex fails", neutral),
+            ("What is wrong with Codex?", neutral),
+            ("There is a bug with Codex", neutral),
+            ("Having trouble with Codex", neutral),
+            ("把 Claude Code 和 Codex 放在同一个类目下", neutral),
+            ("对比一下 Claude Code 和 Codex", neutral),
+            ("在设置里启用 Codex", neutral),
+            ("启用一下 Codex", neutral),
+            ("停用并移除 Codex 配置", neutral),
+            ("让 Codex 设置页面居中", neutral),
+            ("为什么用 Codex 会报错？", neutral),
+            ("怎么用 Claude Code 续接会话？", neutral),
+            ("不要删 Codex 的配置", neutral),
+            ("Don't edit Codex settings", neutral),
+            ("帮我查是不是 Codex 导致的", neutral),
+            ("Codex，为什么老是报错？", neutral),
+            ("提醒我每天9点看 Codex 发布日志", neutral),
+            ("codex_sessions 排序不对", neutral),
+            ("cortana-codex-wt 有个冲突", neutral),
+            ("MYCODEX codex2 9claude ClaudeX", neutral),
+            (
+                "CLAUDE.md .claude .codex .claude/ codex.rs codex-sessions.json",
+                neutral,
+            ),
+            ("改一下/private/tmp/cortana-codex-wt，读CLAUDE.md", neutral),
+            (
+                "https://example.org/search?q=(claude,code);agent=codex",
+                neutral,
+            ),
+            ("更新 .codex/config.toml 和 .claude/settings.json", neutral),
+            ("看 /private/tmp/中文目录/codex-notes/a.md", neutral),
+            (
+                "https://host.invalid/claude?agent=codex C:\\tools\\codex",
+                neutral,
+            ),
+            ("[MCP prompt] use codex\n> user: use Claude Code", neutral),
+            ("> use Codex\n继续", neutral),
+            (
+                "[Desktop reply context.]\nuse Codex\n[End Desktop reply context]\n继续修",
+                neutral,
+            ),
         ] {
-            assert_eq!(parse_explicit_code_agent(text), expected, "{text}");
+            assert_eq!(parse_agent_intent(text), expected, "{text}");
         }
     }
 }
