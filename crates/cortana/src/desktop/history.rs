@@ -215,8 +215,8 @@ pub(crate) fn summarize_turn_tool(name: &str, args: &Value) -> Option<String> {
             }
             Some(target)
         }
-        "claude_code" | "codex" => first(&["title", "cwd", "session"]),
-        "codex_sessions" => first(&["cwd", "session"]),
+        "claude_code" | "codex" | "dsh" => first(&["title", "cwd", "session"]),
+        "codex_sessions" | "dsh_sessions" => first(&["cwd", "session"]),
         "mcp_call" => {
             let (server, tool) = text("server")
                 .zip(text("tool"))

@@ -1178,3 +1178,66 @@ test('starts the packaged app with its bundled backend @package', async ({ launc
   await expect(page.getByLabel('主模型名称')).toHaveValue(modelName);
   await expect(page.getByLabel('API 密钥', { exact: true })).toHaveValue('');
 });
+
+test('keeps the main model when enabling DeepSeek Harness in the packaged app @package', async ({ launch }) => {
+  test.setTimeout(120_000);
+  test.skip(!['win32', 'darwin'].includes(process.platform), 'The packaged app requires Windows or macOS');
+  const { app, page, fixture, pids } = await launch({ packaged: true });
+  const button = (name: string) => page.getByRole('button', { name, exact: true });
+  const category = (name: string) => page.locator('.config-nav').getByRole('button', { name, exact: true });
+  const state = () => page.evaluate(async () => (await window.cortana.snapshot()).backend);
+  pids.add(await readyInSettings(page, fixture));
+  await category('Code Agent').click();
+  for (const name of ['Claude Code', 'Codex']) {
+    await button('配置 ' + name).click();
+    await button('启用 ' + name).click();
+    await category('Code Agent').click();
+  }
+  await button('配置 DeepSeek Harness').click();
+  await button('启用 DeepSeek Harness').click();
+  await expect(page.getByLabel('启动命令', { exact: true })).toHaveAttribute('placeholder', 'dsh');
+  await page.getByLabel('审批方式', { exact: true }).selectOption('ask');
+  await category('Code Agent').click();
+  await page.getByRole('combobox', { name: '默认 Code Agent' }).selectOption('dsh');
+  await button('保存更改').click();
+  await expect(page.locator('.config-notice')).toContainText('重启后端后生效');
+  expect((await state()).status?.features.dsh).toBe(false);
+  const session = { id: 'sample-acp', title: 'DSH layout', cwd: fixture.root, created: 1, last_used: 1,
+    turns: 1, context_tokens: 150, last_prompt: 'check', last_result: 'done' };
+  await writeFile(join(fixture.data, 'dsh-sessions.json'), JSON.stringify([session]));
+  await button('重启后端').click();
+  await expect.poll(async () => (await state()).status?.features).toMatchObject({
+    dsh: true, codex: true, claude_code: true, bypass: false,
+    code_agent: { configured_default: 'dsh', default: 'dsh' },
+  });
+  const active = await state();
+  pids.add(active.pid!);
+  expect(active.status?.model).toBe(modelName);
+  expect(active.status?.features.code_agent?.agents.find((a) => a.id === 'dsh')?.approval).toBe('ask');
+  await category('通用').click();
+  await expect(page.locator('.backend-details')).toContainText('DeepSeek Harness（默认）');
+  await category('主模型').click();
+  await expect(page.getByLabel('主模型名称')).toHaveValue(modelName);
+
+  await openView(page, 'Code Agent');
+  const group = page.getByRole('group', { name: '按代理筛选' });
+  await expect(group.getByRole('button')).toHaveText(['全部', 'Claude Code', 'Codex', 'DeepSeek Harness']);
+  await group.getByRole('button', { name: 'DeepSeek Harness' }).click();
+  await expect(page.locator('.session-card')).toContainText('DSH layout');
+  await expect(button('复制续接提示')).toBeVisible();
+  for (const width of [1120, 480]) {
+    await app.evaluate(({ BrowserWindow }, w) => BrowserWindow.getAllWindows()[0].setContentSize(w, 680), width);
+    await expect.poll(() => page.evaluate(() => innerWidth)).toBe(width);
+    await expect.poll(() => group.evaluate((g) => {
+      const selected = g.querySelector('button[aria-pressed="true"]')!.getBoundingClientRect();
+      const highlight = getComputedStyle(g, '::before');
+      const pane = g.closest('.session-list')!;
+      return pane.scrollWidth <= pane.clientWidth && [...g.querySelectorAll('button')].every((button) => {
+        const range = document.createRange();
+        range.selectNodeContents(button);
+        return range.getClientRects().length === 1 && button.scrollWidth <= button.clientWidth + 1;
+      }) && Math.abs(parseFloat(highlight.width) - selected.width) < 1 &&
+        Math.abs(parseFloat(highlight.left) + g.getBoundingClientRect().left - selected.left) < 1;
+    })).toBe(true);
+  }
+});

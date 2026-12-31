@@ -6,7 +6,7 @@ export const maxRequestBytes = maxAttachments * Math.ceil(maxInlineBytes / 3) * 
 
 export const turnKey = (turn: string) => 'turn:' + turn;
 
-export type CodeAgentId = 'claude_code' | 'codex';
+export type CodeAgentId = 'claude_code' | 'codex' | 'dsh';
 export interface CodeAgent {
   id: string;
   label: string;
@@ -40,6 +40,7 @@ export interface Status {
     bypass: boolean;
     claude_code: boolean;
     codex: boolean;
+    dsh?: boolean;
     code_agent?: CodeAgentStatus;
     files: 'auto' | 'ask' | 'allow' | null;
     shell: 'auto' | 'ask' | 'allow' | null;
@@ -682,6 +683,7 @@ export function readStatus(value: unknown): Status {
       bypass: features?.bypass === true,
       claude_code: features?.claude_code === true,
       codex: features?.codex === true,
+      ...(typeof features?.dsh === 'boolean' && { dsh: features.dsh }),
       ...(codeAgent && { code_agent: codeAgent }),
       files: approvalMode(features?.files),
       shell: approvalMode(features?.shell),

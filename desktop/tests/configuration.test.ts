@@ -284,6 +284,18 @@ it('routes Code Agent searches to the preference and to disabled agents', () => 
     .toMatchObject({ page: 'code_agent', path: ['code_agent', 'default'] });
 });
 
+it('keeps the DeepSeek Harness agent independent of the main model provider', () => {
+  const saved = { model: { name: 'test' }, claude_code: {} };
+  const dsh = { command: 'dsh', approval: 'ask', args: ['--patch', 'acp.yml'] };
+  const enabled = { ...saved, dsh, code_agent: { default: 'dsh' } };
+  expect(firstIssue(enabled, saved)).toBeUndefined();
+  expect(agentSelection(enabled).effective?.label).toBe('DeepSeek Harness');
+  expect(agentSelection(withField(enabled, ['dsh'], undefined)).effective?.id).toBe('claude_code');
+  expect(settingsChanges(enabled, withField(enabled, ['dsh', 'approval'], undefined)))
+    .toEqual([{ path: ['dsh', 'approval'], value: null }]);
+  expect(firstIssue({ ...enabled, dsh: { command: '  ' } }, saved)).toMatchObject({ agent: 'dsh' });
+});
+
 it('keeps the selected preference when the draft falls back and on restore', () => {
   const enabled = { claude_code: { args: [], approval: 'auto' }, codex: { args: null } };
   const preferred = { ...enabled, code_agent: { default: 'codex' } };
@@ -294,7 +306,7 @@ it('keeps the selected preference when the draft falls back and on restore', () 
   expect(agentSelection(removed).detail).toContain('Codex 未启用，自动回退到 Claude Code');
   expect(settingsChanges(preferred, removed)).toEqual([{ path: ['codex'], value: null }]);
   expect(settingsChanges(preferred, withField(removed, ['codex'], preferred.codex))).toEqual([]);
-  for (const id of ['claude_code', 'codex']) {
+  for (const id of ['claude_code', 'codex', 'dsh']) {
     const path = ['code_agent', 'default'];
     const draft = withField(enabled, path, id);
     expect(settingsChanges(enabled, draft)).toEqual([{ path, value: id }]);
@@ -308,8 +320,9 @@ it('summarizes the active backend independently of the saved preference or legac
   expect(codeAgentSummary({ ...flags, codex: true })).toBe('Codex（默认）');
   const agents = codeAgents.map(({ id, label }) => ({ id, label, enabled: true, approval: null }));
   expect(codeAgentSummary({ ...flags, code_agent: { agents, configured_default: 'codex', default: 'codex' } }))
-    .toBe('Codex（默认）、Claude Code');
+    .toBe('Codex（默认）、Claude Code、DeepSeek Harness');
   agents[1].enabled = false;
+  agents[2].enabled = false;
   expect(codeAgentSummary({ ...flags, code_agent: { agents, configured_default: 'codex', default: 'claude_code' } }))
     .toBe('Claude Code（默认）');
 });

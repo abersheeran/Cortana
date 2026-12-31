@@ -248,7 +248,7 @@ async fn run_command(
     let outbox = Arc::new(RouterOutbox(owners.clone()));
     let configured_shell_mode = config.shell.as_ref().map(|shell| shell.approval.mode());
     let configured_claude_code = config.claude_code.is_some();
-    if configured_claude_code || config.codex.is_some() {
+    if configured_claude_code || config.codex.is_some() || config.dsh.is_some() {
         let mut local = config.local_policy.clone();
         if let Some(home) = config
             .shell
@@ -271,6 +271,12 @@ async fn run_command(
         if configured_claude_code {
             owners.set_claude_code_policy(policy(config.claude_code_approval, judge_claude));
         }
+        if config.dsh.is_some() {
+            owners.set_dsh_policy(policy(
+                config.dsh_approval,
+                config.dsh_approval == ClaudeCodeApproval::Auto,
+            ));
+        }
         if config.codex.is_some() {
             owners.set_codex_policy(policy(
                 config.codex_approval,
@@ -278,6 +284,10 @@ async fn run_command(
             ));
         }
     }
+    let dsh = config
+        .dsh
+        .map(|settings| cortana_codex::SessionAgent::deepseek_harness(settings, owners.clone()))
+        .transpose()?;
     let codex = config
         .codex
         .map(|settings| Codex::new(settings, owners.clone()))
@@ -379,6 +389,8 @@ async fn run_command(
                     claude_code,
                     codex_approval: codex.as_ref().map(|_| config.codex_approval),
                     codex,
+                    dsh_approval: dsh.as_ref().map(|_| config.dsh_approval),
+                    dsh,
                     layerfs,
                     shell_approval: configured_shell_mode,
                     claude_code_approval: configured_claude_code

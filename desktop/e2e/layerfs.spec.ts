@@ -114,6 +114,10 @@ approval = "auto"
 
 [codex]
 command = "legacy-codex"
+approval = "ask"
+
+[dsh]
+command = "legacy-dsh"
 approval = "ask"`;
   const errors: string[] = [];
   const pids = new Set<number>();
@@ -183,7 +187,7 @@ approval = "ask"`;
     await expect(dependency).toHaveText('缺少依赖');
     await expect(card).not.toHaveAttribute('data-state');
     await expect(paths).toHaveJSProperty('open', false);
-    for (const name of ['Claude Code', 'Codex']) {
+    for (const name of ['Claude Code', 'Codex', 'DeepSeek Harness']) {
       await expect(page.getByRole('button', { name: '配置 ' + name, exact: true })).toContainText('已启用');
     }
     await checkLayout(page, '01-wide-light-default-off-missing-dep.png');
@@ -247,7 +251,11 @@ approval = "ask"`;
     const savedToml = await readFile(fixture.config, 'utf8');
     expect(savedToml).toMatch(/^\[code_agent\.layerfs\]\n(?:[^\[]*\n)?enabled = false$/m);
     expect(savedToml).toContain(agentSections);
-    for (const [name, executable, approval] of [['Claude Code', 'legacy-claude', ''], ['Codex', 'legacy-codex', 'ask']]) {
+    for (const [name, executable, approval] of [
+      ['Claude Code', 'legacy-claude', ''],
+      ['Codex', 'legacy-codex', 'ask'],
+      ['DeepSeek Harness', 'legacy-dsh', 'ask'],
+    ]) {
       await page.getByRole('button', { name: '配置 ' + name, exact: true }).click();
       await expect(page.getByRole('heading', { name, exact: true })).toBeVisible();
       await expect(page.getByRole('textbox', { name: '启动命令', exact: true })).toHaveValue(executable);
@@ -278,6 +286,9 @@ approval = "auto"
 
 [codex]
 approval = "ask"
+
+[dsh]
+approval = "ask"
 `);
 
   let app: ElectronApplication | undefined;
@@ -288,7 +299,10 @@ approval = "ask"
   try {
     app = await _electron.launch({
       executablePath: join(bundle, process.platform === 'win32' ? 'Cortana.exe' : 'Contents/MacOS/Cortana'),
-      args: [],
+      args: process.platform === 'win32'
+        ? ['--force-device-scale-factor=1', '--disable-backgrounding-occluded-windows',
+            '--disable-renderer-backgrounding', '--disable-features=CalculateNativeWinOcclusion']
+        : [],
       cwd: desktop,
       chromiumSandbox: true,
       timeout: 20_000,
@@ -323,7 +337,17 @@ approval = "ask"
     const toggle = layerfsCard.getByRole('switch', { name: '启用 LayerFS 工作区', exact: true });
     await expect(toggle).not.toBeChecked();
     await expect(layerfsCard).toContainText('已关闭（默认）');
-    await expect(layerfsCard).toContainText('缺少依赖');
+    await expect(layerfsCard).toContainText(process.platform === 'win32' ? '平台不支持' : '缺少依赖');
+    const checkAgents = async (enabled: boolean) => {
+      const features = await page!.evaluate(async () => (await window.cortana.snapshot()).backend.status?.features);
+      expect(features).toMatchObject({
+        claude_code: true, codex: true, dsh: true,
+        code_agent: { configured_default: 'claude_code', default: 'claude_code', layerfs: { enabled } },
+      });
+      expect(features?.code_agent?.agents.find((agent) => agent.id === 'dsh')?.approval).toBe('ask');
+      await expect(page!.getByRole('button', { name: '配置 DeepSeek Harness' })).toContainText('已启用');
+    };
+    await checkAgents(false);
     await layerfsCard.scrollIntoViewIfNeeded();
     await capture(page, '01-settings-code-agent-layerfs-default-off-light.png');
 
@@ -338,6 +362,7 @@ approval = "ask"
     const secondPid = await page.evaluate(async () => (await window.cortana.snapshot()).backend.pid);
     expect(secondPid && secondPid !== initialPid).toBeTruthy();
     if (secondPid) pids.add(secondPid);
+    await checkAgents(true);
 
     await settingsNav(page, '通用').click();
     await expect(page.locator('.backend-details')).toContainText('已开启 · 依赖不可用');
@@ -378,6 +403,7 @@ approval = "ask"
     await expect(layerfsCard).toContainText('已关闭（默认）', { timeout: 20_000 });
     const finalPid = await page.evaluate(async () => (await window.cortana.snapshot()).backend.pid);
     if (finalPid) pids.add(finalPid);
+    await checkAgents(false);
 
     const savedToml = await readFile(fixture.config, 'utf8');
     expect(savedToml).toContain('[code_agent.layerfs]');

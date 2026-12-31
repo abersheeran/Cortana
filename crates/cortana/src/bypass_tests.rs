@@ -81,6 +81,8 @@ fn test_settings(dir: &Path) -> AppSettings {
         claude_code_approval: None,
         codex: None,
         codex_approval: None,
+        dsh: None,
+        dsh_approval: None,
         layerfs: None,
         files: None,
         file_delivery: None,
@@ -507,6 +509,7 @@ async fn tool_policy_guidance_and_desktop_status_match_runtime_bypass_state() {
         configured_default: None,
         claude_code: Some(ClaudeCodeApproval::Ask),
         codex: Some(ClaudeCodeApproval::Auto),
+        dsh: None,
     };
     let tp = ToolPolicy::new(&settings, agents).unwrap();
     let mut req = LlmRequest::default();

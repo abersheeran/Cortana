@@ -1843,6 +1843,46 @@ fn codex_is_optional_independent_and_rejects_sandbox_bypasses() {
 }
 
 #[test]
+fn harness_uses_independent_settings_and_its_own_session_registry() {
+    let text = format!(
+        "{MODEL_WITH_ENDPOINT}[claude_code]\n[codex]\n[dsh]\napproval='ask'\n[code_agent]\ndefault='dsh'"
+    );
+    let cfg = parse(&text, false).unwrap();
+    assert_eq!(cfg.openai.model, "example-model");
+    assert_eq!(cfg.openai.api_key.as_deref(), Some("main-key"));
+    assert_eq!(
+        cfg.code_agent_policy().effective_default(),
+        Some(CodeAgentId::Dsh)
+    );
+    assert_eq!(cfg.codex_approval, ClaudeCodeApproval::Auto);
+    assert_eq!(cfg.dsh_approval, ClaudeCodeApproval::Ask);
+    let dsh = cfg.dsh.unwrap();
+    assert_eq!(dsh.command, Path::new("dsh"));
+    assert_eq!(
+        dsh.sessions_path,
+        Path::new(CONFIG_DIR).join("dsh-sessions.json")
+    );
+    assert_ne!(dsh.sessions_path, cfg.codex.unwrap().sessions_path);
+    let cfg = parse(&format!("{MINIMAL}[dsh]\n[claude_code]\n"), false).unwrap();
+    assert_eq!(
+        cfg.code_agent_policy().effective_default(),
+        Some(CodeAgentId::ClaudeCode)
+    );
+    for bad in [
+        "command=' '",
+        "approval='allow'",
+        "args=['--profile','web']",
+        "args=['--profile=web']",
+        "args=['--from-default-profile=acp']",
+    ] {
+        assert!(
+            parse(&format!("{MINIMAL}[dsh]\n{bad}"), false).is_err(),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
 fn code_agent_preference_is_optional_and_only_falls_back_on_disable() {
     use CodeAgentId::{ClaudeCode, Codex};
     for (sections, configured, effective) in [

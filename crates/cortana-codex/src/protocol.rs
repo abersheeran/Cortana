@@ -23,10 +23,12 @@ use cortana_platform::JobChild as Child;
 use tokio::process::Child;
 
 use crate::{
-    Activity, Approval, Codex, Permission, Question, Request, SessionInfo, WaitOutcome,
+    Activity, Approval, Codex, Driver, Permission, Question, Request, SessionInfo, WaitOutcome,
     registry::{Flight, Registry, Session},
     truncate,
 };
+
+mod dsh;
 
 const EXIT_GRACE: Duration = Duration::from_secs(2);
 const STDERR_TAIL: usize = 4096;
@@ -52,19 +54,23 @@ impl Turn {
         title: Option<String>,
         prompt: &str,
     ) -> Result<Self, BoxError> {
+        let name = registry.name;
         let title = title.as_deref().map(str::trim);
         if title == Some("") {
             return Err("title must be nonempty".into());
         }
         let (flight, session) = if let Some(id) = id {
             if cwd.is_some() {
-                return Err("cwd is only allowed when starting a new Codex session".into());
+                return Err(
+                    format!("cwd is only allowed when starting a new {name} session").into(),
+                );
             }
             let title = title.map(str::to_owned);
             let prompt = prompt.to_owned();
             let (flight, session) = registry
                 .begin(&id, move |id, saved| {
-                    let mut session = saved.ok_or_else(|| format!("Unknown Codex session {id}"))?;
+                    let mut session =
+                        saved.ok_or_else(|| format!("Unknown {name} session {id}"))?;
                     if let Some(title) = title {
                         session.info.title = title;
                     }
@@ -77,7 +83,8 @@ impl Turn {
             let cwd = cwd
                 .filter(|path| path.is_absolute() && path.is_dir())
                 .ok_or("cwd must be an absolute path to an existing directory")?;
-            let title = title.ok_or("title is required for a new Codex session")?;
+            let title =
+                title.ok_or_else(|| format!("title is required for a new {name} session"))?;
             let session = Session {
                 info: SessionInfo {
                     id: String::new(),
@@ -103,10 +110,11 @@ impl Turn {
         id: &str,
         prompt: &str,
     ) -> Result<(), BoxError> {
+        let name = registry.name;
         if self.flight.is_some() {
             if self.session.info.id != id {
                 return Err(format!(
-                    "Codex reported session {id} while running session {}",
+                    "{name} reported session {id} while running session {}",
                     self.session.info.id
                 )
                 .into());
@@ -119,7 +127,7 @@ impl Turn {
         let (flight, session) = registry
             .begin(id, move |_, saved| {
                 if saved.is_some() {
-                    return Err("Codex returned an existing ID for a new session".into());
+                    return Err(format!("{name} returned an existing ID for a new session").into());
                 }
                 let mut session = new_session;
                 session.begin(prompt);
@@ -158,9 +166,19 @@ impl Codex {
         let mut turn = Turn::prepare(registry, session, cwd, title, &prompt).await?;
         let info = &turn.session.info;
         let mut command = Command::new(&self.0.command);
+        command.args(&self.0.args);
+        let name = self.0.driver.name();
+        match self.0.driver {
+            Driver::Codex => {
+                command.args(["app-server", "--listen", "stdio://"]);
+            }
+            Driver::Dsh => {
+                command
+                    .args(["--profile", "acp"])
+                    .env("DSH_PERMISSION_MODE", "read-only");
+            }
+        };
         command
-            .args(&self.0.args)
-            .args(["app-server", "--listen", "stdio://"])
             .current_dir(&info.cwd)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
@@ -170,7 +188,7 @@ impl Codex {
         let mut command = cortana_platform::job(command);
         let mut child = command.spawn().map_err(|error| {
             format!(
-                "Could not start Codex ({}): {error}",
+                "Could not start {name} ({}): {error}",
                 self.0.command.display()
             )
         })?;
@@ -206,13 +224,19 @@ impl Codex {
                     .err()
                     .map_or_else(String::new, |error| format!(": {error}"));
                 let tail = match time::timeout(EXIT_GRACE, stderr.join_next()).await {
-                    Ok(Some(Ok(tail))) if !tail.trim().is_empty() => format!("\n{}", tail.trim()),
+                    Ok(Some(Ok(tail)))
+                        if self.0.driver == Driver::Codex && !tail.trim().is_empty() =>
+                    {
+                        format!("\n{}", tail.trim())
+                    }
                     _ => String::new(),
                 };
-                return Err(format!("Codex exited without a result ({exit}){detail}{tail}").into());
+                return Err(
+                    format!("{name} exited without a result ({exit}){detail}{tail}").into(),
+                );
             }
         };
-        let flight = turn.flight.ok_or("Missing Codex thread ID")?;
+        let flight = turn.flight.ok_or("Missing coding session ID")?;
         let mut session = turn.session;
         let ResultMessage {
             status,
@@ -487,6 +511,9 @@ impl Codex {
             lines: BufReader::new(stdout.expect("piped stdout")).lines(),
             next_id: 0,
         };
+        if self.0.driver == Driver::Dsh {
+            return rpc.dsh_turn(turn, prompt).await;
+        }
         let info = &turn.session.info;
         let resume = turn.flight.is_some();
         if resume {

@@ -23,7 +23,7 @@ timezone = "+08:00"
 # Optional global authorization bypass. Defaults to false (old configs missing
 # this key load as false). When true, Cortana-decidable authorizations across
 # tools, files, Shell, Telegram send_file, MCP, Lark reply, background macOS UI,
-# subagents, Claude Code, and Codex auto-approve without prompting the owner
+# subagents and Code Agents auto-approve without prompting the owner
 # (audited with basis/approval "bypass") while preserving per-module policies,
 # explicit disables, active owner denials, scopes, business validations,
 # external OS/OAuth boundaries, and real owner questions/secrets. Takes effect
@@ -89,7 +89,7 @@ allowed_users = []                      # Add the owner's numeric Telegram user 
 idle_minutes = 30                       # Default 30. Use 0 to disable automatic sleep.
 
 [code_agent]                            # Optional preference for new sessions.
-default = "claude_code"                # "claude_code" or "codex". Omit for automatic selection.
+default = "claude_code"                # "claude_code", "codex" or "dsh". Omit for automatic selection.
 
 [code_agent.layerfs]                    # Optional workspace backend (default off; macOS/Linux host).
 enabled = false                         # Set to true and restart to manage Code Agent workspaces with LayerFS.
@@ -106,6 +106,11 @@ approval = "auto"                       # Default. Use "ask" to review every req
 command = "codex"                       # Optional. Defaults to codex on PATH.
 args = []                               # Global arguments before app-server.
 approval = "auto"                       # Independent of Claude Code. Also accepts "ask".
+
+[dsh]                                   # Optional. Omit to disable DeepSeek Harness.
+command = "dsh"                         # Executable, or node with an absolute CLI entry in args.
+args = []                               # Optional --patch file. Cortana adds --profile acp.
+approval = "ask"                        # "ask" for each ACP request or "auto" (default).
 
 [files]                                 # Optional. File tools are enabled by default.
 enabled = true                          # Set to false to disable file tools.
@@ -165,13 +170,17 @@ An active webhook or rejected token stops the bot. The CLI exits with status 1 a
 
 The Channels page can enable or disable the bot, check a new token with `getMe`, apply hand-edited settings and update the allowlist during polling. Applying a new token or API root restarts the slot. Pending tasks resume when their origin is available again.
 
+## DeepSeek Harness
+
+Use an installed [DeepSeek Harness CLI](https://github.com/deepseek-ai/deepseek-harness/blob/master/apps/cli/README.md) with the [ACP profile](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/acp/acp/README.md). On Windows a direct Node executable and the absolute path of the installed `@deepseek-ai/dsh/lib/bin.js` as the first argument work without a command shell. Configure the model on the Harness side. Keep credentials in the Harness credential store. The DSH agent operates independently of Cortana's main model. Ask for DeepSeek Harness by name to delegate a background task. Use the session ID or copy its follow-up prompt to continue.
+
 ## Code Agent selection
 
-Set `[code_agent].default` to `"claude_code"` or `"codex"` for new coding sessions. An omitted preference favors Claude Code. When the preferred agent is disabled, Cortana uses the first enabled agent in registry order. Existing sessions always stay with their owning agent. Explicitly naming an agent overrides the default for new work. Cortana reports disabled requests and execution errors without switching agents.
+Set `[code_agent].default` to `"claude_code"`, `"codex"` or `"dsh"` for new coding sessions. An omitted preference favors Claude Code. When the preferred agent is disabled, Cortana uses the first enabled agent in registry order. Existing sessions always stay with their owning agent. Explicitly naming an agent overrides the default for new work. Cortana reports disabled requests and execution errors without switching agents.
 
 ## LayerFS workspaces
 
-Enable `[code_agent.layerfs]` (`enabled = true`, default `false`) and restart to let Cortana manage CoW workspaces for both Claude Code and Codex through the `layerfs_workspace` tool and automatic Code Agent routing. Cortana filters `.gitignore` entries, credentials, and sensitive files before import, reuses prepared dependency/build-cache baselines across parallel forks, checkpoints after each agent turn for crash recovery, checks for concurrent source conflicts before delivering selected changes back, and refuses explicitly instead of silently falling back to the original directory when LayerFS is unavailable or unsupported on the current platform.
+Enable `[code_agent.layerfs]` (`enabled = true`, default `false`) and restart to let Cortana manage CoW workspaces for Claude Code, Codex and DeepSeek Harness through the `layerfs_workspace` tool and automatic Code Agent routing. Cortana filters `.gitignore` entries, credentials, and sensitive files before import, reuses prepared dependency/build-cache baselines across parallel forks, checkpoints after each agent turn for crash recovery, checks for concurrent source conflicts before delivering selected changes back, and refuses explicitly instead of silently falling back to the original directory when LayerFS is unavailable or unsupported on the current platform.
 
 ## Claude Code
 

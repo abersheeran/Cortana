@@ -98,7 +98,7 @@ fn handle(path: &Path, request: Request) -> Result<Json, Error> {
     // An implicit [mcp] may only exist because of one server. Removing the
     // server or a last dotted field must not disable its parent tool.
     let mut enabled =
-        ["mcp", "shell", "claude_code", "codex"].map(|key| (key, doc.contains_key(key)));
+        ["mcp", "shell", "claude_code", "codex", "dsh"].map(|key| (key, doc.contains_key(key)));
     for edit in edits {
         if let Edit::Set { path, value } = &edit
             && let [section] = path.as_slice()
@@ -171,6 +171,7 @@ fn editable(key: &str) -> bool {
             | "code_agent"
             | "claude_code"
             | "codex"
+            | "dsh"
             | "mcp"
     )
 }

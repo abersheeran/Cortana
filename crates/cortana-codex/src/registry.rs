@@ -16,10 +16,11 @@ use crate::{List, SessionInfo};
 
 /// Persistent session ledger shared by local Cortana processes.
 pub(super) struct Registry {
+    pub(super) name: &'static str,
     pub(super) path: PathBuf,
 }
 
-/// One Codex attempt, including interrupted turns that never returned a result.
+/// One coding attempt, including interrupted turns that never returned a result.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub(super) struct TurnRecord {
     /// One-based attempt number, independent of the completed turn count.
@@ -196,7 +197,7 @@ fn running(path: &Path, session: &Session) -> io::Result<bool> {
 
 impl Registry {
     /// Validate existing data and prepare the ledger directory.
-    pub(super) fn open(path: PathBuf) -> io::Result<Self> {
+    pub(super) fn open(path: PathBuf, name: &'static str) -> io::Result<Self> {
         if let Some(parent) = path
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
@@ -204,7 +205,7 @@ impl Registry {
             fs::create_dir_all(parent)?;
         }
         read(&path)?;
-        Ok(Self { path })
+        Ok(Self { path, name })
     }
 
     /// Reserve a thread and record its prompt in one ledger transaction.
@@ -214,6 +215,7 @@ impl Registry {
         edit: impl FnOnce(&str, Option<Session>) -> Result<Session, BoxError> + Send + 'static,
     ) -> Result<(Arc<Flight>, Session), BoxError> {
         let path = self.path.clone();
+        let name = self.name;
         let id = id.to_owned();
         task::spawn_blocking(move || {
             let lock = lock_file(&side_path(&path, ".lock"))?;
@@ -226,7 +228,7 @@ impl Registry {
             match file.try_lock() {
                 Ok(()) => (),
                 Err(TryLockError::WouldBlock) => {
-                    return Err(format!("Codex session {id} is already running").into());
+                    return Err(format!("{name} session {id} is already running").into());
                 }
                 Err(TryLockError::Error(e)) => return Err(e.into()),
             }
@@ -275,6 +277,7 @@ impl Registry {
 
     /// Return recent sessions or the full stored history for one thread.
     pub(super) async fn list(&self, query: List) -> Result<String, BoxError> {
+        let name = self.name;
         self.inspect(move |path, mut sessions| {
             if !(1..=50).contains(&query.limit) {
                 return Err("limit must be an integer from 1 to 50".into());
@@ -284,8 +287,8 @@ impl Registry {
                 if id.is_empty() {
                     return Err("session must be nonempty".into());
                 }
-                let session =
-                    take(&mut sessions, id).ok_or_else(|| format!("Unknown Codex session {id}"))?;
+                let session = take(&mut sessions, id)
+                    .ok_or_else(|| format!("Unknown {name} session {id}"))?;
                 let busy = running(path, &session)?;
                 return Ok(session.view(busy, false)?.to_string());
             }
@@ -317,7 +320,7 @@ impl Registry {
         status: &'static str,
         result: String,
     ) -> Result<(), BoxError> {
-        let turn = session.history.last().ok_or("Missing Codex turn")?.turn;
+        let turn = session.history.last().ok_or("Missing coding turn")?.turn;
         let path = self.path.clone();
         // A cancelled waiter must not release the thread during this write.
         let flight = flight.clone();
@@ -325,12 +328,12 @@ impl Registry {
             let lock = lock_file(&side_path(&path, ".lock"))?;
             lock.lock()?;
             let mut sessions = read(&path)?;
-            let mut saved = take(&mut sessions, &flight.id).ok_or("Missing Codex session")?;
+            let mut saved = take(&mut sessions, &flight.id).ok_or("Missing coding session")?;
             let entry = saved
                 .history
                 .iter_mut()
                 .find(|entry| entry.turn == turn && entry.status == "started")
-                .ok_or("Missing in-progress Codex turn")?;
+                .ok_or("Missing in-progress coding turn")?;
             entry.at = now();
             entry.result = excerpt(&result, 3_200);
             entry.status = status.into();

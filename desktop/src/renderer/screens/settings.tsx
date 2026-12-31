@@ -83,7 +83,7 @@ export function GeneralSettings({ backend, prefs, save, notify, loginItemAvailab
         <Badge tone={bypassWarning ? 'warning' : ''}>{bypassBadge}</Badge>
       </header>
       <label className="setting-row" data-field="bypass">
-        <span>开启全局 Bypass<small>开启后，Cortana 会自动批准它能决定的所有授权，包括工具、文件、Shell、MCP、浏览器、飞书回复、后台窗口、Claude Code 和 Codex。审计记录会标记为 bypass。关闭并重启后端后，各模块恢复原有策略。</small></span>
+        <span>开启全局 Bypass<small>开启后，Cortana 会自动批准它能决定的所有授权，包括工具、文件、Shell、MCP、浏览器、飞书回复、后台窗口、Claude Code、Codex 和 DeepSeek Harness。审计记录会标记为 bypass。关闭并重启后端后，各模块恢复原有策略。</small></span>
         <input type="checkbox" role="switch" aria-label="开启全局 Bypass"
           disabled={bypass.loading || bypass.saving} checked={bypass.enabled}
           onChange={(event) => bypass.onChange(event.target.checked)} />

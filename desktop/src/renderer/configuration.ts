@@ -8,6 +8,8 @@ export const codeAgents = [
     approvalHelp: '自动时，Cortana 审批权限和计划，并将需要你决定的问题转交给你。' },
   { id: 'codex', label: 'Codex', command: 'codex', resume: 'codex resume',
     approvalHelp: '权限仅对单次请求生效。自动时，Cortana 按本机路径与命令规则审核，并将需要你决定的问题转交给你。' },
+  { id: 'dsh', label: 'DeepSeek Harness', command: 'dsh', resume: '',
+    approvalHelp: 'Harness 以只读模式启动。每次授权只对当前操作生效。自动时由 Cortana 审核，需要你决定的操作会显示确认卡片。' },
 ] as const satisfies readonly { id: CodeAgentId; label: string; command: string; resume: string; approvalHelp: string }[];
 type AgentSpec = typeof codeAgents[number];
 
@@ -37,7 +39,7 @@ export const categories = [
   { key: 'topic', title: '上下文与压缩', icon: 'layers', keywords: '上下文 摘要 预算 压缩 token' },
   { key: 'files', title: '文件读写', icon: 'folder', keywords: '权限 审批 允许 询问 图片' },
   { key: 'shell', title: 'Shell', icon: 'terminal', keywords: '命令 终端 权限 执行 环境变量 自动审批' },
-  { key: 'code_agent', title: 'Code Agent', icon: 'code', keywords: '编程 编码 代理 默认 Claude Code Codex LayerFS layerfs 工作区 快照 分叉 CoW 隔离 挂载 命令 启动参数 审批' },
+  { key: 'code_agent', title: 'Code Agent', icon: 'code', keywords: '编程 编码 代理 默认 Claude Code Codex DeepSeek Harness DSH LayerFS layerfs 工作区 快照 分叉 CoW 隔离 挂载 命令 启动参数 审批' },
   { key: 'mcp', title: 'MCP 服务器', icon: 'mcp', keywords: '工具 接入 授权 OAuth 连接 服务器' },
   { key: 'channels', title: 'Telegram 与飞书', icon: 'channels', keywords: '通道 机器人 token 白名单 lark 轮询 代答 附件' },
 ] as const satisfies readonly { key: string; title: string; icon: IconName; keywords: string }[];
@@ -145,7 +147,9 @@ export const groups: Record<Exclude<SettingsPage, 'general' | 'permissions'>, Gr
 
 export function agentGroups(item: AgentSpec): Group[] {
   return [{
-    title: '本机 ' + item.label, path: [item.id], detail: '使用本机已登录的 ' + item.label + ' 处理后台编程任务。',
+    title: '本机 ' + item.label, path: [item.id], detail: item.id === 'dsh'
+      ? '使用本机 DeepSeek Harness 的 ACP 接口处理后台任务。自动附加 --profile acp，模型和登录由 Harness 管理。'
+      : '使用本机已登录的 ' + item.label + ' 处理后台编程任务。',
     fields: [
       text('command', '启动命令', item.command, '留空时使用 PATH 中的 ' + item.command + '。'), args,
       select('approval', '审批方式', [['', '自动（由 Cortana 审批）'], ['ask', '每次询问我']], item.approvalHelp),

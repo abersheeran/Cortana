@@ -168,6 +168,8 @@ impl Fixture {
                 claude_code_approval: None,
                 codex: None,
                 codex_approval: None,
+                dsh: None,
+                dsh_approval: None,
                 layerfs: None,
                 files: None,
                 file_delivery: Some((Arc::new(Owners::default()), policy)),

@@ -257,16 +257,19 @@ fn guidance(
         if agents.codex.is_some() {
             prompt.push_str(" Codex approvals are single-use.");
         }
+        if agents.dsh.is_some() {
+            prompt.push_str(" DeepSeek Harness uses ACP. Its permission requests are single-use. Resume existing DSH sessions with the dsh tool, and ask the owner in chat for unresolved questions.");
+        }
     }
     if layerfs_enabled {
         prompt.push_str(
-            "\n- LayerFS workspace isolation is enabled (`[code_agent.layerfs].enabled = true`) for both Claude Code and Codex. \
+            "\n- LayerFS workspace isolation is enabled (`[code_agent.layerfs].enabled = true`) for all enabled Code Agents. \
              Use `layerfs_workspace` to centrally manage isolated CoW workspaces: `create` imports a repository safely (excluding credentials, `.gitignore` artifacts, and unsafe links), \
              `baseline_commit` saves prepared dependencies/build caches as a shared CoW baseline, `fork` opens parallel isolated workspaces from that baseline or a snapshot, \
              `snapshot` and `restore` checkpoint and roll back stage state (including untracked files) while keeping the same mount path for session continuation, \
              `diff` previews deliverable changes and conflicts against the source repository, `deliver` applies the selected result safely with conflict checks and approval, \
              `recover` restores lost host mounts or rolls back interrupted deliveries after crashes, and `cleanup` reclaims unused workspaces/projects. \
-             Passing a source directory directly to `claude_code` or `codex` automatically mounts an isolated LayerFS workspace instead of writing to the source directory; \
+             Passing a source directory directly to a Code Agent automatically mounts an isolated LayerFS workspace instead of writing to the source directory; \
              if LayerFS is unavailable, calls fail explicitly without falling back to the original directory. Always deliver the chosen workspace via `layerfs_workspace` (`deliver`) before cleaning up.",
         );
     }
@@ -403,17 +406,18 @@ impl FileToolGuard {
                 ManagedBy::PendingWork,
             )?);
         }
-        if settings.codex.is_some() {
-            for name in [
-                "codex-sessions.json",
-                "codex-sessions.json.tmp",
-                "codex-sessions.json.lock",
-                "codex-sessions.json.flights",
-            ] {
+        for (enabled, prefix, owner) in [
+            (settings.codex.is_some(), "codex", ManagedBy::Codex),
+            (settings.dsh.is_some(), "dsh", ManagedBy::Dsh),
+        ] {
+            if !enabled {
+                continue;
+            }
+            for suffix in ["", ".tmp", ".lock", ".flights"] {
                 paths.push(GuardedPath::new(
-                    data.join(name),
-                    name.ends_with(".flights"),
-                    ManagedBy::Codex,
+                    data.join(format!("{prefix}-sessions.json{suffix}")),
+                    suffix == ".flights",
+                    owner,
                 )?);
             }
         }
@@ -519,6 +523,7 @@ impl GuardedPath {
     }
 }
 
+#[derive(Clone, Copy)]
 enum ManagedBy {
     Memory,
     Skills,
@@ -527,6 +532,7 @@ enum ManagedBy {
     PendingWork,
     ClaudeCode,
     Codex,
+    Dsh,
     Layerfs,
     LarkArchive,
     LarkAttachments,
@@ -557,6 +563,7 @@ impl ManagedBy {
                 "Use `task_list`, `task_create`, and `task_cancel` instead of file tools for Cortana's scheduled and background tasks."
             }
             Self::PendingWork => "Cortana manages its pending conversation work at shutdown.",
+            Self::Dsh => "Use the dsh_sessions and dsh tools for DeepSeek Harness sessions.",
             Self::Codex => {
                 "Use `codex_sessions` and `codex` instead of file tools for Codex sessions."
             }
@@ -649,6 +656,7 @@ mod tests {
                     configured_default: None,
                     claude_code: claude.then_some(ClaudeCodeApproval::Ask),
                     codex: codex.then_some(ClaudeCodeApproval::Auto),
+                    dsh: None,
                 },
                 false,
                 None,
@@ -676,6 +684,7 @@ mod tests {
                 configured_default: Some(crate::code_agents::CodeAgentId::Codex),
                 claude_code: Some(ClaudeCodeApproval::Auto),
                 codex: Some(ClaudeCodeApproval::Ask),
+                dsh: None,
             },
             true,
             None,

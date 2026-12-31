@@ -2,12 +2,12 @@
 
 ## 1. Problem & Goal
 
-Running multiple parallel Code Agent explorations (Claude Code / Codex) on large repositories duplicates dependencies and build caches on disk (for example, 7 Rust `target/` trees previously occupied 46.1 GB locally).
+Running multiple parallel Code Agent explorations (Claude Code / Codex / DeepSeek Harness) on large repositories duplicates dependencies and build caches on disk (for example, 7 Rust `target/` trees previously occupied 46.1 GB locally).
 
 This design integrates [LayerFS](https://github.com/Ephemeral-AI-Lab/layerfs) (`v2.0.1` CLI verified on macOS arm64 host NFS) as an **optional, default-off workspace backend** managed centrally by Cortana:
 
 - **Cortana** owns the full workspace lifecycle: filtered project import, prepared baseline creation (dependencies/build caches), CoW parallel forking, stage snapshots and rollback (including untracked files), conflict-checked safe delivery back to the source directory, crash/mount recovery, and reclamation/cleanup.
-- **Claude Code & Codex** stay unmodified in how they work — Cortana simply assigns each session a mounted LayerFS workspace directory as its `cwd`.
+- **Claude Code, Codex and DeepSeek Harness** stay unmodified in how they work — Cortana simply assigns each session a mounted LayerFS workspace directory as its `cwd`.
 - **Future outlook (out of scope here)**: cross-machine remote stores / multi-host mounts; the local store abstraction leaves room for it without adding speculative complexity now.
 
 ## 2. Configuration & UX (`设置 → Code Agent → LayerFS`)
@@ -66,9 +66,9 @@ When `[code_agent.layerfs].enabled = true`, Cortana exposes a single cohesive to
 
 ## 5. Code Agent Call Chain, Session Discovery, Resume (`续接`), Recovery Boundaries & Zero Silent Fallback
 
-`CodeAgentDispatcher` enforces LayerFS isolation uniformly for both `claude_code` and `codex`:
+`CodeAgentDispatcher` enforces LayerFS isolation uniformly for `claude_code`, `codex` and `dsh`:
 
-- **Session discovery by source `cwd`**: `claude_code_sessions` and `codex_sessions` are wrapped transparently so querying with `cwd = <source_root>` (including subdirectories/parents and after backend restarts) discovers both direct sessions and sessions executed inside LayerFS mounts imported from `<source_root>`, enriching LayerFS sessions with `layerfs_managed`, `source_root`, `layerfs_workspace`, `layerfs_project`, `layerfs_state`, and `layerfs_mount_path`.
+- **Session discovery by source `cwd`**: `claude_code_sessions`, `codex_sessions` and `dsh_sessions` are wrapped transparently so querying with `cwd = <source_root>` (including subdirectories/parents and after backend restarts) discovers both direct sessions and sessions executed inside LayerFS mounts imported from `<source_root>`, enriching LayerFS sessions with `layerfs_managed`, `source_root`, `layerfs_workspace`, `layerfs_project`, `layerfs_state`, and `layerfs_mount_path`.
 - **Zero silent fallback (when ON)**: When LayerFS is enabled, any unavailability (missing `layerfs`, unsupported platform such as native Windows without WSL2, broad/forbidden `cwd`, or mount/init/recovery error) **denies the Code Agent tool call with an explicit error** instead of running directly in the original source directory.
 - **Unmounted-mount guard (when OFF)**: When LayerFS is disabled (`enabled = false`), attempting to resume an old LayerFS-managed session or passing a `cwd` inside a recorded workspace mount or `mount_root` / `root` is **explicitly denied**, preventing accidental writes into unmounted/empty mount directories while leaving normal non-LayerFS sessions and source directories unchanged.
 - **New session (`session` omitted)**:

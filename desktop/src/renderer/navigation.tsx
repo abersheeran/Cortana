@@ -178,7 +178,7 @@ export function Sidebar({
 }) {
   const results = useMemo(() => recentResults(chat), [chat]);
   const tools: View[] = [];
-  if (features?.code_agent?.agents.some((agent) => agent.enabled) || features?.claude_code || features?.codex || links.view === 'claude') tools.push('claude');
+  if (features?.code_agent?.agents.some((agent) => agent.enabled) || features?.claude_code || features?.codex || features?.dsh || links.view === 'claude') tools.push('claude');
   if (features?.mcp || links.view === 'mcp') tools.push('mcp');
   tools.push('channels');
   return <nav className="sidebar" aria-label="侧栏导航">

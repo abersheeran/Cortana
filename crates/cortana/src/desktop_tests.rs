@@ -250,6 +250,16 @@ impl Gui {
         if let Some(mode) = shell_status {
             status["features"]["shell"] = json!(mode);
         }
+        let dsh = config.dsh.map(|settings| {
+            owner.set_dsh_policy(crate::policy::ClaudeCodePolicy {
+                local: config.local_policy.clone(),
+                shell_rules: Default::default(),
+                shell_mode: ApprovalMode::Auto,
+                approval: config.dsh_approval,
+                judge: None,
+            });
+            cortana_codex::SessionAgent::deepseek_harness(settings, owner.clone()).unwrap()
+        });
         let codex = config.codex.map(|settings| {
             owner.set_codex_policy(crate::policy::ClaudeCodePolicy {
                 local: config.local_policy.clone(),
@@ -304,6 +314,8 @@ impl Gui {
                     configured_default: config.configured_default,
                     claude_code_approval: Some(config.claude_code_approval),
                     codex_approval: codex.as_ref().map(|_| config.codex_approval),
+                    dsh_approval: dsh.as_ref().map(|_| config.dsh_approval),
+                    dsh,
                     codex,
                     layerfs: None,
                     file_delivery: config
@@ -877,13 +889,14 @@ async fn desktop_reports_both_coding_agents_and_registers_their_tools() {
     let temp = Temp::new();
     fs::write(
         temp.0.join("config.toml"),
-        "[model]\nname='scripted'\n[sleep]\nidle_minutes=0\n[claude_code]\n[codex]\n",
+        "[model]\nname='scripted'\n[sleep]\nidle_minutes=0\n[claude_code]\n[codex]\n[dsh]\n",
     )
     .unwrap();
     let script = Script::new([Step::Reply("ready")]);
     let (mut gui, ready) = Gui::start(&temp, script.clone(), false).await;
     assert_eq!(ready["features"]["claude_code"], true);
     assert_eq!(ready["features"]["codex"], true);
+    assert_eq!(ready["features"]["dsh"], true);
     assert_eq!(
         gui.result("status", None).await["features"],
         ready["features"]
@@ -898,6 +911,8 @@ async fn desktop_reports_both_coding_agents_and_registers_their_tools() {
         "claude_code_sessions",
         "codex",
         "codex_sessions",
+        "dsh",
+        "dsh_sessions",
     ] {
         assert!(
             requests[0].tools.iter().any(|tool| tool.name == name),
@@ -928,10 +943,11 @@ async fn ready_status_and_request_validation() {
         features,
         json!({
             "bypass": false,
-            "claude_code": false, "codex": false, "files": "auto", "shell": null,
+            "claude_code": false, "codex": false, "dsh": false, "files": "auto", "shell": null,
             "code_agent":{"configured_default":null, "default":null, "agents":[
                 {"id":"claude_code","label":"Claude Code","enabled":false,"approval":null},
-                {"id":"codex","label":"Codex","enabled":false,"approval":null}
+                {"id":"codex","label":"Codex","enabled":false,"approval":null},
+                {"id":"dsh","label":"DeepSeek Harness","enabled":false,"approval":null}
             ]},
             "mcp": false, "sleep_idle_minutes": 0, "reply_to": true,
         })
@@ -2330,7 +2346,8 @@ enabled = false
         json!({
             "configured_default":"codex", "default":"codex", "agents":[
                 {"id":"claude_code","label":"Claude Code","enabled":true,"approval":"auto"},
-                {"id":"codex","label":"Codex","enabled":true,"approval":"ask"}
+                {"id":"codex","label":"Codex","enabled":true,"approval":"ask"},
+                {"id":"dsh","label":"DeepSeek Harness","enabled":false,"approval":null}
             ]
         })
     );
@@ -2833,6 +2850,8 @@ async fn external_lease_holder_releases_to_desktop_without_running_the_same_task
                 claude_code_approval: None,
                 codex: None,
                 codex_approval: None,
+                dsh: None,
+                dsh_approval: None,
                 layerfs: None,
                 file_delivery: None,
                 files: None,

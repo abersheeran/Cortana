@@ -29,6 +29,7 @@ use crate::{
 pub(crate) enum CodeAgentId {
     ClaudeCode,
     Codex,
+    Dsh,
 }
 
 pub(crate) struct CodeAgentSpec {
@@ -57,6 +58,19 @@ pub(crate) static CODE_AGENTS: &[CodeAgentSpec] = &[
         default_command: "codex",
         aliases: &["openai codex", "codex cli", "codex"],
     },
+    CodeAgentSpec {
+        id: CodeAgentId::Dsh,
+        label: "DeepSeek Harness",
+        tool: "dsh",
+        sessions_tool: "dsh_sessions",
+        default_command: "dsh",
+        aliases: &[
+            "deepseek harness",
+            "deepseek-harness",
+            "deepseek_harness",
+            "dsh",
+        ],
+    },
 ];
 
 impl CodeAgentId {
@@ -74,6 +88,7 @@ pub(crate) struct CodeAgentPolicy {
     pub configured_default: Option<CodeAgentId>,
     pub claude_code: Option<ClaudeCodeApproval>,
     pub codex: Option<ClaudeCodeApproval>,
+    pub dsh: Option<ClaudeCodeApproval>,
 }
 
 impl CodeAgentPolicy {
@@ -81,6 +96,7 @@ impl CodeAgentPolicy {
         match id {
             CodeAgentId::ClaudeCode => self.claude_code,
             CodeAgentId::Codex => self.codex,
+            CodeAgentId::Dsh => self.dsh,
         }
     }
 
@@ -836,7 +852,7 @@ struct InFlightTurn {
 
 type InFlightMap = Arc<Mutex<HashMap<String, InFlightTurn>>>;
 
-/// Wraps `claude_code` / `codex` so an active busy lease is held through the turn + post-turn
+/// Wraps each Code Agent turn so an active busy lease is held through the turn + post-turn
 /// durability checkpoint and released immediately if the tool future is cancelled or dropped.
 struct AgentTurnTool {
     inner: Arc<dyn Tool>,
@@ -891,7 +907,7 @@ impl Tool for AgentTurnTool {
     }
 }
 
-/// Wraps `claude_code_sessions` / `codex_sessions` so querying by a source repository `cwd`
+/// Wraps each Code Agent session lookup so querying by a source repository `cwd`
 /// also discovers sessions executed inside LayerFS mounts imported from that source, and
 /// annotates LayerFS-managed sessions with `source_root` and workspace metadata.
 struct SessionsLookupTool {
@@ -1018,6 +1034,7 @@ pub(crate) struct CodeAgentDispatcher {
     pub policy: CodeAgentPolicy,
     claude_code: Option<ClaudeCode>,
     codex: Option<Codex>,
+    dsh: Option<cortana_codex::SessionAgent>,
     layerfs: Option<LayerfsManager>,
     in_flight: InFlightMap,
 }
@@ -1040,9 +1057,14 @@ impl CodeAgentDispatcher {
                     .codex
                     .as_ref()
                     .map(|_| settings.codex_approval.unwrap_or_default()),
+                dsh: settings
+                    .dsh
+                    .as_ref()
+                    .map(|_| settings.dsh_approval.unwrap_or_default()),
             },
             claude_code: settings.claude_code.clone(),
             codex: settings.codex.clone(),
+            dsh: settings.dsh.clone(),
             layerfs,
             in_flight: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -1056,6 +1078,7 @@ impl CodeAgentDispatcher {
                 let raw = match agent.id {
                     CodeAgentId::ClaudeCode => self.claude_code.as_ref().unwrap().tools(),
                     CodeAgentId::Codex => self.codex.as_ref().unwrap().tools(),
+                    CodeAgentId::Dsh => self.dsh.as_ref().unwrap().tools(),
                 };
                 raw.into_iter().map(move |t| -> Arc<dyn Tool> {
                     let name = t.spec().name;
@@ -1239,6 +1262,7 @@ impl CodeAgentDispatcher {
                         .await?
                 }
                 CodeAgentId::Codex => self.codex.as_ref().unwrap().has_session(session).await?,
+                CodeAgentId::Dsh => self.dsh.as_ref().unwrap().has_session(session).await?,
             };
             if found {
                 // A shared ID is unambiguous when qualified with its tool name.
@@ -1258,9 +1282,11 @@ impl CodeAgentDispatcher {
                 .map(|s| Ok(serde_json::to_value(s)?))
                 .collect()
         }
-        match (id, &self.claude_code, &self.codex) {
-            (CodeAgentId::ClaudeCode, Some(agent), _) => snapshots(agent.sessions().await?),
-            (CodeAgentId::Codex, _, Some(agent)) => snapshots(agent.sessions().await?),
+        match (id, &self.claude_code, &self.codex, &self.dsh) {
+            (CodeAgentId::ClaudeCode, Some(agent), _, _) => snapshots(agent.sessions().await?),
+            (CodeAgentId::Codex, _, Some(agent), _) | (CodeAgentId::Dsh, _, _, Some(agent)) => {
+                snapshots(agent.sessions().await?)
+            }
             _ => Ok(Vec::new()),
         }
     }
@@ -1537,6 +1563,13 @@ mod tests {
             ("让Claude Code看看", intent(&[ClaudeCode], &[])),
             ("请用 Claude Code 修复", intent(&[ClaudeCode], &[])),
             ("请用 Codex 修复", intent(&[Codex], &[])),
+            (
+                "请用 DeepSeek Harness 修复",
+                intent(&[CodeAgentId::Dsh], &[]),
+            ),
+            ("请用 DSH 修复", intent(&[CodeAgentId::Dsh], &[])),
+            ("不要用 DeepSeek Harness", intent(&[], &[CodeAgentId::Dsh])),
+            ("DeepSeek Harness 设置页报错", neutral),
             ("帮我用一下 Codex", intent(&[Codex], &[])),
             ("试试 Codex", intent(&[Codex], &[])),
             (

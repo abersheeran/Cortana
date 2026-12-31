@@ -164,6 +164,7 @@ pub(super) fn permission(
         &match agent {
             Agent::Claude => format!("Claude Code 请求使用 {}", request.tool),
             Agent::Codex => format!("Codex 请求权限 · {}", request.tool),
+            Agent::Dsh => format!("DeepSeek Harness 请求权限 · {}", request.tool),
         },
         context,
     );
@@ -173,7 +174,7 @@ pub(super) fn permission(
     if let Some(path) = &request.blocked_path {
         body.line(&format!("受限路径：{path}"), 350);
     }
-    if agent == Agent::Codex
+    if agent != Agent::Claude
         && request.tool != "Bash"
         && let Some(description) = &request.description
     {

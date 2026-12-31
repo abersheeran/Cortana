@@ -34,13 +34,15 @@ use crate::{
     tool_policy::ToolPolicy,
 };
 
+#[cfg(unix)]
+use super::stage::validate_import_source;
 use super::{
     LayerfsConfig, LayerfsManager,
     deliver::{
         ConflictKind, PlannedOp, apply_delivery_ops, create_delivery_backup,
         rollback_pending_delivery,
     },
-    stage::{IgnoreMatcher, inspect_manifest_entry, stage_source, validate_import_source},
+    stage::{IgnoreMatcher, inspect_manifest_entry, stage_source},
     store::{Ledger, WorkspaceState},
     validate_mount_root,
 };
@@ -173,6 +175,18 @@ fn make_app_settings(root: &Path, layerfs: Option<LayerfsManager>) -> AppSetting
         claude_code_approval: Some(crate::config::ClaudeCodeApproval::Auto),
         codex: Some(codex),
         codex_approval: Some(crate::config::ClaudeCodeApproval::Auto),
+        dsh: Some(
+            cortana_codex::SessionAgent::deepseek_harness(
+                cortana_codex::AgentConfig {
+                    command: "dsh".into(),
+                    args: Vec::new(),
+                    sessions_path: data_dir.join("dsh-sessions.json"),
+                },
+                Arc::new(NoopCodexApprover),
+            )
+            .unwrap(),
+        ),
+        dsh_approval: Some(crate::config::ClaudeCodeApproval::Ask),
         layerfs,
         files: None,
         file_delivery: None,
@@ -233,9 +247,9 @@ name = "gpt-5.4"
 [code_agent.layerfs]
 enabled = true
 command = "/usr/local/bin/layerfs"
-mount_root = "{}"
+mount_root = {}
 "#,
-            custom_mount.display()
+            json!(custom_mount)
         ),
         &cfg_path,
         false,
@@ -519,9 +533,110 @@ async fn missing_layerfs_binary_denies_both_agents_without_silent_fallback() {
     }
 }
 
+#[tokio::test]
+async fn harness_respects_layerfs_availability_and_protects_saved_mounts() {
+    let dir = Temp::new();
+    let repo = dir.0.join("repo");
+    let mount = dir.0.join("mounts/work");
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&mount).unwrap();
+    let store: Arc<dyn TapeStore> = Arc::new(InMemoryTapeStore::default());
+    let run = task_run_context(store.clone());
+    run.tape
+        .append(
+            cortana_core::EntryKind::Message(cortana_core::Message::User(
+                "请用 DeepSeek Harness 修复".into(),
+            )),
+            Value::Null,
+        )
+        .await
+        .unwrap();
+    let dispatcher = |enabled| {
+        let manager = make_bypass_manager(&dir.0, dir.0.join("missing/layerfs"), enabled);
+        let settings = make_app_settings(&dir.0, Some(manager));
+        CodeAgentDispatcher::new(&settings, store.clone(), settings.layerfs.clone())
+    };
+    let mut call = ToolCall {
+        id: "dsh-start".into(),
+        name: "dsh".into(),
+        arguments: json!({"prompt": "review", "title": "DSH", "cwd": repo}),
+    };
+    let on = dispatcher(true);
+    let decision = on.before_tool_call(&run, &mut call).await.unwrap();
+    assert!(
+        matches!(decision, ToolDecision::Deny(ref msg) if msg.contains("已阻止直接操作原目录")),
+        "{decision:?}"
+    );
+    assert_eq!(call.arguments["cwd"], json!(repo));
+
+    // Simulate a restart with a recorded ACP session, without needing LayerFS or DSH installed.
+    let ledger = json!({
+        "projects": [{"id":"proj", "layerfs_project":"store/proj", "source_root":repo,
+            "created_at":1, "base_commit":"base"}],
+        "workspaces": [{"id":"ws", "project_id":"proj", "mount_name":"work",
+            "layerfs_workspace":"host:work", "branch":"work", "mount_path":mount,
+            "base_commit":"base", "last_commit":"head", "state":"active","created_at":1,"updated_at":2,
+            "sessions":[{"agent":"dsh","session_id":"acp-id","bound_at":1}]}]
+    });
+    fs::write(
+        dir.0.join("data/layerfs-workspaces.json"),
+        ledger.to_string(),
+    )
+    .unwrap();
+    write_test_session_file(
+        &dir.0.join("data/dsh-sessions.json"),
+        &[("acp-id", "DSH", &mount, 2)],
+    );
+    let off = dispatcher(false);
+    assert_eq!(
+        off.before_tool_call(&run, &mut call).await.unwrap(),
+        ToolDecision::Proceed
+    );
+    assert_eq!(call.arguments["cwd"], json!(repo));
+    let lookup = off
+        .tools()
+        .into_iter()
+        .find(|t| t.spec().name == "dsh_sessions")
+        .unwrap();
+    let ctx = ToolContext {
+        run: run.clone(),
+        call: ToolCall {
+            id: "dsh-list".into(),
+            name: "dsh_sessions".into(),
+            arguments: json!({"cwd": repo}),
+        },
+    };
+    let items: Vec<Value> =
+        serde_json::from_str(&lookup.call(&ctx, ctx.call.arguments.clone()).await.unwrap())
+            .unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["id"], "acp-id");
+    assert_eq!(items[0]["layerfs_workspace"], "ws");
+    assert_eq!(items[0]["source_root"], json!(repo));
+    let detail: Value = serde_json::from_str(
+        &lookup
+            .call(&ctx, json!({"session": "acp-id"}))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(detail["layerfs_mount_path"], json!(mount));
+    for args in [
+        json!({"session": "acp-id", "prompt": "continue"}),
+        json!({"cwd": mount, "title": "DSH", "prompt": "review"}),
+    ] {
+        call.arguments = args;
+        let decision = off.before_tool_call(&run, &mut call).await.unwrap();
+        assert!(
+            matches!(decision, ToolDecision::Deny(ref msg) if msg.contains("LayerFS")),
+            "{decision:?}"
+        );
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
-async fn stubbed_cli_verifies_both_agents_routing_resume_and_unbound_denial() {
+async fn stubbed_cli_verifies_code_agent_routing_resume_and_unbound_denial() {
     use std::os::unix::fs::PermissionsExt;
 
     let dir = Temp::new();
@@ -665,6 +780,62 @@ esac
     let cx_mount = PathBuf::from(cx_call.arguments["cwd"].as_str().unwrap());
     assert_ne!(cx_mount, repo);
     assert_ne!(cx_mount, cc_mount);
+
+    // DSH uses the same isolated turn, busy lease, checkpoint and resume path.
+    let mut dsh_settings = make_app_settings(&dir.0, Some(manager.clone()));
+    dsh_settings.configured_default = Some(CodeAgentId::Dsh);
+    let dsh = CodeAgentDispatcher::new(
+        &dsh_settings,
+        Arc::new(InMemoryTapeStore::default()),
+        Some(manager.clone()),
+    );
+    let mut start = ToolCall {
+        id: "stub-dsh-1".into(),
+        name: "dsh".into(),
+        arguments: json!({"prompt": "edit", "cwd": repo, "title": "DSH"}),
+    };
+    assert_eq!(
+        dsh.before_tool_call(&run, &mut start).await.unwrap(),
+        ToolDecision::Proceed
+    );
+    let mount = PathBuf::from(start.arguments["cwd"].as_str().unwrap());
+    assert!(mount.starts_with(dir.0.join("mounts")));
+    assert_ne!(mount, cx_mount);
+    assert_ne!(mount, cc_mount);
+    let meta = manager
+        .session_metadata(CodeAgentId::Dsh, "acp-stub", Some(&mount))
+        .unwrap();
+    assert!(manager.is_busy(&meta.workspace_id));
+    dsh.after_tool_call(
+        &run,
+        &start,
+        &ToolResult {
+            name: "dsh".into(),
+            call_id: start.id.clone(),
+            content: json!({"session": "acp-stub"}).to_string(),
+            is_error: false,
+            images: Vec::new(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!manager.is_busy(&meta.workspace_id));
+    let ledger = Ledger::load(&dir.0.join("data/layerfs-workspaces.json")).unwrap();
+    let bound = ledger
+        .find_workspace_for_session(CodeAgentId::Dsh, "acp-stub")
+        .unwrap();
+    assert_eq!(bound.mount_path, mount);
+    assert!(bound.snapshots.iter().any(|s| s.auto));
+    let mut resume = ToolCall {
+        id: "stub-dsh-2".into(),
+        name: "dsh".into(),
+        arguments: json!({"session": "acp-stub", "prompt": "continue"}),
+    };
+    assert_eq!(
+        dsh.before_tool_call(&run, &mut resume).await.unwrap(),
+        ToolDecision::Proceed
+    );
+    assert!(manager.is_busy(&meta.workspace_id));
 
     // 4. Unbound pre-LayerFS session is strictly refused.
     let mut legacy = ToolCall {

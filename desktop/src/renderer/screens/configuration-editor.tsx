@@ -140,7 +140,7 @@ function LayerfsSection({ section, status, requestedField, restartPending }: {
       <Badge tone={badge.tone}>{badge.text}</Badge>
     </header>
     <label className="setting-row" data-field="code_agent.layerfs.enabled">
-      <span>启用 LayerFS 工作区<small>默认关闭，关闭并重启后端后完全恢复原流程。开启后由 Cortana 统一管理工作区创建、基线复用、并行 CoW 分叉、阶段快照回退、冲突检查与安全交付，Claude Code 与 Codex 均可在受管目录中工作。</small></span>
+      <span>启用 LayerFS 工作区<small>默认关闭，关闭并重启后端后完全恢复原流程。开启后由 Cortana 统一管理工作区创建、基线复用、并行 CoW 分叉、阶段快照回退、冲突检查与安全交付，Claude Code、Codex 和 DeepSeek Harness 均可在受管目录中工作。</small></span>
       <input type="checkbox" role="switch" aria-label="启用 LayerFS 工作区" checked={enabled}
         onChange={(event) => toggleEnabled(event.target.checked)} />
     </label>

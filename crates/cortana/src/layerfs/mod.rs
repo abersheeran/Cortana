@@ -2,7 +2,7 @@
 //!
 //! Cortana owns workspace creation (filtered import), prepared baseline commits, CoW
 //! parallel forking, stage snapshots and rollback (including untracked files),
-//! conflict-checked safe delivery, mount recovery, and cleanup. Claude Code and Codex
+//! conflict-checked safe delivery, mount recovery, and cleanup. Code Agents
 //! simply execute inside their assigned mounted workspace directories.
 
 pub(crate) mod cli;

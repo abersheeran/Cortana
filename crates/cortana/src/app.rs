@@ -117,6 +117,9 @@ pub(super) struct AppSettings {
     pub codex: Option<Codex>,
     /// Active Codex permission mode for tool guidance.
     pub codex_approval: Option<crate::config::ClaudeCodeApproval>,
+    /// DeepSeek Harness ACP client and its independent permission mode.
+    pub dsh: Option<cortana_codex::SessionAgent>,
+    pub dsh_approval: Option<crate::config::ClaudeCodeApproval>,
     /// Optional LayerFS workspace backend manager (`[code_agent.layerfs]`).
     pub layerfs: Option<crate::layerfs::LayerfsManager>,
     pub files: Option<Files>,
@@ -271,6 +274,9 @@ impl App {
             let task_progress = task_progress.clone();
             move |id, count| task_progress.set_pending_approvals(id, count)
         }));
+        if let Some(dsh) = &settings.dsh {
+            dsh.on_activity(Arc::new(task_progress.clone()));
+        }
         if let Some(codex) = &settings.codex {
             codex.on_activity(Arc::new(task_progress.clone()));
         }

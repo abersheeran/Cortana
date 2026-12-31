@@ -257,6 +257,7 @@ impl LocalPaths {
                                 ".peekaboo",
                                 ".claude",
                                 ".codex",
+                                ".dsh",
                                 "Library/Application Support/Microsoft Edge",
                                 "Library/Application Support/Google/Chrome",
                                 "Library/Application Support/Chromium",
@@ -500,6 +501,7 @@ fn unambiguous_credential_stem(stem: &str) -> bool {
 #[rustfmt::skip]
 const CREDENTIAL_LOCATIONS: &[&str] = &[
     ".codex/auth.json", ".claude/.credentials.json",
+    ".dsh/.env", ".dsh/.credentials.yaml", ".dsh/ext-bridge-token",
     ".ssh", ".gnupg", ".aws", ".azure", ".kube", ".password-store", ".1password", ".op",
     ".bitwarden", ".sops", ".config/gh/hosts.yml", ".config/gh/hosts.yaml", ".config/gcloud",
     ".config/1Password", ".config/op", ".config/rclone", ".config/sops", ".config/stripe",
@@ -531,7 +533,7 @@ const PERSISTENCE: &[&str] = &[
     "Library/LaunchAgents", "Library/LaunchDaemons", "Library/Application Scripts",
     ".zshrc", ".zshenv", ".zprofile", ".zlogin", ".zlogout", ".bashrc", ".bash_profile",
     ".bash_login", ".profile", ".cshrc", ".tcshrc", ".kshrc", ".gitconfig", ".gitignore_global",
-    ".config", ".claude", ".codex", ".cursor", ".vscode",
+    ".config", ".claude", ".codex", ".dsh", ".cursor", ".vscode",
 ];
 
 #[cfg(test)]
@@ -543,7 +545,13 @@ mod tests {
     fn coding_agent_secrets_and_persistence_are_classified() {
         let home = Temp::new();
         let paths = local_policy(&home.0).paths;
-        for name in [".codex/auth.json", ".claude/.credentials.json"] {
+        for name in [
+            ".codex/auth.json",
+            ".claude/.credentials.json",
+            ".dsh/.credentials.yaml",
+            ".dsh/.env",
+            ".dsh/ext-bridge-token",
+        ] {
             let path = home.0.join(name);
             assert_eq!(
                 paths.classify(&path, &path),

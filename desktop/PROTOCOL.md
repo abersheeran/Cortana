@@ -55,10 +55,11 @@ After the backend loads the config and builds the app, it emits `ready` once. Th
  "timezone": "+08:00",
  "model": "gpt-4.1",
  "tape": "desktop",
- "features": {"reply_to": true, "bypass": false, "claude_code": true, "codex": true,
+ "features": {"reply_to": true, "bypass": false, "claude_code": true, "codex": true, "dsh": true,
               "code_agent": {"configured_default": "codex", "default": "codex", "agents": [
                 {"id": "claude_code", "label": "Claude Code", "enabled": true, "approval": "auto"},
-                {"id": "codex", "label": "Codex", "enabled": true, "approval": "ask"}
+                {"id": "codex", "label": "Codex", "enabled": true, "approval": "ask"},
+                {"id": "dsh", "label": "DeepSeek Harness", "enabled": true, "approval": "ask"}
               ], "layerfs": {"enabled": false, "available": false, "platform_supported": true, "version": null, "reason": "未找到 layerfs 可执行文件，请安装 LayerFS 或在设置中指定正确命令。"}},
               "files": "auto", "shell": "auto", "mcp": true, "sleep_idle_minutes": 30},
  "channels": [
@@ -69,8 +70,8 @@ After the backend loads the config and builds the app, it emits `ready` once. Th
 
 - `model` is the main model name only. No base URL, key, or header appears in any message.
 - `features.bypass` reports whether the running backend loaded top-level `bypass = true`. Both `ready` and `status` include it; clients treat an omitted flag as `false`. Changes to `bypass` in `config.toml` take effect after restarting the backend.
-- `features.claude_code` and `features.codex` report whether the running backend loaded `[claude_code]` and `[codex]`, respectively. Both `ready` and `status` use these booleans. Clients treat an omitted flag as `false`.
-- `features.code_agent` reports the running configuration. `configured_default` is the literal `[code_agent].default`, either `"claude_code"`, `"codex"` or `null` when omitted. `default` is the effective ID or `null` when all agents are disabled. `agents` lists every registered agent in canonical order. Each entry contains `id`, `label`, `enabled` and `approval` (`"auto"` or `"ask"` when enabled, otherwise `null`). Optional `layerfs` reports the running `[code_agent.layerfs]` state (`enabled`, `available`, `platform_supported`, `version`, `reason`) without exposing raw command paths or secrets. No commands or arguments are exposed.
+- `features.claude_code`, `features.codex` and `features.dsh` report whether the running backend loaded `[claude_code]`, `[codex]` and `[dsh]`, respectively. Both `ready` and `status` use these booleans. Clients treat an omitted flag as `false`.
+- `features.code_agent` reports the running configuration. `configured_default` is the literal `[code_agent].default`, `"claude_code"`, `"codex"`, `"dsh"` or `null` when omitted. `default` is the effective ID or `null` when all agents are disabled. `agents` lists every registered agent in canonical order. Each entry contains `id`, `label`, `enabled` and `approval` (`"auto"` or `"ask"` when enabled, otherwise `null`). Optional `layerfs` reports the running `[code_agent.layerfs]` state (`enabled`, `available`, `platform_supported`, `version`, `reason`) without exposing raw command paths or secrets. No commands or arguments are exposed.
 - An omitted preference starts with Claude Code. If the preferred agent is disabled, the first enabled agent in registry order is used. Existing sessions keep their owner. An explicitly requested disabled agent or a launch or authentication error is reported to the owner. Changes take effect on backend restart.
 - `features.files` reports `"auto"` (default), `"ask"`, or `"allow"` for file tools, or `null` when disabled. Clients also treat an omitted field from an older backend as `null`.
 - `features.shell` is `"auto"`, `"ask"`, `"allow"`, or `null` when `[shell]` is absent.
@@ -185,7 +186,7 @@ An ordinary reply may include an optional `trace` object. It appears for multipl
 
 ## Owner prompts
 
-Claude Code and Codex permissions and questions, file, shell, MCP, and Lark reply approvals, and the arguments that `/mcp prompt` asks for appear as prompts when the run started in the desktop conversation, including from its background tasks. They use Telegram HTML, rows of buttons, and a free text reply. The owner can answer while a turn is running. Codex approvals apply only to the current request.
+Claude Code and Codex permissions and questions, DeepSeek Harness permission requests, file, shell, MCP, and Lark reply approvals, and the arguments that `/mcp prompt` asks for appear as prompts when the run started in the desktop conversation, including from its background tasks. They use Telegram HTML, rows of buttons, and a free text reply. The owner can answer while a turn is running. Codex and DeepSeek Harness approvals apply only to the current request.
 
 ```json
 {"event": "prompt", "prompt_id": "p-3", "html": "<b>Shell 命令请求</b>\n来源：后台任务\n…",
@@ -329,7 +330,7 @@ Params: none. Result: `{"seq": 12, "tasks": [...]}` with every task in the share
 - `cancellable` is `true` when this backend can deliver to the origin, including Telegram while it runs under the desktop lease.
 - `pending_delivery` marks a saved result awaiting delivery. Reconciliation can resend it without rerunning the task.
 - `has_history` is `true` when the task's tape (`cortana:task:{id}`) already has persisted entries.
-- `active_run` is present when `running` is `true` and live progress is tracked in memory. It contains `run_id`, `started_at`, optional `resumed`, optional `delivering` (true once model execution finished and result delivery is in progress), `waiting_approval` (true only when the task is genuinely blocked awaiting synchronous owner approval or a question from Claude Code or Codex), `pending_approvals` (count of open non-blocking deferred approvals for this task), optional `usage`, and `steps`. Task tools expose only `call_id`, `name`, optional allowlist-extracted `summary`, `status`, timings, and optional in-memory redacted `activities`, `session_id`, and `context_tokens` on `claude_code` and `codex` calls. Raw tool `arguments`, `output`, `reasoning`, and `note` are omitted.
+- `active_run` is present when `running` is `true` and live progress is tracked in memory. It contains `run_id`, `started_at`, optional `resumed`, optional `delivering` (true once model execution finished and result delivery is in progress), `waiting_approval` (true only when the task is genuinely blocked awaiting synchronous owner approval or a question from Claude Code or Codex), `pending_approvals` (count of open non-blocking deferred approvals for this task), optional `usage`, and `steps`. Task tools expose only `call_id`, `name`, optional allowlist-extracted `summary`, `status`, timings, and optional in-memory redacted `activities`, `session_id`, and `context_tokens` on `claude_code`, `codex` and `dsh` calls. Raw tool `arguments`, `output`, `reasoning`, and `note` are omitted.
 - `origin` is the source conversation. Internal topic/thread identifiers are never included.
 
 ### Task progress events
@@ -344,7 +345,7 @@ Every task progress event carries a monotonic `seq`, `task` (task ID), and optio
 | `task_step_finished` | `seq`, `task`, `run_id`, `step`, `at`, `duration_ms`, `status`, optional `llm_duration_ms`, `usage`, `error` | The step ended (`done`, `error`, or `interrupted`), with sanitized short `error` if failed. |
 | `task_tool_started` | `seq`, `task`, `run_id`, `step`, `call_id`, `name`, optional `summary`, `at` | A tool call started inside the task step (`summary` uses structural allowlist fields only; raw `arguments` are omitted). |
 | `task_tool_finished` | `seq`, `task`, `run_id`, `step`, `call_id`, `name`, `is_error`, `at`, optional `duration_ms`, optional `activities` | The tool call finished (raw `output` is omitted; `activities` is included when ending the parent tool closed still-open sub-activities). |
-| `task_tool_activity` | `seq`, `task`, `run_id`, `step`, `call_id`, `waiting_approval`, optional `activities`, optional `session_id`, optional `context_tokens` | A running `claude_code` or `codex` call can report up to 40 redacted sub-steps, kept in memory only. Updates to just `session_id` or `context_tokens` omit `activities`. Item statuses include `running`, `done`, `error`, `waiting_approval`, `denied`, and `interrupted`. |
+| `task_tool_activity` | `seq`, `task`, `run_id`, `step`, `call_id`, `waiting_approval`, optional `activities`, optional `session_id`, optional `context_tokens` | A running `claude_code`, `codex` or `dsh` call can report up to 40 redacted sub-steps, kept in memory only. Updates to just `session_id` or `context_tokens` omit `activities`. Item statuses include `running`, `done`, `error`, `waiting_approval`, `denied`, and `interrupted`. |
 | `task_phase` | `seq`, `task`, `run_id`, `phase`, `at` | Run-level phase transition such as `"delivering"` after model steps complete. |
 | `task_approval` | `seq`, `task`, `run_id`, `waiting_approval`, `pending_approvals` | The task's blocking approval wait flag or non-blocking deferred approval count changed. |
 | `task_finished` | `seq`, `task`, `run_id`, `outcome`, `at`, optional `error` | The task run ended (`completed`, `failed`, `cancelled`, or `interrupted`) after clearing its active flight. |
@@ -368,14 +369,15 @@ This method accepts no parameters. It lists all registered agents and merges ses
 ```json
 {"enabled": true, "default_agent": "codex",
  "agents": [{"id": "claude_code", "label": "Claude Code", "enabled": false},
-            {"id": "codex", "label": "Codex", "enabled": true}],
+            {"id": "codex", "label": "Codex", "enabled": true},
+            {"id": "dsh", "label": "DeepSeek Harness", "enabled": true}],
  "sessions": [{"agent": "codex", "agent_label": "Codex", "id": "thread-1",
                "title": "Review changes", "cwd": "/work/app", "last_used": 1700000000000,
                "turns": 2, "context_tokens": null, "last_request": "Review", "last_reply": "Done",
                "running": false}]}
 ```
 
-The desktop uses the owning agent for resume commands and directory lookup. Legacy v4 hosts can still resolve Claude Code sessions through `claude_sessions`.
+The desktop uses the owning agent for resume commands and directory lookup. DeepSeek Harness uses a continuation prompt with the ACP session ID. LayerFS resolves source directories to managed workspaces for all three agents. Legacy v4 hosts can still resolve Claude Code sessions through `claude_sessions`.
 
 ### `claude_sessions`
 

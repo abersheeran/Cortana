@@ -38,7 +38,7 @@ const USAGE: &str = "Usage
 
 The default config file is $HOME/.cortana/config.toml.
 Add [lark] to observe Lark using the local lark-cli user login.
-Add [claude_code] or [codex] to enable local coding sessions. Cortana handles approvals by default.
+Add [claude_code], [codex] or [dsh] to enable local coding sessions. Cortana handles approvals by default.
 File tools are enabled by default. Use [files] to change approval, images, or enablement.
 Add [shell] to let Cortana run shell commands. Low-risk ones run without asking.
 Add [mcp] with [mcp.servers.<name>] tables to use the owner's MCP servers.
@@ -125,6 +125,9 @@ pub(super) struct Config {
     pub codex: Option<CodexConfig>,
     /// How Cortana handles Codex permissions and questions.
     pub codex_approval: ClaudeCodeApproval,
+    /// Local DeepSeek Harness ACP settings and approval mode.
+    pub dsh: Option<cortana_codex::AgentConfig>,
+    pub dsh_approval: ClaudeCodeApproval,
     /// Optional LayerFS workspace backend settings (`[code_agent.layerfs]`).
     pub layerfs: LayerfsConfig,
     pub files: Option<FilesConfig>,
@@ -190,6 +193,7 @@ impl Config {
             configured_default: self.configured_default,
             claude_code: self.claude_code.as_ref().map(|_| self.claude_code_approval),
             codex: self.codex.as_ref().map(|_| self.codex_approval),
+            dsh: self.dsh.as_ref().map(|_| self.dsh_approval),
         }
     }
 
@@ -359,6 +363,24 @@ impl Config {
         } else {
             None
         };
+        let dsh_approval = file
+            .dsh
+            .as_ref()
+            .map(|settings| settings.approval)
+            .unwrap_or_default();
+        let dsh = file
+            .dsh
+            .map(|settings| {
+                cortana_codex::AgentConfig {
+                    command: settings
+                        .command
+                        .unwrap_or_else(|| CodeAgentId::Dsh.spec().default_command.into()),
+                    args: settings.args,
+                    sessions_path: data_dir.join("dsh-sessions.json"),
+                }
+                .validated_dsh()
+            })
+            .transpose()?;
         let bypass = file.bypass;
         let files = file.files.unwrap_or_default();
         let home = lookup("HOME")
@@ -415,6 +437,8 @@ impl Config {
             claude_code_approval,
             codex,
             codex_approval,
+            dsh,
+            dsh_approval,
             layerfs,
             files,
             local_policy,
@@ -443,6 +467,7 @@ struct ConfigFile {
     code_agent: Option<CodeAgentSettings>,
     claude_code: Option<CodingSettings>,
     codex: Option<CodingSettings>,
+    dsh: Option<CodingSettings>,
     files: Option<FilesSettings>,
     shell: Option<ShellSettings>,
     sleep: Option<SleepSettings>,

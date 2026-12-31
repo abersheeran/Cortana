@@ -52,6 +52,7 @@ pub(super) struct Owners {
     lark_judge: OnceLock<AutoJudge>,
     claude_code: OnceLock<ClaudeCodePolicy>,
     codex: OnceLock<ClaudeCodePolicy>,
+    dsh: OnceLock<ClaudeCodePolicy>,
     /// Fallback for Claude Code refusals that could not be written to the tape.
     pub(super) claude_denials: DenialLedger,
 }
@@ -100,6 +101,11 @@ impl Owners {
     /// Install Codex screening independently of the Claude Code approval mode.
     pub(super) fn set_codex_policy(&self, policy: ClaudeCodePolicy) {
         let _ = self.codex.set(policy);
+    }
+
+    /// Configure permission screening independently for DeepSeek Harness.
+    pub(super) fn set_dsh_policy(&self, policy: ClaudeCodePolicy) {
+        let _ = self.dsh.set(policy);
     }
 
     /// Installs the judge used to review actions on sites the owner has allowed.
@@ -475,6 +481,7 @@ impl Owners {
 enum Agent {
     Claude,
     Codex,
+    Dsh,
 }
 
 impl Agent {
@@ -482,6 +489,7 @@ impl Agent {
         match self {
             Self::Claude => "Claude Code",
             Self::Codex => "Codex",
+            Self::Dsh => "DeepSeek Harness",
         }
     }
 
@@ -489,6 +497,7 @@ impl Agent {
         match self {
             Self::Claude => owners.claude_code.get(),
             Self::Codex => owners.codex.get(),
+            Self::Dsh => owners.dsh.get(),
         }
     }
 }
@@ -549,7 +558,11 @@ impl cortana_codex::Approver for Owners {
         };
         match self
             .approve_action(
-                Agent::Codex,
+                if ctx.call.name == "dsh" {
+                    Agent::Dsh
+                } else {
+                    Agent::Codex
+                },
                 ctx,
                 &codex_session(session),
                 &permission,
@@ -612,7 +625,7 @@ impl Owners {
         }
         let policy = agent.policy(self);
         let action = policy.map(|policy| ClaudeRequest::new(policy, session, request));
-        if agent == Agent::Codex
+        if agent != Agent::Claude
             && let Some(action) = &action
             && action.is_unverifiable()
             && let Some(reason) = action.hard
@@ -630,7 +643,7 @@ impl Owners {
                 if let Some(reason) = action.active_owner_denial(self, ctx).await {
                     return Approval::Deny(Some(reason.into()));
                 }
-                if agent == Agent::Codex
+                if agent != Agent::Claude
                     && let ClaudeDecision::Deny(reason) = action.targets_unchanged()
                 {
                     return Approval::Deny(Some(reason));
@@ -647,6 +660,7 @@ impl Owners {
                         "agent": match agent {
                             Agent::Claude => "claude_code",
                             Agent::Codex => "codex",
+                            Agent::Dsh => "dsh",
                         },
                         "session_id": session.id,
                         "tool": request.tool,
@@ -668,6 +682,7 @@ impl Owners {
             }
         }
         if let Some(action) = &action
+            && agent != Agent::Dsh
             && policy.is_some_and(|p| p.approval == ClaudeCodeApproval::Ask)
             && action.is_deterministically_authorized(self, ctx).await
         {
@@ -701,6 +716,7 @@ impl Owners {
                         match agent {
                             Agent::Claude => "回复这条消息：拒绝，并告诉 Claude Code 应该怎么做。",
                             Agent::Codex => "拒绝后请告诉 Codex 接下来怎么做。",
+                            Agent::Dsh => "回复文字可拒绝 DeepSeek Harness 的请求并说明原因。",
                         },
                         options,
                         &context,
@@ -723,6 +739,7 @@ impl Owners {
                         match agent {
                             Agent::Claude => "输入选项编号；或者输入文字，表示拒绝并告诉 Claude Code 应该怎么做。",
                             Agent::Codex => "输入选项编号；或者输入文字，表示拒绝并告诉 Codex 应该怎么做。",
+                            Agent::Dsh => "输入选项编号，或输入文字拒绝 DeepSeek Harness 的请求。",
                         },
                         options,
                     )
@@ -740,7 +757,7 @@ impl Owners {
         } else {
             prompt().await
         };
-        if agent == Agent::Codex {
+        if agent != Agent::Claude {
             if !self.is_run_authorized(run).await {
                 return Approval::Deny(Some(REVOKED.into()));
             }
@@ -835,7 +852,7 @@ impl Owners {
             }
         };
         match answer {
-            Ok(_) if agent == Agent::Codex && !self.is_run_authorized(run).await => None,
+            Ok(_) if agent != Agent::Claude && !self.is_run_authorized(run).await => None,
             Ok(answer) => answer,
             Err(_) => {
                 tracing::warn!(

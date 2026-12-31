@@ -1160,7 +1160,7 @@ pub(super) fn summarize_task_tool(name: &str, args: &Value) -> Option<String> {
     };
     match name {
         "shell" => field("command").and_then(summarize_shell_command),
-        "claude_code" | "codex" | "codex_sessions" => {
+        "claude_code" | "codex" | "codex_sessions" | "dsh" | "dsh_sessions" => {
             field("cwd").and_then(sanitize_shown_path).or_else(|| {
                 field("session")
                     .and_then(sanitize_identifier)

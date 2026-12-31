@@ -171,6 +171,15 @@ body {
   pointer-events: none;
 }
 :is(.task-filters, .file-modes) > button { position: relative; }
+/* Agent names vary in length. Follow the selected button instead of a fixed grid cell. */
+.session-list .task-filters button[aria-pressed="true"] { anchor-name: --active-agent; }
+.session-list .task-filters::before {
+  position-anchor: --active-agent;
+  left: anchor(left);
+  width: anchor-size(width);
+  transform: none;
+  transition: left var(--spring), width var(--spring);
+}
 @media (prefers-reduced-motion: no-preference) {
   .confirm[open] {
     animation: expand-glass .19s cubic-bezier(.2, .88, .32, 1.15);

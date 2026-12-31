@@ -15,6 +15,7 @@ import { access, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs
 import { tmpdir } from 'node:os';
 import { editConfiguration } from '../dist/main/configuration.js';
 import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Backend } from '../dist/main/backend.js';
@@ -70,11 +71,15 @@ test('real backend speaks NDJSON through Backend and shuts down cleanly', {
   assert.equal(ready.data_dir, fixture.data);
   assert.equal(ready.tape, 'desktop');
   assert.equal(ready.timezone, '+08:00');
+  const layerfs = ready.features.code_agent.layerfs;
+  assert.equal(layerfs.enabled, false);
+  assert.equal(typeof layerfs.available, 'boolean');
   assert.deepEqual(ready.features, {
-    reply_to: true, shell: 'ask', files: 'auto', claude_code: false, codex: false, mcp: false, sleep_idle_minutes: 0,
-    code_agent: { configured_default: null, default: null, agents: [
+    reply_to: true, bypass: false, shell: 'ask', files: 'auto', claude_code: false, codex: false, dsh: false, mcp: false, sleep_idle_minutes: 0,
+    code_agent: { layerfs, configured_default: null, default: null, agents: [
       { id: 'claude_code', label: 'Claude Code', enabled: false, approval: null },
       { id: 'codex', label: 'Codex', enabled: false, approval: null },
+      { id: 'dsh', label: 'DeepSeek Harness', enabled: false, approval: null },
     ] },
   });
   assert.ok(channels.channels.some(({ name }) => name === 'desktop'));
@@ -399,9 +404,12 @@ test('Code Agent preference and session RPCs work offline across backend restart
   const selected = await save(initial, [{ path, value: 'codex' }]);
   assert.equal(selected.snapshot.settings.code_agent.default, 'codex');
   assert.match(await readFile(config, 'utf8'), /args=\["--token", "private-fixture"\]/);
-  assert.deepEqual(await start(), { configured_default: 'codex', default: 'codex', agents: [
+  const selectedStatus = await start();
+  assert.equal(selectedStatus.layerfs.enabled, false);
+  assert.deepEqual(selectedStatus, { layerfs: selectedStatus.layerfs, configured_default: 'codex', default: 'codex', agents: [
     { id: 'claude_code', label: 'Claude Code', enabled: true, approval: 'auto' },
     { id: 'codex', label: 'Codex', enabled: true, approval: 'ask' },
+    { id: 'dsh', label: 'DeepSeek Harness', enabled: false, approval: null },
   ] });
   const all = await backend.request('code_sessions');
   assert.equal(all.default_agent, 'codex');
@@ -419,4 +427,83 @@ test('Code Agent preference and session RPCs work offline across backend restart
   const saved = await readFile(config, 'utf8');
   assert.doesNotMatch(saved, /\[code_agent\]/);
   assert.match(saved, /# keep[\s\S]*args=\[\]\napproval="auto"/);
+});
+
+test('DeepSeek Harness dispatch, one-shot permissions, resume and cancellation over ACP', {
+  skip: !existsSync(releaseBinary) && releaseMissing, timeout: 45_000,
+}, async (t) => {
+  const fixture = await createRealFixture();
+  const { root, data, config, env } = fixture;
+  const events = [];
+  const backend = new Backend(config, new DiagnosticLog(join(root, 'backend.log')), (update) => {
+    if (update.type === 'event') events.push(update.event);
+  });
+  t.after(async () => {
+    try { await backend.stop(); }
+    finally { await fixture.close(); }
+  });
+  const peer = fileURLToPath(new URL('./fake-dsh.mjs', import.meta.url));
+  const initial = (await readFile(config, 'utf8')).replace('context_tokens = 64', 'context_tokens = 64000');
+  await writeFile(config, initial + '\n[claude_code]\ncommand="unused"\n[dsh]\napproval="ask"\n' +
+    'command=' + JSON.stringify(process.execPath) + '\nargs=' + JSON.stringify([peer]) + '\n');
+  for (const [index, action] of ['start', 'resume', 'cancel', 'failure'].entries()) {
+    const id = index + 1;
+    const now = Date.now();
+    const prompt = '请用 DeepSeek Harness 执行检查。Harness fixture:' + JSON.stringify({ action, cwd: root });
+    await writeFile(join(data, 'tasks.json'), JSON.stringify({ next_id: id + 1, tasks: [{
+      id, thread: 'desktop', origin: 'desktop', created: now, next: now, start: 'now', every_minutes: null, prompt,
+    }] }));
+    events.length = 0;
+    backend.start(releaseBinary, config, root, env);
+    if (action === 'failure') {
+      await waitFor('DSH failure', () => events.some((e) => e.event === 'task_finished'));
+      const history = await backend.request('history');
+      const delivered = history.items.at(-1).text;
+      assert.match(delivered, /DeepSeek Harness session\/prompt failed \(-32000\)/);
+      const list = await backend.request('code_sessions');
+      assert.equal(list.sessions[0].running, false);
+      assert.doesNotMatch(JSON.stringify({ history, list, events }), /PRIVATE_MODEL_RESPONSE|PRIVATE_STDERR/);
+      break;
+    }
+    const card = await waitFor('DSH permission', () => events.find((e) => e.event === 'prompt'));
+    assert.match(card.html, /DeepSeek Harness/);
+    assert.match(card.html, /sample\.txt/);
+    assert.doesNotMatch(JSON.stringify(card.buttons), /always/);
+    const pid = Number(await readFile(join(root, 'runtime.pid'), 'utf8'));
+    const snapshot = await backend.request('tasks');
+    const active = snapshot.tasks.find((task) => task.id === id).active_run;
+    assert.equal(active.waiting_approval, true);
+    assert.doesNotMatch(JSON.stringify(active), /private file body|private thought/);
+    assert.ok(events.some((e) => e.event === 'task_tool_activity' && e.session_id === 'harness-1'));
+    const list = () => backend.request('code_sessions');
+    assert.equal((await list()).default_agent, 'claude_code');
+    assert.equal((await list()).sessions[0].running, true);
+    if (action === 'cancel') {
+      assert.equal((await backend.request('task_cancel', { id })).cancelled, true);
+      await waitFor('cancelled DSH process to exit', () => !running(pid));
+      await waitFor('dismissed approval', () => events.some((e) => e.event === 'prompt_closed'));
+    } else {
+      await backend.request('answer', action === 'start'
+        ? { prompt_id: card.prompt_id, button: 'allow' }
+        : { prompt_id: card.prompt_id, text: 'Do not write.' });
+      await waitFor('DSH completion', () => events.some((e) => e.event === 'task_finished'));
+      const history = await backend.request('history');
+      const delivered = history.items.at(-1).text;
+      const prefix = '[Task #' + id + '] ';
+      assert.ok(delivered.startsWith(prefix));
+      const result = JSON.parse(delivered.slice(prefix.length));
+      assert.equal(result.result, 'reply ' + action);
+      assert.equal(result.status, 'success');
+      assert.deepEqual(result.denied, action === 'start' ? [] : [{ tool: 'Write', reason: 'Do not write.' }]);
+      assert.equal(await readFile(join(root, 'closed-' + action), 'utf8'), 'yes');
+    }
+    const { sessions } = await list();
+    assert.equal(sessions.length, 1);
+    assert.partialDeepStrictEqual(sessions[0], {
+      id: 'harness-1', agent: 'dsh', agent_label: 'DeepSeek Harness', context_tokens: 321,
+      turns: Math.min(id, 2), running: false, last_reply: action === 'start' ? 'reply start' : 'reply resume',
+    });
+    assert.equal(running(pid), false);
+    await backend.stop();
+  }
 });

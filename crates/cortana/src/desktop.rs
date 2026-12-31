@@ -212,6 +212,7 @@ pub(super) fn status(config_path: &Path, config: &Config) -> Result<Value, BoxEr
             "bypass": config.bypass,
             "claude_code": config.claude_code.is_some(),
             "codex": config.codex.is_some(),
+            "dsh": config.dsh.is_some(),
             "code_agent": {
                 "configured_default": policy.configured_default,
                 "default": policy.effective_default(),

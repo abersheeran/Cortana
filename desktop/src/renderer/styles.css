@@ -2209,9 +2209,14 @@ button.attachment-card:hover { border-color: var(--accent); background: var(--ac
   padding-block: 13px;
 }
 .work-toolbar .search-input { flex: 1 1 180px; max-width: 260px; margin-inline-start: auto; }
-.session-list .task-filters { flex-basis: 306px; }
 .session-count { white-space: nowrap; }
 .task-filters { flex: 0 1 360px; }
+.session-list .task-filters { display: flex; flex: 0 1 auto; }
+.session-list .task-filters button {
+  flex: 1 0 auto;
+  padding-inline: clamp(10px, 2.5cqw, 22px);
+  white-space: nowrap;
+}
 .task-filters button {
   display: flex;
   justify-content: center;
@@ -2305,9 +2310,6 @@ button.attachment-card:hover { border-color: var(--accent); background: var(--ac
   .backend-details .fields > div:nth-child(even) { border-inline-start: 1px solid var(--line); }
   .backend-details .fields > div:nth-child(odd) { border-inline-start: 0; }
   .backend-details .fields > div:last-child { grid-column: 1 / -1; }
-  .session-list .task-filters { flex-basis: 100%; }
-  .session-list .search-input { max-width: none; }
-  .session-list { scroll-padding-block-start: calc(var(--bar-height) + 106px); }
 }
 .session-card summary :is(h2, .path) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .session-card[open] summary h2 { white-space: normal; }
@@ -3176,6 +3178,11 @@ button.attachment-card:hover { border-color: var(--accent); background: var(--ac
   .record-entry .record-call-row { flex-wrap: wrap; gap: 4px 7px; }
   .record-call-row .record-tool-name { max-width: calc(100% - 16px); }
   .record-call-summary { flex-basis: 100%; padding-inline-start: 14px; }
+}
+@container (width < 850px) {
+  .session-list .task-filters { flex-basis: 100%; }
+  .session-list .work-toolbar .search-input { max-width: none; }
+  .session-list { scroll-padding-block-start: calc(var(--bar-height) + 106px); }
 }
 @container (max-width: 580px) {
   .task-card, .session-card { padding: 14px; }

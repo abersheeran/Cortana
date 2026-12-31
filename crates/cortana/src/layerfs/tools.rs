@@ -45,7 +45,7 @@ fn default_true() -> bool {
 pub(crate) fn workspace_tool(manager: LayerfsManager) -> Arc<dyn Tool> {
     tool(
         "layerfs_workspace",
-        "Manage isolated LayerFS workspaces shared by Claude Code and Codex. \
+        "Manage isolated LayerFS workspaces shared by enabled Code Agents. \
          Actions: \
          `status` (check LayerFS availability, active projects/workspaces, mount health, pending deliveries); \
          `create` (import `source` directory with security & .gitignore filtering, or reuse existing project/baseline, and mount a workspace); \

@@ -154,6 +154,16 @@ async function complete(request, response, plain, mediaHold, stageStep2Ready, st
   const owner = messages.findLastIndex(({ role }) => role === 'user');
   const content = messages[owner]?.content;
   const input = textOf(content);
+  if (input.includes('Harness fixture:')) {
+    const { action, cwd } = JSON.parse(input.split('Harness fixture:')[1].split('\n')[0]);
+    const calls = messages.slice(owner + 1).filter((message) => message.role === 'tool');
+    if (calls.length >= 2) return reply(response, textOf(calls.at(-1).content));
+    const args = action === 'start' ? { cwd, title: 'ACP test', prompt: action } : { session: 'harness-1', prompt: action };
+    const name = calls.length ? 'dsh' : 'dsh_sessions';
+    chunk(response, { tool_calls: [{ index: 0, id: 'call-' + name, type: 'function',
+      function: { name, arguments: JSON.stringify(calls.length ? args : { cwd }) } }] });
+    return finish(response, 'tool_calls');
+  }
   if (input.includes('[Desktop reply context.')) {
     replyInputs.push(messages.map(({ role, content }) => ({ role, text: textOf(content) })));
   }

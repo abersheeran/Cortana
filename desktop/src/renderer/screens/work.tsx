@@ -1,5 +1,5 @@
 import { revealLabel } from '../platform';
-import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { CodeSession, Task } from '../../shared/protocol.js';
 import { api } from '../api';
 import { Badge, Confirm, CopyButton, Empty, ErrorLine, Fields, HeaderActions, Icon, Markdown, useResource, type Notify } from '../components';
@@ -208,6 +208,9 @@ export function TasksScreen({
 }
 
 function ResumeCommand({ session }: { session: CodeSession }) {
+  if (session.agent === 'dsh') {
+    return <CopyButton label="复制续接提示" text={`请用 DeepSeek Harness 继续会话 ${session.id}。`} />;
+  }
   const text = codeAgentResumeCommand(session.agent, session.cwd, session.id);
   return text ? <CopyButton label="复制继续命令" text={text} /> : null;
 }
@@ -233,8 +236,7 @@ export function ClaudeScreen({ notify, actions, configure }: { notify: Notify; a
       <button className="button primary" onClick={configure}>前往设置</button></div>}
     {data?.enabled && !data.sessions.length && <Empty>还没有 Code Agent 会话。</Empty>}
     {!!data?.sessions.length && <div className="work-toolbar">
-      {agents.length > 1 && <div className="task-filters" role="group" aria-label="按代理筛选"
-        style={{ '--segments': agents.length + 1, '--index': agents.findIndex((a) => a.id === active) + 1 } as CSSProperties}>
+      {agents.length > 1 && <div className="task-filters" role="group" aria-label="按代理筛选">
         {[{ id: '', label: '全部' }, ...agents].map(({ id, label }) => <button key={id} type="button"
           aria-pressed={active === id} onClick={() => { setFilter(id); setLimit(pageSize); }}>{label}</button>)}
       </div>}
