@@ -70,9 +70,13 @@ test('real backend speaks NDJSON through Backend and shuts down cleanly', {
   assert.equal(ready.data_dir, fixture.data);
   assert.equal(ready.tape, 'desktop');
   assert.equal(ready.timezone, '+08:00');
+  const layerfs = ready.features.code_agent.layerfs;
+  assert.equal(layerfs.enabled, false);
+  assert.equal(typeof layerfs.available, 'boolean');
+  if (process.platform === 'win32') assert.equal(layerfs.platform_supported, true);
   assert.deepEqual(ready.features, {
-    reply_to: true, shell: 'ask', files: 'auto', claude_code: false, codex: false, mcp: false, sleep_idle_minutes: 0,
-    code_agent: { configured_default: null, default: null, agents: [
+    reply_to: true, bypass: false, shell: 'ask', files: 'auto', claude_code: false, codex: false, mcp: false, sleep_idle_minutes: 0,
+    code_agent: { layerfs, configured_default: null, default: null, agents: [
       { id: 'claude_code', label: 'Claude Code', enabled: false, approval: null },
       { id: 'codex', label: 'Codex', enabled: false, approval: null },
     ] },
@@ -399,7 +403,9 @@ test('Code Agent preference and session RPCs work offline across backend restart
   const selected = await save(initial, [{ path, value: 'codex' }]);
   assert.equal(selected.snapshot.settings.code_agent.default, 'codex');
   assert.match(await readFile(config, 'utf8'), /args=\["--token", "private-fixture"\]/);
-  assert.deepEqual(await start(), { configured_default: 'codex', default: 'codex', agents: [
+  const selectedStatus = await start();
+  assert.equal(selectedStatus.layerfs.enabled, false);
+  assert.deepEqual(selectedStatus, { layerfs: selectedStatus.layerfs, configured_default: 'codex', default: 'codex', agents: [
     { id: 'claude_code', label: 'Claude Code', enabled: true, approval: 'auto' },
     { id: 'codex', label: 'Codex', enabled: true, approval: 'ask' },
   ] });

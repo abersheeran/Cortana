@@ -193,6 +193,8 @@ pub(crate) async fn prepare_delivery_plan(
     );
 
     fs::create_dir_all(export_dir)?;
+    #[cfg(windows)]
+    let _ = branch;
 
     let mut ops = Vec::new();
     let mut skipped_identical = Vec::new();
@@ -258,6 +260,9 @@ pub(crate) async fn prepare_delivery_plan(
         if let Some(parent) = export_dest.parent() {
             fs::create_dir_all(parent)?;
         }
+        #[cfg(windows)]
+        cli.export_verified(workspace_mount, &export_dest, delivery_commit, rel)?;
+        #[cfg(not(windows))]
         cli.project_export_path(
             &project.layerfs_project,
             branch,
@@ -662,7 +667,8 @@ fn sibling_tmp_path(dest: &Path, tag: &str) -> PathBuf {
 }
 
 fn is_git_internal(rel: &str) -> bool {
-    rel.split('/').any(|comp| comp == ".git")
+    rel.split('/')
+        .any(|comp| comp == ".git" || (cfg!(windows) && comp.eq_ignore_ascii_case(".git")))
 }
 
 fn is_safe_rel_path(rel: &str) -> bool {

@@ -856,6 +856,11 @@ impl LayerfsManager {
             .id
             .clone();
         self.require_not_busy(&target_id, "restore")?;
+        if cfg!(windows) {
+            return Err(LayerfsError::Invalid(
+                "Windows 原生 LayerFS 请用 fork + at 从快照开启独立工作区，原会话不变。".into(),
+            ));
+        }
 
         let ws = self.ensure_mounted_locked(&mut ledger, &target_id).await?;
         let project = ledger
@@ -1489,13 +1494,15 @@ impl LayerfsManager {
                 }
                 return Err(err);
             }
-            // Remove now-empty mount directory on host.
+            // The Windows UNC is owned by LayerFS. Never unlink it.
+            #[cfg(not(windows))]
             let _ = fs::remove_dir(&ws.mount_path);
             unmounted.push(ws.id.clone());
 
             // Remove workspace branch if it is not the project's shared baseline or main.
             let is_baseline = project.baseline_branch.as_deref() == Some(ws.branch.as_str());
-            if ws.branch != "main"
+            if !cfg!(windows)
+                && ws.branch != "main"
                 && !is_baseline
                 && self
                     .0
@@ -1514,7 +1521,10 @@ impl LayerfsManager {
         }
 
         let mut deleted_projects = Vec::new();
-        if delete_project {
+        if delete_project && cfg!(windows) {
+            skipped
+                .push(json!({"reason": "Windows 原生 CLI 暂不支持删除项目，已保留分支与存储。"}));
+        } else if delete_project {
             let proj_ref = project_id.or_else(|| {
                 workspace_id
                     .and_then(|wid| ledger.find_workspace(wid))
@@ -1701,49 +1711,46 @@ impl LayerfsManager {
         workspace_id: &str,
         agent: CodeAgentId,
         session_id: Option<&str>,
-    ) {
+    ) -> Result<(), LayerfsError> {
         let _guard = self.0.lock.lock().await;
-        let Ok(mut ledger) = Ledger::load(&self.0.ledger_path) else {
-            return;
-        };
-        let mut dirty_ledger = false;
+        let mut ledger = Ledger::load(&self.0.ledger_path)?;
         if let Some(sid) = session_id.filter(|s| !s.is_empty())
             && ledger.bind_session(workspace_id, agent, sid)
         {
-            dirty_ledger = true;
+            ledger.save(&self.0.ledger_path)?;
         }
         if let Some(ws) = ledger.find_workspace(workspace_id).cloned()
             && ws.state != WorkspaceState::Archived
-            && let Ok(status) = self.0.cli.workspace_status(&ws.layerfs_workspace).await
-            && status.has_changes
+            && self
+                .0
+                .cli
+                .workspace_status(&ws.layerfs_workspace)
+                .await?
+                .has_changes
         {
             let msg = format!("auto-checkpoint after {} turn", agent.spec().tool);
-            if let Ok(out) = self
+            let out = self
                 .0
                 .cli
                 .workspace_commit(&ws.layerfs_workspace, &msg)
-                .await
-            {
-                let snap_id = format!("snap-{}", ledger.next_id());
-                let now = now_ms();
-                if let Some(ws_mut) = ledger.find_workspace_mut(&ws.id) {
-                    ws_mut.last_commit = out.commit.clone();
-                    ws_mut.updated_at = now;
-                    ws_mut.snapshots.push(SnapshotRecord {
-                        id: snap_id,
-                        commit: out.commit,
-                        branch: ws.branch.clone(),
-                        message: msg,
-                        auto: true,
-                        created_at: now,
-                    });
-                    dirty_ledger = true;
-                }
+                .await?;
+            let snap_id = format!("snap-{}", ledger.next_id());
+            let now = now_ms();
+            if let Some(ws_mut) = ledger.find_workspace_mut(&ws.id) {
+                ws_mut.last_commit = out.commit.clone();
+                ws_mut.updated_at = now;
+                ws_mut.snapshots.push(SnapshotRecord {
+                    id: snap_id,
+                    commit: out.commit,
+                    branch: ws.branch,
+                    message: msg,
+                    auto: true,
+                    created_at: now,
+                });
+                ledger.save(&self.0.ledger_path)?;
             }
         }
-        if dirty_ledger {
-            let _ = ledger.save(&self.0.ledger_path);
-        }
+        Ok(())
     }
 
     async fn fork_and_mount_locked(
@@ -1761,10 +1768,12 @@ impl LayerfsManager {
         let branch = format!("b-{slug}-{seq}");
         let mount_path = self.0.config.mount_root.join(&ws_id);
 
+        #[cfg(not(windows))]
         if mount_path.exists() {
             // Ensure mount directory is clean and empty before mounting.
             let _ = fs::remove_dir(&mount_path);
         }
+        #[cfg(not(windows))]
         fs::create_dir_all(&mount_path)?;
 
         let forked_commit = self
@@ -1781,11 +1790,13 @@ impl LayerfsManager {
         {
             Ok(out) => out,
             Err(err) => {
+                #[cfg(not(windows))]
                 let _ = self
                     .0
                     .cli
                     .branch_remove(&project.layerfs_project, &branch)
                     .await;
+                #[cfg(not(windows))]
                 let _ = fs::remove_dir(&mount_path);
                 return Err(err);
             }
@@ -1828,6 +1839,33 @@ impl LayerfsManager {
         Ok(ws)
     }
 
+    #[cfg(windows)]
+    async fn check_or_remount_locked(
+        &self,
+        ledger: &mut Ledger,
+        workspace_id: &str,
+    ) -> Result<(WorkspaceRecord, bool), LayerfsError> {
+        let ws = ledger
+            .find_workspace(workspace_id)
+            .cloned()
+            .ok_or_else(|| LayerfsError::Invalid("工作区不存在".into()))?;
+        if ws.state == WorkspaceState::Archived {
+            return Err(LayerfsError::Invalid("工作区已归档".into()));
+        }
+        let live = self.0.cli.workspace_status(&ws.layerfs_workspace).await?;
+        if !self
+            .0
+            .cli
+            .matches_endpoint(&ws.layerfs_workspace, &ws.mount_path, &ws.branch)?
+            || live.commit.as_ref() != Some(&ws.last_commit)
+            || !self.0.cli.workspace_doctor(&ws.layerfs_workspace).await?.ok
+        {
+            return Err(LayerfsError::Invalid("Windows LayerFS 工作目录或版本不匹配。请从已确认的快照 fork 新工作区，原会话不会改用其他目录。".into()));
+        }
+        Ok((ws, false))
+    }
+
+    #[cfg(not(windows))]
     /// Check mount health; if the mount was dropped (e.g. crash/reboot/daemon exit),
     /// remount the workspace branch at the EXACT same `mount_path` without losing committed work.
     async fn check_or_remount_locked(

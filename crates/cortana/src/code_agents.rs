@@ -883,7 +883,10 @@ impl Tool for AgentTurnTool {
                 // `turn._busy` stays held across the durability checkpoint and drops even on cancel.
                 layerfs
                     .finish_code_agent_turn(&turn.workspace_id, turn.agent, session_id.as_deref())
-                    .await;
+                    .await
+                    .map_err(|e| {
+                        format!("LayerFS 检查点未确认，已保留工作目录，勿重复运行原任务：{e}")
+                    })?;
             }
             drop(turn);
         }
@@ -1417,7 +1420,8 @@ impl Hook for CodeAgentDispatcher {
         // Hold `turn._busy` until the post-turn durability checkpoint completes.
         layerfs
             .finish_code_agent_turn(&turn.workspace_id, turn.agent, session_id.as_deref())
-            .await;
+            .await
+            .map_err(|e| format!("LayerFS 检查点未确认，已保留工作目录，勿重复运行原任务：{e}"))?;
         drop(turn);
         Ok(())
     }

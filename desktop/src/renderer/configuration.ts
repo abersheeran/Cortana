@@ -157,9 +157,9 @@ export const layerfsPathFields: Group = {
   title: 'LayerFS 命令与目录',
   path: ['code_agent', 'layerfs'],
   fields: [
-    text('command', 'LayerFS 命令', 'layerfs', '留空时使用 PATH 中的 layerfs。'),
+    text('command', 'LayerFS 命令', 'layerfs', isWindows ? '指定 Windows 原生 layerfs.exe，配套的 layerfs-service.exe 必须在同一目录。' : '留空时使用 PATH 中的 layerfs。'),
     text('root', '数据仓库目录', '<data_dir>/layerfs/store', '留空时保存在数据目录下的 layerfs/store，受 Cortana 文件保护。'),
-    text('mount_root', '工作区挂载目录', isWindows ? '当前平台不支持本机挂载' : '~/Library/Caches/Cortana/layerfs-mounts',
+    text('mount_root', isWindows ? '本地工作目录' : '工作区挂载目录', isWindows ? '~/.cache/cortana/layerfs-mounts' : '~/Library/Caches/Cortana/layerfs-mounts',
       '必须位于数据目录之外，避免与 Cortana 受保护数据重叠。'),
   ],
 };

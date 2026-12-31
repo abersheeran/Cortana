@@ -151,10 +151,13 @@ struct SecurityDescriptor(PSECURITY_DESCRIPTOR);
 #[cfg(windows)]
 impl SecurityDescriptor {
     fn new(inherit: bool) -> io::Result<Self> {
+        Self::from_sddl(&private_sddl(&current_user_sid()?, inherit))
+    }
+
+    fn from_sddl(sddl: &str) -> io::Result<Self> {
         use windows_sys::Win32::Security::Authorization::{
             ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
         };
-        let sddl = private_sddl(&current_user_sid()?, inherit);
         let wide: Vec<_> = sddl.encode_utf16().chain([0]).collect();
         let mut descriptor = null_mut();
         // SAFETY: wide is NUL-terminated. On success we own the descriptor.
@@ -291,9 +294,36 @@ fn attributes_handle(path: &Path, access: u32) -> io::Result<File> {
 /// filesystem cannot enforce an inheritable protected DACL.
 #[cfg(windows)]
 pub fn create_private_dir(path: &Path) -> io::Result<()> {
+    create_directory(path, SecurityDescriptor::new(true)?)
+}
+
+/// Return a stable local directory identity. Refuse links and junctions.
+#[cfg(windows)]
+pub fn directory_identity(path: &Path) -> io::Result<(u32, u64)> {
+    let dir = attributes_handle(path, 0)?;
+    let info = file_info(&dir)?;
+    if info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)
+        != FILE_ATTRIBUTE_DIRECTORY
+    {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok(identity(&info))
+}
+
+/// Create a directory inheritable only by the current user. Some native
+/// stores reject even the Administrators and OWNER RIGHTS entries of our
+/// normal private DACL. Never weaken an existing directory to make it fit.
+#[cfg(windows)]
+pub fn create_user_only_dir(path: &Path) -> io::Result<()> {
+    let sid = current_user_sid()?;
+    let desc = SecurityDescriptor::from_sddl(&format!("D:P(A;OICI;FA;;;{sid})"))?;
+    create_directory(path, desc)
+}
+
+#[cfg(windows)]
+fn create_directory(path: &Path, desc: SecurityDescriptor) -> io::Result<()> {
     use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
     let wide = wide_path(path)?;
-    let desc = SecurityDescriptor::new(true)?;
     // SAFETY: the terminated name and the descriptor outlive the call.
     if unsafe { CreateDirectoryW(wide.as_ptr(), &desc.attributes()) } == 0 {
         return Err(io::Error::last_os_error());

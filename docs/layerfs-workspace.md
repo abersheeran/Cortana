@@ -69,7 +69,7 @@ When `[code_agent.layerfs].enabled = true`, Cortana exposes a single cohesive to
 `CodeAgentDispatcher` enforces LayerFS isolation uniformly for both `claude_code` and `codex`:
 
 - **Session discovery by source `cwd`**: `claude_code_sessions` and `codex_sessions` are wrapped transparently so querying with `cwd = <source_root>` (including subdirectories/parents and after backend restarts) discovers both direct sessions and sessions executed inside LayerFS mounts imported from `<source_root>`, enriching LayerFS sessions with `layerfs_managed`, `source_root`, `layerfs_workspace`, `layerfs_project`, `layerfs_state`, and `layerfs_mount_path`.
-- **Zero silent fallback (when ON)**: When LayerFS is enabled, any unavailability (missing `layerfs`, unsupported platform such as native Windows without WSL2, broad/forbidden `cwd`, or mount/init/recovery error) **denies the Code Agent tool call with an explicit error** instead of running directly in the original source directory.
+- **Zero silent fallback (when ON)**: When LayerFS is enabled, any unavailability (missing `layerfs`, unsupported platform or unavailable Windows NFS client, broad/forbidden `cwd`, or mount/init/recovery error) **denies the Code Agent tool call with an explicit error** instead of running directly in the original source directory.
 - **Unmounted-mount guard (when OFF)**: When LayerFS is disabled (`enabled = false`), attempting to resume an old LayerFS-managed session or passing a `cwd` inside a recorded workspace mount or `mount_root` / `root` is **explicitly denied**, preventing accidental writes into unmounted/empty mount directories while leaving normal non-LayerFS sessions and source directories unchanged.
 - **New session (`session` omitted)**:
   - If `cwd` is already inside an active managed LayerFS workspace, verifies/recovers its mount and proceeds.
@@ -99,7 +99,7 @@ If **any** conflict is detected, delivery aborts before writing a single byte to
 
 - **macOS (arm64/x64)**: Supported via LayerFS host loopback NFS mount (`--host`). `--writeback` is unsupported by LayerFS on macOS and is not used.
 - **Linux**: Supported via LayerFS host mount (`--host`).
-- **Windows (native)**: LayerFS v2.0.1 does not support native Windows host mounts (requires WSL2). Cortana starts normally, reports `platform_supported: false` in Settings, and refuses LayerFS-backed Code Agent execution explicitly without silently falling back to the original directory.
+- **Windows** has an experimental native adapter with the requirements and limitations below.
 - **Verified upstream LayerFS v2.0.1 CLI behaviors handled by Cortana**:
   - CLI `--json --detail --caller <name>` flags follow the subcommand, and structured error JSON (`Exists`, `NotFound`, `Dirty`, `Conflict`) is written to **stderr** (parsed alongside stdout).
   - `workspace status` emits `changes` as a JSON array with `changes_count: null` when untruncated; `workspace doctor` reports `"status": "ok"` (no boolean `ok` field).
@@ -107,3 +107,15 @@ If **any** conflict is detected, delivery aborts before writing a single byte to
   - Removed branch names remain reserved until compaction; Cortana assigns monotonic unique branch names (`ws-<seq>`, `baseline-<seq>`).
   - `store compact <store>` reclaims dead object bytes when no `layerfs-daemon` holds the SQLite sidecar, and returns `Conflict: Store sidecar remains after seal` while `layerfs-daemon` remains active after host mounts in v2.0.1. `cleanup` treats `store compact` as best-effort (`freed_bytes: null` when deferred) and never stops the shared `macos-host` machine mid-session.
 
+
+
+## 8. Native Windows adapter (experimental)
+
+The [Windows controller draft](https://github.com/Ephemeral-AI-Lab/layerfs/pull/1894) provides a separate host CLI. The [tested revision](https://github.com/NelsonLongxiang/layerfs/blob/055c62be44ef6c168d5f89f6e3e58d40de448434/docs/architecture/api/sdk/windows-nfs.md) also reports version 2.0.1. A version number alone cannot identify this build. Keep the matching `layerfs.exe` and `layerfs-service.exe` together, enable Client for NFS on a trusted single-user host and select the executable in Code Agent settings. Use fresh local NTFS paths. The controller requires a private Store and exclusive use of its loopback NFS endpoints. Cortana does not install a service or change system features.
+
+Windows sandbox accounts cannot reliably use the caller's UNC path as their working directory. Cortana alone opens the native writable export. Each agent gets a stable, private NTFS checkout under `mount_root`. The Store shares the fork baseline, while each local checkout consumes space for one copy of the files. Initialization and checkpoints perform full file hashing. A checkpoint transfers changes, verifies the resulting tree, waits for a later NFS UMNT acknowledgement, closes the export, commits and verifies the resulting history before retiring the overlay. Allow for the Windows NFS idle interval. Changes in the checkout remain local until an explicit delivery passes the existing policy and conflict checks.
+
+- Keep the private Store, Cortana ledger and checkout together. Only Cortana should operate on these branches. A missing or replaced checkout and an unexpected head are errors. Preserve the runtime and inspect uncertain operations before taking any further action.
+- File manifests record regular files and hashes. The transport escapes Unicode and reserved names in the private Store. The checkout and user project keep the original names. Reparse points, hard-linked checkout files and unsupported paths are rejected. Empty directories, file modes and inline patch text are outside this adapter's file comparison.
+- Use `fork` with `at` for a previous snapshot. In-place restore, automatic reconstruction of a missing checkout, branch/project deletion and compaction are unavailable. Cleanup checks the original directory identity and retains Store history.
+- Run the real integration test on an equipped host by setting `CORTANA_REAL_LAYERFS_BIN` to the native executable and running `cargo test -p cortana --bin cortana native_windows_checkpoint_fork_conflict_delivery_and_cleanup -- --ignored`. This exercises the CLI, service, checkpoint, independent fork, restart, conflict handling, delivery and cleanup on disposable files.

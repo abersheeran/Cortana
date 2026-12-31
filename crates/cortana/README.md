@@ -91,7 +91,7 @@ idle_minutes = 30                       # Default 30. Use 0 to disable automatic
 [code_agent]                            # Optional preference for new sessions.
 default = "claude_code"                # "claude_code" or "codex". Omit for automatic selection.
 
-[code_agent.layerfs]                    # Optional workspace backend (default off; macOS/Linux host).
+[code_agent.layerfs]                    # Optional workspace backend (off by default, experimental on Windows).
 enabled = false                         # Set to true and restart to manage Code Agent workspaces with LayerFS.
 # command = "layerfs"                   # Optional executable name or path.
 # root = "~/.cortana/layerfs/store"     # Optional internal LayerFS home/store.
@@ -170,6 +170,8 @@ The Channels page can enable or disable the bot, check a new token with `getMe`,
 Set `[code_agent].default` to `"claude_code"` or `"codex"` for new coding sessions. An omitted preference favors Claude Code. When the preferred agent is disabled, Cortana uses the first enabled agent in registry order. Existing sessions always stay with their owning agent. Explicitly naming an agent overrides the default for new work. Cortana reports disabled requests and execution errors without switching agents.
 
 ## LayerFS workspaces
+
+Windows requires Client for NFS and a matching native CLI/service pair. See the [native adapter requirements and limits](../../docs/layerfs-workspace.md#8-native-windows-adapter-experimental) before enabling it.
 
 Enable `[code_agent.layerfs]` (`enabled = true`, default `false`) and restart to let Cortana manage CoW workspaces for both Claude Code and Codex through the `layerfs_workspace` tool and automatic Code Agent routing. Cortana filters `.gitignore` entries, credentials, and sensitive files before import, reuses prepared dependency/build-cache baselines across parallel forks, checkpoints after each agent turn for crash recovery, checks for concurrent source conflicts before delivering selected changes back, and refuses explicitly instead of silently falling back to the original directory when LayerFS is unavailable or unsupported on the current platform.
 

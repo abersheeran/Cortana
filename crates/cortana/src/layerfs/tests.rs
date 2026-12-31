@@ -7,6 +7,8 @@ use std::{
     sync::Arc,
 };
 
+#[cfg(not(windows))]
+use super::{deliver::ConflictKind, store::WorkspaceState};
 use cortana_claude_code::{
     Approval as ClaudeApproval, Approver as ClaudeApprover, ClaudeCode, ClaudeCodeConfig,
     OwnerWait as ClaudeOwnerWait, Permission as ClaudePermission, Question as ClaudeQuestion,
@@ -19,8 +21,10 @@ use cortana_codex::{
 };
 use cortana_core::{
     BoxError, Delta, Hook, InMemoryTapeStore, LlmRequest, LlmResponse, Model, RunContext, Tape,
-    TapeStore, ToolCall, ToolContext, ToolDecision, ToolResult,
+    TapeStore, ToolCall, ToolDecision,
 };
+#[cfg(not(windows))]
+use cortana_core::{ToolContext, ToolResult};
 use serde_json::{Map, Value, json};
 
 use crate::{
@@ -34,14 +38,13 @@ use crate::{
     tool_policy::ToolPolicy,
 };
 
+#[cfg(unix)]
+use super::stage::validate_import_source;
 use super::{
     LayerfsConfig, LayerfsManager,
-    deliver::{
-        ConflictKind, PlannedOp, apply_delivery_ops, create_delivery_backup,
-        rollback_pending_delivery,
-    },
-    stage::{IgnoreMatcher, inspect_manifest_entry, stage_source, validate_import_source},
-    store::{Ledger, WorkspaceState},
+    deliver::{PlannedOp, apply_delivery_ops, create_delivery_backup, rollback_pending_delivery},
+    stage::{IgnoreMatcher, inspect_manifest_entry, stage_source},
+    store::Ledger,
     validate_mount_root,
 };
 
@@ -233,9 +236,9 @@ name = "gpt-5.4"
 [code_agent.layerfs]
 enabled = true
 command = "/usr/local/bin/layerfs"
-mount_root = "{}"
+mount_root = {}
 "#,
-            custom_mount.display()
+            json!(custom_mount)
         ),
         &cfg_path,
         false,
@@ -1525,7 +1528,8 @@ async fn stale_baseline_undelivered_cleanup_and_busy_workspace_guards() {
     // 3. Auto-checkpoint makes `dirty == 0`, yet `cleanup(discard = false)` MUST NOT destroy `ws1`!
     manager
         .finish_code_agent_turn(&ws1, CodeAgentId::ClaudeCode, Some("sess-1"))
-        .await;
+        .await
+        .unwrap();
     let refuse_cleanup = manager
         .cleanup(Some(&ws1), None, None, false, false)
         .await
@@ -1602,6 +1606,99 @@ async fn stale_baseline_undelivered_cleanup_and_busy_workspace_guards() {
 
 /// Real LayerFS v2.0.1 end-to-end verification against a synthetic project.
 ///
+/// Run only with the native Windows CLI and its matching service installed.
+#[cfg(windows)]
+#[tokio::test]
+#[ignore = "requires Windows Client for NFS and CORTANA_REAL_LAYERFS_BIN"]
+async fn native_windows_checkpoint_fork_conflict_delivery_and_cleanup() {
+    let bin = PathBuf::from(
+        std::env::var_os("CORTANA_REAL_LAYERFS_BIN").expect("real Windows LayerFS CLI"),
+    );
+    let dir = Temp::new();
+    let repo = dir.0.join("repo");
+    fs::create_dir(&repo).unwrap();
+    fs::write(repo.join("main.txt"), "base").unwrap();
+    fs::write(repo.join("delete.txt"), "remove").unwrap();
+    fs::write(repo.join("原始文件.txt"), "original").unwrap();
+    fs::write(repo.join(".env"), "must not be imported").unwrap();
+    let manager = make_bypass_manager(&dir.0, bin.clone(), true);
+    let (id, path) = manager
+        .prepare_new_session(&repo, Some("native"))
+        .await
+        .unwrap();
+    assert_ne!(path, repo);
+    assert!(!path.join(".env").exists());
+    assert_eq!(
+        fs::read_to_string(path.join("原始文件.txt")).unwrap(),
+        "original"
+    );
+    assert_eq!(fs::read_to_string(path.join("main.txt")).unwrap(), "base");
+    fs::write(path.join("main.txt"), "edited").unwrap();
+    fs::write(path.join("中文.txt"), "new").unwrap();
+    fs::remove_file(path.join("delete.txt")).unwrap();
+    manager
+        .finish_code_agent_turn(&id, CodeAgentId::Codex, Some("local-thread"))
+        .await
+        .unwrap();
+    let ledger = Ledger::load(&dir.0.join("data/layerfs-workspaces.json")).unwrap();
+    let ws = ledger
+        .find_workspace_for_session(CodeAgentId::Codex, "local-thread")
+        .unwrap();
+    assert_ne!(ws.base_commit, ws.last_commit);
+    assert!(ws.snapshots.last().unwrap().auto);
+    let manager = make_bypass_manager(&dir.0, bin, true);
+    assert_eq!(
+        manager
+            .prepare_resume_session(CodeAgentId::Codex, "local-thread", Some(&path))
+            .await
+            .unwrap(),
+        id
+    );
+    let copy = manager
+        .fork_workspace(None, Some(&id), Some("peer"), Some(&ws.last_commit))
+        .await
+        .unwrap();
+    let peer = PathBuf::from(copy["mount_path"].as_str().unwrap());
+    assert_eq!(fs::read_to_string(peer.join("中文.txt")).unwrap(), "new");
+    assert!(!peer.join("delete.txt").exists());
+    assert_eq!(fs::read_to_string(peer.join("main.txt")).unwrap(), "edited");
+    fs::write(peer.join("main.txt"), "independent").unwrap();
+    assert_eq!(fs::read_to_string(path.join("main.txt")).unwrap(), "edited");
+    assert_eq!(fs::read_to_string(repo.join("main.txt")).unwrap(), "base");
+    let changes = manager.diff_workspace(&id, false, false).await.unwrap();
+    assert_eq!(changes["deliverable_changes"].as_array().unwrap().len(), 3);
+    let run = task_run_context(Arc::new(InMemoryTapeStore::default()));
+    fs::write(repo.join("main.txt"), "external").unwrap();
+    let conflict = manager
+        .deliver_workspace(&run, &id, false, None, false, None)
+        .await
+        .unwrap();
+    assert_eq!(conflict["status"], "conflict");
+    assert!(repo.join("delete.txt").exists());
+    assert!(!repo.join("中文.txt").exists());
+    fs::write(repo.join("main.txt"), "base").unwrap();
+    let delivered = manager
+        .deliver_workspace(&run, &id, false, None, false, None)
+        .await
+        .unwrap();
+    assert_eq!(delivered["status"], "delivered");
+    assert_eq!(fs::read_to_string(repo.join("main.txt")).unwrap(), "edited");
+    assert!(!repo.join("delete.txt").exists());
+    assert_eq!(fs::read_to_string(repo.join("中文.txt")).unwrap(), "new");
+    manager
+        .cleanup(Some(&id), None, None, false, false)
+        .await
+        .unwrap();
+    assert!(!path.exists());
+    assert!(peer.is_dir());
+    manager
+        .cleanup(copy["workspace_id"].as_str(), None, None, true, false)
+        .await
+        .unwrap();
+    assert!(!peer.exists());
+}
+
+#[cfg(not(windows))]
 /// Runs when `CORTANA_REAL_LAYERFS_BIN` points to an official `layerfs` binary.
 /// Covers: filtered import, prepared baseline CoW reuse, parallel isolation,
 /// stage snapshots & rollback (including untracked files), crash/unmount recovery,

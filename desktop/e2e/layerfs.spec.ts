@@ -288,7 +288,10 @@ approval = "ask"
   try {
     app = await _electron.launch({
       executablePath: join(bundle, process.platform === 'win32' ? 'Cortana.exe' : 'Contents/MacOS/Cortana'),
-      args: [],
+      args: process.platform === 'win32'
+        ? ['--force-device-scale-factor=1', '--disable-backgrounding-occluded-windows',
+            '--disable-renderer-backgrounding', '--disable-features=CalculateNativeWinOcclusion']
+        : [],
       cwd: desktop,
       chromiumSandbox: true,
       timeout: 20_000,
@@ -324,6 +327,10 @@ approval = "ask"
     await expect(toggle).not.toBeChecked();
     await expect(layerfsCard).toContainText('已关闭（默认）');
     await expect(layerfsCard).toContainText('缺少依赖');
+    if (process.platform === 'win32') {
+      await expect(layerfsCard).toContainText('Client for NFS');
+      await expect(layerfsCard).toContainText('NTFS');
+    }
     await layerfsCard.scrollIntoViewIfNeeded();
     await capture(page, '01-settings-code-agent-layerfs-default-off-light.png');
 
@@ -354,6 +361,11 @@ approval = "ask"
       await page.getByRole('button', { name: '保存更改', exact: true }).click();
       await page.getByRole('button', { name: '重启后端', exact: true }).click();
       await expect(layerfsCard).toContainText('依赖可用 · v2.0.1', { timeout: 20_000 });
+      await expect.poll(() => page!.evaluate(async () => (await window.cortana.snapshot()).backend.status?.features.code_agent),
+        { timeout: 20_000 }).toMatchObject({
+        default: 'claude_code',
+        layerfs: { enabled: true, platform_supported: true, available: true },
+      });
       await expect(layerfsCard).toContainText('当前后端已开启');
       const thirdPid = await page.evaluate(async () => (await window.cortana.snapshot()).backend.pid);
       if (thirdPid) pids.add(thirdPid);
@@ -376,6 +388,10 @@ approval = "ask"
     await expect(layerfsCard).toContainText('已保存关闭 · 重启后端后生效');
     await page.getByRole('button', { name: '重启后端', exact: true }).click();
     await expect(layerfsCard).toContainText('已关闭（默认）', { timeout: 20_000 });
+    await expect.poll(() => page!.evaluate(async () => {
+      const { phase, pid, status } = (await window.cortana.snapshot()).backend;
+      return phase === 'ready' && !!pid && status?.features.code_agent?.layerfs?.enabled === false ? pid : null;
+    }), { timeout: 20_000 }).toEqual(expect.any(Number));
     const finalPid = await page.evaluate(async () => (await window.cortana.snapshot()).backend.pid);
     if (finalPid) pids.add(finalPid);
 

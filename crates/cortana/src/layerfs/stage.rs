@@ -467,7 +467,7 @@ fn stage_dir(
 
         // Never copy any source `.git` directory/file (root `.git` is synthesized cleanly offline;
         // nested `.git` metadata is skipped completely).
-        if name == ".git" {
+        if name == ".git" || (cfg!(windows) && name.eq_ignore_ascii_case(".git")) {
             if rel != ".git" {
                 state.record_excluded(&rel, "跳过嵌套 .git 元数据");
             }
@@ -491,6 +491,11 @@ fn stage_dir(
         }
 
         let meta = fs::symlink_metadata(&src_path)?;
+        #[cfg(windows)]
+        if std::os::windows::fs::MetadataExt::file_attributes(&meta) & 0x400 != 0 {
+            state.record_excluded(&rel, "Windows 重解析点");
+            continue;
+        }
         let ftype = meta.file_type();
 
         // Unconditional security classification check before reading/copying anything.

@@ -154,8 +154,11 @@ function LayerfsSection({ section, status, requestedField, restartPending }: {
           : status.reason || '未找到 layerfs 可执行文件，开启后将拒绝执行而不会静默退回原目录。'}
       </span>
     </div>}
+    {isWindows && <p className="layerfs-boundaries">
+      <strong>Windows 实验支持</strong>需要 Client for NFS 和原生 LayerFS。每个工作区占用一份本地 NTFS 副本，提交时需等待 NFS 关闭。从快照恢复请新建分支，清理工作区会保留存储中的分支。
+    </p>}
     <p className="layerfs-boundaries">
-      <strong>安全边界</strong>导入项目时自动过滤 .gitignore、凭据与敏感文件；依赖缺失或挂载异常时直接拒绝执行，绝不静默退回原目录写入；工作区默认挂载在数据目录之外。
+      <strong>安全边界</strong>导入时按 .gitignore 过滤文件并排除凭据与敏感文件。依赖缺失或挂载失败时拒绝执行。启用后，原有的普通目录会话需关闭 LayerFS 才能继续。
     </p>
     <details className="layerfs-paths" open={pathsOpen} onToggle={(event) => setPathsOpen(event.currentTarget.open)}>
       <summary className="row-heading">

@@ -45,7 +45,10 @@ fn default_true() -> bool {
 pub(crate) fn workspace_tool(manager: LayerfsManager) -> Arc<dyn Tool> {
     tool(
         "layerfs_workspace",
-        "Manage isolated LayerFS workspaces shared by Claude Code and Codex. \
+        if cfg!(windows) {
+            "Manage LayerFS branches using private Windows NTFS checkouts. Use status, create, baseline_commit, fork, snapshot, diff, deliver, recover or cleanup. To restore a snapshot use fork with workspace and at. No in-place restore or patch text. Cleanup retains Store branches and projects. Wait for NFS shutdown before declaring a checkpoint complete. Never repeat an uncertain publication."
+        } else {
+            "Manage isolated LayerFS workspaces shared by Claude Code and Codex. \
          Actions: \
          `status` (check LayerFS availability, active projects/workspaces, mount health, pending deliveries); \
          `create` (import `source` directory with security & .gitignore filtering, or reuse existing project/baseline, and mount a workspace); \
@@ -56,7 +59,8 @@ pub(crate) fn workspace_tool(manager: LayerfsManager) -> Arc<dyn Tool> {
          `diff` (inspect deliverable changes vs fork base and preview conflicts against `source_root`); \
          `deliver` (conflict-checked, security-filtered, approval-gated atomic delivery back to `source_root`; supports `dry_run` and selective `paths`); \
          `recover` (remount lost host workspaces after crash/restart and roll back any interrupted delivery); \
-         `cleanup` (unmount and reclaim `workspace`, sibling workspaces via `project` + `keep_workspace`, or entire project with `delete_project=true`).",
+         `cleanup` (unmount and reclaim `workspace`, sibling workspaces via `project` + `keep_workspace`, or entire project with `delete_project=true`)."
+        },
         json!({
             "type": "object",
             "additionalProperties": false,

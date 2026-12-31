@@ -1,5 +1,8 @@
 //! Thin async CLI adapter for LayerFS v2.0.1 (`--json --detail --caller`).
 
+#[cfg(windows)]
+mod windows;
+
 use std::{
     fmt,
     path::{Path, PathBuf},
@@ -60,9 +63,7 @@ impl LayerfsAvailability {
                 available: false,
                 platform_supported: false,
                 version: None,
-                reason: Some(
-                    "当前平台不支持直接运行 LayerFS 宿主机挂载（Windows 需通过 WSL2 运行）".into(),
-                ),
+                reason: Some("当前平台不支持直接运行 LayerFS 宿主机挂载".into()),
             };
         }
         match probe_version_sync(&config.command) {
@@ -86,7 +87,7 @@ impl LayerfsAvailability {
 
 /// Whether this OS supports native LayerFS host workspace mounts.
 pub(crate) fn platform_supported() -> bool {
-    cfg!(any(target_os = "macos", target_os = "linux"))
+    cfg!(any(target_os = "macos", target_os = "linux", windows))
 }
 
 /// Structured error returned by LayerFS CLI invocations.
@@ -125,10 +126,7 @@ impl LayerfsError {
 impl fmt::Display for LayerfsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::UnsupportedPlatform => write!(
-                f,
-                "当前平台不支持直接运行 LayerFS 宿主机挂载（Windows 需通过 WSL2 运行）"
-            ),
+            Self::UnsupportedPlatform => write!(f, "当前平台不支持直接运行 LayerFS 宿主机挂载"),
             Self::CommandMissing(detail) => write!(f, "无法启动 layerfs 命令：{detail}"),
             Self::Cli {
                 code,
@@ -217,16 +215,23 @@ pub(crate) struct LayerfsCli {
     root: PathBuf,
     caller: String,
     store: String,
+    #[cfg(windows)]
+    mount_root: PathBuf,
 }
 
 impl LayerfsCli {
     /// Create a CLI client bound to a resolved [`LayerfsConfig`].
     pub(crate) fn new(config: &LayerfsConfig) -> Self {
         Self {
+            #[cfg(windows)]
+            command: resolve_executable(&config.command).unwrap_or_else(|| config.command.clone()),
+            #[cfg(not(windows))]
             command: config.command.clone(),
             root: config.root.clone(),
             caller: DEFAULT_CALLER.to_owned(),
             store: DEFAULT_STORE.to_owned(),
+            #[cfg(windows)]
+            mount_root: config.mount_root.clone(),
         }
     }
 
@@ -235,6 +240,7 @@ impl LayerfsCli {
         &self.store
     }
 
+    #[cfg(not(windows))]
     /// Probe availability asynchronously (`layerfs --version`).
     pub(crate) async fn probe(&self, enabled: bool) -> LayerfsAvailability {
         if !platform_supported() {
@@ -311,6 +317,9 @@ impl LayerfsCli {
         if !platform_supported() {
             return Err(LayerfsError::UnsupportedPlatform);
         }
+        #[cfg(windows)]
+        windows::prepare_root(&self.root)?;
+        #[cfg(not(windows))]
         std::fs::create_dir_all(&self.root)?;
         match self.run_json(&["home", "init"], DEFAULT_TIMEOUT).await {
             Ok(_) => {}
@@ -334,6 +343,8 @@ impl LayerfsCli {
         project: &str,
         staged_folder: &Path,
     ) -> Result<String, LayerfsError> {
+        #[cfg(windows)]
+        windows::encode_staging(staged_folder)?;
         let folder = path_str(staged_folder)?;
         let value = self
             .run_json(&["project", "init", project, folder], BULK_TIMEOUT)
@@ -365,6 +376,7 @@ impl LayerfsCli {
     }
 
     /// Export one committed path (file, symlink, or folder) from a branch commit to `dest`.
+    #[cfg(not(windows))]
     pub(crate) async fn project_export_path(
         &self,
         project: &str,
@@ -412,6 +424,7 @@ impl LayerfsCli {
     }
 
     /// Fetch the current head commit of a branch.
+    #[cfg(not(windows))]
     pub(crate) async fn branch_get(
         &self,
         project: &str,
@@ -440,6 +453,7 @@ impl LayerfsCli {
     }
 
     /// Mount a branch on this host at `mount_path` with workspace name `name`.
+    #[cfg(not(windows))]
     pub(crate) async fn workspace_mount(
         &self,
         project: &str,
@@ -480,6 +494,7 @@ impl LayerfsCli {
     }
 
     /// Query uncommitted status of a mounted workspace.
+    #[cfg(not(windows))]
     pub(crate) async fn workspace_status(
         &self,
         workspace: &str,
@@ -529,6 +544,7 @@ impl LayerfsCli {
     }
 
     /// Check workspace health via `layerfs workspace doctor`.
+    #[cfg(not(windows))]
     pub(crate) async fn workspace_doctor(
         &self,
         workspace: &str,
@@ -555,6 +571,7 @@ impl LayerfsCli {
     }
 
     /// Commit all changes in a workspace (including untracked files) onto its branch.
+    #[cfg(not(windows))]
     pub(crate) async fn workspace_commit(
         &self,
         workspace: &str,
@@ -575,6 +592,7 @@ impl LayerfsCli {
     }
 
     /// Unmount a workspace.
+    #[cfg(not(windows))]
     pub(crate) async fn workspace_unmount(
         &self,
         workspace: &str,
@@ -596,6 +614,7 @@ impl LayerfsCli {
     }
 
     /// Paginated commit diff between `from_ref` and `to_ref`.
+    #[cfg(not(windows))]
     pub(crate) async fn commit_diff(
         &self,
         project: &str,
@@ -687,7 +706,9 @@ impl LayerfsCli {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        let label = args.join(" ");
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000);
+        let label = args.iter().take(2).copied().collect::<Vec<_>>().join(" ");
         let output = timeout(limit, cmd.output())
             .await
             .map_err(|_| LayerfsError::Timeout(label.clone()))?
@@ -751,6 +772,14 @@ impl LayerfsCli {
 }
 
 fn resolve_executable(command: &Path) -> Option<PathBuf> {
+    #[cfg(windows)]
+    let owned = if command.extension().is_none() {
+        command.with_extension("exe")
+    } else {
+        command.to_owned()
+    };
+    #[cfg(windows)]
+    let command = owned.as_path();
     if command.components().count() > 1 || command.is_absolute() {
         return command.is_file().then(|| command.to_path_buf());
     }
@@ -771,13 +800,24 @@ fn probe_version_sync(command: &Path) -> Result<String, String> {
             &std::io::Error::new(std::io::ErrorKind::NotFound, "not found"),
         ));
     };
-    let mut child = std::process::Command::new(&resolved)
-        .arg("--version")
+    #[cfg(windows)]
+    windows::probe_host(&resolved)?;
+    probe_output(&resolved, command, &["--version"]).and_then(|text| {
+        parse_version(&text).ok_or_else(|| format!("无法识别 layerfs 版本输出：{}", text.trim()))
+    })
+}
+
+fn probe_output(resolved: &Path, command: &Path, args: &[&str]) -> Result<String, String> {
+    let mut cmd = std::process::Command::new(resolved);
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
+    let mut child = cmd
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|err| missing_reason(&resolved, &err))?;
+        .map_err(|err| missing_reason(resolved, &err))?;
     let deadline = std::time::Instant::now() + PROBE_TIMEOUT;
     loop {
         match child.try_wait() {
@@ -803,8 +843,7 @@ fn probe_version_sync(command: &Path) -> Result<String, String> {
             detail.to_owned()
         });
     }
-    let text = String::from_utf8_lossy(&output.stdout);
-    parse_version(&text).ok_or_else(|| format!("无法识别 layerfs 版本输出：{}", text.trim()))
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 fn parse_version(stdout: &str) -> Option<String> {
