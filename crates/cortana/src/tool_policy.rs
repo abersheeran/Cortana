@@ -197,6 +197,13 @@ fn guidance(
          real platform constraint applies. Respect tool and owner denials. Before a new owner \
          instruction arrives, never retry a denied operation or switch pages to request it again.",
     );
+    prompt.push_str(
+        "\n- Keep the requested outcome in scope. Tool success alone does not prove the intended \
+         effect. Check the resulting state before proceeding. If it did not change, try a \
+         materially different authorized approach or report the blocker. Never repeat a write \
+         with an uncertain outcome. Do not pivot to investigating implementation details unless \
+         needed for the request. Recover only specific missing evidence from prior results.",
+    );
     if has_lark {
         prompt.push_str(
             "\n- When the owner asks to follow up on, watch or wait for incoming Lark messages from a person or chat (e.g. 去跟进谁谁谁的消息), use `lark_watch`. Use `lark_search` first if helpful to resolve the chat or sender. cortana-lark triggers follow-up automatically on matching new messages. NEVER create a scheduled or repeating `task_create` polling task for Lark messages. Use `lark_watches` to inspect watches and `lark_unwatch` to stop them.",

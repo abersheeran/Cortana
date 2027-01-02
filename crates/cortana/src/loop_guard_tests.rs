@@ -385,3 +385,169 @@ async fn fail_policy_aborts_before_the_next_model_call_after_persistent_stalling
     assert_eq!(*model.requests.lock().unwrap(), [false; 8]);
     assert_eq!(calls.load(Ordering::Relaxed), 8);
 }
+
+impl Harness {
+    async fn batch(&mut self, calls: Vec<ToolCall>) -> LlmRequest {
+        let request = self.start_step().await;
+        self.guard
+            .after_llm_call(&self.run, &request, &response(calls.clone()))
+            .await
+            .unwrap();
+        for call in calls.iter().rev() {
+            let result = ToolResult {
+                call_id: call.id.clone(),
+                name: call.name.clone(),
+                content: format!("successful output at step {}", self.run.step),
+                is_error: false,
+                images: Vec::new(),
+            };
+            self.guard
+                .after_tool_call(&self.run, call, &result)
+                .await
+                .unwrap();
+        }
+        self.run.step += 1;
+        request
+    }
+}
+
+fn history(entry: usize, start: usize, size: usize) -> ToolCall {
+    ToolCall {
+        id: format!("read-{entry}-{start}"),
+        name: "transcript_read".into(),
+        arguments: json!({"tape":"test","from":entry,"limit":1,"char_offset":start,"char_limit":size}),
+    }
+}
+
+fn browser(op: &str, tab: usize, offset: usize) -> ToolCall {
+    let args = if op == "click" {
+        json!({"tabId":tab, "ref":format!("e{offset}")})
+    } else {
+        json!({"tabId":tab, "textOffset":offset})
+    };
+    ToolCall {
+        id: format!("{op}-{tab}-{offset}"),
+        name: "mcp_call".into(),
+        arguments: json!({"name":format!("web__browser_{op}"),"arguments":args}),
+    }
+}
+
+fn diagnostic(step: usize) -> ToolCall {
+    ToolCall {
+        name: "shell".into(),
+        ..call(step, step)
+    }
+}
+
+#[tokio::test]
+async fn mixed_diagnostics_after_an_action_refocus_then_stop_even_when_every_call_succeeds() {
+    let mut h = Harness::new();
+    let view = || browser("snapshot", 1, 40);
+    for calls in [
+        vec![browser("click", 1, 1)],
+        vec![view()],
+        vec![diagnostic(3)],
+        vec![history(1, 0, 500), history(2, 0, 900)],
+        vec![history(3, 0, 800), view()],
+    ] {
+        assert!(h.batch(calls).await.system.is_empty());
+    }
+    assert_eq!(h.batch(vec![call(6, 2)]).await.system, REFOCUS);
+    for calls in [
+        vec![browser("snapshot", 1, 80), call(7, 3)],
+        vec![view(), call(8, 4)],
+        vec![history(4, 0, 500), call(9, 5)],
+        vec![call(10, 6)],
+        vec![history(4, 20, 350), call(11, 7)],
+    ] {
+        assert!(h.batch(calls).await.system.is_empty());
+    }
+    assert!(h.start_step().await.disable_tool_calls);
+}
+
+#[tokio::test]
+async fn overlapping_reads_count_steps_not_fan_out_and_new_pages_allow_recovery() {
+    let mut h = Harness::new();
+    for cycle in 0..2 {
+        for step in 0..4 {
+            let batch = (1..=6)
+                .map(|entry| history(cycle * 10 + entry, step * 10, 500 - step))
+                .collect();
+            assert!(h.batch(batch).await.system.is_empty());
+        }
+        for page in 1..=3 {
+            let request = h
+                .batch(vec![history(1, 500 * page + cycle * 5000, 500)])
+                .await;
+            assert_eq!(request.system, if page == 1 { REFOCUS } else { "" });
+            assert!(!request.disable_tool_calls);
+        }
+    }
+}
+
+#[tokio::test]
+async fn repeated_history_with_sliding_offsets_is_bounded_without_a_browser() {
+    let mut h = Harness::new();
+    for i in 0..7 {
+        let prompt = h.batch(vec![history(7, i * 5, 200 + i), call(i, i)]).await;
+        assert_eq!(prompt.system, if i == 4 { REFOCUS } else { "" });
+    }
+    assert!(h.start_step().await.disable_tool_calls);
+}
+
+#[tokio::test]
+async fn forward_paging_new_targets_and_fresh_actions_are_not_stalls() {
+    let mut h = Harness::new();
+    h.batch(vec![browser("click", 1, 1)]).await;
+    for i in 1..=40 {
+        let request = h
+            .batch(vec![
+                history(1, i * 450, 500),
+                browser("snapshot", 1, i * 50),
+                browser("snapshot", 2, 0),
+            ])
+            .await;
+        assert!(request.system.is_empty());
+    }
+    for i in 1..=12 {
+        assert!(
+            h.batch(vec![browser("click", 1, i)])
+                .await
+                .system
+                .is_empty()
+        );
+        assert!(
+            h.batch(vec![browser("snapshot", 1, 0), history(i, 0, 100)])
+                .await
+                .system
+                .is_empty()
+        );
+    }
+    assert!(h.start_step().await.system.is_empty());
+}
+
+#[tokio::test]
+async fn stale_actions_and_forward_history_reads_do_not_escalate() {
+    let mut h = Harness::new();
+    let view = || browser("snapshot", 1, 10);
+    for calls in [
+        vec![browser("click", 1, 1)],
+        vec![view(), diagnostic(2)],
+        vec![history(1, 0, 500)],
+        vec![history(1, 500, 500), view()],
+    ] {
+        assert!(h.batch(calls).await.system.is_empty());
+    }
+    assert_eq!(h.batch(vec![view(), diagnostic(5)]).await.system, REFOCUS);
+    for i in 2..15 {
+        let request = h.batch(vec![history(1, i * 500, 500), diagnostic(i)]).await;
+        assert!(request.system.is_empty());
+    }
+    assert!(!h.guard.states.lock().unwrap()["tape"].nudged);
+    for i in 15..20 {
+        let request = h
+            .batch(vec![view(), diagnostic(i), history(i, 0, 500)])
+            .await;
+        assert!(request.system.is_empty());
+    }
+}

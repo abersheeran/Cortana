@@ -8,6 +8,10 @@ use cortana_core::{
     BoxError, Error, Hook, LlmRequest, LlmResponse, RunContext, RunOutput, ToolCall, ToolResult,
 };
 
+mod observations;
+use observations::{Batch, Observations};
+
+const REFOCUS: &str = "\n\nYou are revisiting prior observations. Check the owner's requested outcome against the latest evidence. Do not turn the task into debugging or keep recovering old outputs. Make one materially different, authorized check if needed, or report the blocker. Never repeat an uncertain write.";
 const NUDGE: &str = "\n\nRecent tool calls are repeating without progress. Stop repeating the same operations. Try a different approach or verify your assumptions. If you are blocked, explain what is blocking you and finish.";
 const WRAP_UP: &str = "\n\nTool calls are disabled because the work is still stuck. Reply directly in text with what you completed, what is blocked, and what information or decision you need to continue.";
 const STUCK_FALLBACK_REPLY: &str =
@@ -53,12 +57,15 @@ struct StepFingerprint {
 }
 
 struct PendingStep {
+    batch: Batch,
     calls_hash: u64,
     outcomes: Vec<(String, bool, u64)>,
 }
 
 #[derive(Default)]
 struct LoopState {
+    observations: Observations,
+    refocusing: bool,
     run_id: String,
     pending: Option<PendingStep>,
     recent: VecDeque<StepFingerprint>,
@@ -85,10 +92,12 @@ impl LoopState {
         let Some(PendingStep {
             calls_hash,
             mut outcomes,
+            batch,
         }) = self.pending.take().filter(|step| !step.outcomes.is_empty())
         else {
             return;
         };
+        let reviewing = self.observations.finish(batch);
         outcomes.sort_unstable();
         let step = StepFingerprint {
             calls_hash,
@@ -115,10 +124,15 @@ impl LoopState {
                     .nudge_pattern
                     .first()
                     .is_some_and(|last| last.calls_hash == step.calls_hash));
-        if self.nudged && !step.all_error && !repeated {
+        if self.refocusing && reviewing {
+            self.healthy_since_nudge = 0;
+        } else if self.nudged && !step.all_error && !repeated {
             self.healthy_since_nudge += 1;
             if self.healthy_since_nudge >= 3 {
+                // Don't reissue a soft warning using evidence collected before recovery.
+                self.observations = Observations::default();
                 self.nudged = false;
+                self.refocusing = false;
                 self.nudge_pattern.clear();
             }
         }
@@ -150,7 +164,9 @@ impl LoopState {
                 }))
     }
 
-    fn nudge(&mut self) {
+    fn nudge(&mut self, refocusing: bool) {
+        self.observations.nudge();
+        self.refocusing = refocusing;
         self.nudged = true;
         self.healthy_since_nudge = 0;
         self.nudge_pattern = self.recent.iter().rev().take(3).copied().collect();
@@ -196,16 +212,20 @@ impl Hook for LoopGuard {
         let state = LoopState::for_run(&mut states, run);
         state.finish_step();
 
+        let refocus =
+            matches!(self.on_stuck, OnStuck::WrapUp) && state.observations.stuck(state.nudged);
         if let Some(attempts) = &mut state.wrap_attempts {
             if *attempts >= 2 {
                 return Ok(Some(STUCK_FALLBACK_REPLY.into()));
             }
             *attempts += 1;
-        } else if !state.stuck() {
+        } else if !refocus && !state.stuck() {
             return Ok(None);
         } else if !state.nudged {
-            state.nudge();
-            request.system.push_str(NUDGE);
+            state.nudge(refocus);
+            request
+                .system
+                .push_str(if refocus { REFOCUS } else { NUDGE });
             return Ok(None);
         } else {
             match self.on_stuck {
@@ -227,6 +247,7 @@ impl Hook for LoopGuard {
         let calls = &response.message.tool_calls;
         if !calls.is_empty() {
             let step = PendingStep {
+                batch: Batch::default(),
                 calls_hash: calls_hash(calls),
                 outcomes: Vec::with_capacity(calls.len()),
             };
@@ -239,7 +260,7 @@ impl Hook for LoopGuard {
     async fn after_tool_call(
         &self,
         run: &RunContext,
-        _call: &ToolCall,
+        call: &ToolCall,
         result: &ToolResult,
     ) -> Result<(), BoxError> {
         let outcome = (
@@ -249,6 +270,9 @@ impl Hook for LoopGuard {
         );
         let mut states = self.states.lock().unwrap();
         if let Some(step) = &mut LoopState::for_run(&mut states, run).pending {
+            if !result.is_error && matches!(self.on_stuck, OnStuck::WrapUp) {
+                step.batch.record(call);
+            }
             step.outcomes.push(outcome);
         }
         Ok(())

@@ -6,10 +6,14 @@ use cortana_core::{
 };
 use serde_json::Value;
 
-use crate::checkpoint::{CompactStateV2, parse_v2};
+use crate::{
+    checkpoint::{CompactStateV2, parse_v2},
+    estimate::{estimate_text_tokens, prefix_tokens, suffix_tokens},
+};
 
 pub(super) const PRUNE_EVENT: &str = "compact_prune";
 pub(super) const DEFAULT_MIN_PRUNE_BYTES: usize = 1_024;
+const PREVIEW_EDGE_TOKENS: usize = 48;
 pub(super) const DREAM_TAPE: &str = "cortana:dream";
 // Legacy move marker also recognized by the SQLite transcript viewer.
 const MOVE_IGNORE_FRAME: &str = "[主人把上一条移到了别的话题，请忽略]";
@@ -262,7 +266,7 @@ fn pruned_result(prune: Option<ToolPrune<'_>>, id: u64, result: &ToolResult) -> 
         return Some(ToolResult {
             call_id: result.call_id.clone(),
             name: result.name.clone(),
-            content: pruned_content(id, result, prune.tape),
+            content: pruned_content(id, result, prune.tape)?,
             is_error: result.is_error,
             images: result.images.clone(),
         });
@@ -270,23 +274,33 @@ fn pruned_result(prune: Option<ToolPrune<'_>>, id: u64, result: &ToolResult) -> 
     None
 }
 
-pub(super) fn pruned_content(id: u64, result: &ToolResult, tape: Option<&str>) -> String {
+pub(super) fn pruned_content(id: u64, result: &ToolResult, tape: Option<&str>) -> Option<String> {
     let reference = entry_ref(tape, id);
     let name = &result.name;
-    let bytes = result.content.len();
-    let args = read_args(tape, id, 1);
-    let detail = if result.is_error { "full" } else { "exact" };
-    let read_hint = format!(" — call transcript_read({args}) if {detail} output is needed");
-    if result.is_error {
-        let preview = &result.content[..result.content.floor_char_boundary(512)];
-        format!(
-            "{preview}\n[tool error output truncated: {name}, {bytes} bytes; ref {reference}{read_hint}]"
-        )
+    let text = &result.content;
+    let bytes = text.len();
+    // Keep evidence with the reference, without turning every result into a read request.
+    let preview = if result.is_error {
+        let head = &text[..text.floor_char_boundary(512)];
+        format!("{head}\n[tool error output truncated: {name}, {bytes} bytes; ref {reference}]")
+    } else if name == "transcript_read" {
+        // A page can contain several entries, each followed by its own continuation hint.
+        let head = prefix_tokens(text, PREVIEW_EDGE_TOKENS);
+        let head = head
+            .split_once("\n[truncated:")
+            .map_or(head, |(body, _)| body);
+        format!("{head}\n[transcript excerpt truncated; ref {reference}]")
     } else {
+        let head = prefix_tokens(text, PREVIEW_EDGE_TOKENS);
+        let tail = suffix_tokens(text, PREVIEW_EDGE_TOKENS);
         format!(
-            "[tool output omitted: {name}, {bytes} bytes, status=ok; ref {reference}{read_hint}]"
+            "{head}\n[tool output truncated: {name}, {bytes} bytes, status=ok; ref {reference}]\n{tail}"
         )
-    }
+    };
+    // A long reference can cost more than the omitted text. Compare only a bounded
+    // prefix so replay never has to count tokens in an entire large result.
+    (preview.len() < bytes && prefix_tokens(text, estimate_text_tokens(&preview)).len() < bytes)
+        .then_some(preview)
 }
 
 pub(super) fn entry_ref(tape: Option<&str>, id: u64) -> String {

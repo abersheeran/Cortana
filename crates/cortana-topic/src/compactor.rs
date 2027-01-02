@@ -345,12 +345,12 @@ pub(super) async fn try_micro_compact(
     {
         if let EntryKind::Message(Message::Tool(result)) = &entry.kind
             && result.content.len() >= min_prune_bytes
+            && let Some(preview) = pruned_content(entry.id, result, Some(tape))
         {
             pruned_count += 1;
             // Only the text changes, so the remaining result tokens cancel out.
             original_tokens += estimate_text_tokens(&result.content);
-            placeholder_tokens +=
-                estimate_text_tokens(&pruned_content(entry.id, result, Some(tape)));
+            placeholder_tokens += estimate_text_tokens(&preview);
         }
     }
     let reclaimed = original_tokens.saturating_sub(placeholder_tokens);

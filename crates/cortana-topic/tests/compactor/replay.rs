@@ -169,10 +169,9 @@ pub(super) async fn assert_default_replay(hook: Arc<dyn Hook>) {
         if with_checkpoint {
             assert_eq!(result.content, output);
         } else {
-            assert!(result.content.starts_with("[tool output omitted:"));
-            assert!(result.content.contains(&format!(
-                "transcript_read(tape=\"prune\", from={id}, limit=1)"
-            )));
+            assert!(result.content.contains("[tool output truncated:"));
+            assert!(result.content.contains(&format!("ref prune#{id}]")));
+            assert!(!result.content.contains("transcript_read"));
         }
     }
 }

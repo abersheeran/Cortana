@@ -284,12 +284,15 @@ async fn micro_compaction_batches_old_outputs_and_preserves_request_prefixes() {
     assert!(error.is_error);
     assert_eq!(
         ok.content,
-        "[tool output omitted: work, 3800 bytes, status=ok; ref chat~t2#3 — call transcript_read(tape=\"chat~t2\", from=3, limit=1) if exact output is needed]"
+        format!(
+            "{0}\n[tool output truncated: work, 3800 bytes, status=ok; ref chat~t2#3]\n{0}",
+            "x".repeat(192)
+        )
     );
     assert_eq!(
         error.content,
         format!(
-            "{}\n[tool error output truncated: fail, 4001 bytes; ref chat~t2#4 — call transcript_read(tape=\"chat~t2\", from=4, limit=1) if full output is needed]",
+            "{}\n[tool error output truncated: fail, 4001 bytes; ref chat~t2#4]",
             &original_error[..509]
         )
     );

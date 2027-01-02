@@ -112,8 +112,8 @@ fn v2_tail_resolves_the_first_existing_id_without_crossing_an_earlier_anchor() {
 }
 
 #[test]
-fn dreaming_handoff_and_prune_placeholders_offer_transcript_recovery() {
-    let output = "x".repeat(1_200);
+fn dreaming_handoff_and_prune_previews_keep_the_original_references() {
+    let output = format!("start {} finish", "🦀".repeat(400));
     let EntryKind::Message(Message::Tool(mut failed)) = result("b", &output) else {
         unreachable!()
     };
@@ -145,13 +145,67 @@ fn dreaming_handoff_and_prune_placeholders_offer_transcript_recovery() {
     assert!(handoff.contains("cortana:dream#1–2"));
     assert!(handoff.contains(r#"transcript_read(tape="cortana:dream", from=1, limit=20)"#));
     assert!(handoff.contains(r#"transcript_search(tape="cortana:dream")"#));
-    assert!(ok.content.ends_with(
-        r#"ref cortana:dream#4 — call transcript_read(tape="cortana:dream", from=4, limit=1) if exact output is needed]"#
-    ));
-    assert!(error.content.ends_with(
-        r#"ref cortana:dream#5 — call transcript_read(tape="cortana:dream", from=5, limit=1) if full output is needed]"#
-    ));
-    assert!(error.content.starts_with(&format!("{}\n", &output[..512])));
+    assert!(ok.content.starts_with("start 🦀"));
+    assert!(ok.content.ends_with("🦀 finish"));
+    assert!(ok.content.len() < 512);
+    assert!(ok.content.contains("ref cortana:dream#4]"));
+    assert!(error.content.ends_with("ref cortana:dream#5]"));
+    assert!(
+        error
+            .content
+            .starts_with(&format!("{}\n", &output[..output.floor_char_boundary(512)]))
+    );
+    assert!(!ok.content.contains("transcript_read"));
+    assert!(!error.content.contains("transcript_read"));
+}
+
+#[test]
+fn pruned_history_does_not_repeat_pagination_instructions() {
+    let output = format!(
+        "archive#8 fact\n[truncated: call transcript_read(...) to continue]\narchive#9 {}\n[truncated: call transcript_read(...) to continue]",
+        "x".repeat(1_500)
+    );
+    let mut page = result("a", &output);
+    let EntryKind::Message(Message::Tool(tool)) = &mut page else {
+        unreachable!()
+    };
+    tool.name = "transcript_read".into();
+    let entries = [
+        entry(1, assistant(&["a"])),
+        entry(2, page),
+        entry(3, prune(2)),
+    ];
+    let messages = CompactContext.messages(&entries);
+    let Message::Tool(preview) = &messages[1] else {
+        panic!("missing transcript excerpt");
+    };
+    assert!(preview.content.starts_with("archive#8 "));
+    assert!(preview.content.ends_with("ref #2]"));
+    assert!(!preview.content.contains("transcript_read"));
+    assert!(
+        matches!(&LastAnchor.messages(&entries)[1], Message::Tool(page) if page.content == output)
+    );
+}
+
+#[test]
+fn replay_skips_pruning_that_would_increase_bytes_or_estimated_tokens() {
+    for tape in ["a".repeat(1_200), "标".repeat(180)] {
+        let entries = [
+            entry(1, assistant(&["a"])),
+            entry(2, result("a", &"a".repeat(1_024))),
+            entry(
+                3,
+                EntryKind::Event {
+                    name: "compact_prune".into(),
+                    data: json!({"through_entry_id":2, "tape":tape}),
+                },
+            ),
+        ];
+        assert_eq!(
+            CompactContext.messages(&entries),
+            LastAnchor.messages(&entries)
+        );
+    }
 }
 
 #[test]
@@ -209,7 +263,9 @@ fn replay_keeps_last_anchor_tool_order_and_interrupted_call_repair() {
         panic!("missing result for b in call order");
     };
     assert_eq!(tool.call_id, "b");
-    tool.content = "[tool output omitted: read, 1024 bytes, status=ok; ref #6 — call transcript_read(from=6, limit=1) if exact output is needed]".into();
+    let edge = "x".repeat(192);
+    tool.content =
+        format!("{edge}\n[tool output truncated: read, 1024 bytes, status=ok; ref #6]\n{edge}");
     assert_eq!(CompactContext.messages(&entries), expected);
     assert!(
         matches!(&expected[4], Message::Tool(tool) if tool.call_id == "missing" && tool.is_error)
