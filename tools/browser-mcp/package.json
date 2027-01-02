@@ -9,7 +9,8 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "build": "tsc",
-    "test": "node --test test/protocol.test.mjs test/concurrency.test.mjs"
+    "test": "node --test test/protocol.test.mjs test/concurrency.test.mjs test/shared-profile.test.mjs test/daily/lifecycle.mjs",
+    "test:shared": "node test/shared-smoke.mjs && node test/shared-dynamic.mjs && node test/shared-network.mjs && node test/shared-compat.mjs && node test/shared-network-backend.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.32.1",

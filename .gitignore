@@ -12,3 +12,4 @@
 /tools/browser-mcp/node_modules/
 /tools/browser-mcp/dist/
 /tools/browser-mcp/.stage/
+/tools/chrome-bridge/

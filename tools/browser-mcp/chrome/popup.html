@@ -1,0 +1,33 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>Cortana · 共享后台</title>
+<style>
+:root{color-scheme:light dark;font:14px/1.65 system-ui,"Microsoft YaHei",sans-serif;color:#233a36;background:#faf9f6}
+body{width:332px;padding:18px 20px;margin:0}
+header{display:flex;align-items:center;gap:10px;margin-bottom:20px}
+strong{font-size:18px;letter-spacing:-.45px}svg{color:#117164}
+small{margin-left:auto;padding:3px 10px;border-radius:20px;background:#ebe8e2;color:#5a625e;font-size:12px}
+small.on{background:#cdece2;color:#12574e}
+h1{font-size:16px;margin:0 0 4px}p{margin:0 0 12px;color:#576962}
+button{font:inherit;font-weight:600;width:100%;padding:9px;border-radius:12px;background:#12695f;color:white;cursor:pointer;border:0;margin:4px 0 12px}
+button:disabled{opacity:.55;cursor:default}
+#forget,#toggle.secondary,#read,#control,#release{background:transparent;color:inherit;border:1px solid #81989180;padding:7px}
+section{padding:12px 0 6px;border-top:1px solid #8c999537}
+#site{display:block;overflow-wrap:anywhere;font-size:13px;margin-bottom:6px}
+.choices{display:flex;gap:8px}
+#shareNote{font-size:13px;margin:0 0 8px}
+aside{font-size:12px;color:#65776e;border-top:1px solid #8c999537;padding-top:12px}
+@media(prefers-color-scheme:dark){:root{color:#e3efea;background:#192321}p,aside{color:#b8cac2}svg{color:#71d2bf}button{background:#99e1d4;color:#102c27}}
+</style></head><body>
+<header><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/></svg><strong>Cortana</strong><small id="badge">正在检查</small></header>
+<h1 id="title">共享日常 Chrome</h1>
+<p id="note">默认新建后台页。已有标签页需单独授权。</p>
+<section id="share" hidden>
+<strong id="site"></strong>
+<p id="shareNote" role="status"></p>
+<button id="live">直接操作原页 · 不刷新</button>
+<div class="choices"><button id="read">持续只读</button><button id="control">受保护刷新后操作</button></div>
+<button id="release" hidden>撤销此页授权</button>
+</section>
+<button id="toggle" disabled>允许此窗口</button>
+<button id="forget" hidden>关闭自动连接</button>
+<aside id="hint">允许后，Chrome 重启时会自动连接。手动取消或断开后，需再次允许才会恢复。</aside>
+<script src="popup.js"></script></body></html>

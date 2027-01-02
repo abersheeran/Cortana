@@ -1,0 +1,27 @@
+{
+  "manifest_version": 3,
+  "name": "Cortana · 共享后台",
+  "version": "1.6.1",
+  "minimum_chrome_version": "125",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAm1N+nKlJnHJJwAzurAqdfzfPgPFqMkqEYn4OxK6KHcO0SV2ElyoFxHQjSo1Lr7KAGdY2xOzTG1xSXLU7wVVE6LCdTsIGqOEjsHfYatr72VzJZAauNQEWkvbrHDto8gMXXVg+Vn2C347zC3HO34CV7T+m8nxHLKjuQBtwZ9S7MMmbhVEYwhVZEvWDTK8wzZpYHWN9AHShijA/hCLVkNgp3m7gnBBZea3gz1XIbAUP5XBPSkon/C9c/ivi489QEms8ggjZthk6B3haTFdcqVRvN0pPkZu/Tge+xBYSopCF/qYaVbLVdc4Z+Hne2qg78Fih6xrm5i1IrsmRn/JbI2wYhwIDAQAB",
+  "permissions": [
+    "debugger",
+    "tabGroups",
+    "storage",
+    "nativeMessaging",
+    "declarativeNetRequestWithHostAccess"
+  ],
+  "host_permissions": [
+    "http://*/*",
+    "https://*/*"
+  ],
+  "background": {
+    "service_worker": "worker.js",
+    "type": "module"
+  },
+  "action": {
+    "default_title": "Cortana",
+    "default_popup": "popup.html"
+  },
+  "incognito": "not_allowed"
+}

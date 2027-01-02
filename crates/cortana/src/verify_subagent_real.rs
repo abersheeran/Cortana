@@ -502,7 +502,7 @@ impl Model for Probe {
     }
 }
 
-fn edge(dir: &Path, owners: Arc<Owners>) -> Mcp {
+async fn edge(dir: &Path, owners: Arc<Owners>) -> Mcp {
     let cli = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tools/browser-mcp/dist/cli.js")
         .canonicalize()
@@ -540,20 +540,32 @@ fn edge(dir: &Path, owners: Arc<Owners>) -> Mcp {
     extension_edge.policy.approval = ApprovalDefault::Allow;
     extension_edge.call_timeout = Duration::from_secs(15);
 
-    // Local headless server used to exercise explicit `browser_mode = "shared"` `SiteBusy`
-    // without ever touching the owner's real Edge session.
+    // Pin the shared gateway to the fresh profile created by this test driver.
+    let port_file = dir.parent().unwrap().join("shared-edge/DevToolsActivePort");
+    let endpoint = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(data) = fs::read_to_string(&port_file)
+                && let Some((port, path)) = data.trim().split_once('\n')
+                && let Ok(port) = port.trim().parse::<u16>()
+                && path.starts_with("/devtools/browser/")
+            {
+                break format!("ws://127.0.0.1:{port}{path}");
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("headless Edge did not publish its test endpoint");
     let mut shared_edge = ServerConfig::new(
         "shared_edge".parse().unwrap(),
         Transport::Stdio {
             command: node,
             args: vec![
                 cli.to_string_lossy().into_owned(),
-                "--headless".into(),
-                "--isolated-profile".into(),
-                "--executable-path".into(),
-                "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge".into(),
+                "--shared-background".into(),
+                "--no-extension".into(),
             ],
-            env: Default::default(),
+            env: BTreeMap::from([("CORTANA_SHARED_CDP_WS".into(), endpoint)]),
             cwd: Some(dir.into()),
         },
     );
@@ -644,7 +656,7 @@ async fn real_lanes() {
         }),
     ));
     if model.url.is_some() {
-        settings.mcp = Some(edge(&tmp.0, owners.clone()));
+        settings.mcp = Some(edge(&tmp.0, owners.clone()).await);
     }
     let app = Arc::new(
         App::new(

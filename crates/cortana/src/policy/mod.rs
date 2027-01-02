@@ -20,6 +20,7 @@ pub(crate) use claude_code::{
 pub(crate) use judge::{
     AutoJudge, BROWSER_REVIEW_FAILED, JUDGE_CHOICES, LarkReplyReview,
     decide_browser as review_browser_action, decide_lark_reply as review_lark_reply,
+    review_browser_script,
 };
 pub(crate) use owner_context::LarkReplyTarget;
 #[cfg(windows)]

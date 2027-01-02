@@ -14,6 +14,8 @@ use std::{
 use cortana_mcp::{IsolatedBrowser, McpConfig, ServerConfig, Transport};
 
 const SCRUBBED_ENV: &[&str] = &[
+    "CORTANA_SHARED_CDP_WS",
+    "CORTANA_SHARED_PROFILE_DIR",
     "PLAYWRIGHT_MCP_EXTENSION",
     "PLAYWRIGHT_MCP_EXTENSION_TOKEN",
     "PLAYWRIGHT_MCP_PROFILE",
@@ -153,7 +155,8 @@ fn resolve_server(
         .take_while(|arg| arg.as_str() != "--")
         .map(String::as_str)
         .collect();
-    let extension_mode = before_dash.contains(&"--extension")
+    let extension_mode = before_dash.contains(&"--shared-background")
+        || before_dash.contains(&"--extension")
         || env
             .get("PLAYWRIGHT_MCP_EXTENSION")
             .is_some_and(|v| is_truthy(v));
@@ -223,15 +226,13 @@ fn resolve_server(
                 "configured browser-mcp entrypoint '{}' is an outdated build lacking \
                  --isolated-profile/isolatedContext (rebuild tools/browser-mcp with \
                  `npm run build` or point config to the bundled Cortana.app browser-mcp); \
-                 pass browser_mode=\"shared\" only if you intentionally want the shared \
-                 logged-in browser.",
+                 browser_mode=\"shared\" requires a separately authorized --shared-background server.",
                 stale.display()
             ),
             None => "could not locate a built tools/browser-mcp/dist/cli.js supporting \
                      --isolated-profile and isolatedContext (run `npm run build` in \
-                     tools/browser-mcp or use the bundled Cortana.app); pass \
-                     browser_mode=\"shared\" only if you intentionally want the shared \
-                     logged-in browser."
+                     tools/browser-mcp or use the bundled Cortana.app). \
+                     browser_mode=\"shared\" requires a separately authorized --shared-background server."
                 .to_owned(),
         };
         return IsolatedBrowser::Unavailable(message);
@@ -272,7 +273,8 @@ fn build_companion_transport(
     while let Some(arg) = iter.next() {
         if matches!(
             arg.as_str(),
-            "--extension"
+            "--shared-background"
+                | "--extension"
                 | "--no-extension"
                 | "--background"
                 | "--no-background"
@@ -365,7 +367,7 @@ fn build_companion_transport(
 
     let mut companion_env = env.clone();
     for key in SCRUBBED_ENV {
-        companion_env.remove(*key);
+        companion_env.retain(|name, _| !name.eq_ignore_ascii_case(key));
     }
 
     Transport::Stdio {
@@ -504,6 +506,32 @@ mod tests {
         assert!(!env.contains_key("PLAYWRIGHT_MCP_PROFILE"));
         assert!(!env.contains_key("PLAYWRIGHT_MCP_EXECUTABLE_PATH"));
         assert_eq!(env.get("KEEP_ME").map(String::as_str), Some("ok"));
+    }
+
+    #[test]
+    fn shared_browser_companion_starts_isolated_without_profile_or_endpoint() {
+        let tmp = Tmp::new("shared");
+        let cli = write_capable(&tmp.0.join("browser-mcp/dist"));
+        for key in ["CORTANA_SHARED_PROFILE_DIR", "cortana_shared_cdp_ws"] {
+            let mut cfg = McpConfig::default();
+            let mut primary = edge_server(&cli, &[(key, "private"), ("KEEP_ME", "ok")]);
+            let Transport::Stdio { args, .. } = &mut primary.transport else {
+                unreachable!()
+            };
+            args.truncate(1);
+            args.push("--shared-background".into());
+            cfg.servers.push(primary);
+            attach_with(&mut cfg, None, &[]);
+            let IsolatedBrowser::Companion(Transport::Stdio { args, env, .. }) =
+                &cfg.servers[0].isolated_browser
+            else {
+                panic!("expected an isolated companion")
+            };
+            assert!(!args.iter().any(|arg| arg == "--shared-background"));
+            assert!(args.iter().any(|arg| arg == "--headless"));
+            assert!(args.iter().any(|arg| arg == "--isolated-profile"));
+            assert_eq!(env, &BTreeMap::from([("KEEP_ME".into(), "ok".into())]));
+        }
     }
 
     #[test]

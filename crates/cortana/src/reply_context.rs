@@ -21,6 +21,10 @@ use crate::{
 
 const SENT_EVENT: &str = "telegram_sent";
 
+// Older Telegram cards appended this instruction in italics. Telegram returns
+// the plain text when a later message quotes the card, even after it expired.
+const LEGACY_APPROVAL_HINT: &str = "回复这条消息：拒绝，并告诉 Cortana 应该怎么做。";
+
 #[derive(Clone, Deserialize, Serialize)]
 pub(super) struct ReplyTo {
     channel: String,
@@ -411,8 +415,21 @@ fn quote_block(reply: &ReplyTo, target: Option<Target>) -> String {
         reply.message_id
     );
     if let Some(text) = reply.text.as_deref().filter(|text| !text.trim().is_empty()) {
-        for line in text.split('\n') {
+        // Only normalize the bot's footer in model replay. Keep the original
+        // transcript, any actual owner response and completed receipts intact.
+        let footer = text
+            .trim_end()
+            .strip_suffix(LEGACY_APPROVAL_HINT)
+            .filter(|body| {
+                reply.from_bot
+                    && reply.channel.starts_with("telegram:")
+                    && (body.is_empty() || body.ends_with("\n\n"))
+            });
+        for line in footer.map(str::trim_end).unwrap_or(text).split('\n') {
             let _ = writeln!(block, "> {line}");
+        }
+        if footer.is_some() {
+            block.push_str("> [Approval card instructions omitted. No decision is implied.]\n");
         }
     } else {
         let _ = writeln!(block, "{source} provided no message text or caption.");
@@ -471,6 +488,27 @@ mod tests {
         .await;
         record_sent(tape, CHAT, ids, SentTarget::Assistant { entry_id }).await;
         entry_id
+    }
+
+    #[tokio::test]
+    async fn quoted_telegram_approval_instructions_do_not_report_a_decision() {
+        let tape = tape();
+        let card = format!("共享网页跨域读取\n来源 https://cdn.example\n\n{LEGACY_APPROVAL_HINT}");
+        reply(&tape, "继续，先只读", CHAT, 42, true, Some(&card)).await;
+        reply(&tape, "我是说不要加载", CHAT, 43, true, Some("已拒绝")).await;
+        reply(&tape, LEGACY_APPROVAL_HINT, CHAT, 44, false, Some(&card)).await;
+        let entries = tape.entries().await.unwrap();
+        let mut messages = CompactContext.messages(&entries);
+        render(&entries, &mut messages);
+        assert_eq!(entries[0].meta["reply_to"]["text"], card);
+        assert!(matches!(&messages[0], Message::User(text)
+            if text.contains("> 来源 https://cdn.example")
+                && text.contains("No decision is implied")
+                && !text.contains("拒绝") && text.ends_with("\n\n继续，先只读")));
+        assert!(matches!(&messages[1], Message::User(text)
+            if text.contains("> 已拒绝") && text.ends_with("\n\n我是说不要加载")));
+        assert!(matches!(&messages[2], Message::User(text)
+            if text.matches(LEGACY_APPROVAL_HINT).count() == 2));
     }
 
     #[tokio::test]

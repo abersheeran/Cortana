@@ -66,6 +66,17 @@ pub(crate) trait Connection: Send + Sync {
         arguments: Map<String, Value>,
     ) -> Result<CallToolResponse, BoxError>;
 
+    /// Private continuation for a shared-background call. Ordinary MCP tools
+    /// and model arguments cannot set request metadata.
+    async fn network_call(
+        &self,
+        name: &str,
+        arguments: Map<String, Value>,
+        _review: Value,
+    ) -> Result<CallToolResponse, BoxError> {
+        self.call_tool(name, arguments).await
+    }
+
     /// Every prompt, following pagination.
     async fn list_prompts(&self) -> Result<Fetched<Prompt>, BoxError>;
 
@@ -506,6 +517,17 @@ impl Connection for StdioProcess {
         arguments: Map<String, Value>,
     ) -> Result<CallToolResponse, BoxError> {
         call_tool(self.peer(), name, arguments).await
+    }
+
+    async fn network_call(
+        &self,
+        name: &str,
+        arguments: Map<String, Value>,
+        review: Value,
+    ) -> Result<CallToolResponse, BoxError> {
+        let mut params = CallToolRequestParams::new(name.to_owned()).with_arguments(arguments);
+        params.meta = Some(Map::from_iter([("cortana.local/network".into(), review)]).into());
+        Ok(self.peer().call_tool_once(params).await?)
     }
 
     async fn list_prompts(&self) -> Result<Fetched<Prompt>, BoxError> {

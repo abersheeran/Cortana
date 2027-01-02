@@ -141,10 +141,18 @@ impl Inner {
                 IsolatedBrowser::Unavailable(reason) => {
                     Err(format!("IsolatedBrowserUnavailable: {reason}"))
                 }
+                IsolatedBrowser::Inherit if primary.shared_background() => {
+                    Err("IsolatedBrowserUnavailable: no isolated companion.".into())
+                }
                 IsolatedBrowser::Inherit => Ok(primary),
             }
-        } else {
+        } else if primary.shared_background() {
             Ok(primary)
+        } else {
+            Err(
+                "SharedBackgroundUnavailable: configure --shared-background for shared login."
+                    .into(),
+            )
         }
     }
 
@@ -162,10 +170,11 @@ impl Inner {
             match &primary.config.isolated_browser {
                 IsolatedBrowser::Companion(_) => self.companions.get(name),
                 IsolatedBrowser::Unavailable(_) => None,
+                IsolatedBrowser::Inherit if primary.shared_background() => None,
                 IsolatedBrowser::Inherit => Some(primary),
             }
         } else {
-            Some(primary)
+            primary.shared_background().then_some(primary)
         }
     }
 
@@ -358,6 +367,34 @@ impl McpConfig {
                 return Err(
                     format!("MCP server '{}' is configured more than once", server.name).into(),
                 );
+            }
+            // Reject contradictory launch modes before discovery can start a
+            // legacy server. Without sites, dispatch would skip tab ownership.
+            if let crate::Transport::Stdio { args, env, .. } = &server.transport {
+                let has = |flag: &str| {
+                    args.iter()
+                        .take_while(|s| s.as_str() != "--")
+                        .any(|s| s == flag)
+                };
+                let hidden = has("--shared-background");
+                let endpoint = env
+                    .keys()
+                    .any(|key| key.eq_ignore_ascii_case("CORTANA_SHARED_CDP_WS"));
+                let dedicated = env
+                    .keys()
+                    .any(|key| key.eq_ignore_ascii_case("CORTANA_SHARED_PROFILE_DIR"));
+                if (dedicated && endpoint)
+                    || ((dedicated || endpoint) && !hidden)
+                    || (hidden
+                        && (!server.sites
+                            || has("--no-shared-background")
+                            || has("--extension")
+                            || has("--headless")
+                            || has("--no-background")
+                            || has("--resume-session")))
+                {
+                    return Err("SharedBackgroundUnavailable: require sites=true and exclusive --shared-background mode.".into());
+                }
             }
             check(server).map_err(|error| format!("MCP server '{}': {error}", server.name))?;
         }

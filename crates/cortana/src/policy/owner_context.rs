@@ -529,16 +529,22 @@ impl OwnerContext {
 }
 
 async fn collect(ctx: &ToolContext, task_origin: Option<&Tape>) -> Result<OwnerContext, BoxError> {
-    if cortana_subagent::is_subagent(&ctx.run) {
+    collect_run(&ctx.run, Some(&ctx.call.id), task_origin).await
+}
+
+async fn collect_run(
+    run: &RunContext,
+    call_id: Option<&str>,
+    task_origin: Option<&Tape>,
+) -> Result<OwnerContext, BoxError> {
+    if cortana_subagent::is_subagent(run) {
         let origin = task_origin
-            .filter(|t| {
-                t.name() == cortana_live::thread(&ctx.run) && t.name() != ctx.run.tape.name()
-            })
+            .filter(|t| t.name() == cortana_live::thread(run) && t.name() != run.tape.name())
             .ok_or("Missing parent tape")?;
         let entries = origin.entries().await?;
         let history = &entries[boundary(&entries)..];
         let mut context = OwnerContext::default();
-        let created = if let Some(id) = cortana_live::task_id(&ctx.run) {
+        let created = if let Some(id) = cortana_live::task_id(run) {
             context.is_background_task = Some(true);
             let Some(receipt) = receipt(history, id) else {
                 return Ok(context);
@@ -550,17 +556,20 @@ async fn collect(ctx: &ToolContext, task_origin: Option<&Tape>) -> Result<OwnerC
         context.instructions(history, created, &[], None, !has_mcp_prompt(&entries));
         return Ok(context);
     }
-    let entries = ctx.run.tape.entries().await?;
+    let entries = run.tape.entries().await?;
     let mut context = OwnerContext::default();
-    let history = history_before_call(&mut context, &entries, &ctx.call.id);
-    if cortana_live::is_task(&ctx.run) {
+    let history = match call_id {
+        Some(id) => history_before_call(&mut context, &entries, id),
+        None => &entries[boundary(&entries)..],
+    };
+    if cortana_live::is_task(run) {
         context.is_background_task = Some(true);
         let source;
         let mut request = &[][..];
         let mut created = None;
         let mut allow_pinned = false;
-        if let (Some(id), Some(origin)) = (cortana_live::task_id(&ctx.run), task_origin)
-            && origin.name() != ctx.run.tape.name()
+        if let (Some(id), Some(origin)) = (cortana_live::task_id(run), task_origin)
+            && origin.name() != run.tape.name()
         {
             source = origin.entries().await?;
             let window = &source[boundary(&source)..];
@@ -576,6 +585,26 @@ async fn collect(ctx: &ToolContext, task_origin: Option<&Tape>) -> Result<OwnerC
         context.instructions(history, None, &[], None, !has_mcp_prompt(&entries));
     }
     Ok(context)
+}
+
+/// A script challenge runs inside a browser call. Only pass verified
+/// conversation context and the origins, never the browser's request data.
+pub(super) async fn script_payload(
+    owners: &Owners,
+    run: &RunContext,
+    page: &str,
+    origins: &[String],
+) -> Result<Option<String>, BoxError> {
+    let origin = task_origin(owners, run);
+    let mut context = collect_run(run, None, origin.as_ref()).await?;
+    if context.owner_messages.is_empty() && context.later_owner_messages.is_empty() {
+        return Ok(None);
+    }
+    context.standing_authorizations = standing_authorizations(owners, run).await;
+    let mut payload = serde_json::to_value(context)?;
+    payload["page"] = json!(page);
+    payload["script_origins"] = json!(origins);
+    Ok(Some(payload.to_string()))
 }
 
 /// Build the Shell decision payload, keeping the changing command last.

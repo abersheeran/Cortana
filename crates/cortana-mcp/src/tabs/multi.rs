@@ -25,6 +25,8 @@ pub(crate) fn target_tab_id<'a>(tool: &str, args: &'a Map<String, Value>) -> Opt
 
 #[derive(Clone, Default)]
 pub(crate) struct MultiTabs {
+    // Hidden sessions may acquire ownership only from a successful explicit new.
+    pub(crate) hidden_only: bool,
     pub(crate) tabs_by_id: HashMap<String, TabSlot>,
     pub(crate) detached_tab_ids: HashSet<String>,
     pub(super) reported: bool,
@@ -282,8 +284,8 @@ impl MultiTabs {
                 slot.snapshot = Snapshot::default();
             }
         }
-        // Resolve opener chains even when a popup precedes its parent in the list.
-        loop {
+        // An opener is not proof of creation in a hidden session.
+        while !self.hidden_only {
             let inherited: Vec<_> = self
                 .tabs_by_id
                 .values()
@@ -368,13 +370,23 @@ impl MultiCall<'_> {
         let page_id = sites::page_tab_id(blocks);
         let ok = result.is_error != Some(true);
         let created = match self.call {
+            Call::New if tabs.hidden_only => page_id.filter(|id| {
+                ok && !tabs.tabs_by_id.contains_key(*id)
+                    && !tabs.removed.contains_key(*id)
+                    && rows.as_ref().is_some_and(|rows| {
+                        rows.iter()
+                            .any(|r| r.id == *id && r.opener.is_none() && !r.crashed)
+                    })
+            }),
             Call::New => page_id.filter(|id| {
                 !self
                     .before
                     .as_ref()
                     .is_some_and(|before| before.contains(*id))
             }),
-            Call::FailedNewProbe if ok && !self.owner.is_some_and(|o| o.child) => {
+            Call::FailedNewProbe
+                if !tabs.hidden_only && ok && !self.owner.is_some_and(|o| o.child) =>
+            {
                 self.before.as_ref().and_then(|before| {
                     let mut added = rows
                         .as_ref()?

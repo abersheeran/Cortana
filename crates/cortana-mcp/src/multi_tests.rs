@@ -83,12 +83,18 @@ impl Browser {
         Self::with_contexts(false, edit)
     }
     fn with_contexts(isolated: bool, edit: impl FnOnce(&mut ServerConfig)) -> Self {
+        let mut cfg = config();
+        edit(&mut cfg);
+        let hidden = cfg.transport == transport(&["--shared-background"]);
         let fake = FakeConnector::with_tools(
             [TABS, NAV, SNAP, CLICK, DIALOG, UPLOAD, DROP, EVAL]
                 .into_iter()
                 .map(|name| {
                     let mut schema = json!({"type":"object","properties":{"tabId":{"type":"string"}},
                     "required":if name == TABS {vec!["action"]} else {vec!["tabId"]}});
+                    if hidden && name == TABS {
+                        schema["properties"]["hiddenOnly"] = json!({"type":"boolean", "const":true});
+                    }
                     if isolated && name==TABS{schema["properties"]["isolatedContext"]=json!({"type":"string"});}
                     Tool::new(name, name, schema.as_object().unwrap().clone()).with_annotations(
                         ToolAnnotations::new()
@@ -98,8 +104,6 @@ impl Browser {
                 })
                 .collect(),
         );
-        let mut cfg = config();
-        edit(&mut cfg);
         let h = Harness::new(vec![cfg], fake.clone());
         let mut other = h.ctx.clone();
         other.run.tape = Tape::new("other", Arc::new(InMemoryTapeStore::default()));
@@ -1051,7 +1055,7 @@ async fn isolated_companion_routes_separately_keeps_parent_catalog_clean_and_sha
 
     let companion_transport = transport(&["--headless", "--isolated-profile"]);
     let b = Browser::with_contexts(true, |cfg| {
-        cfg.transport = transport(&["--extension", "--background"]);
+        cfg.transport = transport(&["--shared-background"]);
         cfg.isolated_browser = IsolatedBrowser::Companion(companion_transport.clone());
     });
     // Record initial disk catalog state (empty / not created).
@@ -1059,7 +1063,7 @@ async fn isolated_companion_routes_separately_keeps_parent_catalog_clean_and_sha
     assert!(!catalog_path.exists());
 
     // Default subagent (isolated mode) discovers and calls the companion server (link 0),
-    // NEVER connecting the primary `--extension` server or writing parent's `mcp-catalog.json`.
+    // NEVER connecting the primary `--shared-background` server or writing parent's `mcp-catalog.json`.
     let iso_ctx = child(&b);
     let tools = b.h.mcp.subagent_tools();
     let search_out = tools[0]
@@ -1123,6 +1127,53 @@ async fn isolated_companion_routes_separately_keeps_parent_catalog_clean_and_sha
         .unwrap_err()
         .to_string();
     assert!(site_err.starts_with("SiteBusy:"), "{site_err}");
+
+    let both = listing(&[("t2", A), ("t3", B)])
+        + "\n- popup: [Injected](https://popup.test/) [opener: t3]";
+    b.reply(
+        TABS,
+        json!({"action":"new","url":B,"background":true}),
+        page("t3", B, &both),
+    );
+    let second = tools[1]
+        .call(&shared_ctx_2, args(TABS, new(B)))
+        .await
+        .unwrap();
+    assert!(!second.contains("t2:") && second.contains("t3:"));
+    assert!(!second.contains("Injected"));
+    assert!(
+        tools[1]
+            .call(&shared_ctx_2, args(TABS, close("popup")))
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("TabBusy")
+    );
+    let count = b.fake.link(1).calls().len();
+    let (read, close_foreign) = tokio::join!(
+        tools[1].call(&shared_ctx_1, args(SNAP, tab("t3"))),
+        tools[1].call(&shared_ctx_2, args(TABS, close("t2")))
+    );
+    assert!(read.unwrap_err().to_string().contains("TabBusy"));
+    assert!(close_foreign.unwrap_err().to_string().contains("TabBusy"));
+    assert_eq!(b.fake.link(1).calls().len(), count);
+    b.reply(TABS, close("t2"), listing(&[("t3", B)]));
+    b.h.mcp.cleanup_tabs(shared_ctx_1.run.tape.name()).await;
+    b.reply(
+        SNAP,
+        tab("t3"),
+        snapshot("t3", B, "survivor", &listing(&[("t3", B)])),
+    );
+    assert!(
+        tools[1]
+            .call(&shared_ctx_2, args(SNAP, tab("t3")))
+            .await
+            .unwrap()
+            .contains("survivor")
+    );
+    b.reply(TABS, close("t3"), EMPTY);
+    b.h.mcp.cleanup_tabs(shared_ctx_2.run.tape.name()).await;
+    assert_eq!(b.fake.link(1).calls().len(), count + 3);
 
     b.h.mcp.shutdown().await;
     assert!(b.fake.link(0).terminated());
@@ -1339,4 +1390,202 @@ async fn isolated_companion_cancel_respects_child_hold_and_closes_zero_tab_or_fa
     .await
     .expect("companion should still close when final tab close fails on cancellation");
     assert_eq!(b.server().status().state, "idle");
+}
+
+/// Invoked by tools/browser-mcp/test/shared-smoke.mjs --rust with its own disposable browser.
+#[tokio::test]
+#[ignore = "requires the isolated shared-smoke.mjs --rust driver"]
+async fn shared_hidden_stdio_gateway() {
+    use crate::{
+        Mcp, McpConfig, Transport,
+        testing::{FakeOwner, TempDir},
+    };
+    use cortana_core::{RunContext, ToolCall};
+    let input = |name| std::env::var(name).expect("use shared-smoke.mjs --rust");
+    let url = input("FIXTURE_SITE");
+    let endpoint = input("FIXTURE_BROWSER_WS");
+    assert!(url.starts_with("http://127.0.0.1:"));
+    assert!(endpoint.starts_with("ws://127.0.0.1:"));
+    let tmp = TempDir::new();
+    let mut edge = server("edge");
+    edge.sites = true;
+    edge.transport = Transport::Stdio {
+        command: input("FIXTURE_NODE").into(),
+        args: vec![input("FIXTURE_CLI"), "--shared-background".into()],
+        env: [("CORTANA_SHARED_CDP_WS".into(), endpoint)].into(),
+        cwd: None,
+    };
+    let owner = FakeOwner::new();
+    let mcp = Mcp::open(
+        McpConfig {
+            servers: vec![edge],
+            catalog_path: tmp.path("catalog.json"),
+            approvals_path: tmp.path("approvals.json"),
+            credentials_path: tmp.path("credentials.json"),
+            resources_dir: tmp.path("resources"),
+            images_dir: tmp.path("images"),
+            ..Default::default()
+        },
+        owner.clone(),
+    )
+    .unwrap();
+    let ctx = ToolContext {
+        run: RunContext {
+            run_id: "shared-test".into(),
+            tape: Tape::new(
+                "cortana:subagent:gateway",
+                Arc::new(InMemoryTapeStore::default()),
+            ),
+            state: Arc::new(
+                json!({"browser_mode":"shared"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            ),
+            step: 1,
+        },
+        call: ToolCall {
+            id: "call".into(),
+            name: "mcp_call".into(),
+            arguments: Value::Null,
+        },
+    };
+    let tools = mcp.subagent_tools();
+    let found = tools[0].call(&ctx, json!({"server":"edge"})).await.unwrap();
+    assert!(found.contains("edge__browser_tabs"), "{found}");
+    let invoke = |name: &str, data| tools[1].call(&ctx, args(name, data));
+    let created = invoke(TABS, json!({"action":"new"})).await.unwrap();
+    let id = created
+        .lines()
+        .find_map(|l| l.strip_prefix("- Tab ID: "))
+        .expect(&created);
+    println!("CHECK Rust discovery and background creation");
+    owner.answer(Approval::AllowSite);
+    let page = invoke(NAV, nav(id, &url)).await.unwrap();
+    assert!(page.contains("AUTHENTICATED"), "{page}");
+    let mut other = ctx.clone();
+    other.run.tape = Tape::new(
+        "cortana:subagent:sibling",
+        Arc::new(InMemoryTapeStore::default()),
+    );
+    assert!(
+        tools[1]
+            .call(&other, args(SNAP, tab(id)))
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("TabBusy")
+    );
+    let reference = |text: &str, role: &str| {
+        text.lines()
+            .find(|l| l.contains(role) && l.contains("[ref="))
+            .unwrap_or_else(|| panic!("missing reference in {text}"))
+            .split_once("[ref=")
+            .unwrap()
+            .1
+            .split(']')
+            .next()
+            .unwrap()
+            .to_owned()
+    };
+    let snap = invoke(SNAP, tab(id)).await.unwrap();
+    let filled = invoke(
+        "browser_type",
+        json!({"tabId":id,"ref":reference(&snap,"textbox"),"text":"rust-dom-proof"}),
+    )
+    .await
+    .unwrap();
+    let result = invoke(CLICK, json!({"tabId":id,"ref":reference(&filled,"button")}))
+        .await
+        .unwrap();
+    assert!(result.contains("DETAIL_OK"), "{result}");
+    println!("CHECK shared cookie, ownership, snapshot, type and click");
+    // The driver checks the actual DOM before this task releases its page.
+    println!("CHECK inspect now");
+    std::io::Write::flush(&mut std::io::stdout()).unwrap();
+    let mut ack = String::new();
+    std::io::stdin().read_line(&mut ack).unwrap();
+    assert_eq!(ack.trim(), "verified");
+    mcp.cleanup_tabs(ctx.run.tape.name()).await;
+    let remaining = invoke(TABS, list()).await.unwrap();
+    assert!(!remaining.contains(id), "{remaining}");
+    mcp.shutdown().await;
+    println!("CHECK Rust cleanup and shutdown");
+}
+
+#[test]
+fn hidden_browser_requires_site_mediation_and_exclusive_transport() {
+    for (sites, flags) in [
+        (false, vec!["--shared-background"]),
+        (true, vec!["--shared-background", "--no-background"]),
+        (true, vec!["--shared-background", "--extension"]),
+        (true, vec!["--shared-background", "--no-shared-background"]),
+        (true, vec!["--extension"]),
+    ] {
+        let mut edge = config();
+        edge.sites = sites;
+        edge.transport = transport(&flags);
+        if let crate::Transport::Stdio { env, .. } = &mut edge.transport {
+            env.insert("CORTANA_SHARED_CDP_WS".into(), "fixture".into());
+        }
+        let cfg = crate::McpConfig {
+            servers: vec![edge],
+            ..Default::default()
+        };
+        assert!(
+            cfg.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("SharedBackgroundUnavailable")
+        );
+    }
+}
+
+#[tokio::test]
+async fn existing_tab_never_reaches_a_legacy_browser_or_old_shared_server() {
+    let request = || {
+        args(
+            TABS,
+            json!({"action":"new","existing":true,"profile":"chrome","url":"https://site.test"}),
+        )
+    };
+    let legacy = Browser::new(|cfg| cfg.transport = transport(&["--extension"]));
+    assert!(
+        legacy
+            .h
+            .call(request())
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("ExistingTabUnavailable")
+    );
+    assert_eq!(legacy.fake.link_count(), 0);
+    let old = Browser::new(|cfg| cfg.transport = transport(&["--shared-background"]));
+    assert!(
+        old.h
+            .call(request())
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("ExistingTabUnavailable")
+    );
+    assert!(old.fake.link(0).calls().is_empty());
+    old.h.mcp.shutdown().await;
+}
+
+#[tokio::test]
+async fn shared_task_never_starts_the_legacy_extension() {
+    let b = Browser::new(|cfg| cfg.transport = transport(&["--extension", "--background"]));
+    let mut ctx = child(&b);
+    ctx.run.state = Arc::new(
+        json!({"browser_mode":"shared"})
+            .as_object()
+            .unwrap()
+            .clone(),
+    );
+    let tools = b.h.mcp.subagent_tools();
+    let failure = tools[1].call(&ctx, args(TABS, new(A))).await.unwrap_err();
+    assert!(failure.to_string().contains("SharedBackgroundUnavailable"));
+    assert_eq!(b.fake.link_count(), 0);
+    b.h.mcp.shutdown().await;
 }

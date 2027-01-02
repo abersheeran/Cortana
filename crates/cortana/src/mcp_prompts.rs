@@ -19,17 +19,65 @@ use crate::{
         format::{BODY_LIMIT, Body, Format},
         html_approval_with, terminal_approval, unavailable,
     },
-    policy::{BROWSER_REVIEW_FAILED, authorization, review_browser_action},
+    policy::{BROWSER_REVIEW_FAILED, authorization, review_browser_action, review_browser_script},
     prompt_surface::PromptContext,
     terminal,
 };
 
 /// Characters of compact JSON arguments shown on an approval card.
 const ARGUMENT_CHARS: usize = 1_500;
-const TELEGRAM_HINT: &str = "回复这条消息：拒绝，并告诉 Cortana 应该怎么做。";
-const TERMINAL_HINT: &str = "输入选项编号；或者输入文字，表示拒绝并告诉 Cortana 应该怎么做。";
+const TELEGRAM_HINT: &str = "等待你的选择。若要拒绝并补充说明，可直接回复这条消息。";
+const TERMINAL_HINT: &str = "等待你的选择。请输入选项编号，或输入文字拒绝并补充说明。";
 
 impl Owners {
+    // Never share a decision between actions, even on the same tab. Both
+    // network and live DOM requests require an explicit one-shot reply.
+    async fn browser_once(
+        &self,
+        run: &RunContext,
+        body: impl FnOnce(Format) -> String,
+    ) -> Option<ApprovalChoice> {
+        let _wait = self.blocking_approval_guard(run);
+        match self.resolve_destination(run).await? {
+            Destination::Html(surface) => {
+                let context = self.prompt_context(run).await;
+                html_approval_with(
+                    self,
+                    run,
+                    surface,
+                    &body(Format::Html),
+                    TELEGRAM_HINT,
+                    ApprovalOptions::Once,
+                    &context,
+                    |_| {},
+                )
+                .await
+                .ok()
+            }
+            Destination::Terminal(terminal) => terminal_approval(
+                terminal,
+                body(Format::Plain),
+                TERMINAL_HINT,
+                ApprovalOptions::Once,
+            )
+            .await
+            .ok(),
+        }
+    }
+
+    async fn script_refused(
+        &self,
+        run: &RunContext,
+        denials: &[crate::approvals::DenialKey],
+    ) -> bool {
+        for key in denials {
+            if self.active_denial(run, key).await.is_some() {
+                return true;
+            }
+        }
+        false
+    }
+
     fn is_peekaboo_server(&self, name: &str) -> bool {
         name.to_ascii_lowercase().contains("peekaboo")
             || self
@@ -116,6 +164,14 @@ impl Owner for Owners {
         Ok(())
     }
 
+    fn browser_group_label(&self, run: &RunContext) -> Option<String> {
+        cortana_subagent::subagent_label(run)
+            .map(str::trim)
+            .filter(|label| !label.is_empty())
+            .map(|label| label.chars().take(80).collect())
+            .or_else(|| cortana_live::task_id(run).map(|id| format!("任务 #{id}")))
+    }
+
     fn tab_thread(&self, run: &RunContext) -> Option<String> {
         (!cortana_live::is_task(run) && !cortana_subagent::is_subagent(run))
             .then(|| cortana_live::thread(run).to_owned())
@@ -170,6 +226,157 @@ impl Owner for Owners {
         };
         let task_origin = crate::policy::owner_context::task_origin(self, &ctx.run);
         review_browser_action(judge, ctx, server, target, task_origin.as_ref(), self).await
+    }
+
+    async fn selected_tab_authorized(
+        &self,
+        run: &RunContext,
+        server: &str,
+        arguments: &serde_json::Map<String, Value>,
+    ) -> bool {
+        if self.use_isolated_browser(run) || !self.is_run_authorized(run).await {
+            return false;
+        }
+        let key = mcp_tool_key(
+            server,
+            "browser_tabs",
+            &Value::Object(arguments.clone()),
+            None,
+            None,
+            false,
+        )
+        .denial_key();
+        self.active_denial(run, &key).await.is_none()
+    }
+
+    async fn approve_live_action(
+        &self,
+        run: &RunContext,
+        server: &str,
+        tool: &str,
+        arguments: &serde_json::Map<String, Value>,
+        destinations: &[String],
+    ) -> bool {
+        let [page, label, context] = destinations else {
+            return false;
+        };
+        let text = match (tool, arguments.get("text")) {
+            ("browser_type", Some(Value::String(text))) => Some(text.as_str()),
+            ("browser_click", None) => None,
+            _ => return false,
+        };
+        if self.use_isolated_browser(run) || !self.is_run_authorized(run).await {
+            return false;
+        }
+        // Synthetic tab IDs and snapshot refs change with every attempt.
+        // Preserve explicit refusals for the same action across new handles.
+        let key = mcp_tool_key(
+            server,
+            tool,
+            &serde_json::json!([page, label, context, text]),
+            None,
+            None,
+            false,
+        )
+        .denial_key();
+        if self.active_denial(run, &key).await.is_some() {
+            return false;
+        }
+        let task = self
+            .browser_group_label(run)
+            .unwrap_or_else(|| "当前对话".into());
+        let decision = self
+            .browser_once(run, |format| {
+                live_action_card(format, &task, page, label, context, text)
+            })
+            .await;
+        if let Some(ApprovalChoice::Deny(note)) = decision {
+            self.record_denial(run, key, note.as_deref()).await;
+            return false;
+        }
+        matches!(decision, Some(ApprovalChoice::Allow))
+            && self.is_run_authorized(run).await
+            && self.active_denial(run, &key).await.is_none()
+    }
+
+    async fn approve_network(
+        &self,
+        run: &RunContext,
+        page: &str,
+        method: &str,
+        destinations: &[String],
+        resource_type: Option<&str>,
+        review_script: bool,
+    ) -> bool {
+        if destinations.is_empty() || !self.is_run_authorized(run).await {
+            return false;
+        }
+        // A refusal follows each origin across retries, changed tab IDs and
+        // differently batched script loads in this conversation.
+        let mut denials = Vec::new();
+        if method == "READ" && resource_type == Some("Script") {
+            for origin in destinations {
+                denials.push(
+                    mcp_tool_key(
+                        "cortana.local/network",
+                        "browser_script",
+                        &serde_json::json!([page, origin]),
+                        None,
+                        None,
+                        false,
+                    )
+                    .denial_key(),
+                );
+            }
+            if self.script_refused(run, &denials).await {
+                return false;
+            }
+            if review_script {
+                let approved = if self.bypass() {
+                    true
+                } else if let Some(judge) = self.browser_judge() {
+                    review_browser_script(judge, self, run, page, destinations).await
+                } else {
+                    false
+                };
+                if !self.is_run_authorized(run).await || self.script_refused(run, &denials).await {
+                    return false;
+                }
+                if approved {
+                    let data = serde_json::json!({
+                        "resource_type": "Script", "page": page, "origins": destinations,
+                        "approval": if self.bypass() { "bypass" } else { "judge" },
+                    });
+                    if let Err(error) = run.tape.event("mcp_network", data).await {
+                        tracing::warn!(%error, "Could not record a script approval");
+                    }
+                    return true;
+                }
+            }
+        }
+        let message = network_card(page, method, &destinations.join("\n"), resource_type);
+        let body = |format: Format| {
+            let message = format.excerpt(&message, 1600);
+            if matches!(method, "EXISTING_READ" | "EXISTING_CONTROL") {
+                let label = self
+                    .browser_group_label(run)
+                    .unwrap_or_else(|| "当前对话".into());
+                let label = crate::policy::owner_context::browser_text(&label);
+                format!("{message}\n请求任务 {}", format.excerpt(&label, 80))
+            } else {
+                tagged(run, true, format, message)
+            }
+        };
+        let decision = self.browser_once(run, body).await;
+        if let Some(ApprovalChoice::Deny(note)) = &decision {
+            for key in denials {
+                self.record_denial(run, key, note.as_deref()).await;
+            }
+            return false;
+        }
+        matches!(decision, Some(ApprovalChoice::Allow))
+            && self.is_run_authorized(run).await
+            && !self.script_refused(run, &denials).await
     }
 
     async fn approve(&self, run: &RunContext, request: &ApprovalRequest<'_>) -> Approval {
@@ -281,6 +488,82 @@ impl Owner for Owners {
             Some(Destination::Terminal(_)) => terminal::print_message(text),
             None => Err(unavailable(run).into()),
         }
+    }
+}
+
+fn live_action_card(
+    format: Format,
+    task: &str,
+    page: &str,
+    label: &str,
+    context: &str,
+    text: Option<&str>,
+) -> String {
+    let clean = crate::policy::owner_context::browser_text;
+    let mut body = Body::start(format, "原页操作确认");
+    body.line(&format!("请求任务  {}", clean(task)), 280);
+    body.line(&format!("来源  {page}"), 380);
+    body.line(
+        if text.is_some() {
+            "仅允许本次输入。网页可能同步草稿或更改数据。点击发送仍需单独确认。"
+        } else {
+            "仅允许本次点击。可能立即发送消息或更改数据，请先核对对象和草稿。"
+        },
+        320,
+    );
+    body.line(
+        "网页可通过 WebSocket 等连接通信。确认的是这次界面操作，无法逐条核验网页自己的通信。",
+        360,
+    );
+    body.line("以下标题和控件名称来自网页，可能不准确。", 180);
+    body.line(&format!("页面或聊天对象  {}", clean(context)), 640);
+    body.line(&format!("控件  {}", clean(label)), 410);
+    if let Some(value) = text {
+        let preview = if value.is_empty() {
+            "（清空输入框）".to_owned()
+        } else if crate::policy::contains_secret(value)
+            || ((4..=8).contains(&value.trim().len())
+                && value.trim().bytes().all(|b| b.is_ascii_digit()))
+        {
+            "（已隐藏敏感内容）".to_owned()
+        } else {
+            clean(value)
+        };
+        body.line("拟输入内容预览", 64);
+        body.code(&preview, 600);
+    }
+    body.text
+}
+
+fn network_card(
+    page: &str,
+    method: &str,
+    destination: &str,
+    resource_type: Option<&str>,
+) -> String {
+    match method {
+        "EXISTING_READ" => format!(
+            "已有标签页授权确认\n来源 {page}\n本次任务只读，不刷新。任务结束后保留原标签页。"
+        ),
+        "EXISTING_CONTROL" => format!(
+            "已有标签页授权确认\n来源 {page}\n原页将重新加载，未保存内容可能丢失。允许点击与填写，发送写入仍需逐次确认。任务结束后保留原标签页。"
+        ),
+        "READ" => {
+            let kind = match resource_type {
+                Some("Script") => "第三方脚本（可读取当前页面数据）",
+                Some("Stylesheet") => "样式表",
+                Some("Image") => "图片",
+                Some("Font") => "字体",
+                Some("api") => "只读 API 和跨域预检",
+                _ => "网页资源、脚本和只读 API",
+            };
+            format!(
+                "共享网页跨域读取\n页面 {page}\n类型 {kind}\n来源 {destination}\n仅本页有效，写入仍需逐次确认。"
+            )
+        }
+        _ => format!(
+            "共享网页写入确认\n页面 {page}\n请求 {method} {destination}\n本次请求可能携带当前登录凭据并更改外部数据。已隐藏查询参数、请求头和正文。仅允许这一次。"
+        ),
     }
 }
 
@@ -414,6 +697,14 @@ fn mcp_tool_key(
         }
         if obj.get("background") == Some(&Value::Bool(true)) {
             obj.remove("background");
+        }
+        // A selected-tab request takes an origin. Both accepted spellings
+        // must hit the same refusal even if a later task adds the root slash.
+        if obj.get("existing") == Some(&Value::Bool(true))
+            && let Some(Value::String(url)) = obj.get_mut("url")
+            && url.ends_with('/')
+        {
+            url.pop();
         }
     }
     Key::McpTool {

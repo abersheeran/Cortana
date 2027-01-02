@@ -73,14 +73,21 @@ pub(crate) fn identity() -> String {
 
 struct Scratch {
     dir: PathBuf,
-    _lock: File,
+    _lock: Option<File>,
 }
 impl Drop for Scratch {
     fn drop(&mut self) {
-        if let Err(e) = fs::remove_dir_all(&self.dir) {
+        if let Err(e) = self.cleanup() {
             tracing::warn!(%e,"Could not remove child scratch");
         }
     }
+}
+
+fn remove_scratch(dir: &Path) -> std::io::Result<()> {
+    fs::remove_dir_all(dir)?;
+    #[cfg(windows)]
+    fs::remove_file(dir.with_added_extension("lock"))?;
+    Ok(())
 }
 
 fn root(data: &Path) -> Result<PathBuf, BoxError> {
@@ -100,15 +107,42 @@ fn sweep(root: &Path) -> Result<(), BoxError> {
         if item.file_type()?.is_dir() {
             let guard = cortana_platform::directory_lock_file(&item.path())?;
             if guard.try_lock().is_ok() {
-                fs::remove_dir_all(item.path())?;
+                #[cfg(windows)]
+                drop(guard);
+                remove_scratch(&item.path())?;
             }
         } else {
-            fs::remove_file(item.path())?;
+            #[cfg(windows)]
+            if item.path().extension().is_some_and(|e| e == "lock")
+                && item.path().with_extension("").is_dir()
+            {
+                continue;
+            }
+            // Directory removal can also have removed its sidecar.
+            if let Err(error) = fs::remove_file(item.path())
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(error.into());
+            }
         }
     }
     Ok(())
 }
 impl Scratch {
+    fn cleanup(&mut self) -> std::io::Result<()> {
+        // Windows keeps the lock next to the directory. Serialize its removal
+        // with the startup sweep so another process cannot recreate a live lock.
+        #[cfg(windows)]
+        let _root_lock = {
+            let root = self.dir.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+            let lock = cortana_platform::directory_lock_file(root)?;
+            lock.lock()?;
+            drop(self._lock.take());
+            lock
+        };
+        remove_scratch(&self.dir)
+    }
+
     fn new(root: &Path, id: &str) -> Result<Arc<Self>, BoxError> {
         let lock = cortana_platform::directory_lock_file(root)?;
         lock.lock()?;
@@ -123,9 +157,11 @@ impl Scratch {
         let guard = cortana_platform::directory_lock_file(&dir).inspect_err(|_| {
             let _ = fs::remove_dir(&dir);
         })?;
-        let scratch = Arc::new(Self { dir, _lock: guard });
-        scratch._lock.lock()?;
-        Ok(scratch)
+        guard.lock()?;
+        Ok(Arc::new(Self {
+            dir,
+            _lock: Some(guard),
+        }))
     }
 }
 
@@ -431,6 +467,8 @@ mod tests {
         let root = root(&tmp.0).unwrap();
         let active = Scratch::new(&root, "active").unwrap();
         fs::create_dir(root.join("stale")).unwrap();
+        sweep(&root).unwrap();
+        assert!(active.dir.is_dir());
         sweep(&root).unwrap();
         assert!(active.dir.is_dir());
         assert!(!root.join("stale").exists());

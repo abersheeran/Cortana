@@ -297,6 +297,16 @@ fn guidance(
              owner's signed-in session. In the browser, use UI tools such as `browser_snapshot`, \
              `browser_click`, and `browser_type` to read and interact with the page. Do not use \
              `browser_evaluate` or other scripts for any step the UI can handle. \
+             For an existing Chrome tab explicitly selected in the Cortana extension, use the shared \
+             browser with browser_tabs(action=new, profile=chrome, existing=true, url=the exact site origin). \
+             The selection can serve later tasks on that origin until revoked, closed, or taken off-site. \
+             For an explicitly shared live tab, keep its current document and use only its latest refs. \
+             Each click or input in this mode requires a one-time owner decision even under bypass. \
+             Typing can sync a draft. Sending needs a separate click and confirmation. Check the intended \
+             conversation and message before sending. Do not retry an uncertain send. \
+             Acquire a fresh handle for each task. Ask for the site origin if missing. Respect read-only mode \
+             and separate write approvals. Close releases only the handle. Never select other tabs, switch profiles \
+             or create another tab as a fallback. For ordinary browsing use these rules. \
              Check open tabs with `browser_tabs` (action `list`) first and reuse a tab already open at \
              the same URL, or navigate your existing tab with `browser_navigate`. When tools accept \
              `tabId`, pass it on every page tool to work on separate tabs in parallel without switching \

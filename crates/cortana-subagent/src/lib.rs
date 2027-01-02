@@ -143,7 +143,7 @@ pub fn subagent(host: Arc<dyn SubagentHost>, max_steps: Option<usize>) -> Arc<dy
         json!({"type":"object","additionalProperties":false,"required":["tasks"],"properties":{
             "tasks":{"type":"array","minItems":1,"maxItems":4,"items":{"type":"object","additionalProperties":false,
             "required":["label","prompt"],"properties":{
-            "id":{"type":"string","minLength":1},"label":{"type":"string","minLength":1},"prompt":{"type":"string","minLength":1},
+            "id":{"type":"string","minLength":1},"label":{"type":"string","minLength":1,"description":"Short, distinct owner-visible task title in the user's language. Also used for daily Chrome tab groups. Honor any requested group name. Omit private data, URLs and credentials."},"prompt":{"type":"string","minLength":1},
             "allowed_paths":{"type":"array","items":{"type":"string"}},
             "browser_mode":{"type":"string","enum":["isolated","shared"],"default":"isolated"},
             "allowed_windows":{"type":"array","items":{"type":"integer","minimum":1}},

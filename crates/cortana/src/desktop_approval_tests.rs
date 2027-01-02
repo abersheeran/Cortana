@@ -1045,7 +1045,7 @@ async fn desktop_mcp_cards_return_pending_and_deduplicate_only_the_same_subject(
             resource: None,
         },
     };
-    let Approval::Pending(site) = time::timeout(
+    let Approval::Pending(mut site) = time::timeout(
         Duration::from_secs(2),
         Owner::approve(&*owners, &run, &request),
     )
@@ -1054,6 +1054,14 @@ async fn desktop_mcp_cards_return_pending_and_deduplicate_only_the_same_subject(
         panic!("tool must return pending")
     };
     let card = gui.event("prompt").await;
+    let hint = card["hint"].as_str().unwrap();
+    assert!(!hint.is_empty() && !hint.contains("回复这条消息：拒绝"));
+    let restored = gui.result("prompts", None).await;
+    assert_eq!(restored["prompts"][0]["hint"], hint);
+    assert!(matches!(
+        site.decision.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
     assert_eq!(
         card["buttons"],
         json!([

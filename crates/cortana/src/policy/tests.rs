@@ -1024,6 +1024,53 @@ fn browser_target(arguments: &Value) -> Target<'_> {
 }
 
 #[tokio::test]
+async fn script_review_uses_verified_owner_messages_and_falls_back_on_uncertainty() {
+    let ctx = context("mcp_call", json!({"ignored":"must-not-reach-judge"}));
+    let page = "https://site.example";
+    let origins = &["https://cdn.example".to_owned()];
+    let owners = Owners::default();
+    let fast = Judge::new("allow", 0);
+    let judge = AutoJudge::Single(fast.clone());
+    assert!(!review_browser_script(&judge, &owners, &ctx.run, page, origins).await);
+    assert!(fast.requests.lock().unwrap().is_empty());
+    ctx.run
+        .tape
+        .append(
+            EntryKind::Message(Message::User("读取站点上的内容".into())),
+            json!({"run_id":ctx.run.run_id}),
+        )
+        .await
+        .unwrap();
+    assert!(review_browser_script(&judge, &owners, &ctx.run, page, origins).await);
+    {
+        let requests = fast.requests.lock().unwrap();
+        let Message::User(payload) = &requests[0].messages[0] else {
+            panic!()
+        };
+        let body: Value = serde_json::from_str(payload).unwrap();
+        assert_eq!(body["script_origins"], json!(origins));
+        assert_eq!(body["page"], page);
+        assert_eq!(body["owner_messages"][0], "读取站点上的内容");
+        assert!(!payload.contains("must-not-reach-judge"));
+    }
+    for fast in [
+        Judge::new("ask", 0),
+        Judge::new("invalid", 0),
+        Judge::failing(),
+    ] {
+        assert!(
+            !review_browser_script(&AutoJudge::Single(fast), &owners, &ctx.run, page, origins)
+                .await
+        );
+    }
+    let reviewed = AutoJudge::TwoStage {
+        fast: Judge::new("ask", 0),
+        review: Judge::new(r#"{"decision":"allow","reason":"必要的静态资源"}"#, 0),
+    };
+    assert!(review_browser_script(&reviewed, &owners, &ctx.run, page, origins).await);
+}
+
+#[tokio::test]
 async fn browser_judge_allows_routine_actions_at_either_stage() {
     let arguments = json!({"element":"Expand details"});
     let ctx = context("mcp_call", arguments.clone());

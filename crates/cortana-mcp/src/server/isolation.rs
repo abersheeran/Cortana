@@ -21,12 +21,17 @@ impl Drop for Reservation {
 }
 
 impl Usage {
-    fn check(&self, id: &str, caller: &TabOwner) -> Result<(), BoxError> {
+    fn check(&self, id: &str, caller: &TabOwner, strict: bool) -> Result<(), BoxError> {
         let slot = self
             .tabs
             .multi
             .as_ref()
             .and_then(|tabs| tabs.slot(Some(id)));
+        if strict
+            && !slot.is_some_and(|tab| tab.owner.as_ref().is_some_and(|o| o.tape == caller.tape))
+        {
+            return Err("TabBusy: hidden tab not created by this task.".into());
+        }
         let pending = self
             .flights
             .active
@@ -89,14 +94,22 @@ impl Guard {
         Ok(Reservation(self.usage.clone(), id))
     }
 
-    fn scrub(&self, caller: &TabOwner, result: &mut CallToolResult) {
+    fn scrub(&self, caller: &TabOwner, result: &mut CallToolResult, strict: bool) {
         let state = self.tabs();
         let owns = |id: &str| {
             state
                 .multi
                 .as_ref()
                 .and_then(|t| t.slot(Some(id)))
-                .is_some_and(|t| t.owned_by(caller))
+                .is_some_and(|t| {
+                    if strict {
+                        t.owner
+                            .as_ref()
+                            .is_some_and(|owner| owner.tape == caller.tape)
+                    } else {
+                        t.owned_by(caller)
+                    }
+                })
         };
         // The HTML title and URL are untrusted. Keep only complete rows keyed by a known ID.
         for block in &mut result.content {
@@ -132,6 +145,26 @@ impl Guard {
 }
 
 impl Server {
+    pub(crate) fn shared_background(&self) -> bool {
+        self.config.sites
+            && matches!(&self.config.transport, Transport::Stdio { args, .. }
+            if args.iter().take_while(|a| a.as_str() != "--").any(|a| a == "--shared-background"))
+    }
+
+    pub(crate) fn require_hidden_tabs(&self) -> Result<(), BoxError> {
+        if self.supports_tab_id()
+            && self.entry().is_some_and(|entry| {
+                entry.tools.iter().any(|t| {
+                    t["name"] == tabs::BROWSER_TABS
+                        && t["inputSchema"]["properties"]["hiddenOnly"]["const"] == true
+                })
+            })
+        {
+            return Ok(());
+        }
+        Err("SharedBackgroundUnavailable: hidden tab capability required.".into())
+    }
+
     pub(crate) fn supports_isolated_context(&self) -> bool {
         self.catalog
             .get(self.config.name.as_ref())
@@ -162,7 +195,10 @@ impl Server {
     pub(crate) async fn check_target(&self, id: &str, caller: &TabOwner) -> Result<(), BoxError> {
         let conn = self.ensure_ready().await?;
         self.report_once(&conn).await?;
-        conn.usage.lock().unwrap().check(id, caller)
+        conn.usage
+            .lock()
+            .unwrap()
+            .check(id, caller, self.shared_background())
     }
 
     pub(super) async fn dispatch_tabs(
@@ -171,6 +207,7 @@ impl Server {
         name: &str,
         mut arguments: Map<String, Value>,
         caller: &TabOwner,
+        review: Option<network::Review>,
     ) -> Result<CallToolResponse, BoxError> {
         let action = Call::new(name, &arguments);
         let creating = matches!(action, Call::New);
@@ -179,9 +216,16 @@ impl Server {
         let isolated = server_supports_context && caller.child && caller.isolated_browser;
         if let Some(id) = tabs::target_tab_id(name, &arguments) {
             self.report_once(conn).await?;
-            conn.usage.lock().unwrap().check(id, caller)?;
+            conn.usage
+                .lock()
+                .unwrap()
+                .check(id, caller, self.shared_background())?;
         }
-        if creating && caller.child {
+        let strict = self.shared_background();
+        if strict {
+            self.require_hidden_tabs()?;
+        }
+        if creating && (caller.child || strict) {
             arguments.insert("background".into(), Value::Bool(true));
             arguments.remove("isolatedContext");
             if isolated {
@@ -203,7 +247,7 @@ impl Server {
         };
         let mut reuse = None;
         if creating && tabs::url_argument(&arguments).is_none_or(Value::is_string) {
-            if caller.child || tabs::has_isolated_context(&arguments) {
+            if strict || caller.child || tabs::has_isolated_context(&arguments) {
                 if url.is_some_and(|url| conn.tabs().blocked(url, Some(caller))) {
                     return Err(DETACH_NOTE.into());
                 }
@@ -215,12 +259,21 @@ impl Server {
         let target = tabs::target_tab_id(name, &arguments).map(str::to_owned);
         let mut response = match reuse {
             Some(response) => response,
-            None => self.call_by_id(conn, name, arguments, Some(caller)).await?,
+            None => {
+                self.call_id_reviewed(conn, name, arguments, Some(caller), review)
+                    .await?
+            }
         };
         if let CallToolResponse::Complete(result) = &mut response {
             let page = sites::page_tab_id(&result.content);
-            if caller.child
-                && page.is_some_and(|id| conn.usage.lock().unwrap().check(id, caller).is_err())
+            if (caller.child || strict)
+                && page.is_some_and(|id| {
+                    conn.usage
+                        .lock()
+                        .unwrap()
+                        .check(id, caller, self.shared_background())
+                        .is_err()
+                })
             {
                 return Err("TabBusy: unexpected page in browser response.".into());
             }
@@ -233,7 +286,7 @@ impl Server {
                     .unwrap()
                     .busy(&site, caller, Some(id), server_supports_context)
             {
-                let (tool, args) = if fresh {
+                let (tool, args) = if fresh || strict {
                     (
                         tabs::BROWSER_TABS,
                         Map::from_iter([
@@ -253,8 +306,8 @@ impl Server {
                 let _ = self.call_by_id(conn, tool, args, Some(caller)).await;
                 return Err("SiteBusy: navigation reached an occupied site.".into());
             }
-            if caller.child {
-                conn.scrub(caller, result);
+            if caller.child || strict {
+                conn.scrub(caller, result, strict);
             }
         }
         Ok(response)

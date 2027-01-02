@@ -386,6 +386,12 @@ pub trait Owner: Send + Sync {
         Ok(())
     }
 
+    /// Short display label for a newly created daily Chrome group.
+    /// Never derive it from page contents or a raw task prompt.
+    fn browser_group_label(&self, _run: &RunContext) -> Option<String> {
+        None
+    }
+
     /// Return the logical conversation thread used to share assistant-created tabs.
     fn tab_thread(&self, _run: &RunContext) -> Option<String> {
         None
@@ -409,6 +415,45 @@ pub trait Owner: Send + Sync {
         _target: &Target<'_>,
     ) -> SiteActionReview {
         SiteActionReview::Allow
+    }
+
+    /// Recheck host authorization after the extension reserves a previously
+    /// selected tab for this task. Never authorizes a network request.
+    async fn selected_tab_authorized(
+        &self,
+        _run: &RunContext,
+        _server: &str,
+        _arguments: &Map<String, Value>,
+    ) -> bool {
+        false
+    }
+
+    /// Ask for a single click or input on a live owner-selected document.
+    /// The control label and page title come from the untrusted page. Only
+    /// the original tool arguments supply the text to be entered.
+    async fn approve_live_action(
+        &self,
+        _run: &RunContext,
+        _server: &str,
+        _tool: &str,
+        _arguments: &Map<String, Value>,
+        _destinations: &[String],
+    ) -> bool {
+        false
+    }
+
+    /// Decide a document-scoped read, a legacy existing tab handoff or a
+    /// single HTTP write. Only an eligible script may use the browser judge.
+    async fn approve_network(
+        &self,
+        _run: &RunContext,
+        _page: &str,
+        _method: &str,
+        _destinations: &[String],
+        _resource_type: Option<&str>,
+        _review_script: bool,
+    ) -> bool {
+        false
     }
 
     /// Asks the owner to decide on a request, synchronously or through a pending card.

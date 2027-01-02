@@ -4,8 +4,10 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { BrowserSession } from './browser.js';
 import { registerTools } from './tools.js';
+import { registerShared } from './shared.js';
 
-const usage = `Usage: cortana-browser-mcp (--extension | --headless) [options]
+const usage = `Usage: cortana-browser-mcp (--shared-background | --extension | --headless) [options]
+  --shared-background         Hidden pages or explicitly authorized inactive Chrome tabs (Windows)
   --browser <name>             Extension browser (msedge)
   --profile <name>             Browser profile (Default)
   --executable-path <path>     Browser executable
@@ -33,7 +35,7 @@ export function parseOptions(args: string[], env: NodeJS.ProcessEnv) {
   const { values } = parseArgs({
     args, allowNegative: true,
     options: {
-      help: flag, 'isolated-profile': flag, headless: flag, extension: flag, browser: text, profile: text,
+      help: flag, 'shared-background': flag, 'isolated-profile': flag, headless: flag, extension: flag, browser: text, profile: text,
       'executable-path': text, 'tab-group-title': text, 'tab-group-color': text,
       background: flag, 'resume-session': flag, 'close-tabs-on-disconnect': flag,
       'output-dir': text, 'timeout-action': text, 'timeout-navigation': text,
@@ -41,10 +43,16 @@ export function parseOptions(args: string[], env: NodeJS.ProcessEnv) {
   });
   const headless = values.headless ?? false;
   const extension = !headless && (values.extension ?? /^(1|true|yes)$/i.test(env.PLAYWRIGHT_MCP_EXTENSION ?? ''));
+  const shared = values['shared-background'] === true;
+  if (args.includes('--shared-background') && !shared)
+    throw new Error('Conflicting shared background options.');
+  if (shared && (headless || extension || values.background === false || values['resume-session'] ||
+      values['executable-path'] || values.profile || values.browser))
+    throw new Error('Shared background mode cannot use the Playwright extension, launch options or session restore.');
   const isolatedProfile = values['isolated-profile'] ?? false;
   if (isolatedProfile && !headless) throw new Error('--isolated-profile requires --headless.');
   return {
-    isolatedProfile, help: values.help ?? false, headless, extension,
+    shared, isolatedProfile, help: values.help ?? false, headless, extension,
     browser: values.browser ?? env.PLAYWRIGHT_MCP_BROWSER ?? 'msedge',
     profile: values.profile ?? env.PLAYWRIGHT_MCP_PROFILE ?? 'Default',
     executablePath: values['executable-path'] ?? env.PLAYWRIGHT_MCP_EXECUTABLE_PATH,
@@ -77,11 +85,21 @@ async function main(secret?: string) {
     process.stdout.write(usage + '\n');
     return;
   }
-  if (!options.extension && !options.headless) throw new Error('Specify --extension or --headless.');
-  const { chromium } = await import('playwright-core');
-  const browser = new BrowserSession(options, chromium, options.extension ? secret : undefined);
+  const address = process.env.CORTANA_SHARED_CDP_WS;
+  delete process.env.CORTANA_SHARED_CDP_WS;
+  const profile = process.env.CORTANA_SHARED_PROFILE_DIR;
+  delete process.env.CORTANA_SHARED_PROFILE_DIR;
   const server = new McpServer({ name: 'cortana-browser-mcp', version: '0.1.0' });
-  registerTools(server, browser, options.outputDir, text => redact(text, secret));
+  let browser: Pick<BrowserSession, 'close' | 'forceKillSync'>;
+  if (options.shared) {
+    browser = registerShared(server, address, options.navigationTimeout, profile, options.executablePath);
+  } else {
+    if (!options.extension && !options.headless) throw new Error('Specify --shared-background, --extension or --headless.');
+    const { chromium } = await import('playwright-core');
+    const session = new BrowserSession(options, chromium, options.extension ? secret : undefined);
+    registerTools(server, session, options.outputDir, text => redact(text, secret));
+    browser = session;
+  }
 
   let shutdownPromise: Promise<void> | undefined;
   const shutdown = () => {

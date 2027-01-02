@@ -147,6 +147,8 @@ pub(crate) struct StdioProcess {
 /// Environment variables stripped from isolated browser companion processes so parent
 /// shell/launchd extension tokens or profile overrides can never bleed in.
 pub(crate) const SCRUBBED_EXTENSION_ENV: &[&str] = &[
+    "CORTANA_SHARED_CDP_WS",
+    "CORTANA_SHARED_PROFILE_DIR",
     "PLAYWRIGHT_MCP_EXTENSION",
     "PLAYWRIGHT_MCP_EXTENSION_TOKEN",
     "PLAYWRIGHT_MCP_PROFILE",
@@ -187,6 +189,9 @@ impl StdioProcess {
             return Err(ConnectError::new("not a stdio transport"));
         };
         let mut child = Command::new(command);
+        // Supply the browser capability only through this server's explicit env.
+        child.env_remove("CORTANA_SHARED_CDP_WS");
+        child.env_remove("CORTANA_SHARED_PROFILE_DIR");
         if scrub_extension_env {
             for key in SCRUBBED_EXTENSION_ENV {
                 child.env_remove(key);

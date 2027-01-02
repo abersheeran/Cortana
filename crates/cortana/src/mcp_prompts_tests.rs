@@ -324,6 +324,171 @@ fn run(tape: &str) -> RunContext {
 }
 
 #[tokio::test]
+async fn selected_tab_rechecks_channel_and_isolation_even_with_bypass() {
+    let mut isolated = run("cortana:subagent:1");
+    isolated.state = Arc::new(Map::from_iter([(
+        cortana_subagent::SUBAGENT_ID_KEY.into(),
+        json!("1"),
+    )]));
+    let page = "https://app.example";
+    let args = json!({"existing":true,"profile":"chrome","action":"new","url":page});
+    let key =
+        |arguments| mcp_tool_key("web", "browser_tabs", arguments, None, None, false).denial_key();
+    let mut variant = args.clone();
+    variant["background"] = json!(true);
+    variant["url"] = json!("https://app.example/");
+    assert_eq!(key(&args), key(&variant));
+    let args = args.as_object().unwrap();
+    for bypass in [false, true] {
+        let owner = Owners::default().with_bypass(bypass);
+        let current = run("desktop");
+        assert!(owner.selected_tab_authorized(&current, "web", args).await);
+        assert!(!owner.selected_tab_authorized(&isolated, "web", args).await);
+        assert!(
+            !owner
+                .selected_tab_authorized(
+                    &run(crate::owner_scope::BLOCKED_OWNER_DESTINATION),
+                    "web",
+                    args,
+                )
+                .await
+        );
+        // The reserved handle neither approves a legacy handoff nor a write.
+        for (method, destination) in [
+            ("EXISTING_READ", page),
+            ("EXISTING_CONTROL", page),
+            ("POST", "https://app.example/save"),
+        ] {
+            assert!(
+                !owner
+                    .approve_network(
+                        &current,
+                        page,
+                        method,
+                        &[destination.to_owned()],
+                        None,
+                        false
+                    )
+                    .await
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn live_action_without_an_owner_never_uses_bypass_or_a_site_grant() {
+    let page = "https://app.example";
+    let preview = [page.into(), "发送".into(), "测试聊天".into()];
+    let owner = Owners::default().with_bypass(true);
+    let current = run("desktop");
+    let selected = json!({"existing":true,"profile":"chrome","action":"new","url":page});
+    assert!(
+        owner
+            .selected_tab_authorized(&current, "web", selected.as_object().unwrap())
+            .await
+    );
+    for (tool, args) in [
+        ("browser_click", json!({"tabId":"t1", "ref":"e1"})),
+        (
+            "browser_type",
+            json!({"tabId":"t1", "ref":"e2", "text":"草稿"}),
+        ),
+    ] {
+        assert!(
+            !owner
+                .approve_live_action(&current, "web", tool, args.as_object().unwrap(), &preview)
+                .await
+        );
+    }
+    assert!(current.tape.entries().await.unwrap().is_empty());
+}
+
+#[test]
+fn live_action_card_quotes_untrusted_fields_and_redacts_input_before_clipping() {
+    let card = |text| {
+        live_action_card(
+            Format::Html,
+            "测试任务",
+            "https://app.example",
+            "发送 <b>测试</b>",
+            "聊天 & 讨论\n新行",
+            text,
+        )
+    };
+    let click = card(None);
+    for expected in [
+        "原页操作确认",
+        "测试任务",
+        "https://app.example",
+        "本次点击",
+        "WebSocket",
+        "发送 &lt;b&gt;测试&lt;/b&gt;",
+        "聊天 &amp; 讨论 新行",
+        "发送消息",
+    ] {
+        assert!(click.contains(expected), "{click}");
+    }
+    assert!(!click.contains("拟输入内容"));
+    let input = card(Some("你好 <同事>"));
+    assert!(input.contains("本次输入") && input.contains("点击发送仍需单独确认"));
+    assert!(input.contains("你好 &lt;同事&gt;"));
+    assert!(card(Some("")).contains("清空输入框"));
+    for sensitive in ["token=private-example", "123456"] {
+        let prompt = card(Some(sensitive));
+        assert!(prompt.contains("已隐藏敏感内容") && !prompt.contains(sensitive));
+    }
+    let long = "文".repeat(2500);
+    let clipped = card(Some(&long));
+    assert!(clipped.len() <= BODY_LIMIT && clipped.contains('…'));
+}
+
+#[tokio::test]
+async fn network_bypass_applies_only_to_reviewable_script_reads() {
+    let owners = Owners::default().with_bypass(true);
+    let run = run("desktop");
+    let page = "https://example.test";
+    let dest = &["https://cdn.example.test".to_owned()];
+    assert!(
+        owners
+            .approve_network(&run, page, "READ", dest, Some("Script"), true)
+            .await
+    );
+    for (method, kind, auto) in [
+        ("READ", None, true),
+        ("READ", Some("api"), true),
+        ("READ", Some("Image"), true),
+        ("READ", Some("Script"), false),
+        ("EXISTING_READ", None, true),
+        ("EXISTING_CONTROL", None, true),
+        ("POST", Some("Script"), true),
+        ("PATCH", None, true),
+        ("PUT", None, true),
+        ("DELETE", None, true),
+    ] {
+        assert!(
+            !owners
+                .approve_network(&run, page, method, dest, kind, auto)
+                .await
+        );
+    }
+    assert_eq!(run.tape.entries().await.unwrap().len(), 1);
+}
+
+#[test]
+fn network_cards_describe_the_pending_choice_and_its_exact_scope() {
+    let page = "https://site.example";
+    let origin = "https://assets.example";
+    let script = network_card(page, "READ", origin, Some("Script"));
+    assert!(script.contains("第三方脚本") && script.contains(page) && script.contains(origin));
+    assert!(!script.contains("只读 API"));
+    let read = network_card(page, "EXISTING_READ", page, None);
+    let control = network_card(page, "EXISTING_CONTROL", page, None);
+    assert!(read.contains("只读，不刷新") && !read.contains("允许点击"));
+    assert!(control.contains("未保存内容可能丢失") && control.contains("写入仍需逐次确认"));
+    assert!(TELEGRAM_HINT.contains("等待你的选择") && !TELEGRAM_HINT.contains("消息：拒绝"));
+}
+
+#[tokio::test]
 async fn approvals_and_notices_without_an_owner_channel_are_refused() {
     let bot = Owners::default();
     let (channel, _api) = crate::channels::fake_telegram().await;

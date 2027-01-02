@@ -1,6 +1,7 @@
 //! Per-server connection state: lazy connect, backoff, idle close, and a status for `/mcp`.
 
 mod isolation;
+pub(crate) mod network;
 
 use std::{
     collections::HashMap,
@@ -511,6 +512,14 @@ impl Server {
         self.config.scrub_extension_env
     }
 
+    fn tab_state(&self, stable: bool) -> TabState {
+        let mut state = TabState::new(stable);
+        if let Some(tabs) = &mut state.multi {
+            tabs.hidden_only = self.shared_background();
+        }
+        state
+    }
+
     /// Whether this server uses Playwright extension mode for its browser window.
     pub(crate) fn uses_extension_window(&self) -> bool {
         !self.config.scrub_extension_env && stdio::is_playwright_extension(&self.config)
@@ -571,7 +580,7 @@ impl Server {
                         in_flight: 0,
                         last_used: Instant::now(),
                         page: None,
-                        tabs: TabState::new(declares_tab_id(&self.config, &entry)),
+                        tabs: self.tab_state(declares_tab_id(&self.config, &entry)),
                         page_epoch: 0,
                         snapshot: Snapshot::default(),
                     })),
@@ -910,6 +919,18 @@ impl Server {
         on_connection: Option<Guard>,
         owner_tape: Option<&TabOwner>,
     ) -> Result<CallToolResponse, BoxError> {
+        self.call_reviewed(name, arguments, on_connection, owner_tape, None)
+            .await
+    }
+
+    pub(crate) async fn call_reviewed(
+        &self,
+        name: &str,
+        arguments: Map<String, Value>,
+        on_connection: Option<Guard>,
+        owner_tape: Option<&TabOwner>,
+        review: Option<network::Review>,
+    ) -> Result<CallToolResponse, BoxError> {
         let stable_ids = self.supports_tab_id();
         let conn = if let Some(conn) = on_connection {
             let open = matches!(&*self.state.lock().await, State::Ready(ready)
@@ -931,12 +952,20 @@ impl Server {
                 .await;
         }
 
+        if self.shared_background() {
+            self.require_hidden_tabs()?;
+            if !stable_ids || owner_tape.is_none() {
+                return Err("SharedBackgroundUnavailable: task and stable tab ID required.".into());
+            }
+        }
         if stable_ids != conn.supports_tab_id() {
             return Err("Browser tab protocol changed. Check the current tools with mcp_search before retrying.".into());
         }
         if stable_ids {
             if let Some(owner) = owner_tape {
-                return self.dispatch_tabs(&conn, name, arguments, owner).await;
+                return self
+                    .dispatch_tabs(&conn, name, arguments, owner, review)
+                    .await;
             }
             return self.call_by_id(&conn, name, arguments, None).await;
         }
@@ -1003,12 +1032,35 @@ impl Server {
         args: Map<String, Value>,
         owner: Option<&TabOwner>,
     ) -> Result<CallToolResponse, BoxError> {
+        self.call_id_reviewed(conn, name, args, owner, None).await
+    }
+
+    async fn call_id_reviewed(
+        &self,
+        conn: &Guard,
+        name: &str,
+        args: Map<String, Value>,
+        owner: Option<&TabOwner>,
+        review: Option<network::Review>,
+    ) -> Result<CallToolResponse, BoxError> {
+        // Capture the validated origin under the tab lock before begin_multi
+        // marks the URL uncertain for the duration of a click or input.
+        let source = review
+            .as_ref()
+            .and_then(|_| conn.page_for(tabs::target_tab_id(name, &args)));
         let mut call = conn
             .begin_multi(name, &args, owner)
             .ok_or("browser tab protocol changed")?;
-        let mut response = self
-            .bounded(conn, Request::Call(name), conn.call_tool(name, args))
-            .await?;
+        let mut response = match review {
+            Some(review) if self.shared_background() => {
+                self.network_review(conn, name, args, review, source)
+                    .await?
+            }
+            _ => {
+                self.bounded(conn, Request::Call(name), conn.call_tool(name, args))
+                    .await?
+            }
+        };
         if let CallToolResponse::Complete(result) = &mut response {
             if conn.observe_multi(&call, result) {
                 result.content.push(ContentBlock::text(DETACH_NOTE));
@@ -1861,7 +1913,7 @@ impl Server {
             && let Some(usage) = &status.usage
         {
             let mut usage = usage.lock().unwrap();
-            usage.tabs = TabState::new(supports);
+            usage.tabs = self.tab_state(supports);
             usage.page = None;
             usage.snapshot = Snapshot::default();
             usage.page_epoch += 1;

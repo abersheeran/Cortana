@@ -45,15 +45,34 @@ async function edge(stage) {
     const { once }=await import('node:events');
     const home=join(stage,'home');
     mkdirSync(home);
-    const child=spawn(binary,['--ignored','--exact','app::tests::verify_subagent_real::real_lanes','--nocapture'], {
-      cwd:root, stdio:'inherit',env:{...process.env,PROBE_NODE:process.execPath,PROBE_PORT:String(server.address().port),
-        PROBE_STAGE:stage,HOME:home,TMPDIR:stage,
-        // Inject a canary extension token in parent env to prove the isolated companion scrubs it.
-        PLAYWRIGHT_MCP_EXTENSION_TOKEN:'canary-parent-env-token',
-        PLAYWRIGHT_MCP_EXTENSION:'1'},
-    });
-    const [code]=await once(child,'exit');
-    assert.equal(code,0);
+    // Keep the shared fixture independent of Playwright's automatic target attachment.
+    const shared=spawn(path+'/MacOS/Microsoft Edge',[
+      '--headless=new','--user-data-dir='+join(stage,'shared-edge'),
+      '--remote-debugging-address=127.0.0.1','--remote-debugging-port=0',
+      '--no-first-run','--no-default-browser-check','--disable-extensions','--disable-sync',
+      '--disable-background-networking','--disable-component-update','--disable-background-mode',
+      '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1',
+      '--proxy-server=http://127.0.0.1:1','--proxy-bypass-list=127.0.0.1','about:blank',
+    ],{stdio:'ignore',env:{HOME:home,TMPDIR:stage}});
+    await once(shared,'spawn');
+    const exited=once(shared,'exit');
+    try {
+      const child=spawn(binary,['--ignored','--exact','app::tests::verify_subagent_real::real_lanes','--nocapture'], {
+        cwd:root, stdio:'inherit',env:{...process.env,PROBE_NODE:process.execPath,PROBE_PORT:String(server.address().port),
+          PROBE_STAGE:stage,HOME:home,TMPDIR:stage,
+          // Inject a canary extension token in parent env to prove the isolated companion scrubs it.
+          PLAYWRIGHT_MCP_EXTENSION_TOKEN:'canary-parent-env-token',
+          PLAYWRIGHT_MCP_EXTENSION:'1'},
+      });
+      const [code]=await once(child,'exit');
+      assert.equal(code,0);
+    } finally {
+      if (shared.exitCode===null && !shared.signalCode) {
+        shared.kill('SIGTERM');
+        const timer=setTimeout(()=>shared.kill('SIGKILL'),2500);
+        try { await exited; } finally { clearTimeout(timer); }
+      }
+    }
     assert.equal(readFileSync(join(stage,'verified'),'utf8'),'ok');
     const [a,b]=['A','B'].map(lane=>JSON.parse(readFileSync(join(stage,'work',lane+'.json'),'utf8')));
     for(const lane of [a,b]) {

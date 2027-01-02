@@ -411,6 +411,12 @@ Globs match the entire name, case-sensitively. `*` matches zero or more characte
 
 For a Claude `mcpServers` entry, copy the matching transport fields into a server table and write JSON objects such as `env` and `headers` as TOML inline tables. Use Cortana's field names and units, such as `always_load` and `call_timeout_seconds`.
 
+### Background browsing with a saved login
+
+For tasks that need a signed-in session, [configure the shared background browser](../../tools/browser-mcp/chrome/README.md). On Windows you can use a separate sign-in profile, request new inactive tabs, or share one specific Chrome tab with later tasks on the same origin. The selection has no timer. Read-only sharing preserves the current page. For a live chat, choose **直接操作原页 · 不刷新** to keep the document, draft and existing WebSocket. Each click or edit requires separate confirmation. This approval covers the UI action, while the site continues to manage its own network traffic. Choose **受保护刷新后操作** for network-level write controls. Closing a task handle leaves the tab open. Revoke access in the extension, close the tab or leave the site to stop sharing. In protected mode, third-party scripts use the browser approval policy and each Fetch or XHR write needs a separate decision.
+
+Subagents default to isolated browsing. A child requesting `browser_mode = "shared"` now requires a site-enabled `--shared-background` server. A legacy `--extension` server remains available to the main conversation. Add a separate server for shared subagents.
+
 ### Your running Edge
 
 Cortana can drive the Edge you already use, with your profile and signed-in sessions, through the [Playwright Extension](https://chromewebstore.google.com/detail/playwright-extension/mmlmfjhmonkocbjadbfplnigmagldckm). Edge needs no launch flags or restart. Install the extension, click its toolbar icon, and copy the `PLAYWRIGHT_MCP_EXTENSION_TOKEN` value it shows so that connections skip its approval page. Cortana works only in the tabs of its `Cortana` tab group, including tabs you drag into the group.
